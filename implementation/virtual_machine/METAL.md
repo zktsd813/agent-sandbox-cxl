@@ -254,7 +254,8 @@ packet·wire·ACK byte 수, source/receiver 로컬 monotonic 시각과 wall 시�
 
 모든 빌드는 NUMA0, nice19, 공유 quiet.lock, 최대16 jobs로 한다. `metal_build.py`는 Niagara source/build를 읽기만 한다.
 우리 cache의 DCD import `28ec385`로 오래된 KVM 수정들을 먼저 되돌리고 8개 base hash를 대조한 뒤 현재 patch를 적용한다.
-필요 generated header/scripts/symvers만 private tree에 복사한다. 원래 build tree에서 make를 실행하지 않는다.
+현재 kernel의 core header(include/, arch/x86/include/)와 generated header/scripts/symvers를 private tree에 복사한다.
+Niagara의 mm_struct 등 확장이 있으므로 DCD 원본의 core header로 host module을 만들면 안 된다. 원래 build tree에서 make를 실행하지 않는다.
 아래 OUTPUT은 새 경로여야 한다.
 
 ```bash

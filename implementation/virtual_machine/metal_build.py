@@ -50,6 +50,14 @@ def main():
             'arch/x86/include/asm/kvm_host.h','include/linux/kvm_host.h'],stdout=subprocess.PIPE)
         run('tar','-x','-C',src,stdin=archive.stdout)
         archive.stdout.close(); assert archive.wait()==0
+        # KVM source is our DCD import; core type layouts must match this host.
+        # Niagara extends mm_struct/vm_area_struct outside the eight KVM files.
+        for name in ['include', 'arch/x86/include']:
+            shutil.rmtree(src/name)
+            run('cp', '-a', '--reflink=auto', a.host_source/name, src/name)
+        evidence['core_header_origin'] = str(a.host_source)
+        evidence['core_header_sha256'] = {name:sha(src/name) for name in
+            ['include/linux/mm.h','include/linux/mm_types.h','include/linux/rmap.h','include/linux/vmalloc.h','include/linux/pseudo_mm.h']}
         for name, info in json.loads((HERE/'kvm-dax-source.json').read_text())['files'].items():
             dest = src/name
             if 'base_sha256' in info:
