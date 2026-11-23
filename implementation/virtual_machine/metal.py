@@ -471,6 +471,9 @@ def preflight(a,ready=False):
             row['module_identity'][module]='ours' if ours else 'stock' if loaded==stock and loaded_id==stock_id else 'unknown'
             if ready and not ours:failures.append(role+': patched '+module+' not loaded (srcversion + build ID)')
         if ready and row['processes']:failures.append(role+': other Firecracker/QEMU present')
+        if ready:
+            for name in ['kvm_intel','pool_memory_module']:
+                if row['modules'].get(name,{}).get('refcount')!='0':failures.append(role+': '+name+' missing or in use')
         if ready and row['modules'].get('kvm_intel',{}).get('refcount')!='0':failures.append(role+': kvm_intel refcount not zero')
         if ready and set(row['modules'].get('kvm',{}).get('holders',[]))-{'kvm_intel','pool_memory_module'}:failures.append(role+': unexpected KVM struct consumer')
         if ready and len({tuple(v[:2]) for v in row['cpu_topology'].values()})!=4:failures.append(role+': controller/vCPU cores are siblings')

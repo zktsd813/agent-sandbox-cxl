@@ -102,7 +102,9 @@ bud04 root shell:
 R=/home/ijkim/agent-sandbox-cxl-metal
 N=(numactl --cpunodebind=0 --membind=0)
 "${N[@]}" sh -c 'readlink /sys/bus/pci/devices/0000:3d:00.0/driver; cat /proc/iomem' > "$R/before-device.txt"
-"${N[@]}" fuser -v /dev/dax62.0 /dev/dax63.0
+"${N[@]}" fuser -v /dev/dax*.0
+# bud04 PCI 재부착은 카드 전체에 영향을 준다. 모든 dax fd가 비고 region0 kmem도 전부 offline이어야 한다.
+# 다른 세션이 하나라도 사용 중이면 재부착하지 않는다. 해당 프로세스를 종료하거나 메모리를 offline하지 않는다.
 # fuser의 빈 결과(rc=1)만 허용한다. rc=0 또는 다른 오류면 중단한다.
 # 목적: bud04 handler가 현재 공유 할당을 device_dax로 구성하게 한다.
 "${N[@]}" sh -e -c 'echo 0000:3d:00.0 > /sys/bus/pci/drivers/cxl_pci/unbind
