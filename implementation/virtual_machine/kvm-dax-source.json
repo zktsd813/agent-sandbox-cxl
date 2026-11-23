@@ -28,7 +28,7 @@
       "base_sha256": "fe9ae905263db74ef5876a2ae49e0ce1d82a6e15866703b64fd6586c39eed2a4"
     },
     "include/linux/kvm_dax.h": {
-      "patched_sha256": "d29049c165139142c17036b0a8d2c5ba8e6a936716849ad94a45ce003323f028",
+      "patched_sha256": "f63d8eedb9e3741dc691c3ce8659b2584c7791725fd58d39d527be8607eeb42a",
       "new": true
     },
     "include/linux/kvm_host.h": {
@@ -40,7 +40,7 @@
       "new": true
     },
     "virt/kvm/kvm_main.c": {
-      "patched_sha256": "7ef8fda2beb9fd5caa377a84daa0d49776a70e5af0a66f50be62754ff966179b",
+      "patched_sha256": "5c4de758639e2661196e97bf256798ba81f02456bf104c80f744b840353fe08d",
       "base_sha256": "0f70d265644639479a3fc4c7ecfccd3adb44134b4fe682612f236cae16f3dcf3"
     }
   },

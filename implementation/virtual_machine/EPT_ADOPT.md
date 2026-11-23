@@ -93,3 +93,10 @@ API는 paused 상태를 검사하고 장치 저장·I/O drain 뒤 전환한다.
 
 정상 경로의 계층 상태는 로컬에만 있다. L0 정답지 모드만 기존 gate에 진단 PFN과 bitmap 영수증을 복사한다.
 이는 집 복사 누락을 독립 검출하기 위한 시험 장치다. 수신 host는 이를 읽거나 adopt하지 않는다.
+
+
+24번의 물리 서버 경로는 [METAL.md](METAL.md)와 `metal.py`다. 동일 HPA를 그대로 사용하며
+주소 보정은 없다. 원래 nested 경로는 보존하되 여기서는 사용하지 않는다. 장치의 연속성·겹침과
+EPT의 단일 dev_pagemap 조건을 검증한다. 코드·빌드 준비만 완료했으며 실제 장비 동작은 미검증이다.
+일반 VM은 INIT을 호출하지 않아 ept_adopt가 NULL이고 기존 할당/RUN 경로를 따른다.
+PFN write-fault 보완은 등록한 mapper의 VMA에만 적용한다.

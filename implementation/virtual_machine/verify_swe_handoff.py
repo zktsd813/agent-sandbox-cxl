@@ -460,6 +460,30 @@ def verify_ept_trace(path):
     result.update(oracle_boundaries=len(rows),missing_pages=0,ept_hash_proofs=proofs)
     return result
 
+def verify_metal_trace(path):
+    """Same independent command/archive audit; physical TCP proof replaces L0."""
+    report=json.loads(path.read_text())
+    need(report['schema']=='metal-ept-v1' and report['result']=='passed', 'Metal trace did not finish')
+    verify_sources(report,path.parent)
+    evidence=Evidence(report,path.parent)
+    result={'result':'passed','trace':verify_trace(evidence,report),'scope':'physical TCP; no L0 coverage oracle'}
+    hops=report['transitions']
+    need([r.get('before_command') for r in hops]==report['boundaries'],'Heavy command hops missing/reordered')
+    for i,row in enumerate(hops):
+        need((row['source'],row['destination'])==(('A','B') if i%2==0 else ('B','A')),'Wrong physical hop direction')
+        wire=evidence.json(row['file'])
+        need(wire['packet_bytes']==row['packet_bytes'] and wire['receiver']==row['receiver'],'Altered TCP receipt')
+        need(0<row['packet_bytes']<65536 and row['receiver']['ok'] and row['receiver']['wire_bytes']==row['wire_bytes'],'TCP packet/ACK bounds')
+        if row.get('proof_file'):
+            proof=evidence.json(row['proof_file'])
+            need(len(proof['ram'])==8*len(proof['pages']) and len(proof['ept'])==8*(proof['bump']//4096),'Invalid page hash geometry')
+    logs='\n'.join(evidence.text(name) for name,item in evidence.items.items() if item['kind']=='final-vmm-log')
+    checks=[json.loads(m) for m in re.findall(r'METAL_HASH_JSON (\{[^\n]+\})',logs)]
+    need(len(checks)==2*sum(bool(r.get('proof_file')) for r in hops) and all(r['equal'] for r in checks),'Missing pre/post-adopt hash checks')
+    result.update(hops=len(hops),hash_checks=len(checks))
+    return result
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report",type=Path)
@@ -468,7 +492,7 @@ def main():
     quiet=Path(__file__).resolve().parents[2]/".codex-runs/quiet.lock"
     with quiet.open("a") as lock:
         fcntl.flock(lock,fcntl.LOCK_SH)
-        result=verify_ept_trace(args.report)
+        result=(verify_metal_trace if json.loads(args.report.read_text()).get('schema')=='metal-ept-v1' else verify_ept_trace)(args.report)
     data=json.dumps(result,indent=2)+"\n"
     if args.output:args.output.write_text(data)
     print(data,end="")

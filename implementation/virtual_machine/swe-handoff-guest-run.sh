@@ -80,6 +80,11 @@ while read -r OP ARG TOKEN EXTRA; do
             fi
             printf '{"event":"trace_heartbeat","label":"%s","pid":%s}\n' "$TOKEN" "$HEARTBEAT_PID"
             ;;
+        heartbeat_check)
+            /lab/shared-probe heartbeat-status "${EXTRA%:*}" "${EXTRA#*:}" > /ram/heartbeat-status
+            STATUS=$(cat /ram/heartbeat-status)
+            printf '{"event":"trace_heartbeat_check","label":"%s","status":%s}\n' "$TOKEN" "$STATUS"
+            ;;
         run)
             [ "$RUNNING" -eq 0 ] || exit 1
             case "$INDEX" in ''|*[!0-9]*) exit 1 ;; esac

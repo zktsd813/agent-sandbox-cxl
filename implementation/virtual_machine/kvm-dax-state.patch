@@ -775,7 +775,7 @@ diff --git a/include/linux/kvm_dax.h b/include/linux/kvm_dax.h
 new file mode 100644
 --- /dev/null
 +++ b/include/linux/kvm_dax.h
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,26 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef __LINUX_KVM_DAX_H
 +#define __LINUX_KVM_DAX_H
@@ -784,6 +784,7 @@ new file mode 100644
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +struct kvm;
 +struct kvm_ept_adopt_state;
++bool kvm_dax_mapping_vma(struct vm_area_struct *vma);
 +int kvm_ept_adopt_ioctl(struct kvm *kvm, unsigned int cmd, unsigned long arg);
 +bool kvm_ept_adopt_can_run(struct kvm *kvm);
 +int kvm_ept_adopt_mapped(struct kvm *kvm);
@@ -863,7 +864,7 @@ diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
 +		 * write fault before KVM can install a writable private CXL leaf.
 +		 * Never call a sleeping fault handler while holding the PTE lock. */
 +		if (!cow_retried && (vma->vm_flags & VM_WRITE) &&
-+		    vma->vm_ops && vma->vm_ops->pfn_mkwrite) {
++		    kvm_dax_mapping_vma(vma) && vma->vm_ops->pfn_mkwrite) {
 +			bool unlocked = false;
 +			pte_unmap_unlock(ptep, ptl);
 +			r = fixup_user_fault(current->mm, addr, FAULT_FLAG_WRITE, &unlocked);
@@ -878,7 +879,7 @@ diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
  		pfn = KVM_PFN_ERR_RO_FAULT;
  		goto out;
  	}
-@@ -6264,3 +6286,84 @@
+@@ -6264,3 +6286,89 @@
  
  	return init_context.err;
  }
@@ -887,6 +888,11 @@ diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
 +/* Validate the live RAM mapper lease without walking guest PFNs. */
 +static DEFINE_MUTEX(dax_mapping_provider_lock);
 +static const struct vm_operations_struct *dax_mapping_ops;
++bool kvm_dax_mapping_vma(struct vm_area_struct *vma)
++{
++    return vma->vm_ops && vma->vm_ops == READ_ONCE(dax_mapping_ops);
++}
++
 +static int (*dax_mapping_identity)(struct vm_area_struct *, struct kvm_dax_mapping_identity *);
 +int kvm_dax_register_mapping_provider(const struct vm_operations_struct *ops,
 +    int (*identity)(struct vm_area_struct *, struct kvm_dax_mapping_identity *))

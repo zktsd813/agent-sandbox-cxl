@@ -645,8 +645,25 @@ static void guest_heartbeat(int sleeping, int quiet)
     }
 }
 
+static void heartbeat_status(uint64_t epoch, int payload)
+{
+    int fd=open("/dev/mem",O_RDONLY|O_CLOEXEC);
+    if(fd<0) die("heartbeat status");
+    struct heartbeat *h=mmap(NULL,4096,PROT_READ,MAP_SHARED,fd,64*1024*1024);
+    if(h==MAP_FAILED) die("heartbeat status mmap");
+    close(fd);uint64_t deadline=monotonic_ns()+180000000000ULL;
+    while(atomic_load(&h->verified)!=epoch || (payload && atomic_load(&h->warm_done)!=epoch)) {
+        if(monotonic_ns()>deadline) {fprintf(stderr,"guest heartbeat timeout\n");exit(1);}usleep(1000);
+    }
+    uint64_t errors=atomic_load(&h->errors)+atomic_load(&h->clock_errors)+atomic_load(&h->tsc_errors);
+    for(unsigned i=0;i<KVM_EPT_MAX_VCPUS;i++) errors+=atomic_load(&h->cpus[i].errors)+atomic_load(&h->cpus[i].clock_errors)+atomic_load(&h->cpus[i].tsc_errors);
+    printf("{\"epoch\":%"PRIu64",\"errors\":%"PRIu64"}\n",epoch,errors);
+    munmap(h,4096);if(errors)exit(1);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc==4 && !strcmp(argv[1],"heartbeat-status")) {heartbeat_status(strtoull(argv[2],NULL,10),atoi(argv[3]));return 0;}
     if (argc > 1 && !strcmp(argv[1], "api")) {
         if (argc != 6 && argc != 7) return 2;
         bench_socket=argv[2];

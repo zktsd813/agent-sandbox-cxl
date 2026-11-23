@@ -1010,7 +1010,7 @@ diff --git a/src/vmm/src/ept_adopt.rs b/src/vmm/src/ept_adopt.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/vmm/src/ept_adopt.rs
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,255 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! CXL RAM/EPT only. Semantic state enters an ordinary prepared KVM worker.
 +use std::fs::OpenOptions;
@@ -1042,7 +1042,7 @@ new file mode 100644
 +pub(crate) fn retained() -> bool {enabled() && !baseline()}
 +fn baseline() -> bool { std::env::var("FC_EPT_BASELINE").as_deref()==Ok("1") }
 +fn invalid(s: impl ToString) -> io::Error { io::Error::other(s.to_string()) }
-+fn number(name: &str) -> io::Result<u64> { std::env::var(name).map_err(invalid)?.parse().map_err(invalid) }
++pub(crate) fn number(name: &str) -> io::Result<u64> { std::env::var(name).map_err(invalid)?.parse().map_err(invalid) }
 +fn packet_path() -> io::Result<String> { std::env::var("FC_EPT_PACKET").map_err(invalid) }
 +fn ioctl(vm: &crate::vstate::vm::KvmVm, cmd: libc::c_ulong, ept: &mut Ept) -> io::Result<()> {
 +    if unsafe { libc::ioctl(vm.fd().as_raw_fd(), cmd as _, ept) } < 0 { return Err(io::Error::last_os_error()); }
@@ -1064,10 +1064,11 @@ new file mode 100644
 +pub(crate) fn init(vm: &crate::vstate::vm::KvmVm, wait: bool) -> io::Result<()> {
 +    if !enabled() { return Ok(()); }
 +    if std::env::var("FC_EPT_FAIL").is_ok_and(|v|!v.is_empty())
-+        && std::env::var("FC_DIRTY_ORACLE").as_deref()!=Ok("1") {
++        && std::env::var("FC_DIRTY_ORACLE").as_deref()!=Ok("1")
++        && !crate::metal::synthetic() {
 +        return Err(invalid("EPT fault injection requires the independent lab oracle"));
 +    }
-+    let (phys,bytes)=crate::pool_memory::dax_geometry("/dev/dax0.0")?;
++    let (phys,bytes)=crate::pool_memory::dax_geometry(&device())?;
 +    let offset=number("FC_EPT_OFFSET")?;
 +    if offset>bytes || BYTES>bytes-offset || phys.checked_add(offset)!=Some(number("FC_EPT_PHYS")?) {
 +        return Err(invalid("EPT maintenance mapping differs from the kernel extent"));
@@ -1081,16 +1082,18 @@ new file mode 100644
 +    ioctl(vm,ADOPT,&mut q)
 +}
 +
++fn device() -> String {std::env::var("FC_EPT_DEVICE").unwrap_or_else(|_|"/dev/dax0.0".into())}
++
 +fn maintain(ept: &Ept, invalidate: bool) -> io::Result<()> {
 +    if ept.bump==0 || ept.bump>BYTES || ept.bump%4096!=0 {return Err(invalid("EPT bump geometry"));}
 +    if std::arch::x86_64::__cpuid_count(7,0).ebx & (3<<23) != 3<<23 {return Err(invalid("cache instructions absent"));}
-+    let file=OpenOptions::new().read(true).write(true).open("/dev/dax0.0")?;
++    let file=OpenOptions::new().read(true).write(true).open(device())?;
 +    let offset=number("FC_EPT_OFFSET")?;
 +    let address=unsafe {libc::mmap(std::ptr::null_mut(),BYTES as usize,libc::PROT_READ|libc::PROT_WRITE,
 +        libc::MAP_SHARED,file.as_raw_fd(),offset as libc::off_t)};
 +    if address==libc::MAP_FAILED {return Err(io::Error::last_os_error());}
 +    let start=Instant::now();let mut emitted=0;
-+    let skip=invalidate && std::env::var("FC_EPT_FAIL").as_deref()==Ok("ept-invalidate");
++    let skip=std::env::var("FC_EPT_FAIL").as_deref()==Ok(if invalidate {"ept-invalidate"} else {"ept-writeback"});
 +    if !skip && crate::noncoherent::active() {
 +        for byte in (0..ept.bump as usize).step_by(64) {
 +            let p=unsafe {address.cast::<u8>().add(byte)};
@@ -1187,6 +1190,7 @@ new file mode 100644
 +        timing.mark("release");
 +        if !baseline() {maintain(&ept,false)?;}
 +        timing.mark("ept_writeback");
++        crate::metal::export(vm.guest_memory(), ept.bump)?;
 +        let state=MicrovmState {vm_info:VmInfo::from(&*self),device_states:devices,
 +            vcpu_states:vm.save_vcpu_states_without_kick().map_err(invalid)?,
 +            kvm_state:vm.kvm().save_state(),vm_state:vm.save_state().map_err(invalid)?};
@@ -1240,6 +1244,7 @@ new file mode 100644
 +        // Kernel metadata is still absent. RAM and table invalidation precede ADOPT.
 +        crate::noncoherent::require(crate::noncoherent::received(p.epoch));
 +        timing.mark("invalidate");
++        crate::metal::verify(vm.guest_memory(), p.ept.bump, false)?;
 +        match std::env::var("FC_EPT_FAIL").as_deref() {
 +            Ok("outside")=>p.ept.root=BYTES,
 +            Ok("bump")=>p.ept.bump=0,
@@ -1247,6 +1252,7 @@ new file mode 100644
 +        }
 +        if !baseline() {ioctl(vm,ADOPT,&mut p.ept)?;}
 +        timing.mark("adopt");
++        crate::metal::verify(vm.guest_memory(), p.ept.bump, true)?;
 +        crate::noncoherent::require(crate::noncoherent::adopted(vm.guest_memory(),p.ept.bump));
 +        self.restore_worker_state(p.state).map_err(invalid)?;
 +        timing.mark("set_state");
@@ -1493,11 +1499,17 @@ diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
          let kvm_vm = self
              .vm
              .as_kvm()
+@@ -837,3 +922,5 @@
+         }
+     }
+ }
++
++mod metal;
 diff --git a/src/vmm/src/noncoherent.rs b/src/vmm/src/noncoherent.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/vmm/src/noncoherent.rs
-@@ -0,0 +1,543 @@
+@@ -0,0 +1,545 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Opt-in dirty ledger and a stopped-boundary lab oracle. Never enabled by default.
 +use std::fs::{File, OpenOptions};
@@ -1624,9 +1636,9 @@ new file mode 100644
 +            || id.device_bytes < 64*MIB as u64 || id.metadata > id.device_bytes-64*MIB as u64 {
 +            return Err(invalid("noncoherent metadata reservation"));
 +        }
-+        let file = OpenOptions::new().read(true).write(true).open("/dev/dax0.0")?;
++        let file = OpenOptions::new().read(true).write(true).open(std::env::var("FC_METADATA_DEVICE").unwrap_or_else(|_|"/dev/dax0.0".into()))?;
 +        let p = unsafe { libc::mmap(std::ptr::null_mut(),64*MIB,libc::PROT_READ|libc::PROT_WRITE,
-+            libc::MAP_SHARED,file.as_raw_fd(),id.metadata as libc::off_t) };
++            libc::MAP_SHARED,file.as_raw_fd(),crate::metal::metadata_offset(id.metadata)? as libc::off_t) };
 +        if p == libc::MAP_FAILED { return Err(io::Error::last_os_error()); }
 +        let observer=OpenOptions::new().read(true).write(true).open("/dev/cxl_pool")?;
 +        let mut result = Self { address:p as usize,_file:file,observer,id,consumed:0,control_seen:false,
@@ -1658,7 +1670,7 @@ new file mode 100644
 +        q[9]
 +    }
 +    fn consumed_path(&self) -> String {
-+        format!("/run/noncoherent-{:016x}-{:016x}.epoch",self.id.cookie[0],self.id.cookie[1])
++        format!("{}/noncoherent-{:016x}-{:016x}.epoch",std::env::var("FC_METAL_EPOCH_DIR").unwrap_or_else(|_|"/run".into()),self.id.cookie[0],self.id.cookie[1])
 +    }
 +    fn consume(&mut self, epoch: u64) -> io::Result<()> {
 +        let path=self.consumed_path();
@@ -1751,10 +1763,11 @@ new file mode 100644
 +    fn maintain(&self, bitmap: &[u64], invalidate: bool) -> io::Result<Vec<u64>> {
 +        if bitmap.len()!=self.id.pages.div_ceil(64) { return Err(invalid("invalidate bitmap geometry")); }
 +        let mut covered=vec![0u64;bitmap.len()];
-+        if invalidate && crate::ept_adopt::enabled()
-+            && std::env::var("FC_EPT_FAIL").as_deref()==Ok("ram-invalidate")
++        if crate::ept_adopt::enabled()
++            && std::env::var("FC_EPT_FAIL").as_deref()==Ok(if invalidate {"ram-invalidate"} else {"ram-writeback"})
 +            && bitmap.iter().any(|word|*word!=0) {
-+            self.ram_inv_lines.set(0); return Ok(covered);
++            if invalidate {self.ram_inv_lines.set(0);} else {self.ram_wb_lines.set(0);}
++            return Ok(covered);
 +        }
 +        let mut request=[self.id.phys_base,self.id.device_bytes,self.id.metadata,self.id.cookie[0],
 +            self.id.cookie[1],self.id.pages as u64,bitmap.as_ptr() as u64,covered.as_mut_ptr() as u64,0,0,u64::MAX,0];
@@ -1781,6 +1794,7 @@ new file mode 100644
 +}
 +
 +pub(crate) fn send(_mem: &GuestMemoryMmap, ledger: &Ledger) -> io::Result<u64> {
++    crate::metal::remember(&ledger.union);
 +    if !active() { return Ok(0); }
 +    with_shared(identity()?,|s| {
 +        let start=Instant::now();
@@ -1829,7 +1843,7 @@ new file mode 100644
 +        s.read_ns+=consumed_started.elapsed().as_nanos() as u64;
 +        crate::logger::info_unrestricted!("NONCOHERENT_JSON {}",serde_json::json!({
 +            "event":"import","epoch":epoch,"log_read_ns":s.read_ns,"invalidate_ns":s.inv_ns,
-+            "lines":s.inv.iter().map(|b|b.count_ones() as u64*64).sum::<u64>(),"kernel":s.kernel,"control_ns":s.control_ns,"read_lines":s.read_lines,"control_lines":s.control_lines}));
++            "lines":s.ram_inv_lines.get(),"kernel":s.kernel,"control_ns":s.control_ns,"read_lines":s.read_lines,"control_lines":s.control_lines}));
 +        Ok(())
 +    })?;
 +    Ok(())
@@ -1877,7 +1891,7 @@ new file mode 100644
 +            s.control_ns=start.elapsed().as_nanos() as u64;
 +            crate::logger::info_unrestricted!("NONCOHERENT_JSON {}",serde_json::json!({
 +                "event":"export","epoch":epoch,"collect_ns":ledger.collect_ns,"writeback_ns":s.wb_ns,
-+                "publish_ns":s.log_ns,"lines":s.wb.iter().map(|b|b.count_ones() as u64*64).sum::<u64>(),"kernel":s.kernel,
++                "publish_ns":s.log_ns,"lines":s.ram_wb_lines.get(),"kernel":s.kernel,
 +                "control_ns":s.control_ns,"publish_lines":s.log_lines,"control_lines":s.control_lines}));
 +            Ok(())
 +        })?;
@@ -1901,7 +1915,7 @@ new file mode 100644
 +impl Gate {
 +    fn new() -> io::Result<Self> {
 +        let base: u64 = std::env::var("FC_POOL_MEMORY_METADATA_OFFSET").map_err(invalid)?.parse().map_err(invalid)?;
-+        let file = OpenOptions::new().read(true).write(true).open("/dev/dax0.0")?;
++        let file = OpenOptions::new().read(true).write(true).open(std::env::var("FC_METADATA_DEVICE").unwrap_or_else(|_|"/dev/dax0.0".into()))?;
 +        // SAFETY: this opt-in experiment reserves +40MiB..+41MiB in a 64MiB metadata extent.
 +        let p = unsafe { libc::mmap(std::ptr::null_mut(), GATE_BYTES, libc::PROT_READ | libc::PROT_WRITE,
 +            libc::MAP_SHARED, file.as_raw_fd(), (base + 40 * 1024 * 1024) as libc::off_t) };
@@ -2098,7 +2112,7 @@ diff --git a/src/vmm/src/pool_memory.rs b/src/vmm/src/pool_memory.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/vmm/src/pool_memory.rs
-@@ -0,0 +1,555 @@
+@@ -0,0 +1,561 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! VM-private persistent CXL logical RAM and whole-RAM tier changes.
 +//! Private controller plans assign exclusive frames. The kernel owns the mapping
@@ -2275,6 +2289,10 @@ new file mode 100644
 +    Ok(())
 +}
 +pub(crate) fn dax_geometry(path: &str) -> io::Result<(u64, u64)> {
++    if let Some(g) = crate::metal::pool_geometry(path)? {return Ok(g);}
++    dax_device_geometry(path)
++}
++pub(crate) fn dax_device_geometry(path: &str) -> io::Result<(u64, u64)> {
 +    let name = Path::new(path)
 +        .file_name()
 +        .and_then(|s| s.to_str())
@@ -2534,7 +2552,9 @@ new file mode 100644
 +                .read(true)
 +                .write(true)
 +                .open(&m.pool_path)?;
-+            let target = view(&dax, device_bytes as usize)?;
++            let target = if crate::metal::devices().is_some() {
++                let (ptr,bytes)=crate::metal::pool_view()?; View{ptr,bytes}
++            } else {view(&dax, device_bytes as usize)?};
 +            let mut index = 0;
 +            while index < m.mappings.len() {
 +                let page = &m.mappings[index];
@@ -3935,3 +3955,137 @@ diff --git a/src/vmm/tests/devices.rs b/src/vmm/tests/devices.rs
              },
              SerialOut::new(SerialOutInner::Stdout(std::io::stdout()), None),
          ),
+diff --git a/src/vmm/src/metal.rs b/src/vmm/src/metal.rs
+new file mode 100644
+--- /dev/null
++++ b/src/vmm/src/metal.rs
+@@ -0,0 +1,129 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Optional bare-metal device geometry and stopped-boundary proof. No lab gates.
++use std::io;
++use std::fs::{File,OpenOptions};
++use std::os::fd::AsRawFd;
++use std::sync::Mutex;
++use serde::{Serialize,Deserialize};
++use vm_memory::{GuestMemoryBackend,GuestMemoryRegion,GuestAddress};
++use crate::vstate::memory::GuestMemoryMmap;
++fn invalid(s: impl ToString)->io::Error {io::Error::other(s.to_string())}
++pub(crate) fn synthetic()->bool {matches!(std::env::var("FC_METAL_WORKLOAD").as_deref(),Ok("dirty"|"race"))}
++pub(crate) fn devices()->Option<Vec<String>> {std::env::var("FC_METAL_DAX_DEVICES").ok().map(|s|s.split(',').map(str::to_owned).collect())}
++pub(crate) fn pool_geometry(path:&str)->io::Result<Option<(u64,u64)>> {
++    let Some(ds)=devices() else {return Ok(None)};
++    if ds.is_empty() || ds.iter().any(|p|p=="/dev/dax32.0") {return Err(invalid("metal pool device mismatch"));}
++    if ds[0]!=path {return Ok(None)}
++    let (base,mut size)=crate::pool_memory::dax_device_geometry(&ds[0])?;
++    for d in &ds[1..] {
++        let (b,n)=crate::pool_memory::dax_device_geometry(d)?;
++        if base.checked_add(size)!=Some(b) {return Err(invalid("noncontiguous metal DAX"));}
++        size=size.checked_add(n).ok_or_else(||invalid("DAX overflow"))?;
++    }
++    Ok(Some((base,size)))
++}
++pub(crate) fn metadata_offset(offset:u64)->io::Result<u64> {
++    if devices().is_none() {return Ok(offset)}
++    let name=std::env::var("FC_METADATA_DEVICE").map_err(invalid)?;
++    let (b,n)=crate::pool_memory::dax_device_geometry(&name)?;
++    let ds=devices().unwrap();let (base,_)=pool_geometry(&ds[0])?.unwrap();
++    let relative=base.checked_add(offset).and_then(|p|p.checked_sub(b)).ok_or_else(||invalid("metadata offset"))?;
++    if relative.checked_add(64<<20).is_none_or(|e|e>n) {return Err(invalid("metadata crosses DAX"));}
++    Ok(relative)
++}
++pub(crate) fn pool_view()->io::Result<(*mut libc::c_void,usize)> {
++    let ds=devices().ok_or_else(||invalid("no metal devices"))?;
++    let (_,size)=pool_geometry(&ds[0])?.unwrap();
++    let ptr=unsafe {libc::mmap(std::ptr::null_mut(),size as usize,libc::PROT_NONE,libc::MAP_PRIVATE|libc::MAP_ANONYMOUS,-1,0)};
++    if ptr==libc::MAP_FAILED {return Err(io::Error::last_os_error())}
++    let result=(|| {
++        let mut offset=0usize;
++        for d in ds {
++            let (_,n)=crate::pool_memory::dax_device_geometry(&d)?;
++            let f=OpenOptions::new().read(true).write(true).open(d)?;
++            let dest=unsafe {ptr.cast::<u8>().add(offset).cast()};
++            let p=unsafe {libc::mmap(dest,n as usize,libc::PROT_READ|libc::PROT_WRITE,libc::MAP_SHARED|libc::MAP_FIXED,f.as_raw_fd(),0)};
++            if p!=dest {return Err(io::Error::last_os_error())}
++            offset+=n as usize;
++        }
++        Ok((ptr,size as usize))
++    })();
++    if result.is_err() {unsafe {libc::munmap(ptr,size as usize);}}
++    result
++}
++static CHANGED:Mutex<Vec<u64>>=Mutex::new(Vec::new());
++fn proof_path()->Option<String> {std::env::var("FC_METAL_PROOF").ok()}
++pub(crate) fn remember(words:&[u64]) {
++    if proof_path().is_none() {return}
++    let mut bits=CHANGED.lock().unwrap();bits.resize(words.len(),0);
++    for (a,b) in bits.iter_mut().zip(words) {*a|=*b;}
++}
++#[derive(Serialize,Deserialize)]
++struct Proof {pages:Vec<usize>, ram:Vec<u8>, ept:Vec<u8>, bump:u64}
++fn hashes(data:&[u8])->io::Result<Vec<u8>> {
++    let path=proof_path().ok_or_else(||invalid("proof path"))?;
++    let input=format!("{path}.snapshot");let output=format!("{path}.hashes");
++    std::fs::write(&input,data)?;
++    if std::path::Path::new(&output).exists() {std::fs::remove_file(&output)?;}
++    let status=std::process::Command::new(std::env::var("FC_METAL_PAGE_HASH").map_err(invalid)?)
++        .args([&input,&output]).status()?;
++    let result=if status.success() {std::fs::read(&output)} else {Err(invalid("page_hash failed"))};
++    std::fs::remove_file(input)?;if std::path::Path::new(&output).exists() {std::fs::remove_file(output)?;}
++    result
++}
++fn ram_hash(mem:&GuestMemoryMmap,pages:&[usize])->io::Result<Vec<u8>> {
++    let region=mem.iter().next().ok_or_else(||invalid("RAM absent"))?;
++    let mut data=Vec::with_capacity(pages.len()*4096);
++    for &page in pages {
++        if page as u64>=region.len()/4096 {return Err(invalid("proof page outside RAM"));}
++        let p=mem.get_host_address(GuestAddress((page*4096) as u64)).map_err(invalid)?;
++        data.extend_from_slice(unsafe {std::slice::from_raw_parts(p,4096)});
++    }
++    if data.is_empty() {Ok(Vec::new())} else {hashes(&data)}
++}
++fn ept_hash(bump:u64)->io::Result<Vec<u8>> {
++    if bump==0 {return Ok(Vec::new())}
++    let f=File::open(std::env::var("FC_EPT_DEVICE").map_err(invalid)?)?;
++    let off=crate::ept_adopt::number("FC_EPT_OFFSET")?;
++    let p=unsafe {libc::mmap(std::ptr::null_mut(),bump as usize,libc::PROT_READ,libc::MAP_SHARED,f.as_raw_fd(),off as libc::off_t)};
++    if p==libc::MAP_FAILED {return Err(io::Error::last_os_error())}
++    let result=hashes(unsafe {std::slice::from_raw_parts(p.cast::<u8>(),bump as usize)});
++    unsafe {libc::munmap(p,bump as usize);}
++    result
++}
++pub(crate) fn export(mem:&GuestMemoryMmap,bump:u64)->io::Result<()> {
++    let Some(path)=proof_path() else {return Ok(())};
++    let mut changed=CHANGED.lock().unwrap();
++    let pages=changed.iter().enumerate().flat_map(|(w,b)|(0..64).filter_map(move |i|if b&(1<<i)!=0 {Some(w*64+i)}else{None})).collect::<Vec<_>>();
++    let proof=Proof{ram:ram_hash(mem,&pages)?,ept:ept_hash(bump)?,pages,bump};
++    std::fs::write(path,serde_json::to_vec(&proof).map_err(invalid)?)?;
++    changed.fill(0);Ok(())
++}
++fn proof_matches(proof:&Proof,ram:&[u8],ept:&[u8],bump:u64,adopted:bool)->bool {
++    proof.bump==bump && proof.ept==ept && (adopted || proof.ram==ram)
++}
++pub(crate) fn verify(mem:&GuestMemoryMmap,bump:u64,adopted:bool)->io::Result<()> {
++    let Some(path)=proof_path() else {return Ok(())};
++    let proof:Proof=serde_json::from_slice(&std::fs::read(path)?).map_err(invalid)?;
++    let ept=ept_hash(bump)?;let ram=if adopted {Vec::new()} else {ram_hash(mem,&proof.pages)?};
++    if !proof_matches(&proof,&ram,&ept,bump,adopted) {
++        return Err(invalid("metal RAM/EPT page hash mismatch; keep guest stopped"));
++    }
++    crate::logger::info_unrestricted!("METAL_HASH_JSON {}",serde_json::json!({"adopted":adopted,"pages":proof.pages.len(),"bump":bump,"equal":true}));
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn stopped_hashes_detect_ram_ept_and_bump_changes() {
++        let p=Proof{pages:vec![1],ram:vec![1;8],ept:vec![2;8],bump:4096};
++        assert!(proof_matches(&p,&[1;8],&[2;8],4096,false));
++        assert!(!proof_matches(&p,&[9;8],&[2;8],4096,false));
++        assert!(!proof_matches(&p,&[1;8],&[9;8],4096,false));
++        assert!(!proof_matches(&p,&[1;8],&[2;8],8192,false));
++        assert!(proof_matches(&p,&[],&[2;8],4096,true));
++        assert!(!proof_matches(&p,&[],&[9;8],4096,true));
++    }
++}

@@ -65,3 +65,8 @@ Runner는 node 0 여유가 lab 예산 + 4 GiB 이상인지 확인하고 LAB → 
 `--tier-refault eager`는 512개 leaf를 먼저 채운다. `--tier-pre-demote`는 hand-off 전에 미리 내린다.
 `--tier-chunks half` 또는 `written --tier-history <이전 report.json>`으로 명시적으로 고른다.
 비용과 lab 한계는 [EPT 나누기 결과](../../docs/results/ept-tier-split-20261119/README.md)에 있다.
+
+
+실제 bud05↔bud04 준비·실행 순서는 [METAL.md](METAL.md)다. `metal.py`는 같은 준비 worker와
+packet API를 사용하며, 장치·offset을 모두 명시한다. 24번은 모듈/자산 빌드와 비root 점검만 했다.
+실제 DAX mmap·모듈 적재·hop은 운영자가 승인 후 실행한다.

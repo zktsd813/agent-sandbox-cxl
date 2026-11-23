@@ -1,0 +1,655 @@
+#!/usr/bin/env python3
+"""Two physical hosts, existing prepared EPT worker and packet APIs. No lab setup.
+
+plan/preflight/dry-run never open a DAX device. run/probe require operator setup.
+All remote writes must stay under --remote-root. No privilege escalation here.
+"""
+import argparse
+import base64
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from handoff_bench import HandoffController, Sandbox, MIB, PAGE, require
+
+HERE = Path(__file__).resolve().parent
+REMOTE = Path('/home/ijkim/agent-sandbox-cxl-metal')
+BASE = 0x2880000000
+DAX_BYTES = 2*1024**3
+EPT_BYTES = 16*MIB
+META_BYTES = 64*MIB
+MAX_FRAME = 32*MIB
+
+def sha(data): return hashlib.sha256(data).hexdigest()
+def quoted(argv): return shlex.join([str(x) for x in argv])
+def file_sha(path):
+    h=hashlib.sha256()
+    with Path(path).open('rb') as f:
+        for chunk in iter(lambda:f.read(1024**2),b''):h.update(chunk)
+    return h.hexdigest()
+
+def read_json(path): return json.loads(Path(path).read_text())
+def save(path, value): Path(path).write_text(json.dumps(value, indent=2)+'\n')
+
+def layout(devices, ram_device, ram_offset, ram_bytes, ept_device, ept_offset, metadata_device, metadata_offset):
+    """Pure HPA arithmetic; the live preflight independently verifies every range."""
+    def index(name):
+        match=re.fullmatch(r'(?:/dev/)?dax([0-9]+)\.0',name)
+        require(match is not None, 'Expected daxN.0')
+        n=int(match[1]);require(33<=n<=63,'Only shared region1 dax33..63; dax32 is reserved')
+        return n
+    nums=[index(d) for d in devices]
+    require(nums and nums==list(range(nums[0],nums[0]+len(nums))), 'Devices must be unique, sorted and contiguous')
+    begin=BASE+nums[0]*DAX_BYTES
+    def span(device, offset, size, alignment):
+        n=index(device)
+        require(n in nums and 0<=offset<DAX_BYTES and offset%alignment==0 and size>0,'Invalid device/offset alignment')
+        start=BASE+n*DAX_BYTES+offset
+        require(start+size<=begin+len(nums)*DAX_BYTES,'Range exceeds selected devices')
+        return dict(device=f'/dev/dax{n}.0',offset=offset,bytes=size,phys=start,pool_offset=start-begin)
+    require(ram_bytes%(2*MIB)==0,'RAM size must be a whole 2MiB chunk')
+    ram=span(ram_device,ram_offset,ram_bytes,2*MIB)
+    ept=span(ept_device,ept_offset,EPT_BYTES,EPT_BYTES)
+    metadata=span(metadata_device,metadata_offset,META_BYTES,PAGE)
+    for part in [ept,metadata]: require(part['offset']+part['bytes']<=DAX_BYTES,'EPT/metadata must each fit one DAX device')
+    for a,b in [(ram,ept),(ram,metadata),(ept,metadata)]:
+        require(a['phys']+a['bytes']<=b['phys'] or b['phys']+b['bytes']<=a['phys'],'CXL regions overlap')
+    return dict(devices=[f'/dev/dax{n}.0' for n in nums],phys_base=begin,device_bytes=len(nums)*DAX_BYTES,
+                ram=ram,ept=ept,metadata=metadata)
+
+def get_layout(a):
+    return layout(a.devices,a.ram_device,a.ram_offset,a.memory_mib*MIB,a.ept_device,a.ept_offset,a.metadata_device,a.metadata_offset)
+
+def thread_cpus(name, vcpus):
+    match=re.fullmatch(r'fc_vcpu (\d+)',name)
+    if match:
+        index=int(match[1]);require(index<vcpus,'Unexpected vCPU thread')
+        return {2+index}
+    return {0,1}
+
+def pin_threads(directory,vcpus):
+    pid=int((Path(directory)/'fc.pid').read_text().split()[0]);seen=[];vcpu_count=0
+    for task in (Path('/proc')/str(pid)/'task').iterdir():
+        name=(task/'comm').read_text().strip();cpus=thread_cpus(name,vcpus)
+        os.sched_setaffinity(int(task.name),cpus)
+        require(os.sched_getaffinity(int(task.name))==cpus,'Thread affinity did not stick')
+        seen.append(dict(tid=int(task.name),name=name,cpus=sorted(cpus)))
+        if name.startswith('fc_vcpu '):vcpu_count+=1
+    require(vcpu_count==vcpus,'Missing vCPU threads');return seen
+
+def api(directory, path, method, body):
+    payload=json.dumps(body).encode();s=socket.socket(socket.AF_UNIX);s.settimeout(180)
+    try:
+        s.connect(str(Path(directory)/'api.sock'))
+        s.sendall(f'{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n'.encode()+payload)
+        response=bytearray()
+        while b'\r\n\r\n' not in response:
+            data=s.recv(65536);require(data,'Truncated Firecracker HTTP headers');response.extend(data)
+        headers,body_bytes=bytes(response).split(b'\r\n\r\n',1)
+        match=re.search(rb'(?im)^content-length: (\d+)',headers)
+        length=int(match[1]) if match else 0
+        while len(body_bytes)<length:
+            data=s.recv(length-len(body_bytes));require(data,'Truncated Firecracker HTTP body');body_bytes+=data
+        response=headers+b'\r\n\r\n'+body_bytes
+        status=int(response.split(b' ',2)[1])
+        require(status==204,f'Firecracker API {path}: {response!r}')
+        return dict(status=status)
+    finally: s.close()
+
+def exact(s, size):
+    result=bytearray()
+    while len(result)<size:
+        part=s.recv(size-len(result));require(part,'Truncated TCP frame');result.extend(part)
+    return bytes(result)
+
+def send_frame(s, data):
+    require(len(data)<=MAX_FRAME,'Oversized TCP frame');s.sendall(struct.pack('!I',len(data))+data)
+
+def receive_frame(s):
+    size=struct.unpack('!I',exact(s,4))[0];require(size<=MAX_FRAME,'Oversized TCP frame')
+    return exact(s,size)
+
+def transfer_send(peer, port, token, directory, proof):
+    start=time.monotonic_ns();packet=(Path(directory)/'ept.packet').read_bytes()
+    require(0<len(packet)<65536,'State packet bounds')
+    envelope=json.dumps(dict(token=token,packet=base64.b64encode(packet).decode(),
+        proof=(Path(directory)/'proof.json').read_text() if proof else None)).encode()
+    with socket.create_connection((peer,port),timeout=180) as s:
+        connected=time.monotonic_ns();send_frame(s,envelope);sent=time.monotonic_ns()
+        ack=receive_frame(s);finished=time.monotonic_ns()
+    result=json.loads(ack);require(result['ok'] and result['packet_sha256']==sha(packet),'Peer rejected handoff')
+    return dict(packet_bytes=len(packet),wire_bytes=4+len(envelope),ack_bytes=4+len(ack),
+        connect_ns=connected-start,send_ns=sent-connected,ack_wait_ns=finished-sent,
+        source_monotonic_ns=[start,connected,sent,finished],source_wall_ns=time.time_ns(),receiver=result)
+
+def transfer_receive(bind, port, token, directory, import_packet=True):
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+        listener.bind((bind,port));listener.listen(1);listener.settimeout(180)
+        print(json.dumps({'listening':listener.getsockname()[1]}),flush=True)
+        with listener.accept()[0] as s:
+            s.settimeout(180);received=time.monotonic_ns();raw=receive_frame(s)
+            message=json.loads(raw);require(secrets.compare_digest(message['token'],token),'Foreign handoff token')
+            packet=base64.b64decode(message['packet'],validate=True);require(0<len(packet)<65536,'Invalid state packet')
+            (Path(directory)/'ept.packet').write_bytes(packet)
+            if message['proof'] is not None: (Path(directory)/'proof.json').write_text(message['proof'])
+            if import_packet: api(directory,'/actions','PUT',{'action_type':'EptAdoptImport'})
+            done=time.monotonic_ns();reply=dict(ok=True,packet_sha256=sha(packet),wire_bytes=len(raw)+4,
+                receiver_monotonic_ns=[received,done],receiver_wall_ns=time.time_ns())
+            send_frame(s,json.dumps(reply).encode())
+            return reply
+
+def build_id(path):
+    data=Path(path).read_bytes()
+    if str(path).endswith('.zst'):data=subprocess.check_output(['zstd','-dc',str(path)])
+    elif str(path).endswith('.xz'):
+        import lzma
+        data=lzma.decompress(data)
+    off=struct.unpack_from('<Q',data,40)[0];size,n,idx=struct.unpack_from('<HHH',data,58)
+    sections=[struct.unpack_from('<IIQQQQIIQQ',data,off+i*size) for i in range(n)]
+    strings=sections[idx];names=data[strings[4]:strings[4]+strings[5]]
+    for section in sections:
+        if names[section[0]:].split(b'\0')[0]==b'.note.gnu.build-id':
+            note=data[section[4]:section[4]+section[5]]
+            return note[16:].hex()
+    raise ValueError('Module build ID missing')
+
+def inspect_host(devices, bundle, budget_gib):
+    """Read sysfs/proc and ordinary files; never open /dev/dax or /dev/kvm."""
+    def text(path):
+        try: return Path(path).read_text().strip()
+        except OSError as e: return {'unavailable':str(e)}
+    def command(*args):
+        r=subprocess.run(args,capture_output=True,text=True)
+        return r.stdout.strip() if r.returncode==0 else {'unavailable':r.stderr.strip()}
+    result=dict(euid=os.geteuid(),uname_v=command('uname','-v'),kernel=command('uname','-r'),cmdline=text('/proc/cmdline'),
+        microcode=sorted(set(re.findall(r'^microcode\s*:\s*(\S+)',Path('/proc/cpuinfo').read_text(),re.M))),
+        smt_active=text('/sys/devices/system/cpu/smt/active'),smt_control=text('/sys/devices/system/cpu/smt/control'),loadavg=text('/proc/loadavg'),numa=text('/sys/devices/system/node/node0/meminfo'),
+        processes=[],dax={},modules={},hashes={},failures=[])
+    free=re.search(r'MemFree:\s+(\d+)',result['numa'])
+    result['node0_free_kib']=int(free[1]) if free else 0
+    if result['node0_free_kib']<(budget_gib+4)*1024**2: result['failures'].append('node0 memory below budget + 4GiB')
+    for line in command('ps','-eo','pid,ppid,comm,args').splitlines()[1:]:
+        fields=line.split(None,3)
+        if len(fields)>2 and (fields[2]=='firecracker' or fields[2].startswith('qemu-system')): result['processes'].append(line)
+    result['code_hashes']={name:file_sha(HERE/name) for name in ['metal.py','handoff_bench.py','ept_adopt.py','lab.py','nfs_bench.py','verify_swe_handoff.py','experiment_sources.py']}
+    result['lsmod']=command('lsmod')
+    for name in ['kvm','kvm_intel','kvm_amd','pool_memory_module']:
+        p=Path('/sys/module')/name
+        if p.exists():
+            note=p/'notes/.note.gnu.build-id'
+            result['modules'][name]=dict(srcversion=text(p/'srcversion'),build_id=note.read_bytes()[16:].hex() if note.exists() else None,refcount=text(p/'refcnt'),holders=sorted(x.name for x in (p/'holders').iterdir()))
+    for device in devices:
+        name=Path(device).name;p=Path('/sys/bus/dax/devices')/name
+        driver=(p/'driver').resolve().name if (p/'driver').exists() else 'unbound'
+        result['dax'][name]=dict(size=text(p/'size'),align=text(p/'align'),driver=driver)
+        if result['dax'][name]!={'size':str(DAX_BYTES),'align':'4096','driver':'device_dax'}:
+            result['failures'].append(name+' requires size=2GiB, device_dax, align=4096')
+    manifest=bundle/'SHA256SUMS'
+    if manifest.exists():
+        for line in manifest.read_text().splitlines():
+            expected,name=line.split(None,1);name=name.lstrip('* ')
+            path=bundle/name
+            require(not Path(name).is_absolute() and '..' not in Path(name).parts,'Unsafe asset manifest')
+            actual=file_sha(path)
+            result['hashes'][name]=actual
+            if actual!=expected:result['failures'].append('asset mismatch '+name)
+    else: result['failures'].append('missing bundle SHA256SUMS')
+    result['kvm_parameters']={str(p):text(p) for p in [Path('/sys/module/kvm/parameters/dax_nested_root_sync'),Path('/sys/module/kvm/parameters/nx_huge_pages')]}
+    result['cpu_topology']={str(i):[text(f'/sys/devices/system/cpu/cpu{i}/topology/{field}') for field in ['physical_package_id','core_id','thread_siblings_list']] for i in range(4)}
+    return result
+
+def compare_hosts(a,b):
+    issues=[]
+    # root UUID differs, all other cmdline tokens must match exactly.
+    for key in ['uname_v','kernel','microcode','hashes','smt_active']:
+        if a[key]!=b[key]: issues.append('host mismatch: '+key)
+    if a.get('code_hashes')!=b.get('code_hashes'):issues.append('host mismatch: runner code')
+    if {k:v[:2] for k,v in a['cpu_topology'].items()}!={k:v[:2] for k,v in b['cpu_topology'].items()}:issues.append('host mismatch: selected physical cores')
+    normalize=lambda s:[x for x in s.split() if not x.startswith('root=')]
+    if normalize(a['cmdline'])!=normalize(b['cmdline']):issues.append('host mismatch: cmdline')
+    return issues
+
+class Metal(HandoffController):
+    """Reuse guest protocol/frame/evidence helpers; replace all L1 operations."""
+    def __init__(self,a):
+        self.args=a;self.layout=get_layout(a);self.out=a.output.resolve();self.out.mkdir(parents=True,exist_ok=False)
+        self.bundle=a.bundle.resolve();self.remote_bundle=a.remote_root/'bundle'
+        self.receipts=[];self.transitions=[];self.active=[];self.launches=[];self.commands=[];self.trace_commands=[];self.api_events=[]
+        self.control_timings=[];self.serial_number=0;self.memory_mib=a.memory_mib;self.vcpus=a.vcpus
+        self.fixture=read_json(self.bundle/'manifest.json');self.trace=self.fixture['traces'][a.name]
+        self.root=self.out/'workers';self.remote_run=a.remote_root/'runs'/self.out.name
+        self.workers={r:Sandbox(vm=1,role=r,epoch=1,tier='dram') for r in ['A','B']}
+        self.config={};self.token=secrets.token_hex(16)
+        for role,s in self.workers.items():
+            s.directory=str((self.root if role=='A' else self.remote_run)/role)
+            s.plan=s.directory+'/memory-plan.json';s.report=s.directory+'/memory-report.json';s.manifest_path=s.directory+'/memory-manifest.json'
+    def host_command(self,role,argv):
+        prefix=['numactl','--cpunodebind=0','--membind=0','taskset','-c','0,1']
+        return [*prefix,*map(str,argv)] if role=='A' else [*shlex.split(self.args.ssh_command),self.args.peer,quoted([*shlex.split(self.args.remote_exec_prefix),*prefix,*map(str,argv)])]
+    def shell(self,role,body,kind,timeout=180):
+        r=subprocess.run(self.host_command(role,['bash','-e']),input=body.encode(),capture_output=True,timeout=timeout)
+        raw=r.stdout.decode();file=self.raw(kind,raw+r.stderr.decode());require(r.returncode==0,f'{role} {kind} failed: {r.stderr.decode()}')
+        return raw,file
+    def fetch_bytes(self,role,path,kind='fetch'):
+        r=subprocess.run(self.host_command(role,['cat',path]),capture_output=True,check=True,timeout=180)
+        data=r.stdout;name=f'{len(self.receipts):04d}-{kind}.bin';(self.out/name).write_bytes(data)
+        self.receipts.append(dict(file=name,kind=kind,sha256=sha(data)));return data
+    def write_bytes(self,role,path,data,kind='write',after=''):
+        require(not after,'No lab shell callbacks')
+        script='from pathlib import Path;import sys;p=Path(sys.argv[1]);p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(sys.stdin.buffer.read())'
+        subprocess.run(self.host_command(role,['python3','-c',script,path]),input=data,check=True,timeout=180)
+    def api(self,role,directory,path,method,body):
+        script="import sys;sys.path.insert(0,sys.argv[1]);import metal,json;metal.api(*sys.argv[2:5],json.loads(sys.argv[5]))"
+        code=HERE if role=='A' else self.args.remote_root/'code'
+        started=time.monotonic_ns()
+        subprocess.run(self.host_command(role,['python3','-c',script,code,directory,path,method,json.dumps(body)]),check=True,timeout=180)
+        row=dict(role=role,path=path,status=204,control_wall_ns=time.monotonic_ns()-started);self.api_events.append(row);return row
+    def boot(self,role):
+        s=self.workers[role];b=self.bundle if role=='A' else self.remote_bundle;l=self.layout;a=self.args
+        env=dict(FC_POOL_MEMORY='1',FC_POOL_VM_ID='1',FC_POOL_RUN_EPOCH='1',FC_POOL_MEMORY_PLAN=s.plan,
+            FC_POOL_MEMORY_REPORT=s.report,FC_POOL_MEMORY_MANIFEST=s.manifest_path,FC_POOL_MEMORY_DEVICE='/dev/cxl_pool',
+            FC_POOL_MEMORY_METADATA_OFFSET=str(l['metadata']['pool_offset']),FC_DAX_FIXED_HVA='0x400000000000',
+            FC_METAL_EPOCH_DIR=s.directory,FC_RESTORE_TIMING='1',FC_DIRTY_LEDGER='1',FC_NONCOHERENT='1',FC_NONCOHERENT_NODE='1' if role=='A' else '2',
+            FC_EPT_ADOPT='1',FC_EPT_BASELINE=str(int(a.baseline)),FC_EPT_PACKET=s.directory+'/ept.packet',
+            FC_EPT_DEVICE=l['ept']['device'],FC_EPT_OFFSET=str(l['ept']['offset']),FC_EPT_PHYS=str(l['ept']['phys']),
+            FC_EPT_DATA_BASE=str(l['ram']['phys']),FC_EPT_DATA_BYTES=str(l['ram']['bytes']),
+            FC_METADATA_DEVICE=l['metadata']['device'],FC_METAL_DAX_DEVICES=','.join(l['devices']),
+            FC_EPT_TIER_REQUEST=s.directory+'/tier.json',FC_EPT_FAIL=a.fail or '',FC_METAL_WORKLOAD=a.workload or 'swe')
+        if a.hashes:env.update(FC_METAL_PROOF=s.directory+'/proof.json',FC_METAL_PAGE_HASH=str(b/'page-hash'))
+        if a.workload:env.update(FC_BENCH_EPOCH_GPA=str(64*MIB),FC_BENCH_INITIAL_EPOCH='1')
+        image_path=b/(a.name+'.raw')
+        self.shell(role,f'test ! -e {shlex.quote(s.directory)}\nmkdir -p {shlex.quote(s.directory)}\nmkfifo {s.directory}/input\nln -s {shlex.quote(str(image_path))} {s.directory}/data.raw','worker-directory')
+        self.write_bytes(role,s.directory+'/environment.json',json.dumps(env).encode())
+        launch='\n'.join('export '+shlex.quote(k+'='+v) for k,v in env.items())
+        launch+='\ncd '+shlex.quote(s.directory)+'\nexec '+quoted([b/'firecracker','--no-seccomp','--api-sock',s.directory+'/api.sock','--log-path',s.directory+'/vmm.log'])+'\n'
+        self.write_bytes(role,s.directory+'/launch.sh',launch.encode())
+        self.shell(role,f'nohup bash -c {shlex.quote("exec 3<>"+s.directory+"/input; exec bash "+s.directory+"/launch.sh <&3")} > {s.directory}/fc.log 2> {s.directory}/stderr.log &\np=$!\npython3 - "$p" {s.directory}/fc.pid <<\'PID\'\nimport pathlib,sys\np=sys.argv[1];text=pathlib.Path("/proc/"+p+"/stat").read_text();start=text[text.rfind(")")+2:].split()[19];pathlib.Path(sys.argv[2]).write_text(p+" "+start+"\\n")\nPID\nfor i in $(seq 1 1000); do test ! -S {s.directory}/api.sock || exit 0; kill -0 "$p"; sleep .02; done\nexit 1','launch')
+        self.active.append((role,s.directory));self.launches.append(dict(role=role,epoch=1,directory=s.directory))
+        bootargs='console=ttyS0 loglevel=4 reboot=k panic=1 pci=off rdinit=/init'
+        if a.workload:bootargs+=' memmap=2M$64M nmi_watchdog=0'+(' memmap=256M$128M' if a.workload=='dirty' else '')
+        for path,body in [('/machine-config',dict(vcpu_count=a.vcpus,mem_size_mib=a.memory_mib,track_dirty_pages=True)),
+            ('/boot-source',dict(kernel_image_path=str(b/'l2-vmlinux'),initrd_path=str(b/(a.name+'-initramfs.cpio')),boot_args=bootargs)),
+            ('/drives/data',dict(drive_id='data',path_on_host='data.raw',is_root_device=False,is_read_only=True,cache_type='Writeback',io_engine='Async'))]:
+            self.api(role,s.directory,path,'PUT',body)
+        self.api(role,s.directory,'/actions','PUT',{'action_type':'InstanceStart'})
+        code=HERE if role=='A' else self.args.remote_root/'code'
+        script='import sys;sys.path.insert(0,sys.argv[1]);import metal,json;print(json.dumps(metal.pin_threads(sys.argv[2],int(sys.argv[3]))))'
+        self.shell(role,quoted(['python3','-c',script,code,s.directory,str(a.vcpus)]),'pin-threads')
+        ready=self.event(s,'trace_ready')
+        return ready
+    def promote_metal(self,s):
+        self.pause(s);l=self.layout
+        plan=dict(operation='promote',vm_id='1',run_epoch='1',pool_path=l['devices'][0],allocation_generation=secrets.randbits(63) or 1,
+                  mappings=[dict(gpa=i*PAGE,offset=l['ram']['pool_offset']+i*PAGE) for i in range(self.memory_mib*MIB//PAGE)])
+        self.write_json('A',s.plan,plan)
+        self.api('A',s.directory,'/actions','PUT',{'action_type':'MemoryTier'})
+        self.write_json('A',s.plan,dict(operation='export',vm_id='1',run_epoch='1',pool_path=l['devices'][0]))
+        self.api('A',s.directory,'/actions','PUT',{'action_type':'MemoryTier'})
+        self.write_json('A',s.plan,dict(operation='export',vm_id='1',run_epoch='1',pool_path=l['devices'][0]))
+        self.api('A',s.directory,'/actions','PUT',{'action_type':'MemoryTier'})
+        self.resume(s);s.tier='cxl'
+    def hop(self,s):
+        source=s.role;dest='B' if source=='A' else 'A';target=self.workers[dest]
+        # One receiver process and TCP connection for this hop, existing VMM packet APIs.
+        code=HERE/'metal.py' if dest=='A' else self.args.remote_root/'code/metal.py'
+        bind=self.args.a_ip if dest=='A' else self.args.b_ip
+        argv=['python3',code,'receive','--bind',bind,'--port',str(self.args.port),'--token',self.token,'--directory',target.directory]
+        receiver=subprocess.Popen(self.host_command(dest,argv),stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        try:
+            # Socket readiness, no connection probe that could consume the single accept.
+            import select
+            require(select.select([receiver.stdout],[],[],30)[0],'TCP listener readiness timeout')
+            ready=receiver.stdout.readline();require('listening' in json.loads(ready),'TCP receiver not ready')
+            pause_request_ns=time.monotonic_ns()
+            self.api(source,s.directory,'/actions','PUT',{'action_type':'EptAdoptExport'})
+            proof_file=None
+            if self.args.hashes:
+                self.fetch_bytes(source,s.directory+'/proof.json','metal-proof');proof_file=self.receipts[-1]['file']
+            code=HERE/'metal.py' if source=='A' else self.args.remote_root/'code/metal.py'
+            argv=['python3',code,'send','--peer-ip',bind,'--port',str(self.args.port),'--token',self.token,'--directory',s.directory]
+            if self.args.hashes:argv+=['--hashes']
+            raw,file=self.shell(source,quoted(argv),'tcp-hop')
+            stdout,stderr=receiver.communicate(timeout=180);require(receiver.returncode==0,'Receiver failed: '+stderr)
+            row=json.loads(raw);row.update(pause_request_ns=pause_request_ns,controller_resume_ack_ns=time.monotonic_ns());row['proof_file']=proof_file;row.update(source=source,destination=dest,epoch=s.epoch+1,file=file)
+            self.transitions.append(row)
+            for key in ['directory','plan','report','manifest_path']:setattr(s,key,getattr(target,key))
+            s.role=dest;s.epoch+=1
+            return row
+        finally:
+            if receiver.poll() is None:receiver.terminate();receiver.wait(timeout=10)
+    def close(self):
+        cleanup=[];failures=[];self.cleanup_rows=cleanup
+        for role,directory in self.active:
+            # PID and kernel start time must both match; never kill by process name.
+            script='''import os,pathlib,signal,time,sys
+p,t=pathlib.Path(sys.argv[1]+"/fc.pid").read_text().split();stat=pathlib.Path("/proc/"+p+"/stat")
+if stat.exists():
+ text=stat.read_text();assert text[text.rfind(")")+2:].split()[19]==t
+ os.kill(int(p),signal.SIGTERM)
+ for _ in range(100):
+  if not stat.exists():break
+  time.sleep(.05)
+ else:raise RuntimeError("owned Firecracker did not exit")
+'''
+            try:
+                raw,file=self.shell(role,quoted(['python3','-c',script,directory]),'cleanup')
+                cleanup.append(dict(role=role,directory=directory,file=file))
+            except Exception as e:
+                failures.append(role+': '+str(e))
+            for name,kind in [('fc.log','final-guest-log'),('vmm.log','final-vmm-log'),('stderr.log','final-stderr-log')]:
+                try:self.fetch_bytes(role,directory+'/'+name,kind)
+                except Exception as e:failures.append(role+' '+name+': '+str(e))
+        require(not failures,'Owned worker cleanup incomplete: '+str(failures))
+        return cleanup
+
+def run_trial(a):
+    require(not a.fail or a.workload in ['dirty','race'],'Fault injection only for synthetic workloads')
+    require(a.tier_chunks=='0' or not a.baseline,'Tier split needs retained EPT')
+    require(a.iterations>0,'iterations must be positive')
+    require(not (a.measure and a.hashes),'Timing runs must disable hashes')
+    require(re.fullmatch(r'[A-Za-z0-9_.-]+',a.output.name),'Use a simple output directory name')
+    require(a.output.resolve().is_relative_to(HERE/'.local/metal'),'Run output must stay in this repo .local/metal')
+    require(os.geteuid()==0,'run requires the operator root shell after module/device setup')
+    require(not a.fail or a.workload in ['dirty','race'],'Fault injection is synthetic-only')
+    require(a.workload!='race' or a.vcpus==2,'race requires two vCPUs')
+    l=get_layout(a);checks=preflight(a,ready=True)
+    require(not checks['failures'],'Preflight refused: '+str(checks['failures']))
+    c=Metal(a);s=copy.copy(c.workers['A'])
+    report=dict(schema='metal-ept-v1',mode='ept-adopt',result='running',layout=l,preflight=checks,
+        baseline=a.baseline,arguments={k:str(v) if isinstance(v,Path) else v for k,v in vars(a).items()},
+        timing='per-host CLOCK_MONOTONIC; TCP durations local to each host; wall_ns for correlation only',
+        transitions=c.transitions,receipts=c.receipts,launches=c.launches,control_commands=c.commands,
+        commands=c.trace_commands,trace=c.trace,scope='physical hosts; explicit shared HPA; no nested or L0 oracle')
+    from experiment_sources import record_sources
+    report['source_hashes'],report['source_reference']=record_sources(HERE,['metal.py','metal_probe.c','firecracker.patch','kvm-dax-state.patch','shared_probe.c','swe-handoff-guest-run.sh','verify_swe_handoff.py'])
+    try:
+        report['boot']=c.boot('A');seed=c.boot('B');b=c.workers['B'];c.pause(b)
+        c.api('B',b.directory,'/actions','PUT',{'action_type':'EptAdoptInit'})
+        prefix=c.fetch_bytes('B',b.directory+'/fc.log','prepared-seed-log')
+        report['prepared_seed']=dict(directory=b.directory,file=c.receipts[-1]['file'],bytes=len(prefix),sha256=sha(prefix),ready=seed)
+        report['initial_identity']=c.command_vm(s,'identity')
+        if a.workload:
+            mode='dirty256:64:write' if a.workload=='dirty' else 'race'
+            report['heartbeat']=c.trace_command(s,'heartbeat',mode,event='trace_heartbeat')
+        c.promote_metal(s)
+        if a.workload:
+            for _ in range(a.iterations*2):
+                if a.tier_chunks!='0': set_tier(c,s,selected_tiers(c),a.tier_start,a.tier_refault=='eager')
+                if a.tier_pre_demote:set_tier(c,s,0,0,False)
+                if a.preclean:clean_metal(c,s)
+                row=c.hop(s)
+                row['guest']=c.trace_command(s,'heartbeat_check',f'{s.epoch}:{int(a.workload=="dirty")}',event='trace_heartbeat_check')
+                row['controller_pause_to_verified_ns']=row['guest']['host_receive_ns']-row['pause_request_ns']
+                save(c.out/'report.json',report)
+        else:
+            source=c.bundle/'traces'/(a.name+'.traj.json')
+            (c.out/'source.traj.json').write_bytes(source.read_bytes())
+            report['source_trace']=dict(file='source.traj.json',sha256=sha(source.read_bytes()))
+            heavy=read_json(c.bundle/'heavy.json')['indices'][a.name];report['boundaries']=heavy
+            for command in c.trace['commands']:
+                if command['index'] in heavy:
+                    c.hop(s)['before_command']=command['index']
+                    if a.tier_chunks!='0':set_tier(c,s,selected_tiers(c,command['index']),a.tier_start,a.tier_refault=='eager')
+                row=c.trace_command(s,'run',command['index'],event='trace_end',timeout=int(c.trace['environment']['timeout'])+30)
+                end=row['receipt'];require(end['rc']==(command['expected_returncode'] or 0) and not end['timed_out'],'SWE command failed')
+                row['guest_duration_s']=end['end_s']-end['start_s'];c.trace_commands.append(row)
+                if command['index'] in heavy and a.tier_chunks!='0':set_tier(c,s,0,0,False)
+                if a.preclean:clean_metal(c,s)
+                save(c.out/'report.json',report)
+            report['final_identity']=c.command_vm(s,'identity')
+            exported=c.trace_command(s,'export',event='trace_export',timeout=180)
+            _,archive=c.frame(s,exported,'TRACE_EXPORT','guest-archive')
+            report.update(guest_archive=archive,guest_archive_sha256=exported['receipt']['sha256'],guest_export=exported,
+                          guest_duration_s=sum(r['guest_duration_s'] for r in c.trace_commands))
+        report['result']='passed'
+    except Exception as e:
+        report.update(result='failed',error=str(e));raise
+    finally:
+        try: report['cleanup']=c.close()
+        except Exception as e:
+            report.update(result='failed',cleanup_error=str(e),cleanup=c.cleanup_rows);raise
+        finally: save(c.out/'report.json',report)
+    if not a.workload:
+        import verify_swe_handoff
+        try:save(c.out/'verification.json',verify_swe_handoff.verify_metal_trace(c.out/'report.json'))
+        except Exception as e:
+            report.update(result='failed',verification_error=str(e));save(c.out/'report.json',report);raise
+    print(json.dumps(dict(result='passed',report=str(c.out/'report.json'))))
+
+def selected_tiers(c,index=None):
+    from ept_adopt import tier_chunks
+    return tier_chunks(c,index)
+
+def set_tier(c,s,count,start,eager):
+    chunks=count if isinstance(count,list) else list(range(start,start+count))
+    require(all(0<=x<c.memory_mib//2 for x in chunks),'tier chunks outside RAM')
+    chunks=[x for x in chunks if x!=32]
+    c.pause(s);c.write_json(s.role,s.directory+'/tier.json',dict(chunks=chunks,eager=eager))
+    c.api(s.role,s.directory,'/actions','PUT',{'action_type':'MemoryTier'});c.resume(s)
+
+def clean_metal(c,s):
+    c.api(s.role,s.directory,'/actions','PUT',{'action_type':'EptAdoptClean'})
+    other='B' if s.role=='A' else 'A';target=c.workers[other]
+    data=c.fetch_bytes(s.role,s.manifest_path,'observer-manifest')
+    c.write_bytes(other,target.manifest_path,data)
+    c.api(other,target.directory,'/actions','PUT',{'action_type':'EptAdoptClean'})
+
+def remote_command(a,argv):
+    return [*shlex.split(a.ssh_command),a.peer,quoted([*shlex.split(a.remote_exec_prefix),'numactl','--cpunodebind=0','--membind=0',*map(str,argv)])]
+
+def preflight(a,ready=False):
+    l=get_layout(a);local=inspect_host(l['devices'],a.bundle,a.budget_gib)
+    argv=['python3',a.remote_root/'code/metal.py','inspect','--bundle',a.remote_root/'bundle','--budget-gib',str(a.budget_gib),'--devices',*l['devices']]
+    raw=subprocess.check_output(remote_command(a,argv),text=True,stdin=subprocess.DEVNULL);peer=json.loads(raw)
+    failures=compare_hosts(local,peer)+['A: '+x for x in local['failures']]+['B: '+x for x in peer['failures']]
+    for role,row in [('A',local),('B',peer)]:
+        if ready and row['euid']!=0:failures.append(role+': run needs operator root credentials')
+        # Identify stock/new/unknown without loading or opening either module.
+        row['module_identity']={}
+        for module,file in [('kvm','kvm.ko'),('kvm_intel','kvm-intel.ko')]:
+            loaded=row['modules'].get(module,{}).get('srcversion')
+            expected=subprocess.check_output(['modinfo','-F','srcversion',str(a.bundle/'modules'/file)],text=True).strip()
+            stock=subprocess.check_output(['modinfo','-F','srcversion',module],text=True).strip()
+            loaded_id=row['modules'].get(module,{}).get('build_id')
+            expected_id=build_id(a.bundle/'modules'/file)
+            stock_path=subprocess.check_output(['modinfo','-n',module],text=True).strip()
+            stock_id=build_id(stock_path)
+            ours=loaded==expected and loaded_id==expected_id
+            row['module_identity'][module]='ours' if ours else 'stock' if loaded==stock and loaded_id==stock_id else 'unknown'
+            if ready and not ours:failures.append(role+': patched '+module+' not loaded (srcversion + build ID)')
+        if ready and row['processes']:failures.append(role+': other Firecracker/QEMU present')
+        if ready and row['modules'].get('kvm_intel',{}).get('refcount')!='0':failures.append(role+': kvm_intel refcount not zero')
+        if ready and set(row['modules'].get('kvm',{}).get('holders',[]))-{'kvm_intel','pool_memory_module'}:failures.append(role+': unexpected KVM struct consumer')
+        if ready and len({tuple(v[:2]) for v in row['cpu_topology'].values()})!=4:failures.append(role+': controller/vCPU cores are siblings')
+        if ready and row['modules'].get('kvm_intel',{}).get('refcount')!='0':failures.append(role+': KVM Intel is in use')
+        if ready and row['modules'].get('pool_memory_module',{}).get('refcount')!='0':failures.append(role+': mapper absent or in use')
+        if ready and 'kvm_amd' in row['modules']:failures.append(role+': kvm_amd with old struct layout loaded')
+        if ready and row['kvm_parameters'].get('/sys/module/kvm/parameters/dax_nested_root_sync')!='N':failures.append(role+': nested lab sync must be off')
+        if ready and row['kvm_parameters'].get('/sys/module/kvm/parameters/nx_huge_pages') not in ['N','never']:failures.append(role+': nx_huge_pages must be off')
+    if ready:
+        require(a.root_evidence is not None,'--root-evidence required (operator root-check on both hosts)')
+        root=read_json(a.root_evidence)
+        for role in ['A','B']:
+            row=root[role]
+            if time.time()-row['wall_time']>3600 or row['failures'] or row['layout']!=l:
+                failures.append(role+': stale/failed/different root evidence')
+    result=dict(layout=l,A=local,B=peer,failures=failures,ready=not failures)
+    if getattr(a,'output',None) and not ready:save(a.output,result)
+    return result
+
+def root_check(a):
+    require(os.geteuid()==0,'root-check needs the operator root shell')
+    require(os.geteuid()==0,'operator root shell required')
+    l=get_layout(a);failures=[];result=dict(layout=l,wall_time=time.time(),failures=failures,resources={},fuser={})
+    table=Path('/sys/firmware/acpi/tables/CEDT').read_bytes();position=36;windows=[]
+    while position<len(table):
+        kind,_,length=struct.unpack_from('<BBH',table,position);require(length>=4 and position+length<=len(table),'Malformed CEDT')
+        if kind==1:windows.append(struct.unpack_from('<QQ',table,position+8))
+        position+=length
+    result['cfmws']=windows
+    if windows!=[(BASE,128*1024**3)]:failures.append('Unexpected CFMWS')
+    iomem=Path('/proc/iomem').read_text();result['iomem']=iomem
+    for device in l['devices']:
+        name=Path(device).name;actual=int((Path('/sys/bus/dax/devices')/name/'resource').read_text(),0)
+        expected=BASE+int(name[3:-2])*DAX_BYTES;result['resources'][name]=actual
+        if actual!=expected:failures.append(name+' HPA mismatch')
+        for line in iomem.splitlines():
+            match=re.match(r'\s*([0-9a-f]+)-([0-9a-f]+) : System RAM',line)
+            if match and int(match[1],16)<actual+DAX_BYTES and actual<=int(match[2],16):failures.append(name+' overlaps System RAM')
+        proc=subprocess.run(['fuser','-v',device],capture_output=True,text=True)
+        result['fuser'][name]=dict(rc=proc.returncode,stdout=proc.stdout,stderr=proc.stderr)
+        if proc.returncode!=1:failures.append(name+' fuser not empty or failed')
+    save(a.output,result);print(json.dumps(result))
+    return bool(failures)
+
+def probe(a):
+    processes=[];result={'stages':[],'scope':'physical shared DAX; observed visibility, no assumption that omission must fail'}
+    try:
+        for role in ['A','B']:
+            binary=a.bundle/'metal-probe' if role=='A' else a.remote_root/'bundle/metal-probe'
+            argv=['numactl','--cpunodebind=0','--membind=0','taskset','-c','0,1',str(binary),a.probe_device,str(a.probe_offset),str(a.probe_bytes)]
+            p=subprocess.Popen(argv if role=='A' else [*shlex.split(a.ssh_command),a.peer,quoted([*shlex.split(a.remote_exec_prefix),*argv])],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+            processes.append(p);require(json.loads(p.stdout.readline()).get('ready'),'Probe mapping failed')
+        def command(role,cmd):
+            p=processes[role];p.stdin.write(cmd+'\n');p.stdin.flush();rows=[]
+            while True:
+                line=p.stdout.readline();require(line,'Probe exited');row=json.loads(line);rows.append(row)
+                if cmd!='bench' or row.get('bench_done'):break
+            result['stages'].append(dict(role='AB'[role],command=cmd,rows=rows,wall_ns=time.time_ns()));return rows[0]
+        command(0,'fill 17');command(0,'wb');command(1,'inv');require(command(1,'read')['value']==17,'Initial shared pattern mismatch')
+        command(0,'fill 34');command(1,'read');command(1,'inv');command(1,'read')
+        command(0,'wb');command(1,'inv');final=command(1,'read')
+        require(final['value']==34 and final['errors']==0,'writeback + invalidate did not publish pattern')
+        command(0,'bench');command(1,'bench');result['result']='passed'
+    finally:
+        for p in processes:
+            if p.poll() is None:
+                p.stdin.write('quit\n');p.stdin.flush()
+                try:p.wait(timeout=10)
+                except subprocess.TimeoutExpired:p.terminate();p.wait(timeout=10)
+        save(a.output,result)
+
+def dry_run(a):
+    """Two loopback TCP directions, packet/proof equality and sparse-file placement."""
+    l=get_layout(a)
+    with tempfile.TemporaryDirectory(prefix='metal-dry-',dir=a.output.parent) as temp:
+        root=Path(temp);left=root/'A';right=root/'B';left.mkdir();right.mkdir()
+        memory=root/'pool';fd=os.open(memory,os.O_CREAT|os.O_RDWR,0o600);os.ftruncate(fd,l['device_bytes'])
+        changed=[0,1,a.memory_mib*MIB//PAGE-1]
+        for page in changed:os.pwrite(fd,bytes([page%251])*PAGE,l['ram']['pool_offset']+page*PAGE)
+        snapshot=root/'pages';snapshot.write_bytes(b''.join(os.pread(fd,PAGE,l['ram']['pool_offset']+p*PAGE) for p in changed))
+        hashes=root/'hashes';subprocess.run([str(a.bundle/'page-hash'),str(snapshot),str(hashes)],check=True)
+        proof=dict(pages=changed,hashes=hashes.read_bytes().hex(),layout=l)
+        (left/'proof.json').write_text(json.dumps(proof));(left/'ept.packet').write_bytes(b'bounded-worker-state\0'*800)
+        rows=[]
+        for src,dest in [(left,right),(right,left)]:
+            token=secrets.token_hex(16);port=[];error=[]
+            # Reserve a loopback port and use the production framed transport.
+            with socket.socket() as listener:listener.bind(('127.0.0.1',0));chosen=listener.getsockname()[1]
+            def receive():
+                try:transfer_receive('127.0.0.1',chosen,token,dest,False)
+                except Exception as e:error.append(str(e))
+            thread=threading.Thread(target=receive);thread.start()
+            for _ in range(100):
+                try:
+                    row=transfer_send('127.0.0.1',chosen,token,src,True);break
+                except ConnectionRefusedError:time.sleep(.01)
+            else:raise RuntimeError('Dry-run listener timeout')
+            thread.join(5);require(not thread.is_alive() and not error,'Dry-run receive failed '+str(error))
+            require((dest/'proof.json').read_bytes()==(src/'proof.json').read_bytes(),'Proof transport mismatch')
+            require(read_json(dest/'proof.json')==proof,'Hash comparison mismatch');rows.append(row)
+        import mmap
+        memory=mmap.mmap(fd,l['device_bytes'])
+        for page in changed:
+            offset=l['ram']['pool_offset']+page*PAGE
+            memory[offset:offset+PAGE]=bytes([page%251])*PAGE
+        def page_hashes(data,label):
+            input_file=root/(label+'.pages');output_file=root/(label+'.xxh64')
+            input_file.write_bytes(data)
+            subprocess.run([str(a.bundle/'page-hash'),str(input_file),str(output_file)],check=True)
+            return output_file.read_bytes()
+        snapshot=b''.join(memory[l['ram']['pool_offset']+p*PAGE:l['ram']['pool_offset']+(p+1)*PAGE] for p in changed)
+        expected=page_hashes(snapshot,'source');actual=page_hashes(snapshot,'receiver')
+        require(expected==actual,'Real page_hash comparison failed')
+        corrupted=bytearray(snapshot);corrupted[0]^=1
+        require(page_hashes(corrupted,'omission')!=expected,'Hash failed to detect stale page')
+        memory.close();os.close(fd)
+        save(a.output,dict(result='passed',layout=l,changed_pages=changed,xxh64=expected.hex(),hops=rows,
+            injected_stale_page_detected=True,scope='file/loopback and real page_hash; cache noncoherence and KVM untested'))
+
+def arguments():
+    p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest='command',required=True)
+    def placement(q):
+        q.add_argument('--devices',nargs='+',required=True)
+        q.add_argument('--ram-device',required=True);q.add_argument('--ram-offset',type=lambda s:int(s,0),required=True)
+        q.add_argument('--memory-mib',type=int,required=True)
+        q.add_argument('--ept-device',required=True);q.add_argument('--ept-offset',type=lambda s:int(s,0),required=True)
+        q.add_argument('--metadata-device',required=True);q.add_argument('--metadata-offset',type=lambda s:int(s,0),required=True)
+    def hosts(q):
+        q.add_argument('--ssh-command',default='ssh');q.add_argument('--remote-exec-prefix',default='')
+        q.add_argument('--peer',default='bud04');q.add_argument('--remote-root',type=Path,default=REMOTE)
+        q.add_argument('--bundle',type=Path,required=True);q.add_argument('--budget-gib',type=int,default=8)
+    for name in ['plan','preflight','run','root-check','dry-run']:
+        q=sub.add_parser(name);placement(q)
+        if name in ['preflight','run','dry-run']:hosts(q)
+        if name!='plan':q.add_argument('--output',type=Path,required=True)
+        if name=='run':
+            q.add_argument('--root-evidence',type=Path,required=True)
+            q.add_argument('--a-ip',default='143.248.188.122');q.add_argument('--b-ip',default='143.248.188.22');q.add_argument('--port',type=int,default=19124)
+            q.add_argument('--name',default='gin-gonic__gin-3741');q.add_argument('--workload',choices=['dirty','race'])
+            q.add_argument('--tier-chunks',default='0');q.add_argument('--tier-start',type=int,default=64)
+            q.add_argument('--tier-refault',choices=['lazy','eager'],default='lazy');q.add_argument('--tier-pre-demote',action='store_true')
+            q.add_argument('--tier-history',type=Path);q.add_argument('--preclean',action='store_true');q.add_argument('--hashes',action='store_true')
+            q.add_argument('--iterations',type=int,default=200);q.add_argument('--measure',action='store_true')
+            q.add_argument('--vcpus',type=int,choices=[1,2],default=2);q.add_argument('--baseline',action='store_true')
+            q.add_argument('--fail',choices=['ram-invalidate','ram-writeback','ept-invalidate','ept-writeback'])
+    q=sub.add_parser('inspect');q.add_argument('--devices',nargs='+',required=True);hosts(q)
+    for name in ['send','receive']:
+        q=sub.add_parser(name);q.add_argument('--directory',type=Path,required=True);q.add_argument('--token',required=True);q.add_argument('--port',type=int,required=True)
+        if name=='send':q.add_argument('--peer-ip',required=True);q.add_argument('--hashes',action='store_true')
+        else:q.add_argument('--bind',required=True)
+    q=sub.add_parser('probe');hosts(q);q.add_argument('--probe-device',required=True);q.add_argument('--probe-offset',type=lambda s:int(s,0),required=True)
+    q.add_argument('--probe-bytes',type=lambda s:int(s,0),required=True);q.add_argument('--output',type=Path,required=True)
+    a=p.parse_args()
+    if hasattr(a,'remote_root'):require(a.remote_root.resolve().is_relative_to(REMOTE),'Remote writes must stay under '+str(REMOTE))
+    return a
+
+def main():
+    a=arguments()
+    if a.command=='plan':print(json.dumps(get_layout(a),indent=2))
+    elif a.command=='inspect':print(json.dumps(inspect_host(a.devices,a.bundle,a.budget_gib)))
+    elif a.command=='preflight':
+        result=preflight(a);print(json.dumps(result,indent=2));return bool(result['failures'])
+    elif a.command=='root-check':return root_check(a)
+    elif a.command=='run':
+        import fcntl
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            for filename,mode in [('lab.lock',fcntl.LOCK_EX),('quiet.lock',fcntl.LOCK_EX if a.measure else fcntl.LOCK_SH)]:
+                lock=stack.enter_context((HERE.parents[1]/'.codex-runs'/filename).open('a'))
+                fcntl.flock(lock,mode)
+            run_trial(a)
+    elif a.command=='probe':
+        match=re.fullmatch(r'/dev/dax([0-9]+)\.0',a.probe_device)
+        require(match is not None and 33<=int(match[1])<=63,'Probe requires shared region1, excludes dax32')
+        require(0<=a.probe_offset and a.probe_bytes>0 and a.probe_offset+a.probe_bytes<=DAX_BYTES,'Probe outside device')
+        probe(a)
+    elif a.command=='dry-run':dry_run(a)
+    elif a.command=='receive':transfer_receive(a.bind,a.port,a.token,a.directory)
+    elif a.command=='send':print(json.dumps(transfer_send(a.peer_ip,a.port,a.token,a.directory,a.hashes)))
+    return 0
+
+if __name__=='__main__':sys.exit(main())

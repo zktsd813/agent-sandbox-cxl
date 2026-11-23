@@ -1,0 +1,132 @@
+"""File/socket tests; never open KVM or DAX and never SSH."""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import socket
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+import metal
+
+class MetalTests(unittest.TestCase):
+    def placement(self,**changes):
+        values=dict(devices=['dax62.0','dax63.0'],ram_device='dax62.0',ram_offset=0,ram_bytes=2048*metal.MIB,
+                    ept_device='dax63.0',ept_offset=0,metadata_device='dax63.0',metadata_offset=16*metal.MIB)
+        values.update(changes);return metal.layout(**values)
+    def test_actual_firecracker_thread_names_pin_to_distinct_cores(self):
+        self.assertEqual(metal.thread_cpus('fc_vcpu 0',2),{2})
+        self.assertEqual(metal.thread_cpus('fc_vcpu 1',2),{3})
+        self.assertEqual(metal.thread_cpus('fc_api',2),{0,1})
+        with self.assertRaises(RuntimeError):metal.thread_cpus('fc_vcpu 2',2)
+
+    def test_all_cli_entrypoints_parse(self):
+        for command in ['plan','preflight','run','root-check','dry-run','inspect','send','receive','probe']:
+            proc=subprocess.run(['python3',str(metal.HERE/'metal.py'),command,'--help'],capture_output=True,text=True)
+            self.assertEqual(proc.returncode,0,proc.stderr)
+
+    def test_two_gib_ram_has_nonoverlapping_single_pgmap_ept(self):
+        l=self.placement();self.assertEqual(l['ram']['phys']+l['ram']['bytes'],l['ept']['phys'])
+        self.assertEqual(l['metadata']['pool_offset'],2*1024**3+16*metal.MIB)
+    def test_cross_device_ram_is_allowed_but_not_ept(self):
+        l=self.placement(ram_offset=2*metal.MIB,ept_offset=16*metal.MIB,metadata_offset=32*metal.MIB)
+        self.assertGreater(l['ram']['phys']+l['ram']['bytes'],metal.BASE+63*metal.DAX_BYTES)
+        with self.assertRaises(RuntimeError):self.placement(ept_offset=metal.DAX_BYTES)
+    def test_reserved_gap_duplicate_overlap_and_unaligned_refused(self):
+        cases=[{'devices':['dax32.0','dax33.0']},{'devices':['dax61.0','dax63.0']},
+               {'devices':['dax62.0','dax62.0']},{'metadata_offset':0},{'ram_offset':1},
+               {'ram_bytes':0},{'ram_bytes':4*1024**3}]
+        for case in cases:
+            with self.subTest(case=case),self.assertRaises(RuntimeError):self.placement(**case)
+    def test_frame_fragmentation_and_oversize_truncation(self):
+        for packet in [struct.pack('!I',metal.MAX_FRAME+1),struct.pack('!I',3)+b'ab']:
+            a,b=socket.socketpair()
+            with a,b:
+                b.sendall(packet);b.shutdown(socket.SHUT_WR)
+                with self.assertRaises(RuntimeError):metal.receive_frame(a)
+        a,b=socket.socketpair()
+        with a,b:
+            def writer():
+                for c in struct.pack('!I',5)+b'hello':b.send(bytes([c]))
+            thread=threading.Thread(target=writer);thread.start()
+            self.assertEqual(metal.receive_frame(a),b'hello');thread.join()
+    def test_tcp_packet_proof_and_ack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);source=root/'a';target=root/'b';source.mkdir();target.mkdir()
+            (source/'ept.packet').write_bytes(b'existing-worker-packet')
+            proof={'pages':[1,4],'ram':[7]*16,'ept':[8]*8,'bump':4096}
+            (source/'proof.json').write_text(json.dumps(proof))
+            # Use a local accepted socket; mock only binding to discover an ephemeral port.
+            probe=socket.socket();probe.bind(('127.0.0.1',0));port=probe.getsockname()[1];probe.close()
+            failures=[]
+            def receiver():
+                try:metal.transfer_receive('127.0.0.1',port,'nonce',target,False)
+                except Exception as e:failures.append(e)
+            t=threading.Thread(target=receiver);t.start()
+            for _ in range(100):
+                try:row=metal.transfer_send('127.0.0.1',port,'nonce',source,True);break
+                except ConnectionRefusedError:time.sleep(.01)
+            t.join(5);self.assertFalse(t.is_alive());self.assertFalse(failures)
+            self.assertEqual(row['receiver']['packet_sha256'],metal.sha(b'existing-worker-packet'))
+            self.assertEqual(json.loads((target/'proof.json').read_text()),proof)
+    def test_cleanup_attempts_both_hosts_after_one_failure(self):
+        c=metal.Metal.__new__(metal.Metal);c.active=[('A','/owned/a'),('B','/owned/b')]
+        with patch.object(c,'shell',side_effect=[RuntimeError('A unavailable'),('','b-cleanup')]) as shell,patch.object(c,'fetch_bytes'):
+            with self.assertRaisesRegex(RuntimeError,'cleanup incomplete'):c.close()
+        self.assertEqual([call.args[0] for call in shell.call_args_list],['A','B'])
+        self.assertEqual(c.cleanup_rows,[dict(role='B',directory='/owned/b',file='b-cleanup')])
+
+    def test_http_204_does_not_wait_for_connection_close(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            listener=socket.socket(socket.AF_UNIX);listener.bind(tmp+'/api.sock');listener.listen(1)
+            def server():
+                with listener.accept()[0] as conn:
+                    conn.recv(4096);conn.sendall(b'HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n')
+                    conn.recv(1)  # A correct client closes without waiting for EOF.
+            t=threading.Thread(target=server);t.start()
+            self.assertEqual(metal.api(tmp,'/actions','PUT',{}),{'status':204});t.join(2);listener.close();self.assertFalse(t.is_alive())
+    def test_host_mismatch_refused_even_when_root_uuid_differs(self):
+        a=dict(uname_v='same',kernel='same',microcode=['same'],smt_active='0',hashes={'disk':'x'},cpu_topology={},cmdline='ro root=UUID=a nosmt')
+        b=dict(a,cmdline='ro root=UUID=b nosmt');self.assertEqual(metal.compare_hosts(a,b),[])
+        b['hashes']={'disk':'y'};self.assertIn('host mismatch: hashes',metal.compare_hosts(a,b))
+
+class ProbeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp=tempfile.TemporaryDirectory();cls.binary=Path(cls.temp.name)/'probe'
+        subprocess.run(['gcc','-O2','-Wall','-Wextra','-Werror',str(metal.HERE/'metal_probe.c'),'-o',str(cls.binary)],check=True)
+    @classmethod
+    def tearDownClass(cls):cls.temp.cleanup()
+    def test_two_mappings_and_actual_cache_line_counts(self):
+        with tempfile.TemporaryDirectory(dir='/dev/shm') as tmp:
+            backing=Path(tmp)/'memory';backing.write_bytes(bytes(8192))
+            ps=[subprocess.Popen([self.binary,backing,'0','8192'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True) for _ in range(2)]
+            try:
+                for p in ps:self.assertTrue(json.loads(p.stdout.readline())['ready'])
+                def cmd(p,text):p.stdin.write(text+'\n');p.stdin.flush();return json.loads(p.stdout.readline())
+                cmd(ps[0],'fill 123');self.assertEqual(cmd(ps[0],'wb')['lines'],128)
+                self.assertEqual(cmd(ps[1],'inv')['lines'],128)
+                read=cmd(ps[1],'read');self.assertEqual((read['value'],read['errors']),(123,0))
+                ps[0].stdin.write('bench\n');ps[0].stdin.flush();rows=[]
+                while True:
+                    row=json.loads(ps[0].stdout.readline());rows.append(row)
+                    if row.get('bench_done'):break
+                self.assertTrue(any(r.get('op')=='latency' for r in rows))
+                for r in rows:
+                    if 'lines' in r:self.assertEqual(r['lines'],r['bytes']//64)
+            finally:
+                for p in ps:p.stdin.write('quit\n');p.stdin.flush();p.communicate(timeout=10)
+                self.assertTrue(all(p.returncode==0 for p in ps))
+    def test_bad_geometry_never_maps(self):
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(bytes(4096));f.flush()
+            for offset,size in [('1','4096'),('0','8192'),('-1','4096')]:
+                self.assertNotEqual(subprocess.run([self.binary,f.name,offset,size],capture_output=True).returncode,0)
+
+if __name__=='__main__':unittest.main()

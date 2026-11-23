@@ -48,3 +48,11 @@ Q35 RAM의 2~4 GiB hole을 보정한다. L1 mmap·KVM leaf와 독립인 읽기 �
 DRAM 사용 중 미리 발행한 기록은 무효화할 page의 안내다. 집이 최신이라는 완료 표시는 아니다.
 내릴 때 복사 page를 새 record에 다시 넣어, 앞 기록을 이미 소비한 host도 새 집 값을 무효화한다.
 부분 내리기나 export에 실패하면 VMM도 재개를 막는다. HTTP와 native 경로 모두 같은 조건이다.
+
+
+실제 두 host 경로는 `metal.py`와 [METAL.md](METAL.md)에 있다. EPT와 metadata의 장치를 명시하고,
+연속 DAX 장치들의 같은 HPA window를 기존 mapper에 전달한다. lab gate는 켜지 않는다.
+선택한 page 집합은 preclean 사이에도 누적한다. 선택적으로 송신 writeback 뒤와 수신 invalidate 뒤
+기존 `page_hash`로 비교하고 adopt 전후 사용된 EPT 구간도 비교한다. hash 실패는 재개 전에 차단한다.
+이 비교는 dirty 기록 자체의 누락을 독립적으로 찾는 L0 정답지가 아니다.
+실제 명령 지점의 line 수를 기록하며, RAM/EPT writeback 또는 invalidate 생략은 합성 부하만 허용한다.
