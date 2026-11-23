@@ -92,7 +92,7 @@ def pin_threads(directory,vcpus):
 def api(directory, path, method, body):
     payload=json.dumps(body).encode();s=socket.socket(socket.AF_UNIX);s.settimeout(180)
     try:
-        s.connect(str(Path(directory)/'api.sock'))
+        s.connect(os.path.realpath(Path(directory)/'api.sock'))
         s.sendall(f'{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n'.encode()+payload)
         response=bytearray()
         while b'\r\n\r\n' not in response:
