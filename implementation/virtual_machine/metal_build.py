@@ -122,7 +122,7 @@ def package(a):
     shutil.copytree(a.modules,out/'modules')
     header=(a.modules.parent/'source/include/uapi/linux/kvm_dax.h').resolve()
     for source,binary,flags in [('shared_probe.c','shared-probe',['-static','-pthread',f'-DCXL_KVM_DAX_HEADER="{header}"']),
-                                ('page_hash.c','page-hash',['-ldl']),('metal_probe.c','metal-probe',[])]:
+                                ('page_hash.c','page-hash',['-ldl']),('metal_probe.c','metal-probe',['-static'])]:
         run('gcc','-O2','-Wall','-Wextra','-Werror',HERE/source,'-o',out/binary,*flags)
     shutil.copy2(HERE.parents[1]/'docs/results/trajectory-faults-20261116/heavy.json',out/'heavy.json')
     (out/'traces').mkdir()

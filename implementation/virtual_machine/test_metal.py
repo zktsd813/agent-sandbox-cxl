@@ -100,7 +100,7 @@ class ProbeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp=tempfile.TemporaryDirectory();cls.binary=Path(cls.temp.name)/'probe'
-        subprocess.run(['gcc','-O2','-Wall','-Wextra','-Werror',str(metal.HERE/'metal_probe.c'),'-o',str(cls.binary)],check=True)
+        subprocess.run(['gcc','-O2','-Wall','-Wextra','-Werror','-static',str(metal.HERE/'metal_probe.c'),'-o',str(cls.binary)],check=True)
     @classmethod
     def tearDownClass(cls):cls.temp.cleanup()
     def test_two_mappings_and_actual_cache_line_counts(self):
