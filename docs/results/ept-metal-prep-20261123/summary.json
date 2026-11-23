@@ -1,0 +1,490 @@
+{
+  "schema": "ept-metal-preparation-v1",
+  "started_at_commit": "753c00d",
+  "code_commit": "c2a7c68776be1f228095b1472322bd7f23567390",
+  "prepared_at_utc": "2026-11-23T10:15:01.634604+00:00",
+  "scope": "build/package/nonroot only; no DAX open, module load or physical hop",
+  "raw": "implementation/virtual_machine/.local/metal/20261123T1600Z",
+  "bundle_local": "/home/ijkim/agent-sandbox-cxl-latest/implementation/virtual_machine/.local/metal/20261123T1600Z/bundle",
+  "bundle_remote": "/home/ijkim/agent-sandbox-cxl-metal/bundle",
+  "module_audit": {
+    "kvm.ko": {
+      "imports": 448,
+      "new_kvm_crc_symbols": 0,
+      "mismatches": {},
+      "vermagic": "6.6.0-rc6-niagara-lreclaim-20260923 SMP preempt mod_unload modversions",
+      "srcversion": "DA4E45106BEF712282ECB67",
+      "sha256": "2c71accddbf7c84d1be7d09362a81c0ffa77d6cfef7f422c8a101b649f1a975f",
+      "build_id": "09b9710efd65017ebf65c6007f85939896e7fe6f"
+    },
+    "kvm-intel.ko": {
+      "imports": 330,
+      "new_kvm_crc_symbols": 202,
+      "mismatches": {},
+      "vermagic": "6.6.0-rc6-niagara-lreclaim-20260923 SMP preempt mod_unload modversions",
+      "srcversion": "390AC658FAB3461BDC5A951",
+      "sha256": "53040dc3bf20905ba4d2e3f59a05b36a3eed66964a6a32eb12b97c94e785b6cd",
+      "build_id": "a77d7a8ff5423983096bf88fc6ed5be8d6087578"
+    },
+    "pool_memory_module.ko": {
+      "imports": 50,
+      "new_kvm_crc_symbols": 2,
+      "mismatches": {},
+      "vermagic": "6.6.0-rc6-niagara-lreclaim-20260923 SMP preempt mod_unload modversions",
+      "srcversion": "036DE7F69B57A2DC8B750A5",
+      "sha256": "5d4877d187591bd2e1c0d1780eece8c1a9431b361a554dcb320ef4f76095dc2f",
+      "build_id": "01185d7f6e9b066c11645b46fc15700160546aff"
+    }
+  },
+  "core_header_origin": "/Serverless/Niagara-serverless/.work/kernel-l-page-source",
+  "core_header_sha256": {
+    "include/linux/mm.h": "a9a331a0f33a3dee00cb1e6506e8ce0aeb4868e007156cbee4239e44583011f4",
+    "include/linux/mm_types.h": "d036e660b6d26d85b6f4916470e781e2602d9a316382f1ebad58926ae9720ce5",
+    "include/linux/rmap.h": "aea9d969492937d206fe19438bebc31c557eba385b215306f1d970a00cbcec46",
+    "include/linux/vmalloc.h": "99c77c90f19c16a35fb46b1ee324e5fa3375c3cdcff829642fff6a627e93b8dc",
+    "include/linux/pseudo_mm.h": "38e697cc6ab0b8e1a4cbe4404a6f408e321f52b72d306f5d61fcc0d547d821a5"
+  },
+  "kvm_source_full_recheck": {
+    "base": "own DCD import 28ec385",
+    "compared": "virt/kvm and arch/x86/kvm C/header/assembly/Kbuild",
+    "different": []
+  },
+  "external_build_find_newer_before": [],
+  "external_build_find_newer_after": [],
+  "artifacts_sha256": {
+    "firecracker": "4a64d03f93570fdaa62d9c25b7bac0b071c6c0d1eb5473017a2bbbaf580128bf",
+    "gin-gonic__gin-3741-initramfs.cpio": "a561af0f19fd5686c827eafa9385d8d08bbba90176e7a794c210faca6d591c12",
+    "gin-gonic__gin-3741.raw": "1c2c9e2036e05b87a57a275282ae65b40418201cfc90d30c9105fee3cdc82fb3",
+    "guest.config": "7fbb04088556aca1af090ec561e89d998072f8af0fb837a4d1d0eae5843c197d",
+    "heavy.json": "10d4856b2e4aa024697c473524b5b6377165043741f7ba216c8fab61a9317210",
+    "l2-vmlinux": "b660478c75d5b7891a23426a1d4425c2ca1b9abb747217bff7b1b0953dd59db1",
+    "manifest.json": "0931ccc581afe158106759510c5cb04a8174d5c55d556793134a3c52b710da67",
+    "metal-probe": "a3f24c0a1e3d33d2407c9ee42ed389e995d21b87ed65729bd99b6f2547ea0547",
+    "micropython__micropython-13039-initramfs.cpio": "d65a8a44794627a441c1e7153da6c24f4eceb06caf32cc98f655aeb523d25d5d",
+    "micropython__micropython-13039.raw": "66aecb23c28c5cb22e40b297e8ca925370c9e0805f2779b78519e815cdcc5136",
+    "modules/kvm-intel.ko": "53040dc3bf20905ba4d2e3f59a05b36a3eed66964a6a32eb12b97c94e785b6cd",
+    "modules/kvm.ko": "2c71accddbf7c84d1be7d09362a81c0ffa77d6cfef7f422c8a101b649f1a975f",
+    "modules/pool_memory_module.ko": "5d4877d187591bd2e1c0d1780eece8c1a9431b361a554dcb320ef4f76095dc2f",
+    "page-hash": "8cd7e1a90b5cbd02727e998674713efc087c67dd1d9de0755a37095f7e6d7cb4",
+    "php-cs-fixer__php-cs-fixer-8331-initramfs.cpio": "8d4282128072e6cda24eae1f06db77459b8dacfab80d5664d1b4c77829b332d7",
+    "php-cs-fixer__php-cs-fixer-8331.raw": "b4e53444d73f0356fe8f63db3b71f6df8b28a3af7b72b2fa27946c83f11a3574",
+    "shared-probe": "f34904df513bf97f6d11fa7735c1f8da20e5ca6a58c86ac3c425ee6542276445",
+    "traces/gin-gonic__gin-3741.traj.json": "5837d6d1dc2e53031ed8c4e11c122fd1f822097c0735c741ece201285947f997",
+    "traces/micropython__micropython-13039.traj.json": "2d7e8554e2c813758727a7bea75588a99a473f9d2cf70ec8280856a9d0519f84",
+    "traces/php-cs-fixer__php-cs-fixer-8331.traj.json": "bbcf3a9cd07fc7d3c324f5c7d3338309ff88e0b126a3bd91e9e05ac62397a022"
+  },
+  "code_hashes": {
+    "metal.py": "76b8416758acc7c278218039bd126a876c5d665342cd77f87dfd3a0d64aa60e2",
+    "handoff_bench.py": "a80c2d4a3c8ea08f7a8a7d4f8468a848713328ef85a576cfe17570dcb1f56cba",
+    "ept_adopt.py": "63da704f1c37cdc7f69350ac8c0460177bb300ce9e96fbb866b9ac3e292a6e27",
+    "lab.py": "1ddc7a98e16a9e256cbbad44e402960929a4e060a7f15438d7a7464cd7bfb3ad",
+    "nfs_bench.py": "65920c5d539599c42c34554a16afbc5704153e66447ef69c4f35073caf074eee",
+    "verify_swe_handoff.py": "9723e0f17a635d287e849e2d2ebd8bdc167508f3e6a9077f079dfca2caa762bb",
+    "experiment_sources.py": "ca88913a08e919b90880a1bbda643c8f5e54015e5da900653659f9a19045be89"
+  },
+  "tests": {
+    "python_passed": 48,
+    "rust_executions_passed": 16,
+    "rust_unique_passed": 15,
+    "c_probe": "two shm mappings, bounds and actual line counts",
+    "platform_file_cache_conditions": 30,
+    "physical_device_tests": 0
+  },
+  "dry_run": {
+    "result": "passed",
+    "layout": {
+      "devices": [
+        "/dev/dax62.0",
+        "/dev/dax63.0"
+      ],
+      "phys_base": 307090161664,
+      "device_bytes": 4294967296,
+      "ram": {
+        "device": "/dev/dax62.0",
+        "offset": 0,
+        "bytes": 2147483648,
+        "phys": 307090161664,
+        "pool_offset": 0
+      },
+      "ept": {
+        "device": "/dev/dax63.0",
+        "offset": 0,
+        "bytes": 16777216,
+        "phys": 309237645312,
+        "pool_offset": 2147483648
+      },
+      "metadata": {
+        "device": "/dev/dax63.0",
+        "offset": 16777216,
+        "bytes": 67108864,
+        "phys": 309254422528,
+        "pool_offset": 2164260864
+      }
+    },
+    "changed_pages": [
+      0,
+      1,
+      524287
+    ],
+    "xxh64": "dbbbd8326f9b86ac791fda68505b72b67e71be65ddc82c44",
+    "hops": [
+      {
+        "packet_bytes": 16800,
+        "wire_bytes": 23088,
+        "ack_bytes": 226,
+        "connect_ns": 863431,
+        "send_ns": 43308,
+        "ack_wait_ns": 435463,
+        "source_monotonic_ns": [
+          1838739091753654,
+          1838739092617085,
+          1838739092660393,
+          1838739093095856
+        ],
+        "source_wall_ns": 1795427215125946159,
+        "receiver": {
+          "ok": true,
+          "packet_sha256": "0a8fd1971f9f8a1fbc24990b88539347c3ccbbee139a359f59910fa7ad8dec8e",
+          "wire_bytes": 23088,
+          "receiver_monotonic_ns": [
+            1838739092654813,
+            1838739093010814
+          ],
+          "receiver_wall_ns": 1795427215125814429
+        }
+      },
+      {
+        "packet_bytes": 16800,
+        "wire_bytes": 23088,
+        "ack_bytes": 226,
+        "connect_ns": 217377,
+        "send_ns": 13774,
+        "ack_wait_ns": 388339,
+        "source_monotonic_ns": [
+          1838739093499125,
+          1838739093716502,
+          1838739093730276,
+          1838739094118615
+        ],
+        "source_wall_ns": 1795427215126949497,
+        "receiver": {
+          "ok": true,
+          "packet_sha256": "0a8fd1971f9f8a1fbc24990b88539347c3ccbbee139a359f59910fa7ad8dec8e",
+          "wire_bytes": 23088,
+          "receiver_monotonic_ns": [
+            1838739093747705,
+            1838739094049252
+          ],
+          "receiver_wall_ns": 1795427215126846826
+        }
+      }
+    ],
+    "injected_stale_page_detected": true,
+    "scope": "file/loopback and real page_hash; cache noncoherence and KVM untested"
+  },
+  "dry_cross_device": {
+    "result": "passed",
+    "layout": {
+      "devices": [
+        "/dev/dax62.0",
+        "/dev/dax63.0"
+      ],
+      "phys_base": 307090161664,
+      "device_bytes": 4294967296,
+      "ram": {
+        "device": "/dev/dax62.0",
+        "offset": 2097152,
+        "bytes": 2147483648,
+        "phys": 307092258816,
+        "pool_offset": 2097152
+      },
+      "ept": {
+        "device": "/dev/dax63.0",
+        "offset": 16777216,
+        "bytes": 16777216,
+        "phys": 309254422528,
+        "pool_offset": 2164260864
+      },
+      "metadata": {
+        "device": "/dev/dax63.0",
+        "offset": 33554432,
+        "bytes": 67108864,
+        "phys": 309271199744,
+        "pool_offset": 2181038080
+      }
+    },
+    "changed_pages": [
+      0,
+      1,
+      524287
+    ],
+    "xxh64": "dbbbd8326f9b86ac791fda68505b72b67e71be65ddc82c44",
+    "hops": [
+      {
+        "packet_bytes": 16800,
+        "wire_bytes": 23107,
+        "ack_bytes": 226,
+        "connect_ns": 875408,
+        "send_ns": 50336,
+        "ack_wait_ns": 440447,
+        "source_monotonic_ns": [
+          1839502293883770,
+          1839502294759178,
+          1839502294809514,
+          1839502295249961
+        ],
+        "source_wall_ns": 1795427978328099030,
+        "receiver": {
+          "ok": true,
+          "packet_sha256": "0a8fd1971f9f8a1fbc24990b88539347c3ccbbee139a359f59910fa7ad8dec8e",
+          "wire_bytes": 23107,
+          "receiver_monotonic_ns": [
+            1839502294800934,
+            1839502295167825
+          ],
+          "receiver_wall_ns": 1795427978327971896
+        }
+      },
+      {
+        "packet_bytes": 16800,
+        "wire_bytes": 23107,
+        "ack_bytes": 226,
+        "connect_ns": 183397,
+        "send_ns": 28698,
+        "ack_wait_ns": 364141,
+        "source_monotonic_ns": [
+          1839502295651180,
+          1839502295834577,
+          1839502295863275,
+          1839502296227416
+        ],
+        "source_wall_ns": 1795427978329064988,
+        "receiver": {
+          "ok": true,
+          "packet_sha256": "0a8fd1971f9f8a1fbc24990b88539347c3ccbbee139a359f59910fa7ad8dec8e",
+          "wire_bytes": 23107,
+          "receiver_monotonic_ns": [
+            1839502295857890,
+            1839502296161357
+          ],
+          "receiver_wall_ns": 1795427978328957136
+        }
+      }
+    ],
+    "injected_stale_page_detected": true,
+    "scope": "file/loopback and real page_hash; cache noncoherence and KVM untested"
+  },
+  "bud04_file_selftest": {
+    "page_hash": {
+      "rc": 0,
+      "stderr": "",
+      "bytes": 16
+    },
+    "probe": {
+      "rc": 0,
+      "stdout": "{\"ready\":true}\n{\"op\":\"fill 17\",\"lines\":0,\"ns\":18053}\n{\"op\":\"wb\",\"lines\":128,\"ns\":541}\n{\"op\":\"inv\",\"lines\":128,\"ns\":810}\n{\"op\":\"read\",\"value\":17,\"errors\":0,\"ns\":3409}\n",
+      "stderr": ""
+    },
+    "firecracker_version": {
+      "rc": 0,
+      "stdout": "Firecracker v1.17.0\n\n2026-11-23T10:06:14.092071270 [anonymous-instance:main] Firecracker exiting successfully. exit_code=0\n",
+      "stderr": ""
+    }
+  },
+  "ready": false,
+  "refusals": [
+    "host mismatch: smt_active",
+    "B: dax62.0 requires size=2GiB, device_dax, align=4096",
+    "B: dax63.0 requires size=2GiB, device_dax, align=4096"
+  ],
+  "hosts": {
+    "A": {
+      "kernel": "6.6.0-rc6-niagara-lreclaim-20260923",
+      "uname_v": "#4 SMP PREEMPT_DYNAMIC Wed Sep 23 03:14:32 UTC 2026",
+      "cmdline": "BOOT_IMAGE=/vmlinuz-6.6.0-rc6-niagara-lreclaim-20260923 root=UUID=e2531370-ee7c-4d76-a2f9-7fa5b07bbe1b ro nosmt no5lvl intel_iommu=on,sm_on memhp_default_state=offline panic=10 memmap=128G^0x2880000000",
+      "microcode": [
+        "0x210002d3"
+      ],
+      "node0_free_kib": 74438484,
+      "loadavg": "0.23 0.27 0.55 1/2316 3453613",
+      "processes": [],
+      "dax": {
+        "dax62.0": {
+          "size": "2147483648",
+          "align": "4096",
+          "driver": "device_dax"
+        },
+        "dax63.0": {
+          "size": "2147483648",
+          "align": "4096",
+          "driver": "device_dax"
+        }
+      },
+      "modules": {
+        "kvm": {
+          "srcversion": "7E528258FF03D6FE3AD9E5A",
+          "build_id": "240de372cc0db5b9751ace0900ae6ea3d824e2be",
+          "refcount": "1",
+          "holders": [
+            "kvm_intel"
+          ]
+        },
+        "kvm_intel": {
+          "srcversion": "390AC658FAB3461BDC5A951",
+          "build_id": "6b17082e9a68d54ab97ef3b8cb11ce6c4b992218",
+          "refcount": "0",
+          "holders": []
+        }
+      },
+      "module_identity": {
+        "kvm": "stock",
+        "kvm_intel": "stock"
+      },
+      "smt_active": "1",
+      "smt_control": "on",
+      "cpu_topology": {
+        "0": [
+          "0",
+          "0",
+          "0,64"
+        ],
+        "1": [
+          "0",
+          "1",
+          "1,65"
+        ],
+        "2": [
+          "0",
+          "2",
+          "2,66"
+        ],
+        "3": [
+          "0",
+          "3",
+          "3,67"
+        ]
+      }
+    },
+    "B": {
+      "kernel": "6.6.0-rc6-niagara-lreclaim-20260923",
+      "uname_v": "#4 SMP PREEMPT_DYNAMIC Wed Sep 23 03:14:32 UTC 2026",
+      "cmdline": "BOOT_IMAGE=/vmlinuz-6.6.0-rc6-niagara-lreclaim-20260923 root=UUID=8be7948a-9181-4ffb-b5e5-f3dcd46ab248 ro nosmt no5lvl intel_iommu=on,sm_on memhp_default_state=offline panic=10 memmap=128G^0x2880000000",
+      "microcode": [
+        "0x210002d3"
+      ],
+      "node0_free_kib": 109193956,
+      "loadavg": "0.00 0.50 1.13 1/1377 74417",
+      "processes": [],
+      "dax": {
+        "dax62.0": {
+          "size": "2147483648",
+          "align": "2097152",
+          "driver": "kmem"
+        },
+        "dax63.0": {
+          "size": "2147483648",
+          "align": "2097152",
+          "driver": "kmem"
+        }
+      },
+      "modules": {
+        "kvm": {
+          "srcversion": "7E528258FF03D6FE3AD9E5A",
+          "build_id": "240de372cc0db5b9751ace0900ae6ea3d824e2be",
+          "refcount": "1",
+          "holders": [
+            "kvm_intel"
+          ]
+        },
+        "kvm_intel": {
+          "srcversion": "390AC658FAB3461BDC5A951",
+          "build_id": "6b17082e9a68d54ab97ef3b8cb11ce6c4b992218",
+          "refcount": "0",
+          "holders": []
+        }
+      },
+      "module_identity": {
+        "kvm": "stock",
+        "kvm_intel": "stock"
+      },
+      "smt_active": "0",
+      "smt_control": "off",
+      "cpu_topology": {
+        "0": [
+          "0",
+          "0",
+          "0"
+        ],
+        "1": [
+          "0",
+          "1",
+          "1"
+        ],
+        "2": [
+          "0",
+          "2",
+          "2"
+        ],
+        "3": [
+          "0",
+          "3",
+          "3"
+        ]
+      }
+    }
+  },
+  "tcp_two_host_file": {
+    "result": "passed",
+    "scope": "ordinary file packet/proof/ACK only; no KVM API, DAX mapping or VM hop",
+    "forward": {
+      "packet_bytes": 2400,
+      "wire_bytes": 3354,
+      "ack_bytes": 219,
+      "connect_ns": 1365958,
+      "send_ns": 33465,
+      "ack_wait_ns": 938666,
+      "source_monotonic_ns": [
+        1840360085718847,
+        1840360087084805,
+        1840360087118270,
+        1840360088056936
+      ],
+      "source_wall_ns": 1795428836120887727,
+      "receiver": {
+        "ok": true,
+        "packet_sha256": "73ec0c2cd63c87c067cc3668a85ee3c3afdd70a925d05356af808ac01cb6f475",
+        "wire_bytes": 3354,
+        "receiver_monotonic_ns": [
+          3771290128662,
+          3771290571350
+        ],
+        "receiver_wall_ns": 1795428836163574493
+      }
+    },
+    "reverse": {
+      "packet_bytes": 2400,
+      "wire_bytes": 3354,
+      "ack_bytes": 225,
+      "connect_ns": 2431012,
+      "send_ns": 30398,
+      "ack_wait_ns": 1066526,
+      "source_monotonic_ns": [
+        3771738465131,
+        3771740896143,
+        3771740926541,
+        3771741993067
+      ],
+      "source_wall_ns": 1795428836615092706,
+      "receiver": {
+        "ok": true,
+        "packet_sha256": "73ec0c2cd63c87c067cc3668a85ee3c3afdd70a925d05356af808ac01cb6f475",
+        "wire_bytes": 3354,
+        "receiver_monotonic_ns": [
+          1840360538442002,
+          1840360538827981
+        ],
+        "receiver_wall_ns": 1795428836571617789
+      }
+    }
+  }
+}
