@@ -271,10 +271,12 @@ class Metal(HandoffController):
         if a.hashes:env.update(FC_METAL_PROOF=s.directory+'/proof.json',FC_METAL_PAGE_HASH=str(b/'page-hash'))
         if a.workload:env.update(FC_BENCH_EPOCH_GPA=str(64*MIB),FC_BENCH_INITIAL_EPOCH='1')
         image_path=b/(a.name+'.raw')
-        self.shell(role,f'test ! -e {shlex.quote(s.directory)}\nmkdir -p {shlex.quote(s.directory)}\nmkfifo {s.directory}/input\nln -s {shlex.quote(str(image_path))} {s.directory}/data.raw','worker-directory')
+        # Unix socket paths are limited to 108 bytes; bind a short path and keep api.sock as a link to it.
+        s.api_sock='/tmp/fcm-'+sha(s.directory.encode())[:16]+'.sock'
+        self.shell(role,f'test ! -e {shlex.quote(s.directory)}\nmkdir -p {shlex.quote(s.directory)}\nmkfifo {s.directory}/input\nln -s {shlex.quote(str(image_path))} {s.directory}/data.raw\nrm -f {s.api_sock}\nln -s {s.api_sock} {s.directory}/api.sock','worker-directory')
         self.write_bytes(role,s.directory+'/environment.json',json.dumps(env).encode())
         launch='\n'.join('export '+shlex.quote(k+'='+v) for k,v in env.items())
-        launch+='\ncd '+shlex.quote(s.directory)+'\nexec '+quoted([b/'firecracker','--no-seccomp','--api-sock',s.directory+'/api.sock','--log-path',s.directory+'/vmm.log'])+'\n'
+        launch+='\ncd '+shlex.quote(s.directory)+'\nexec '+quoted([b/'firecracker','--no-seccomp','--api-sock',s.api_sock,'--log-path',s.directory+'/vmm.log'])+'\n'
         self.write_bytes(role,s.directory+'/launch.sh',launch.encode())
         self.shell(role,f'nohup bash -c {shlex.quote("exec 3<>"+s.directory+"/input; exec bash "+s.directory+"/launch.sh <&3")} > {s.directory}/fc.log 2> {s.directory}/stderr.log &\np=$!\npython3 - "$p" {s.directory}/fc.pid <<\'PID\'\nimport pathlib,sys\np=sys.argv[1];text=pathlib.Path("/proc/"+p+"/stat").read_text();start=text[text.rfind(")")+2:].split()[19];pathlib.Path(sys.argv[2]).write_text(p+" "+start+"\\n")\nPID\nfor i in $(seq 1 1000); do test ! -S {s.directory}/api.sock || exit 0; kill -0 "$p"; sleep .02; done\nexit 1','launch')
         self.active.append((role,s.directory));self.launches.append(dict(role=role,epoch=1,directory=s.directory))
