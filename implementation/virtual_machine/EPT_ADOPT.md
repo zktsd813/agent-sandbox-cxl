@@ -7,7 +7,7 @@ VMCS, KVM·vCPU 객체, PML page, dirty bitmap, `kvm_run`, EPT 장부는 로컬 
 
 실험용 VM-fd ioctl은 `KVM_EPT_RELEASE`, `KVM_EPT_ADOPT`, `KVM_EPT_TIER`다.
 ADOPT의 INIT은 영역 등록, WAIT는 준비된 수신자다. 공유 descriptor는 없다.
-Packet은 공개 KVM CPU·VM 상태, 장치 상태, RAM lease와 EPT 위치·bump·role을 담는다.
+Packet은 공개 KVM CPU·VM 상태, 장치 상태, RAM 선형 배치·소유 세대와 EPT 위치·bump·role을 담는다.
 RAM·EPT 내용과 kernel pointer는 직렬화하지 않는다.
 
 Release는 모든 vCPU가 멈춘 상태에서 root 참조와 로컬 장부를 제거한다.
@@ -37,25 +37,26 @@ RAM 내려쓰기·쓰기 기록 발행 → release → EPT 사용 구간 내려�
 
 Lab은 DRAM에서 부팅한 뒤 CXL로 promotion한다.
 영역 좌표는 VMM 생성 때 받고, 등록은 promotion 직후 첫 CXL 실행 전에 한다.
-준비된 수신자의 고정 HVA에 같은 CXL RAM lease를 붙인다.
+준비된 수신자의 고정 HVA에 같은 선형 CXL RAM mapping을 붙인다.
 `dax_nested_root_sync`는 L0의 오래된 nested shadow를 버리는 lab 전용 보완이다.
 Adopt 때 같은 byte를 다시 쓰며 표 내용은 유지한다. 기본값은 꺼짐이다.
 QEMU의 CXL direct RAM과 4 KiB page metadata 구성도 lab 전용이다.
 
 지원 범위는 같은 CXL 물리 배치, 단일 RAM memslot, 같은 root role, 읽기 전용 block,
 vCPU 1·2개다. Dirty ring, manual protect, nested guest와 NX 큰 page 완화는 거절한다.
-실제 비일관 장비와 다른 물리 서버는 검증 범위 밖이다.
+24번 mapper 버전은 2026-11-23 실제 두 서버 시험을 통과했다.
+25번 직접 mapping 버전의 실제 장비 재검증은 아직 하지 않았다.
 
 ## EPT 나누기
 
 2 MiB chunk마다 데이터 계층을 고른다. 모든 데이터 page의 집은 기존 CXL offset이다.
 PML4·PDPT·PD 등뼈는 항상 VM의 CXL 영역이다. 4 KiB leaf만 쓴다.
 CXL chunk의 PT는 CXL, DRAM chunk의 PT는 소유 host의 DRAM이다.
-기존 mapper fd에 로컬 page overlay를 두어 HVA·memslot·집 주소를 유지한다.
+Firecracker의 고정 HVA에 로컬 memfd MAP_FIXED overlay를 두어 memslot·집 주소를 유지한다.
 계층 bit와 올린 뒤 쓴 page bitmap, DRAM 사본·PT는 공유하거나 직렬화하지 않는다.
 
 올리기: vCPU 정지 → 장치 저장·I/O drain → 기록 수집 → 2 MiB 로컬 복사 →
-mapper 전환 → chunk PT zap → 계층 bit 설정 → 변환 비움. 다음 fault가 로컬 PT를 만든다.
+populate·mlock한 memfd로 MAP_FIXED 교체 → chunk PT zap → 계층 bit 설정 → 변환 비움. 다음 fault가 로컬 PT를 만든다.
 내리기: 정지·drain → 기록 수집 → 누적 dirty page만 집에 복사·clwb·sfence →
 복사 page를 다음 쓰기 기록에 합침 → 집 mapping 복원 → 로컬 PT zap·해제 →
 계층 bit 해제 → 변환 비움. 미리 내리기도 같은 정지 경계를 쓴다.
@@ -69,7 +70,7 @@ Release는 등뼈를 걸어 모든 존재하는 PD 칸의 PT 주소가 VM CXL �
 중간 clean으로 원래 bitmap을 지워도 누적 bitmap은 내리기까지 보존한다.
 조건 3: 내리기의 복사 집합을 pending bitmap에 보존하고 다음 record에 OR한다.
 조건 4: 전환 API는 paused·장치 drain 경계만 허용하고 마지막에 KVM 변환을 비운다.
-조건 5: 기존 mapper owner epoch를 검사한다. 로컬 상태는 packet·공유 표에 담지 않는다.
+조건 5: metadata의 host id·소유 세대·상태를 검사한다. 로컬 상태는 packet·공유 표에 담지 않는다.
 
 16 MiB 한도는 유지한다. 기존 append-only 방식은 절반 chunk의 반복 왕복 전에 소진된다.
 따라서 변환 비움과 RCU(읽기 경로의 지연 회수) 종료 뒤 도달 불가능한 표를 재사용한다.
@@ -78,8 +79,9 @@ Release는 등뼈를 걸어 모든 존재하는 PD 칸의 PT 주소가 VM CXL �
 붙이는 순간 공유 EPT byte는 바꾸지 않는다. 실행 중 새 fault의 할당만 재사용한다.
 
 `KVM_EPT_TIER`는 한 chunk의 PT를 떼고 계층을 바꾸거나 PT 위치를 조회한다.
-DRAM leaf PFN은 mapper의 같은 chunk에서 조회한 로컬 PFN과 대조한다.
-EPT fault 중 mmap lock을 잡지 않도록 이 PFN 목록도 정지 경계에서 로컬에 보관한다.
+CXL chunk의 leaf PFN은 RAM 범위 안이어야 한다. DRAM chunk는 RAM 범위와 EPT 영역 밖이어야 한다.
+PFN은 KVM의 원래 HVA fault/GUP 경로에서 얻는다. 별도 PFN snapshot은 저장하지 않는다.
+따라서 host가 DRAM page를 옮기면 원래 MMU notifier가 이전 SPTE를 지우고 새 PFN으로 재fault한다.
 Eager 옵션은 정지한 vCPU 문맥에서 기존 KVM fault 경로로 512 page를 채운다.
 유효한 root는 reload 검사로 보존한다. 새 root 참조를 중복 획득하지 않는다.
 비동기 RCU callback이 끝난 표만 재사용 가능하므로 chunk마다 RCU를 기다릴 필요는 없다.
@@ -91,12 +93,53 @@ Release는 모든 callback을 기다린 뒤 소유권을 보낸다.
 API는 paused 상태를 검사하고 장치 저장·I/O drain 뒤 전환한다.
 실패 후에는 worker를 다시 실행하지 않는다.
 
-정상 경로의 계층 상태는 로컬에만 있다. L0 정답지 모드만 기존 gate에 진단 PFN과 bitmap 영수증을 복사한다.
-이는 집 복사 누락을 독립 검출하기 위한 시험 장치다. 수신 host는 이를 읽거나 adopt하지 않는다.
+정상 경로의 계층 상태는 로컬에만 있다. 기존 nested lab의 mapper 기반 L0 PFN 관찰은
+25번에서 복구하지 않았다. `lab.py`, `dirty_oracle.py` 등의 실제 실행은 호환되지 않는다.
+일반 파일 Python 계약 시험의 통과가 nested 실행 호환성을 뜻하지 않는다.
 
+## 직접 RAM mapping과 소유권 (25)
 
-24번의 물리 서버 경로는 [METAL.md](METAL.md)와 `metal.py`다. 동일 HPA를 그대로 사용하며
-주소 보정은 없다. 원래 nested 경로는 보존하되 여기서는 사용하지 않는다. 장치의 연속성·겹침과
-EPT의 단일 dev_pagemap 조건을 검증한다. 코드·빌드 준비만 완료했으며 실제 장비 동작은 미검증이다.
-일반 VM은 INIT을 호출하지 않아 ept_adopt가 NULL이고 기존 할당/RUN 경로를 따른다.
-PFN write-fault 보완은 등록한 mapper의 VMA에만 적용한다.
+Firecracker의 `cxl_ram.rs`가 devdax를 고정 HVA `0x400000000000`에 MAP_SHARED한다.
+2개 장치이면 예약된 HVA에 MAP_FIXED로 이어 붙인다. GPA0의 단일 memslot을 유지한다.
+page i는 RAM offset+i×4096이다. per-page 위치 표와 mapper device/ioctl/provider는 없다.
+처음 DRAM에서 부팅·준비한 뒤 기존 정지·I/O drain 경계에서 CXL로 복사하고 mapping을 바꾼다.
+별도의 원래 자리 view를 cache 정리와 DRAM chunk 내리기에 쓴다.
+
+Metadata 첫64byte는 magic·run 식별자·host id·소유 세대·상태·RAM offset/크기다.
+로그 epoch는 preclean에도 증가하므로 소유 세대와 별개다. packet에 둘을 싣는다.
+소유자는 KVM release와 EPT 내려쓰기를 마친 뒤 released(host,세대)를 쓰고 clwb+sfence한다.
+그 뒤에만 packet을 전송한다. 수신자는 RAM/EPT와 marker를 무효화한 뒤 packet의 marker 전체와
+대조한다. 같은 run, 다른 host, 증가하는 세대, released 상태가 아니면 재개하지 않는다.
+자기를 다음 세대 owner로 쓰고 clwb+sfence한 뒤 adopt·상태 복원·재개한다.
+매 Resume에서도 owner 표시를 무효화하고 다시 검사한다.
+
+**Trade-off:** mapper의 kernel lease와 SIGBUS 차단은 제거했다. KVM은 metadata 소유권을
+강제하지 않는다. 정상 VMM은 release 후 guest HVA를 PROT_NONE으로 덮고 Resume를 거절하지만,
+원래 자리 view나 임의의 devdax mapping까지 kernel이 봉쇄하지는 않는다.
+단일 소유권은 신뢰하는 두 Firecracker와 순차 TCP/ACK가 지키는 협력적 계약이다.
+동시 claim을 해결하는 distributed CAS/fencing이나 crash recovery는 없다.
+실패 후 source를 임의로 재개하지 않는다. 양쪽 VM/fd가 모두 없어야 새 run 초기화가 가능하다.
+
+## stock KVM 지원과 notifier 감사
+
+현재 host의 읽기 전용 소스 `/Serverless/Niagara-serverless/.work/kernel-l-page-source`에서 확인했다.
+`virt/kvm/kvm_main.c:kvm_pfn_to_refcounted_page`는 PG_reserved여도 ZONE_DEVICE page를
+refcounted page로 받아들인다. `hva_to_pfn`은 GUP fast/slow와 remapped VMA 경로를 사용하고,
+`hva_to_pfn_remapped`의 `kvm_try_get_pfn`/release 쌍이 devmap page 참조를 관리한다.
+`drivers/dax/device.c:__dev_dax_pte_fault`는 PFN_DEV|PFN_MAP을 vmf_insert_mixed로 넣는다.
+`mm/memory.c:__vm_insert_mixed`는 vma의 vm_page_prot를 사용한다. devdax에는 이전 mapper의
+쓰기 시 CoW가 없으므로 mapper 전용 pfn_mkwrite/fixup 보완을 제거했다.
+이것은 코드 확인이며 실제 devdax memslot 실행은 smoke로 다시 확인해야 한다.
+
+DRAM 이동·MAP_FIXED 교체는 `kvm_mmu_notifier_invalidate_range_start`의 kvm_unmap_gfn_range와
+flush 경로를 거친다. `arch/x86/kvm/mmu/mmu.c:is_page_fault_stale`의
+mmu_invalidate_retry_hva가 이동과 겹친 fault를 재시도한다. TDP fault의 기존 mmu_lock/sequence
+검사를 유지했으며, 새 범위 검사는 이 문맥의 현재 PFN에만 적용한다.
+DRAM chunk는 hand-off 전에 모두 내리므로 공유 EPT에 DRAM leaf/PT가 남아 전달되지 않는다.
+실행 중 notifier가 칸을 지워도 로컬 소유자가 새로 fault하면 된다. release 후에는 로컬 root/장부가
+없어 이전 host의 notifier가 공유 표에 도달하지 않는다. 실제 강제 page migration 시험은 미실행이다.
+
+KVM에는 EPT 영역 할당·release/adopt·tier bit·release 검사만 남긴다.
+INIT 이후 admission은 GPA0·정확한 RAM 크기·고정 HVA인 단일 memslot을 확인한다.
+INIT이 없는 VM의 ept_adopt는 NULL이므로 기존 할당·fault·RUN 경로다.
+물리 실행·비root 준비와 새 module 적재는 [METAL.md](METAL.md)를 따른다.

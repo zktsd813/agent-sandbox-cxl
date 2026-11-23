@@ -40,6 +40,7 @@ int main(int argc,char **argv) {
     while(fgets(line,sizeof(line),stdin)) {
         line[strcspn(line,"\n")]=0;uint64_t start=ns(),lines=0,value=0;
         if(!strncmp(line,"fill ",5)){value=number(line+5);for(size_t i=0;i<bytes/8;i++)p[i]=value^i;}
+        else if(!strcmp(line,"zero")){memset((void*)p,0,bytes);}
         else if(!strcmp(line,"read")) {
             value=p[0];uint64_t errors=0;for(size_t i=0;i<bytes/8;i++)if(p[i]!=(value^i))errors++;
             printf("{\"op\":\"read\",\"value\":%"PRIu64",\"errors\":%"PRIu64",\"ns\":%"PRIu64"}\n",value,errors,ns()-start);fflush(stdout);continue;

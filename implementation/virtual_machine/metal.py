@@ -230,7 +230,7 @@ class Metal(HandoffController):
         self.receipts=[];self.transitions=[];self.active=[];self.launches=[];self.commands=[];self.trace_commands=[];self.api_events=[]
         self.control_timings=[];self.serial_number=0;self.memory_mib=a.memory_mib;self.vcpus=a.vcpus
         self.fixture=read_json(self.bundle/'manifest.json');self.trace=self.fixture['traces'][a.name]
-        self.root=self.out/'workers';self.remote_run=a.remote_root/'runs'/self.out.name
+        self.root=self.out/'workers';self.remote_run=remote_run(a)
         self.workers={r:Sandbox(vm=1,role=r,epoch=1,tier='dram') for r in ['A','B']}
         self.config={};self.token=secrets.token_hex(16)
         for role,s in self.workers.items():
@@ -259,8 +259,8 @@ class Metal(HandoffController):
         row=dict(role=role,path=path,status=204,control_wall_ns=time.monotonic_ns()-started);self.api_events.append(row);return row
     def boot(self,role):
         s=self.workers[role];b=self.bundle if role=='A' else self.remote_bundle;l=self.layout;a=self.args
-        env=dict(FC_POOL_MEMORY='1',FC_POOL_VM_ID='1',FC_POOL_RUN_EPOCH='1',FC_POOL_MEMORY_PLAN=s.plan,
-            FC_POOL_MEMORY_REPORT=s.report,FC_POOL_MEMORY_MANIFEST=s.manifest_path,FC_POOL_MEMORY_DEVICE='/dev/cxl_pool',
+        env=dict(FC_CXL_RAM='1',FC_POOL_VM_ID='1',FC_POOL_RUN_EPOCH='1',FC_POOL_MEMORY_PLAN=s.plan,
+            FC_POOL_MEMORY_REPORT=s.report,FC_POOL_MEMORY_MANIFEST=s.manifest_path,
             FC_POOL_MEMORY_METADATA_OFFSET=str(l['metadata']['pool_offset']),FC_DAX_FIXED_HVA='0x400000000000',
             FC_METAL_EPOCH_DIR=s.directory,FC_RESTORE_TIMING='1',FC_DIRTY_LEDGER='1',FC_NONCOHERENT='1',FC_NONCOHERENT_NODE='1' if role=='A' else '2',
             FC_EPT_ADOPT='1',FC_EPT_BASELINE=str(int(a.baseline)),FC_EPT_PACKET=s.directory+'/ept.packet',
@@ -295,7 +295,7 @@ class Metal(HandoffController):
     def promote_metal(self,s):
         self.pause(s);l=self.layout
         plan=dict(operation='promote',vm_id='1',run_epoch='1',pool_path=l['devices'][0],allocation_generation=secrets.randbits(63) or 1,
-                  mappings=[dict(gpa=i*PAGE,offset=l['ram']['pool_offset']+i*PAGE) for i in range(self.memory_mib*MIB//PAGE)])
+                  ram_offset=l['ram']['pool_offset'])
         self.write_json('A',s.plan,plan)
         self.api('A',s.directory,'/actions','PUT',{'action_type':'MemoryTier'})
         self.write_json('A',s.plan,dict(operation='export',vm_id='1',run_epoch='1',pool_path=l['devices'][0]))
@@ -357,6 +357,114 @@ if stat.exists():
         require(not failures,'Owned worker cleanup incomplete: '+str(failures))
         return cleanup
 
+def assert_idle(devices):
+    """Root must be able to see every process before any shared-byte reset."""
+    require(os.geteuid()==0,'initialization needs root process visibility')
+    for proc in Path('/proc').iterdir():
+        if not proc.name.isdigit():continue
+        try:
+            comm=(proc/'comm').read_text().strip()
+            require(comm!='firecracker' and not comm.startswith('qemu-system'),'VM exists during initialization')
+            for fd in (proc/'fd').iterdir():
+                try:target=os.readlink(fd)
+                except FileNotFoundError:continue
+                require(not (target.startswith('anon_inode:') and 'kvm-' in target),'KVM VM/vCPU fd exists during initialization')
+        except (FileNotFoundError,ProcessLookupError):continue
+        except PermissionError as e:raise RuntimeError('Cannot inspect all processes for initialization') from e
+    for device in devices:
+        result=subprocess.run(['fuser','-v',device],capture_output=True,text=True)
+        require(result.returncode==1 and not result.stdout.strip() and not result.stderr.strip(),
+                'DAX device open or fuser check failed: '+device+' '+result.stdout+result.stderr)
+
+def initialize_host(l,bundle,role):
+    assert_idle(l['devices'])
+    rows=[]
+    for name in ['ept','metadata']:
+        span=l[name];operation='zero+clwb+sfence' if role=='A' else 'clflushopt+mfence'
+        commands='zero\nwb\nquit\n' if role=='A' else 'inv\nquit\n'
+        r=subprocess.run([str(bundle/'metal-probe'),span['device'],str(span['offset']),str(span['bytes'])],
+                         input=commands,capture_output=True,text=True,check=True)
+        receipt=[json.loads(line) for line in r.stdout.splitlines()]
+        clean=receipt[-1]
+        require(clean['lines']==span['bytes']//64,'Initialization cache receipt mismatch')
+        rows.append(dict(region=name,span=span,operation=operation,receipt=receipt,wall_ns=time.time_ns()))
+    return rows
+
+def remote_run(a):
+    return a.remote_root/'runs'/a.output.resolve().relative_to(HERE/'.local/metal')
+
+def initialize_run(a,l,rows=None):
+    remote=remote_run(a)
+    # Atomic reservation rejects an old B run before either host changes CXL.
+    script='from pathlib import Path;import sys;p=Path(sys.argv[1]);p.parent.mkdir(parents=True,exist_ok=True);p.mkdir(exist_ok=False)'
+    subprocess.run(remote_command(a,['python3','-c',script,remote]),check=True)
+    assert_idle(l['devices'])
+    args=['--devices',*l['devices'],'--ram-device',l['ram']['device'],'--ram-offset',str(l['ram']['offset']),
+          '--memory-mib',str(a.memory_mib),'--ept-device',l['ept']['device'],'--ept-offset',str(l['ept']['offset']),
+          '--metadata-device',l['metadata']['device'],'--metadata-offset',str(l['metadata']['offset'])]
+    # B idle admission precedes A writes. B invalidation follows A's completed sfence.
+    subprocess.run(remote_command(a,['python3',a.remote_root/'code/metal.py','idle','--devices',*l['devices']]),check=True)
+    if rows is None:rows={}
+    rows['A']=initialize_host(l,a.bundle,'A')
+    raw=subprocess.check_output(remote_command(a,['python3',a.remote_root/'code/metal.py','initialize',*args,
+        '--bundle',a.remote_root/'bundle','--role','B','--output',remote/'initialization.json']),text=True)
+    rows['B']=json.loads(raw)
+    return rows
+
+def suite_cases():
+    cases=[('smoke',dict(workload='dirty',vcpus=1,iterations=1,hashes=True)),
+           ('dirty-1',dict(workload='dirty',vcpus=1,hashes=True)),
+           ('dirty-2',dict(workload='dirty',vcpus=2,hashes=True)),
+           ('race-2',dict(workload='race',vcpus=2,hashes=True)),
+           ('tier-smoke',dict(workload='dirty',iterations=2,hashes=True,tier_chunks='16',tier_start=64,tier_refault='eager',tier_pre_demote=True))]
+    for fault in ['ram-invalidate','ram-writeback','ept-invalidate','ept-writeback']:
+        cases.append(('fault-'+fault,dict(workload='dirty',iterations=2,hashes=True,fail=fault)))
+    for name in ['gin-gonic__gin-3741','php-cs-fixer__php-cs-fixer-8331','micropython__micropython-13039']:
+        cases.append(('swe-'+name,dict(name=name,workload=None,hashes=True)))
+    for arm in ['A1','B1','A2','B2']:
+        cases.append(('time-'+arm,dict(workload='dirty',measure=True,baseline=arm.startswith('B'))))
+    return cases
+
+def run_suite(a):
+    root=a.output.resolve();root.mkdir(parents=True,exist_ok=False)
+    report=dict(result='running',cases=[]);save(root/'suite.json',report)
+    script='from pathlib import Path;import sys;p=Path(sys.argv[1]);p.parent.mkdir(parents=True,exist_ok=True);p.mkdir(exist_ok=False)'
+    subprocess.run(remote_command(a,['python3','-c',script,remote_run(a)]),check=True)
+    try:
+        for name,changes in suite_cases():
+            trial=copy.copy(a);trial.command='run';trial.output=root/name
+            trial.workload=None;trial.hashes=False;trial.measure=False;trial.baseline=False;trial.fail=None
+            trial.tier_chunks='0';trial.tier_pre_demote=False;trial.vcpus=2
+            for key,value in changes.items():setattr(trial,key,value)
+            evidence={}
+            for role in ['A','B']:
+                options=[]
+                for field in ['devices','ram_device','ram_offset','memory_mib','ept_device','ept_offset','metadata_device','metadata_offset']:
+                    value=getattr(a,field);options+=['--'+field.replace('_','-'),*map(str,value if isinstance(value,list) else [value])]
+                path=root/(name+'-root-A.json') if role=='A' else remote_run(a)/(name+'-root-B.json')
+                code=HERE/'metal.py' if role=='A' else a.remote_root/'code/metal.py'
+                argv=['python3',str(code),'root-check',*options,'--output',str(path)]
+                raw=subprocess.check_output(argv if role=='A' else remote_command(a,argv),text=True)
+                evidence[role]=json.loads(raw)
+            trial.root_evidence=root/(name+'-root.json');save(trial.root_evidence,evidence)
+            error=None
+            try:run_trial(trial)
+            except Exception as e:error=str(e)
+            path=trial.output/'report.json'
+            row=read_json(path) if path.exists() else {}
+            if trial.fail:
+                # A random SSH/boot failure is not successful fault detection.
+                logs=''.join(p.read_text(errors='replace') for p in trial.output.glob('*final-vmm-log*'))
+                detected=error is not None and 'METAL_HASH_REJECT guest_stopped=true' in logs and not row.get('cleanup_error')
+                require(detected,'Fault was not detected at the stopped hash boundary: '+name+' '+str(error))
+                outcome='detected-stopped'
+            else:
+                require(error is None and row.get('result')=='passed','Suite failed: '+name+' '+str(error));outcome='passed'
+            report['cases'].append(dict(name=name,result=outcome,report=str(path)));save(root/'suite.json',report)
+        report['result']='passed'
+    except Exception as e:report.update(result='failed',error=str(e));raise
+    finally:save(root/'suite.json',report)
+
 def run_trial(a):
     require(not a.fail or a.workload in ['dirty','race'],'Fault injection only for synthetic workloads')
     require(a.tier_chunks=='0' or not a.baseline,'Tier split needs retained EPT')
@@ -369,8 +477,9 @@ def run_trial(a):
     require(a.workload!='race' or a.vcpus==2,'race requires two vCPUs')
     l=get_layout(a);checks=preflight(a,ready=True)
     require(not checks['failures'],'Preflight refused: '+str(checks['failures']))
+    require(not a.output.exists(),'A run directory already exists')
     c=Metal(a);s=copy.copy(c.workers['A'])
-    report=dict(schema='metal-ept-v1',mode='ept-adopt',result='running',layout=l,preflight=checks,
+    report=dict(schema='metal-ept-v1',mode='ept-adopt',result='running',layout=l,preflight=checks,initialization={},
         baseline=a.baseline,arguments={k:str(v) if isinstance(v,Path) else v for k,v in vars(a).items()},
         timing='per-host CLOCK_MONOTONIC; TCP durations local to each host; wall_ns for correlation only',
         transitions=c.transitions,receipts=c.receipts,launches=c.launches,control_commands=c.commands,
@@ -378,6 +487,8 @@ def run_trial(a):
     from experiment_sources import record_sources
     report['source_hashes'],report['source_reference']=record_sources(HERE,['metal.py','metal_probe.c','firecracker.patch','kvm-dax-state.patch','shared_probe.c','swe-handoff-guest-run.sh','verify_swe_handoff.py'])
     try:
+        save(c.out/'report.json',report)
+        initialize_run(a,l,report['initialization'])
         report['boot']=c.boot('A');seed=c.boot('B');b=c.workers['B'];c.pause(b)
         c.api('B',b.directory,'/actions','PUT',{'action_type':'EptAdoptInit'})
         prefix=c.fetch_bytes('B',b.directory+'/fc.log','prepared-seed-log')
@@ -474,13 +585,13 @@ def preflight(a,ready=False):
             if ready and not ours:failures.append(role+': patched '+module+' not loaded (srcversion + build ID)')
         if ready and row['processes']:failures.append(role+': other Firecracker/QEMU present')
         if ready:
-            for name in ['kvm_intel','pool_memory_module']:
+            for name in ['kvm_intel']:
                 if row['modules'].get(name,{}).get('refcount')!='0':failures.append(role+': '+name+' missing or in use')
         if ready and row['modules'].get('kvm_intel',{}).get('refcount')!='0':failures.append(role+': kvm_intel refcount not zero')
-        if ready and set(row['modules'].get('kvm',{}).get('holders',[]))-{'kvm_intel','pool_memory_module'}:failures.append(role+': unexpected KVM struct consumer')
+        if ready and set(row['modules'].get('kvm',{}).get('holders',[]))-{'kvm_intel'}:failures.append(role+': unexpected KVM struct consumer')
         if ready and len({tuple(v[:2]) for v in row['cpu_topology'].values()})!=4:failures.append(role+': controller/vCPU cores are siblings')
         if ready and row['modules'].get('kvm_intel',{}).get('refcount')!='0':failures.append(role+': KVM Intel is in use')
-        if ready and row['modules'].get('pool_memory_module',{}).get('refcount')!='0':failures.append(role+': mapper absent or in use')
+        if ready and 'pool_memory_module' in row['modules']:failures.append(role+': remove obsolete mapper before run')
         if ready and 'kvm_amd' in row['modules']:failures.append(role+': kvm_amd with old struct layout loaded')
         if ready and row['kvm_parameters'].get('/sys/module/kvm/parameters/dax_nested_root_sync')!='N':failures.append(role+': nested lab sync must be off')
         if ready and row['kvm_parameters'].get('/sys/module/kvm/parameters/nx_huge_pages') not in ['N','never']:failures.append(role+': nx_huge_pages must be off')
@@ -607,11 +718,11 @@ def arguments():
         q.add_argument('--ssh-command',default='ssh');q.add_argument('--remote-exec-prefix',default='')
         q.add_argument('--peer',default='bud04');q.add_argument('--remote-root',type=Path,default=REMOTE)
         q.add_argument('--bundle',type=Path,required=True);q.add_argument('--budget-gib',type=int,default=8)
-    for name in ['plan','preflight','run','root-check','dry-run']:
+    for name in ['plan','preflight','run','suite','root-check','dry-run','initialize']:
         q=sub.add_parser(name);placement(q)
-        if name in ['preflight','run','dry-run']:hosts(q)
+        if name in ['preflight','run','suite','dry-run','initialize']:hosts(q)
         if name!='plan':q.add_argument('--output',type=Path,required=True)
-        if name=='run':
+        if name in ['run','suite']:
             q.add_argument('--root-evidence',type=Path,required=True)
             q.add_argument('--a-ip',default='143.248.188.122');q.add_argument('--b-ip',default='143.248.188.22');q.add_argument('--port',type=int,default=19124)
             q.add_argument('--name',default='gin-gonic__gin-3741');q.add_argument('--workload',choices=['dirty','race'])
@@ -621,6 +732,8 @@ def arguments():
             q.add_argument('--iterations',type=int,default=200);q.add_argument('--measure',action='store_true')
             q.add_argument('--vcpus',type=int,choices=[1,2],default=2);q.add_argument('--baseline',action='store_true')
             q.add_argument('--fail',choices=['ram-invalidate','ram-writeback','ept-invalidate','ept-writeback'])
+        if name=='initialize':q.add_argument('--role',choices=['B'],required=True)
+    q=sub.add_parser('idle');q.add_argument('--devices',nargs='+',required=True)
     q=sub.add_parser('inspect');q.add_argument('--devices',nargs='+',required=True);hosts(q)
     for name in ['send','receive']:
         q=sub.add_parser(name);q.add_argument('--directory',type=Path,required=True);q.add_argument('--token',required=True);q.add_argument('--port',type=int,required=True)
@@ -639,14 +752,17 @@ def main():
     elif a.command=='preflight':
         result=preflight(a);print(json.dumps(result,indent=2));return bool(result['failures'])
     elif a.command=='root-check':return root_check(a)
-    elif a.command=='run':
+    elif a.command=='idle':assert_idle(a.devices)
+    elif a.command=='initialize':
+        result=initialize_host(get_layout(a),a.bundle,a.role);save(a.output,result);print(json.dumps(result))
+    elif a.command in ['run','suite']:
         import fcntl
         from contextlib import ExitStack
         with ExitStack() as stack:
             for filename,mode in [('lab.lock',fcntl.LOCK_EX),('quiet.lock',fcntl.LOCK_EX if a.measure else fcntl.LOCK_SH)]:
                 lock=stack.enter_context((HERE.parents[1]/'.codex-runs'/filename).open('a'))
                 fcntl.flock(lock,mode)
-            run_trial(a)
+            (run_suite if a.command=='suite' else run_trial)(a)
     elif a.command=='probe':
         match=re.fullmatch(r'/dev/dax([0-9]+)\.0',a.probe_device)
         require(match is not None and 33<=int(match[1])<=63,'Probe requires shared region1, excludes dax32')

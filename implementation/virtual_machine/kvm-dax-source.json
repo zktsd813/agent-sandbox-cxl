@@ -20,7 +20,7 @@
       "base_sha256": "89ef9181bab9d9fc7acfbb67c4bbfbd967dd33da7d823de2f07bd9c3b8db621b"
     },
     "arch/x86/kvm/mmu/tdp_mmu.c": {
-      "patched_sha256": "85275eeb666b7d7fa809f626d9d7196bfdad4511c45adcba3dc86af5ef2a2824",
+      "patched_sha256": "429e41ced2a8eae6b56350fdb7f34f1a254e0550cfc5fd2cda17933c99af41e5",
       "base_sha256": "416eb7932f2e3e12a039293eba4a958e173046ec62d786aa69f8b96217fb293a"
     },
     "arch/x86/kvm/x86.c": {
@@ -28,7 +28,7 @@
       "base_sha256": "fe9ae905263db74ef5876a2ae49e0ce1d82a6e15866703b64fd6586c39eed2a4"
     },
     "include/linux/kvm_dax.h": {
-      "patched_sha256": "f63d8eedb9e3741dc691c3ce8659b2584c7791725fd58d39d527be8607eeb42a",
+      "patched_sha256": "950a62f9d8a27c4ef42ad4e5f47ddbc9dc341ce4e92b2b1e194aea4beeb0693e",
       "new": true
     },
     "include/linux/kvm_host.h": {
@@ -40,7 +40,7 @@
       "new": true
     },
     "virt/kvm/kvm_main.c": {
-      "patched_sha256": "5c4de758639e2661196e97bf256798ba81f02456bf104c80f744b840353fe08d",
+      "patched_sha256": "9c05e348a557a251b69274b3c8845b962d976c193fb17ad4074b760cd6c96ebf",
       "base_sha256": "0f70d265644639479a3fc4c7ecfccd3adb44134b4fe682612f236cae16f3dcf3"
     }
   },

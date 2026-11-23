@@ -39,7 +39,8 @@ def main():
     out = a.output.resolve(); out.mkdir(parents=True, exist_ok=False)
     stamp = out/'before.stamp'; stamp.touch()
     evidence = {'base': {}, 'original_local': {}, 'external_before':subprocess.check_output(['find',str(a.host_build),'-newer',str(stamp),'-print'],text=True).splitlines()}
-    assert not evidence['external_before']
+    evidence['external_source_before']=subprocess.check_output(['find',str(a.host_source),'-newer',str(stamp),'-print'],text=True).splitlines()
+    assert not evidence['external_before'] and not evidence['external_source_before']
     src, build = out/'source', out/'build'
     try:
         run('cp', '-a', '--reflink=auto', a.source.resolve(), src)
@@ -85,13 +86,8 @@ def main():
             with (build/name).open('a') as f: f.write(line)
         # Do not build AMD with the changed layout unless it is explicitly needed.
         run('make', '-C', build, f'M={src}/arch/x86/kvm', 'CONFIG_KVM_AMD=', '-j16', 'modules')
-        mapper = out/'mapper'; mapper.mkdir()
-        for name in ['pool_memory_module.c','pool_memory_uapi.h']:
-            shutil.copy2(HERE/name, mapper/name)
-        (mapper/'Makefile').write_text('obj-m += pool_memory_module.o\n')
-        run('make', '-C', build, f'M={mapper}', f'KBUILD_EXTRA_SYMBOLS={src}/arch/x86/kvm/Module.symvers', '-j16', 'modules')
         modules = out/'modules'; modules.mkdir()
-        for path in [src/'arch/x86/kvm/kvm.ko', src/'arch/x86/kvm/kvm-intel.ko', mapper/'pool_memory_module.ko']:
+        for path in [src/'arch/x86/kvm/kvm.ko', src/'arch/x86/kvm/kvm-intel.ko']:
             shutil.copy2(path, modules/path.name)
         evidence['modules'] = {p.name: sha(p) for p in modules.iterdir()}
         (modules/'SHA256SUMS').write_text(''.join(f'{h}  {n}\n' for n,h in evidence['modules'].items()))
@@ -101,8 +97,9 @@ def main():
         evidence['result'] = 'built'
     finally:
         evidence['external_newer'] = subprocess.check_output(['find',str(a.host_build),'-newer',str(stamp),'-print'],text=True).splitlines()
+        evidence['external_source_newer']=subprocess.check_output(['find',str(a.host_source),'-newer',str(stamp),'-print'],text=True).splitlines()
         (out/'build-evidence.json').write_text(json.dumps(evidence,indent=2)+'\n')
-        assert not evidence['external_newer'], 'External build tree changed; inspect evidence'
+        assert not evidence['external_newer'] and not evidence['external_source_newer'], 'External build tree changed; inspect evidence'
 
 
 
@@ -150,7 +147,7 @@ def package(a):
     manifest['base_source_hashes']=manifest.pop('source_hashes',{})
     manifest['inputs']={name:{'path':str((out/name).resolve()),'sha256':sha(out/name)} for name in ['firecracker','l2-vmlinux','guest.config']}
     manifest['source_hashes']={name:sha(HERE/name) for name in ['firecracker.patch','kvm-dax-state.patch','shared_probe.c','swe-handoff-l2-init.sh','swe-handoff-guest-run.sh','metal.py','metal_build.py','metal_probe.c']}
-    manifest.update(schema='metal-assets-v1',source_manifest_sha256=sha(a.base_assets/'manifest.json'),
+    manifest.update(schema='metal-assets-v2',ram_backend='Firecracker linear devdax mmap; no mapper module; packet v2',source_manifest_sha256=sha(a.base_assets/'manifest.json'),
                     storage='same local readonly virtio-blk image on both physical hosts; no NFS')
     manifest['artifacts']={str(path.relative_to(out)):sha(path) for path in sorted(out.rglob('*')) if path.is_file()}
     (out/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
@@ -172,7 +169,7 @@ def audit(r):
      return {row[1]:(int(row[0],16),row[2]) for line in path.read_text().splitlines() if len(row:=line.split())>=3}
     core=symvers(r/'build/Module.symvers');kvm=symvers(r/'source/arch/x86/kvm/Module.symvers')
     result={}
-    for name in ['kvm.ko','kvm-intel.ko','pool_memory_module.ko']:
+    for name in ['kvm.ko','kvm-intel.ko']:
      path=r/'modules'/name;v=versions(path);bad={};new=[]
      for symbol,crc in v.items():
       expected=kvm.get(symbol) if name!='kvm.ko' else None

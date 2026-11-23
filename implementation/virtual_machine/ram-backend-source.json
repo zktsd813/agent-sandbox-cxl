@@ -8,6 +8,6 @@
   "qemu_archive": ".local/dl/qemu-10.2.2.tar.xz",
   "firecracker_patch": "firecracker.patch",
   "kvm_patch": "kvm-dax-state.patch",
-  "scope": "ept-adopt: CXL guest RAM and EPT tables; all VM objects local",
-  "preserved_tag": "vm-pre-ept-adopt-cleanup-20261119"
+  "scope": "ept-adopt: linear devdax RAM mapped by Firecracker, CXL EPT tables, cooperative userspace ownership; all VM objects local",
+  "preserved_tag": "vm-pre-mapper-removal-20261123"
 }

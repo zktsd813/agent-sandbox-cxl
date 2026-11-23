@@ -27,7 +27,7 @@ class MetalTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):metal.thread_cpus('fc_vcpu 2',2)
 
     def test_all_cli_entrypoints_parse(self):
-        for command in ['plan','preflight','run','root-check','dry-run','inspect','send','receive','probe']:
+        for command in ['plan','preflight','run','root-check','dry-run','inspect','send','receive','probe','suite','initialize','idle']:
             proc=subprocess.run(['python3',str(metal.HERE/'metal.py'),command,'--help'],capture_output=True,text=True)
             self.assertEqual(proc.returncode,0,proc.stderr)
 
@@ -96,6 +96,31 @@ class MetalTests(unittest.TestCase):
         b=dict(a,cmdline='ro root=UUID=b nosmt');self.assertEqual(metal.compare_hosts(a,b),[])
         b['hashes']={'disk':'y'};self.assertIn('host mismatch: hashes',metal.compare_hosts(a,b))
 
+    def test_suite_order_and_400_hop_blocks(self):
+        cases=metal.suite_cases();names=[name for name,_ in cases]
+        self.assertEqual(names[:5],['smoke','dirty-1','dirty-2','race-2','tier-smoke'])
+        self.assertEqual(len(cases),16)
+        self.assertTrue(all(name.startswith('fault-') for name in names[5:9]))
+        self.assertTrue(all(name.startswith('swe-') for name in names[9:12]))
+        self.assertEqual(names[12:],['time-A1','time-B1','time-A2','time-B2'])
+        self.assertEqual([row['baseline'] for _,row in cases[12:]],[False,True,False,True])
+
+    def test_initialization_rejects_open_devices_and_visibility_errors(self):
+        from types import SimpleNamespace
+        for rc,out,err in [(0,'123',''),(2,'','failed'),(1,'','permission denied')]:
+            with patch.object(metal.os,'geteuid',return_value=0),patch.object(metal.Path,'iterdir',return_value=[]),patch.object(metal.subprocess,'run',return_value=SimpleNamespace(returncode=rc,stdout=out,stderr=err)):
+                with self.assertRaises(RuntimeError):metal.assert_idle(['/dev/dax63.0'])
+        with patch.object(metal.os,'geteuid',return_value=0),patch.object(metal.Path,'iterdir',side_effect=PermissionError('hidden proc')):
+            with self.assertRaises(PermissionError):metal.assert_idle(['/dev/dax63.0'])
+
+    def test_existing_B_run_refused_before_any_reset(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            a=SimpleNamespace(remote_root=Path(tmp),output=Path(tmp))
+            with patch.object(metal,'remote_run',return_value=Path(tmp)),patch.object(metal,'remote_command',side_effect=lambda _,argv:argv),patch.object(metal,'assert_idle') as idle,patch.object(metal,'initialize_host') as reset:
+                with self.assertRaises(subprocess.CalledProcessError):metal.initialize_run(a,{})
+                idle.assert_not_called();reset.assert_not_called()
+
 class ProbeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -123,6 +148,23 @@ class ProbeTests(unittest.TestCase):
             finally:
                 for p in ps:p.stdin.write('quit\n');p.stdin.flush();p.communicate(timeout=10)
                 self.assertTrue(all(p.returncode==0 for p in ps))
+    def test_run_initialization_zeroes_only_reserved_ranges_then_B_invalidates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);device=root/'file';device.write_bytes(bytes([0xa5])*24576)
+            (root/'metal-probe').symlink_to(self.binary)
+            span=lambda offset:dict(device=str(device),offset=offset,bytes=8192)
+            layout=dict(devices=[str(device)],ept=span(4096),metadata=span(16384))
+            with patch.object(metal,'assert_idle') as idle:
+                a=metal.initialize_host(layout,root,'A');before=device.read_bytes()
+                b=metal.initialize_host(layout,root,'B')
+                self.assertEqual(idle.call_count,2)
+            self.assertEqual(before[4096:12288],bytes(8192))
+            self.assertEqual(before[16384:],bytes(8192))
+            self.assertEqual(before[:4096],bytes([0xa5])*4096)
+            self.assertEqual(before[12288:16384],bytes([0xa5])*4096)
+            self.assertEqual(device.read_bytes(),before)
+            self.assertTrue(all(r['receipt'][-1]['lines']==128 for r in a+b))
+
     def test_bad_geometry_never_maps(self):
         with tempfile.NamedTemporaryFile() as f:
             f.write(bytes(4096));f.flush()

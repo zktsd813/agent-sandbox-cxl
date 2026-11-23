@@ -78,7 +78,7 @@ diff --git a/arch/x86/kvm/mmu/mmu_internal.h b/arch/x86/kvm/mmu/mmu_internal.h
 diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 --- a/arch/x86/kvm/mmu/tdp_mmu.c
 +++ b/arch/x86/kvm/mmu/tdp_mmu.c
-@@ -10,6 +10,82 @@
+@@ -10,6 +10,81 @@
  
  #include <asm/cmpxchg.h>
  #include <trace/events/kvm.h>
@@ -95,7 +95,6 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    bool released, failed;
 +    spinlock_t lock;
 +    struct list_head pages;
-+    u64 **dram_pfns;
 +    unsigned long *dram; /* One bit per 2 MiB, never shared. */
 +    DECLARE_BITMAP(reusable, KVM_EPT_ADOPT_BYTES / PAGE_SIZE);
 +};
@@ -161,16 +160,13 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
  
  /* Initializes the TDP MMU for the VM, if enabled. */
  void kvm_mmu_init_tdp_mmu(struct kvm *kvm)
-@@ -49,10 +125,25 @@
+@@ -49,10 +124,22 @@
  	 * zapped roots will create new callbacks.
  	 */
  	rcu_barrier();
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (kvm->arch.ept_adopt) {
 +        struct kvm_ept_adopt_state *s = kvm->arch.ept_adopt;
-+        u64 chunk;
-+        for (chunk = 0; chunk < s->data_bytes >> 21; chunk++) kvfree(s->dram_pfns[chunk]);
-+        kvfree(s->dram_pfns);
 +        bitmap_free(s->dram);
 +        put_dev_pagemap(kvm->arch.ept_adopt->pgmap);
 +        kfree(kvm->arch.ept_adopt);
@@ -187,7 +183,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
  	free_page((unsigned long)sp->spt);
  	kmem_cache_free(mmu_page_header_cache, sp);
  }
-@@ -178,13 +269,26 @@
+@@ -178,13 +265,26 @@
  		    kvm_mmu_page_as_id(_root) != _as_id) {		\
  		} else
  
@@ -216,7 +212,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
  	return sp;
  }
  
-@@ -199,6 +303,15 @@
+@@ -199,6 +299,15 @@
  	sp->gfn = gfn;
  	sp->ptep = sptep;
  	sp->tdp_mmu_page = true;
@@ -232,7 +228,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
  
  	trace_kvm_mmu_get_page(sp, true);
  }
-@@ -235,7 +348,10 @@
+@@ -235,7 +344,10 @@
  			goto out;
  	}
  
@@ -244,7 +240,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
  	tdp_mmu_init_sp(root, NULL, 0, role);
  
  	/*
-@@ -284,6 +400,9 @@
+@@ -284,6 +396,9 @@
  			      bool shared)
  {
  	tdp_unaccount_mmu_page(kvm, sp);
@@ -254,7 +250,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
  
  	if (!sp->nx_huge_page_disallowed)
  		return;
-@@ -1047,6 +1166,23 @@
+@@ -1047,6 +1162,26 @@
  	int ret = RET_PF_RETRY;
  
  	kvm_mmu_hugepage_adjust(vcpu, fault);
@@ -264,11 +260,14 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +        u64 first = s->data_base >> PAGE_SHIFT;
 +        u64 count = s->data_bytes >> PAGE_SHIFT;
 +        u64 pages = KVM_PAGES_PER_HPAGE(fault->goal_level);
-+        /* DRAM PFNs come from this owner's registered mapper overlay. */
++        /* Normal GUP/fault PFN and MMU-notifier sequencing still apply.
++         * Do not cache DRAM PFNs: host migration invalidates and refaults them. */
 +        bool dram = fault->gfn < count && test_bit(fault->gfn >> 9, s->dram);
 +        if (!kvm_ept_adopt_can_run(kvm) || fault->gfn >= count ||
 +            fault->goal_level != PG_LEVEL_4K ||
-+            (dram ? s->dram_pfns[fault->gfn >> 9][fault->gfn & 511] != fault->pfn :
++            (dram ? ((fault->pfn >= first && fault->pfn - first < count) ||
++                       ((fault->pfn << PAGE_SHIFT) >= s->base &&
++                        (fault->pfn << PAGE_SHIFT) - s->base < KVM_EPT_ADOPT_BYTES)) :
 +            (fault->pfn < first || fault->pfn - first >= count ||
 +             pages > count - (fault->pfn - first))))
 +            return -EXDEV;
@@ -278,7 +277,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
  
  	trace_kvm_mmu_spte_requested(fault);
  
-@@ -1077,7 +1213,8 @@
+@@ -1077,7 +1212,8 @@
  		 * The SPTE is either non-present or points to a huge page that
  		 * needs to be split.
  		 */
@@ -288,7 +287,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
  		tdp_mmu_init_child_sp(sp, &iter);
  
  		sp->nx_huge_page_disallowed = fault->huge_page_disallowed;
-@@ -1321,17 +1458,27 @@
+@@ -1321,17 +1457,27 @@
  	return spte_set;
  }
  
@@ -319,7 +318,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
  	if (!sp->spt) {
  		kmem_cache_free(mmu_page_header_cache, sp);
  		return NULL;
-@@ -1355,7 +1502,7 @@
+@@ -1355,7 +1501,7 @@
  	 * If this allocation fails we drop the lock and retry with reclaim
  	 * allowed.
  	 */
@@ -328,7 +327,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
  	if (sp)
  		return sp;
  
-@@ -1367,7 +1514,7 @@
+@@ -1367,7 +1513,7 @@
  		write_unlock(&kvm->mmu_lock);
  
  	iter->yielded = true;
@@ -337,7 +336,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
  
  	if (shared)
  		read_lock(&kvm->mmu_lock);
-@@ -1815,3 +1962,404 @@
+@@ -1815,3 +1961,394 @@
  	 */
  	return rcu_dereference(sptep);
  }
@@ -400,6 +399,8 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +        q->data_bytes > (64ULL << 30) ||
 +        check_add_overflow(q->base, KVM_EPT_ADOPT_BYTES - 1, &end))
 +        return -EINVAL;
++    if (kvm_ept_adopt_mapped(kvm, q->data_bytes))
++        return -EXDEV;
 +    pgmap = get_dev_pagemap(q->base >> PAGE_SHIFT, NULL);
 +    if (!pgmap)
 +        return -EXDEV;
@@ -423,8 +424,6 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    if (!s) { put_dev_pagemap(pgmap); return -ENOMEM; }
 +    s->dram = bitmap_zalloc(q->data_bytes >> 21, GFP_KERNEL_ACCOUNT);
 +    if (!s->dram) { kfree(s); put_dev_pagemap(pgmap); return -ENOMEM; }
-+    s->dram_pfns = kvcalloc(q->data_bytes >> 21, sizeof(u64 *), GFP_KERNEL_ACCOUNT);
-+    if (!s->dram_pfns) { bitmap_free(s->dram); kfree(s); put_dev_pagemap(pgmap); return -ENOMEM; }
 +    s->pgmap = pgmap;
 +    s->base = q->base;
 +    s->data_base = q->data_base;
@@ -577,7 +576,6 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    struct kvm_mmu_page *sp, *next;
 +    struct kvm_vcpu *vcpus[KVM_EPT_MAX_VCPUS];
 +    int nr, i, locked = 0, ret = -EINVAL;
-+    u64 *pfns = NULL;
 +    if (!capable(CAP_SYS_ADMIN)) return -EPERM;
 +    if (copy_from_user(&q, (void __user *)arg, sizeof(q))) return -EFAULT;
 +    mutex_lock(&kvm->slots_lock);
@@ -601,21 +599,13 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +        read_unlock(&kvm->mmu_lock);
 +        ret = 0; goto result;
 +    }
-+    ret = kvm_ept_adopt_mapped(kvm);
++    ret = kvm_ept_adopt_mapped(kvm, s->data_bytes);
 +    if (ret) goto failed;
-+    if (q.dram) {
-+        pfns = kvmalloc_array(512, sizeof(u64), GFP_KERNEL_ACCOUNT);
-+        if (!pfns) { ret = -ENOMEM; goto failed; }
-+        ret = kvm_ept_tier_pfns(kvm, q.chunk, pfns);
-+        if (ret) goto failed;
-+    }
 +    write_lock(&kvm->mmu_lock);
 +    rcu_read_lock();
 +    list_for_each_entry_safe(sp, next, &s->pages, ept_adopt_link)
 +        if (sp->role.level == PG_LEVEL_4K && (sp->gfn >> 9) == q.chunk)
 +            kvm_tdp_mmu_zap_sp(kvm, sp);
-+    kvfree(s->dram_pfns[q.chunk]);
-+    s->dram_pfns[q.chunk] = pfns; pfns = NULL;
 +    if (q.dram) __set_bit(q.chunk, s->dram);
 +    else __clear_bit(q.chunk, s->dram);
 +    rcu_read_unlock();
@@ -652,7 +642,6 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +failed:
 +    if (ret) s->failed = true;
 +out:
-+    kvfree(pfns);
 +    while (locked) mutex_unlock(&vcpus[--locked]->mutex);
 +    mutex_unlock(&kvm->slots_lock);
 +    return ret;
@@ -696,7 +685,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +        ret = -EIO; goto out;
 +    }
 +    if (!(cmd == KVM_EPT_ADOPT && q.flags & KVM_EPT_ADOPT_INIT)) {
-+        ret = kvm_ept_adopt_mapped(kvm);
++        ret = kvm_ept_adopt_mapped(kvm, s->data_bytes);
 +        if (ret) goto out;
 +        ret = -EINVAL;
 +    }
@@ -775,7 +764,7 @@ diff --git a/include/linux/kvm_dax.h b/include/linux/kvm_dax.h
 new file mode 100644
 --- /dev/null
 +++ b/include/linux/kvm_dax.h
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,15 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef __LINUX_KVM_DAX_H
 +#define __LINUX_KVM_DAX_H
@@ -784,22 +773,11 @@ new file mode 100644
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +struct kvm;
 +struct kvm_ept_adopt_state;
-+bool kvm_dax_mapping_vma(struct vm_area_struct *vma);
 +int kvm_ept_adopt_ioctl(struct kvm *kvm, unsigned int cmd, unsigned long arg);
 +bool kvm_ept_adopt_can_run(struct kvm *kvm);
-+int kvm_ept_adopt_mapped(struct kvm *kvm);
++int kvm_ept_adopt_mapped(struct kvm *kvm, u64 bytes);
 +int kvm_ept_tier_ioctl(struct kvm *kvm, unsigned long arg);
-+int kvm_ept_tier_pfns(struct kvm *kvm, u64 chunk, u64 *pfns);
 +void kvm_ept_adopt_nested_sync(u64 root);
-+/* RAM mapper identity, owned by a fenced execution lease. */
-+struct kvm_dax_mapping_identity {
-+    u64 descriptor, cookie_lo, cookie_hi, generation, owner_epoch;
-+    u64 allocation_generation, ram_bytes, sealed;
-+    u64 query_page, local_pfn;
-+};
-+int kvm_dax_register_mapping_provider(const struct vm_operations_struct *ops,
-+    int (*identity)(struct vm_area_struct *, struct kvm_dax_mapping_identity *));
-+void kvm_dax_unregister_mapping_provider(const struct vm_operations_struct *ops);
 +#endif
 +#endif
 diff --git a/include/linux/kvm_host.h b/include/linux/kvm_host.h
@@ -843,129 +821,24 @@ new file mode 100644
 diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
 --- a/virt/kvm/kvm_main.c
 +++ b/virt/kvm/kvm_main.c
-@@ -2619,6 +2619,10 @@
- 	spinlock_t *ptl;
- 	int r;
- 
-+#ifdef CONFIG_KVM_EPT_ADOPT
-+    bool cow_retried = false;
-+retry_pool_write:
-+#endif
- 	r = follow_pte(vma->vm_mm, addr, &ptep, &ptl);
- 	if (r) {
- 		/*
-@@ -2642,6 +2646,24 @@
- 	pte = ptep_get(ptep);
- 
- 	if (write_fault && !pte_write(pte)) {
-+#ifdef CONFIG_KVM_EPT_ADOPT
-+		/* Opt-in CXL mapper owns pfn_mkwrite CoW. GUP cannot invoke it for
-+		 * PFNMAP, and a read-populated canonical PTE needs an explicit
-+		 * write fault before KVM can install a writable private CXL leaf.
-+		 * Never call a sleeping fault handler while holding the PTE lock. */
-+		if (!cow_retried && (vma->vm_flags & VM_WRITE) &&
-+		    kvm_dax_mapping_vma(vma) && vma->vm_ops->pfn_mkwrite) {
-+			bool unlocked = false;
-+			pte_unmap_unlock(ptep, ptl);
-+			r = fixup_user_fault(current->mm, addr, FAULT_FLAG_WRITE, &unlocked);
-+			if (unlocked)
-+				return -EAGAIN;
-+			if (r)
-+				return r;
-+			cow_retried = true;
-+			goto retry_pool_write;
-+		}
-+#endif
- 		pfn = KVM_PFN_ERR_RO_FAULT;
- 		goto out;
- 	}
-@@ -6264,3 +6286,89 @@
+@@ -6264,3 +6264,20 @@
  
  	return init_context.err;
  }
 +
 +#ifdef CONFIG_KVM_EPT_ADOPT
-+/* Validate the live RAM mapper lease without walking guest PFNs. */
-+static DEFINE_MUTEX(dax_mapping_provider_lock);
-+static const struct vm_operations_struct *dax_mapping_ops;
-+bool kvm_dax_mapping_vma(struct vm_area_struct *vma)
-+{
-+    return vma->vm_ops && vma->vm_ops == READ_ONCE(dax_mapping_ops);
-+}
-+
-+static int (*dax_mapping_identity)(struct vm_area_struct *, struct kvm_dax_mapping_identity *);
-+int kvm_dax_register_mapping_provider(const struct vm_operations_struct *ops,
-+    int (*identity)(struct vm_area_struct *, struct kvm_dax_mapping_identity *))
-+{
-+    int ret = 0;
-+    if (!ops || !identity) return -EINVAL;
-+    mutex_lock(&dax_mapping_provider_lock);
-+    if (dax_mapping_ops) ret = -EBUSY;
-+    else { dax_mapping_ops = ops; dax_mapping_identity = identity; }
-+    mutex_unlock(&dax_mapping_provider_lock);
-+    return ret;
-+}
-+EXPORT_SYMBOL_GPL(kvm_dax_register_mapping_provider);
-+void kvm_dax_unregister_mapping_provider(const struct vm_operations_struct *ops)
-+{
-+    mutex_lock(&dax_mapping_provider_lock);
-+    if (dax_mapping_ops == ops) { dax_mapping_ops = NULL; dax_mapping_identity = NULL; }
-+    mutex_unlock(&dax_mapping_provider_lock);
-+}
-+EXPORT_SYMBOL_GPL(kvm_dax_unregister_mapping_provider);
-+/* Check a new DRAM leaf against this mapper fd, not an arbitrary host PFN. */
-+int kvm_ept_tier_pfns(struct kvm *kvm, u64 chunk, u64 *pfns)
-+{
-+    struct kvm_memory_slot *slot = gfn_to_memslot(kvm, chunk * 512);
-+    struct vm_area_struct *vma;
-+    int i, ret = -EXDEV;
-+    if (!slot || slot->base_gfn) return -EXDEV;
-+    mmap_read_lock(kvm->mm);
-+    mutex_lock(&dax_mapping_provider_lock);
-+    vma = find_vma(kvm->mm, slot->userspace_addr);
-+    if (!dax_mapping_ops || !vma || vma->vm_ops != dax_mapping_ops) goto out;
-+    for (i = 0; i < 512; i++) {
-+        struct kvm_dax_mapping_identity id = { .query_page = chunk * 512 + i };
-+        ret = dax_mapping_identity(vma, &id);
-+        if (ret) goto out;
-+        if (!id.local_pfn) { ret = -EXDEV; goto out; }
-+        pfns[i] = id.local_pfn;
-+    }
-+out:
-+    mutex_unlock(&dax_mapping_provider_lock);
-+    mmap_read_unlock(kvm->mm);
-+    return ret;
-+}
-+/* EPT-only admission: the current RAM VMA must be the registered persistent
-+ * mapper, with a live local lease. No shared KVM graph or direct ioctl. */
-+int kvm_ept_adopt_mapped(struct kvm *kvm)
++/* One linear memslot may span multiple devdax and local-overlay VMAs.
++ * Userspace owns the cooperative lease; KVM validates actual fault PFNs. */
++int kvm_ept_adopt_mapped(struct kvm *kvm, u64 bytes)
 +{
 +    struct kvm_memory_slot *slot;
-+    struct kvm_dax_mapping_identity id = {};
-+    struct vm_area_struct *vma;
-+    int bkt, count = 0, ret = -EXDEV;
-+    mmap_read_lock(current->mm);
-+    mutex_lock(&dax_mapping_provider_lock);
++    int bkt, count = 0;
 +    kvm_for_each_memslot(slot, bkt, kvm_memslots(kvm)) {
-+        /* A later invalid VMA must not retain the previous slot's success. */
-+        ret = -EXDEV;
 +        count++;
-+        vma = find_vma(current->mm, slot->userspace_addr);
-+        if (!dax_mapping_ops || !vma || vma->vm_ops != dax_mapping_ops ||
-+            vma->vm_start != slot->userspace_addr || vma->vm_pgoff ||
-+            vma->vm_end - vma->vm_start != slot->npages * PAGE_SIZE)
-+            goto out;
-+        ret = dax_mapping_identity(vma, &id);
-+        if (ret) goto out;
-+        if (id.sealed || !id.allocation_generation || id.ram_bytes != slot->npages * PAGE_SIZE) {
-+            ret = -ESTALE; goto out;
-+        }
++        if (slot->base_gfn || slot->npages != (bytes >> PAGE_SHIFT) ||
++            slot->userspace_addr != 0x400000000000ULL)
++            return -EXDEV;
 +    }
-+    ret = count == 1 ? 0 : -EXDEV;
-+out:
-+    mutex_unlock(&dax_mapping_provider_lock);
-+    mmap_read_unlock(current->mm);
-+    return ret;
++    return count == 1 ? 0 : -EXDEV;
 +}
-+
 +#endif

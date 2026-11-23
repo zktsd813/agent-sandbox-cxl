@@ -512,6 +512,303 @@ diff --git a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
              vm: Vm::Kvm(vm),
              device_manager,
          }
+diff --git a/src/vmm/src/cxl_ram.rs b/src/vmm/src/cxl_ram.rs
+new file mode 100644
+--- /dev/null
++++ b/src/vmm/src/cxl_ram.rs
+@@ -0,0 +1,292 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Direct linear CXL RAM. Ownership is a cooperative stopped-worker protocol.
++use std::fs::{File, OpenOptions};
++use std::io;
++use std::os::fd::AsRawFd;
++use std::path::Path;
++use std::sync::{Mutex, OnceLock};
++use std::collections::BTreeSet;
++use serde::{Deserialize, Serialize};
++use vm_memory::{ GuestAddress, GuestMemoryBackend, GuestMemoryRegion};
++use vm_memory::bitmap::Bitmap;
++use crate::vstate::memory::GuestMemoryMmap;
++const PAGE: u64 = 4096;
++const CHUNK: usize = 2 << 20;
++const HVA: usize = 0x4000_0000_0000;
++const OWNER_MAGIC: u64 = 0x43584c4f574e3031;
++fn invalid(s: impl ToString) -> io::Error { io::Error::other(s.to_string()) }
++fn env(s: &str) -> io::Result<String> {std::env::var(s).map_err(invalid)}
++fn number(s: &str) -> io::Result<u64> {env(s)?.parse().map_err(invalid)}
++fn host() -> io::Result<u64> {let h=number("FC_NONCOHERENT_NODE")?;if h==0 {return Err(invalid("host id zero"))} Ok(h)}
++pub(crate) fn enabled() -> bool {std::env::var("FC_CXL_RAM").as_deref()==Ok("1")}
++#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
++#[serde(deny_unknown_fields)]
++pub(crate) struct Manifest {
++    version: u32, vm_id: String, pool_path: String, phys_base: u64, device_bytes: u64,
++    ram_offset: u64, ram_bytes: u64, metadata: u64, allocation_generation: u64,
++    owner: u64, generation: u64, state: u64,
++}
++impl Manifest {
++    pub(crate) fn noncoherent_identity(&self) -> io::Result<crate::noncoherent::Identity> {
++        self.validate()?;
++        Ok(crate::noncoherent::Identity {cookie:[self.allocation_generation,0],metadata:self.metadata,
++            phys_base:self.phys_base,device_bytes:self.device_bytes,pages:(self.ram_bytes/PAGE) as usize,ram_offset:self.ram_offset})
++    }
++    fn validate(&self) -> io::Result<()> {
++        let end=self.ram_offset.checked_add(self.ram_bytes).ok_or_else(||invalid("RAM overflow"))?;
++        let meta_end=self.metadata.checked_add(64<<20).ok_or_else(||invalid("metadata overflow"))?;
++        if self.version!=1 || self.ram_bytes==0 || self.ram_bytes>4<<30 || self.ram_bytes%CHUNK as u64!=0
++            || self.ram_offset%PAGE!=0 || end>self.device_bytes || meta_end>self.device_bytes
++            || !(end<=self.metadata || meta_end<=self.ram_offset) || self.allocation_generation==0
++            || self.owner==0 || self.generation==0 || !matches!(self.state,1|2) {
++            return Err(invalid("CXL manifest geometry/owner"));
++        }
++        Ok(())
++    }
++}
++pub(crate) struct View {pub ptr: *mut libc::c_void, pub bytes: usize}
++unsafe impl Send for View {} // Access serialized by STATE or noncoherent's mutex.
++impl Drop for View {fn drop(&mut self) {unsafe {libc::munmap(self.ptr,self.bytes);}}}
++fn map(file:&File, offset:u64, bytes:usize, at:Option<usize>, flags:i32)->io::Result<*mut libc::c_void> {
++    let p=unsafe {libc::mmap(at.unwrap_or(0) as *mut _,bytes,libc::PROT_READ|libc::PROT_WRITE,
++        flags|if at.is_some(){libc::MAP_FIXED}else{0},file.as_raw_fd(),offset as libc::off_t)};
++    if p==libc::MAP_FAILED {Err(io::Error::last_os_error())} else {Ok(p)}
++}
++pub(crate) fn dax_device_geometry(path:&str)->io::Result<(u64,u64)> {
++    let name=Path::new(path).file_name().and_then(|s|s.to_str()).ok_or_else(||invalid("DAX name"))?;
++    if !name.starts_with("dax") || !name[3..].chars().all(|c|c.is_ascii_digit()||c=='.') {return Err(invalid("DAX path required"))}
++    let read=|field:&str|->io::Result<u64> {
++        let s=std::fs::read_to_string(format!("/sys/bus/dax/devices/{name}/{field}"))?;
++        let s=s.trim();if let Some(h)=s.strip_prefix("0x") {u64::from_str_radix(h,16).map_err(invalid)} else {s.parse().map_err(invalid)}
++    };
++    if read("align")?!=PAGE {return Err(invalid("CXL requires 4K DAX"))}
++    Ok((read("resource")?,read("size")?))
++}
++pub(crate) fn dax_geometry(path:&str)->io::Result<(u64,u64)> {crate::metal::pool_geometry(path)?.map(Ok).unwrap_or_else(||dax_device_geometry(path))}
++pub(crate) fn home_view()->io::Result<View> {let (ptr,bytes)=crate::metal::pool_view()?;Ok(View{ptr,bytes})}
++struct Active {manifest:Manifest, home:View, metadata:View, local:BTreeSet<u64>}
++static FAILED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
++pub(crate) fn mapping_failed()->bool {FAILED.load(std::sync::atomic::Ordering::Acquire)}
++fn state()-> &'static Mutex<Option<Active>> {static S:OnceLock<Mutex<Option<Active>>>=OnceLock::new();S.get_or_init(||Mutex::new(None))}
++pub(crate) fn active()->bool {state().lock().unwrap().is_some()}
++pub(crate) fn manifest_for_profile()->Option<Manifest> {state().lock().unwrap().as_ref().map(|a|a.manifest.clone())}
++fn cache(p:usize,bytes:usize,invalidate:bool) {
++    for addr in (p..p+bytes).step_by(64) {unsafe {
++        if invalidate {std::arch::asm!("clflushopt [{p}]",p=in(reg)addr,options(nostack,preserves_flags));}
++        else {std::arch::asm!("clwb [{p}]",p=in(reg)addr,options(nostack,preserves_flags));}
++    }}
++    unsafe {if invalidate {std::arch::asm!("mfence",options(nostack,preserves_flags));}
++        else {std::arch::asm!("sfence",options(nostack,preserves_flags));}}
++}
++fn metadata(m:&Manifest)->io::Result<View> {
++    let file=OpenOptions::new().read(true).write(true).open(env("FC_METADATA_DEVICE")?)?;
++    Ok(View{ptr:map(&file,crate::metal::metadata_offset(m.metadata)?,4096,None,libc::MAP_SHARED)?,bytes:4096})
++}
++fn owner_words(m:&Manifest)->[u64;8] {[OWNER_MAGIC,m.allocation_generation,m.owner,m.generation,m.state,m.ram_offset,m.ram_bytes,0]}
++fn read_owner(v:&View)->[u64;8] {
++    cache(v.ptr as usize,64,true);
++    std::array::from_fn(|i|unsafe {v.ptr.cast::<u64>().add(i).read_volatile()})
++}
++fn write_owner(v:&View,m:&Manifest) {
++    for (i,x) in owner_words(m).iter().enumerate() {unsafe {v.ptr.cast::<u64>().add(i).write_volatile(*x);}}
++    cache(v.ptr as usize,64,false);
++}
++fn released(words:[u64;8],m:&Manifest,local:u64)->io::Result<u64> {
++    if m.state!=2 || m.owner==local || words!=owner_words(m) {return Err(invalid("released owner marker/packet mismatch"))}
++    m.generation.checked_add(1).ok_or_else(||invalid("owner generation overflow"))
++}
++fn validate_local(m:&Manifest,mem:&GuestMemoryMmap)->io::Result<()> {
++    m.validate()?;
++    let r=mem.iter().next().ok_or_else(||invalid("RAM absent"))?;
++    if mem.num_regions()!=1 || r.start_addr()!=GuestAddress(0) || r.len()!=m.ram_bytes || r.as_ptr() as usize!=HVA
++        || m.vm_id!=env("FC_POOL_VM_ID")? || m.metadata!=number("FC_POOL_MEMORY_METADATA_OFFSET")?
++        || m.phys_base.checked_add(m.ram_offset)!=Some(number("FC_EPT_DATA_BASE")?)
++        || m.ram_bytes!=number("FC_EPT_DATA_BYTES")? || dax_geometry(&m.pool_path)?!=(m.phys_base,m.device_bytes) {
++        return Err(invalid("local CXL geometry differs"));
++    }
++    Ok(())
++}
++// Replaces only reserved guest VMAs. Device boundaries do not create memslots.
++fn map_ram(m:&Manifest,start:usize,bytes:usize)->io::Result<()> {
++    let ds=crate::metal::devices().ok_or_else(||invalid("explicit DAX devices required"))?;
++    let segments=ds.iter().map(|d|Ok((OpenOptions::new().read(true).write(true).open(d)?,dax_device_geometry(d)?.1)))
++        .collect::<io::Result<Vec<_>>>()?;
++    map_segments(&segments,m.ram_offset+start as u64,HVA+start,bytes)
++}
++fn map_segments(segments:&[(File,u64)],mut offset:u64,mut dest:usize,mut left:usize)->io::Result<()> {
++    let total=segments.iter().try_fold(0u64,|n,(_,bytes)|n.checked_add(*bytes)).ok_or_else(||invalid("span overflow"))?;
++    if left==0 || offset%PAGE!=0 || left%PAGE as usize!=0 || dest%PAGE as usize!=0
++        || offset.checked_add(left as u64).is_none_or(|end|end>total) {return Err(invalid("RAM span exceeds devices"))}
++    let mut cursor=0u64;
++    for (f,n) in segments {
++        if offset>=cursor+n {cursor+=n;continue}
++        let off=offset-cursor;let count=left.min((n-off) as usize);
++        map(f,off,count,Some(dest),libc::MAP_SHARED)?;
++        left-=count;dest+=count;offset+=count as u64;cursor+=n;
++        if left==0 {return Ok(())}
++    }
++    Err(invalid("RAM span exceeds devices"))
++}
++pub(crate) fn check_execution_owner()->io::Result<()> {
++    if let Some(a)=state().lock().unwrap().as_ref() {
++        if a.manifest.state!=1 || a.manifest.owner!=host()? || read_owner(&a.metadata)!=owner_words(&a.manifest) {
++            return Err(invalid("CXL execution owner mismatch"));
++        }
++    }
++    Ok(())
++}
++pub(crate) fn seal_for_handoff_memory(mem:&GuestMemoryMmap)->io::Result<Manifest> {
++    let mut guard=state().lock().unwrap();let a=guard.as_mut().ok_or_else(||invalid("CXL absent"))?;
++    validate_local(&a.manifest,mem)?;
++    if a.manifest.state!=1 || !a.local.is_empty() || read_owner(&a.metadata)!=owner_words(&a.manifest) {return Err(invalid("release owner/tier mismatch"))}
++    a.manifest.state=2;write_owner(&a.metadata,&a.manifest);Ok(a.manifest.clone())
++}
++pub(crate) fn release_mapping(mem:&GuestMemoryMmap)->io::Result<()> {
++    let r=mem.iter().next().ok_or_else(||invalid("RAM absent"))?;
++    let p=unsafe {libc::mmap(r.as_ptr().cast(),r.len() as usize,libc::PROT_NONE,libc::MAP_PRIVATE|libc::MAP_ANONYMOUS|libc::MAP_FIXED,-1,0)};
++    if p==libc::MAP_FAILED {return Err(io::Error::last_os_error())} Ok(())
++}
++pub(crate) fn import_worker_mapping(mem:&GuestMemoryMmap,mut m:Manifest)->io::Result<()> {
++    validate_local(&m,mem)?;
++    let mut guard=state().lock().unwrap();
++    if let Some(old)=guard.as_ref() {
++        if old.manifest.allocation_generation!=m.allocation_generation || old.manifest.generation>=m.generation || !old.local.is_empty() {return Err(invalid("stale CXL packet"))}
++    }
++    let metadata=metadata(&m)?;let generation=released(read_owner(&metadata),&m,host()?)?;
++    let home=home_view()?;
++    FAILED.store(true,std::sync::atomic::Ordering::Release);
++    map_ram(&m,0,m.ram_bytes as usize)?;
++    m.owner=host()?;m.generation=generation;m.state=1;
++    write_owner(&metadata,&m);
++    *guard=Some(Active{manifest:m,home,metadata,local:BTreeSet::new()});
++    FAILED.store(false,std::sync::atomic::Ordering::Release);Ok(())
++}
++pub(crate) fn checkpoint_ready(_mem:&GuestMemoryMmap)->io::Result<()> {
++    check_execution_owner()?;
++    if let Some(m)=manifest_for_profile() {std::fs::write(env("FC_POOL_MEMORY_MANIFEST")?,serde_json::to_vec(&m).map_err(invalid)?)?;}
++    Ok(())
++}
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Plan {operation:String,vm_id:String,run_epoch:String,#[serde(default)]pool_path:String,#[serde(default)]allocation_generation:u64,#[serde(default)]ram_offset:u64}
++pub(crate) fn apply(mem:&GuestMemoryMmap)->io::Result<()> {
++    let p:Plan=serde_json::from_slice(&std::fs::read(env("FC_POOL_MEMORY_PLAN")?)?).map_err(invalid)?;
++    if p.vm_id!=env("FC_POOL_VM_ID")? || p.run_epoch!=env("FC_POOL_RUN_EPOCH")? {return Err(invalid("CXL plan identity"))}
++    match p.operation.as_str() {
++        "promote"=>{
++            if active() {return Err(invalid("already CXL"))}
++            if std::arch::x86_64::__cpuid_count(7,0).ebx&(3<<23)!=3<<23 {return Err(invalid("cache instructions absent"))}
++            let (phys_base,device_bytes)=dax_geometry(&p.pool_path)?;
++            let m=Manifest{version:1,vm_id:p.vm_id,pool_path:p.pool_path,phys_base,device_bytes,ram_offset:p.ram_offset,
++                ram_bytes:number("FC_EPT_DATA_BYTES")?,metadata:number("FC_POOL_MEMORY_METADATA_OFFSET")?,
++                allocation_generation:p.allocation_generation,owner:host()?,generation:1,state:1};
++            validate_local(&m,mem)?;
++            let metadata=metadata(&m)?;
++            if read_owner(&metadata)!=[0;8] {return Err(invalid("CXL metadata not reset"))}
++            let home=home_view()?;let src=mem.get_host_address(GuestAddress(0)).map_err(invalid)?;
++            unsafe {crate::noncoherent::copy_non_temporal(src,home.ptr.cast::<u8>().add(m.ram_offset as usize),m.ram_bytes as usize);}
++            FAILED.store(true,std::sync::atomic::Ordering::Release);
++            map_ram(&m,0,m.ram_bytes as usize)?;write_owner(&metadata,&m);
++            *state().lock().unwrap()=Some(Active{manifest:m,home,metadata,local:BTreeSet::new()});
++            FAILED.store(false,std::sync::atomic::Ordering::Release);
++            for r in mem.iter() {r.bitmap().mark_dirty(0,r.len() as usize);}
++            checkpoint_ready(mem)?;
++            crate::noncoherent::require(crate::noncoherent::boundary(mem,1,0,None));
++        },
++        "export"=>checkpoint_ready(mem)?,
++        _=>return Err(invalid("CXL operation")),
++    }
++    std::fs::write(env("FC_POOL_MEMORY_REPORT")?,br#"{"result":"passed","ram_snapshot_bytes":0}"#)?;Ok(())
++}
++// A staged memfd gives fallible populate/mlock a rollback point before MAP_FIXED.
++fn local_overlay(address:usize,source:*const u8)->io::Result<()> {
++    let fd=unsafe {libc::memfd_create(c"cxl-tier".as_ptr(),libc::MFD_CLOEXEC)};
++    if fd<0 {return Err(io::Error::last_os_error())}
++    use std::os::fd::FromRawFd;
++    let f=unsafe {File::from_raw_fd(fd)};f.set_len(CHUNK as u64)?;
++    let view=View{ptr:map(&f,0,CHUNK,None,libc::MAP_SHARED|libc::MAP_POPULATE)?,bytes:CHUNK};
++    if unsafe {libc::mlock(view.ptr,CHUNK)}<0 {return Err(io::Error::last_os_error())}
++    unsafe {std::ptr::copy_nonoverlapping(source,view.ptr.cast(),CHUNK);}
++    let p=map(&f,0,CHUNK,Some(address),libc::MAP_SHARED|libc::MAP_POPULATE)?;
++    // Keep the final VMA locked as well; failure fences the stopped worker.
++    if unsafe {libc::mlock(p,CHUNK)}<0 {FAILED.store(true,std::sync::atomic::Ordering::Release);return Err(io::Error::last_os_error())}
++    Ok(())
++}
++pub(crate) fn tier_chunk(chunk:u64,dram:bool,dirty:&mut [u64;8])->io::Result<[u64;6]> {
++    let start=std::time::Instant::now();let mut guard=state().lock().unwrap();let a=guard.as_mut().ok_or_else(||invalid("CXL absent"))?;
++    if chunk>=a.manifest.ram_bytes/CHUNK as u64 || a.manifest.state!=1 || read_owner(&a.metadata)!=owner_words(&a.manifest) {return Err(invalid("tier range/owner"))}
++    let address=HVA+chunk as usize*CHUNK;let mut copied=512;
++    if dram {
++        if a.local.contains(&chunk) {return Err(invalid("already local"))}
++        local_overlay(address,address as *const u8)?;a.local.insert(chunk);
++    } else {
++        if !a.local.contains(&chunk) {return Err(invalid("not local"))}
++        let target=unsafe {a.home.ptr.cast::<u8>().add(a.manifest.ram_offset as usize+chunk as usize*CHUNK)};
++        copied=copy_dirty(address,target,dirty);
++        FAILED.store(true,std::sync::atomic::Ordering::Release);
++        map_ram(&a.manifest,chunk as usize*CHUNK,CHUNK)?;a.local.remove(&chunk);
++        FAILED.store(false,std::sync::atomic::Ordering::Release);
++    }
++    Ok([chunk,u64::from(dram),0,copied,start.elapsed().as_nanos() as u64,0])
++}
++fn copy_dirty(address:usize,home:*mut u8,dirty:&[u64;8])->u64 {
++    let mut copied=0;
++    for i in 0..512 {if dirty[i/64]&(1<<(i%64))!=0 {
++        let target=unsafe {home.add(i*4096)};
++        unsafe {std::ptr::copy_nonoverlapping((address+i*4096) as *const u8,target,4096);}
++        cache(target as usize,4096,false);copied+=1;
++    }}
++    copied
++}
++pub(crate) fn tier_pfns(_chunk:u64,_pfns:&mut [u64;512])->io::Result<()> {Err(invalid("nested mapper oracle removed; use metal path"))}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn owner_packet_must_match_released_generation_and_remote_host() {
++        let m=Manifest{version:1,vm_id:"1".into(),pool_path:"unused".into(),phys_base:0,device_bytes:128<<20,
++            ram_offset:0,ram_bytes:CHUNK as u64,metadata:16<<20,allocation_generation:9,owner:1,generation:3,state:2};
++        use std::os::fd::FromRawFd;
++        let fd=unsafe {libc::memfd_create(c"owner-test".as_ptr(),libc::MFD_CLOEXEC)};assert!(fd>=0);
++        let file=unsafe {File::from_raw_fd(fd)};file.set_len(4096).unwrap();
++        let a=View{ptr:map(&file,0,4096,None,libc::MAP_SHARED).unwrap(),bytes:4096};
++        let b=View{ptr:map(&file,0,4096,None,libc::MAP_SHARED).unwrap(),bytes:4096};
++        let mut owned=m.clone();owned.state=1;write_owner(&a,&owned);
++        assert!(released(read_owner(&b),&m,2).is_err());
++        write_owner(&a,&m);
++        let next=released(read_owner(&b),&m,2).unwrap();assert_eq!(next,4);
++        owned.owner=2;owned.generation=next;write_owner(&b,&owned);
++        assert!(released(read_owner(&a),&m,2).is_err());
++        assert!(released(owner_words(&m),&m,1).is_err());
++        for i in 0..8 {let mut words=owner_words(&m);words[i]^=1;assert!(released(words,&m,2).is_err());}
++    }
++    #[test]
++    fn fixed_overlay_preserves_home_and_only_copies_dirty_pages() {
++        use std::os::fd::FromRawFd;
++        let fd=unsafe {libc::memfd_create(c"home-test".as_ptr(),libc::MFD_CLOEXEC)};assert!(fd>=0);
++        let home=unsafe {File::from_raw_fd(fd)};home.set_len((2*CHUNK) as u64).unwrap();
++        let v=View{ptr:map(&home,0,2*CHUNK,None,libc::MAP_SHARED).unwrap(),bytes:2*CHUNK};
++        unsafe {std::ptr::write_bytes(v.ptr,0x31,2*CHUNK);}
++        // Reserve once, then concatenate independent file extents in that VMA.
++        let reserve=unsafe {libc::mmap(HVA as *mut _,2*CHUNK,libc::PROT_NONE,libc::MAP_PRIVATE|libc::MAP_ANONYMOUS|libc::MAP_FIXED_NOREPLACE,-1,0)};
++        assert_ne!(reserve,libc::MAP_FAILED);assert_eq!(reserve as usize,HVA);let at=reserve as usize;
++        let _mapped=View{ptr:reserve,bytes:2*CHUNK};
++        let other_fd=unsafe {libc::memfd_create(c"second-device".as_ptr(),libc::MFD_CLOEXEC)};assert!(other_fd>=0);
++        let other=unsafe {File::from_raw_fd(other_fd)};other.set_len(CHUNK as u64).unwrap();
++        let second=View{ptr:map(&other,0,CHUNK,None,libc::MAP_SHARED).unwrap(),bytes:CHUNK};
++        unsafe {std::ptr::write_bytes(second.ptr,0x55,CHUNK);}
++        let segments=vec![(home.try_clone().unwrap(),CHUNK as u64),(other,CHUNK as u64)];
++        assert!(map_segments(&segments,0,at,3*CHUNK).is_err());
++        map_segments(&segments,0,at,2*CHUNK).unwrap();
++        local_overlay(at,at as *const u8).unwrap();
++        unsafe {
++            (at as *mut u8).write(0x72);
++            assert_eq!(v.ptr.cast::<u8>().read(),0x31);
++            ((at+4096) as *mut u8).write(0x99);
++        }
++        assert_eq!(copy_dirty(at,v.ptr.cast(),&[1,0,0,0,0,0,0,0]),1);
++        map(&home,0,CHUNK,Some(at),libc::MAP_SHARED).unwrap();
++        unsafe {assert_eq!((at as *const u8).read(),0x72);assert_eq!(((at+4096) as *const u8).read(),0x31);assert_eq!(((at+CHUNK) as *const u8).read(),0x55);}
++    }
++}
 diff --git a/src/vmm/src/device_manager/acpi.rs b/src/vmm/src/device_manager/acpi.rs
 --- a/src/vmm/src/device_manager/acpi.rs
 +++ b/src/vmm/src/device_manager/acpi.rs
@@ -1010,7 +1307,7 @@ diff --git a/src/vmm/src/ept_adopt.rs b/src/vmm/src/ept_adopt.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/vmm/src/ept_adopt.rs
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,257 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! CXL RAM/EPT only. Semantic state enters an ordinary prepared KVM worker.
 +use std::fs::OpenOptions;
@@ -1035,7 +1332,7 @@ new file mode 100644
 +    pages: [u64;3], role: u32, flags: u32 }
 +#[derive(Serialize, Deserialize)]
 +struct Packet { version: u32, ept: Ept, epoch: u64, state: MicrovmState,
-+    mapper: crate::pool_memory::Manifest }
++    ram: crate::cxl_ram::Manifest }
 +static RECEIPT: Mutex<[u64;8]> = Mutex::new([0;8]);
 +pub(crate) fn receipt() -> [u64;8] { *RECEIPT.lock().unwrap() }
 +pub(crate) fn enabled() -> bool { std::env::var("FC_EPT_ADOPT").as_deref() == Ok("1") }
@@ -1068,7 +1365,7 @@ new file mode 100644
 +        && !crate::metal::synthetic() {
 +        return Err(invalid("EPT fault injection requires the independent lab oracle"));
 +    }
-+    let (phys,bytes)=crate::pool_memory::dax_geometry(&device())?;
++    let (phys,bytes)=crate::cxl_ram::dax_geometry(&device())?;
 +    let offset=number("FC_EPT_OFFSET")?;
 +    if offset>bytes || BYTES>bytes-offset || phys.checked_add(offset)!=Some(number("FC_EPT_PHYS")?) {
 +        return Err(invalid("EPT maintenance mapping differs from the kernel extent"));
@@ -1136,7 +1433,7 @@ new file mode 100644
 +        if !enabled() || self.worker_restore_failed {return Err(invalid("EPT clean unavailable"));}
 +        if self.worker_prepared.is_some() {
 +            let bytes=std::fs::read(std::env::var("FC_POOL_MEMORY_MANIFEST").map_err(invalid)?)?;
-+            let manifest=serde_json::from_slice::<crate::pool_memory::Manifest>(&bytes).map_err(invalid)?;
++            let manifest=serde_json::from_slice::<crate::cxl_ram::Manifest>(&bytes).map_err(invalid)?;
 +            return crate::noncoherent::preinvalidate_cold(&manifest);
 +        }
 +        if self.instance_info.state!=VmState::Running {return Err(invalid("EPT owner is not running"));}
@@ -1195,9 +1492,9 @@ new file mode 100644
 +            vcpu_states:vm.save_vcpu_states_without_kick().map_err(invalid)?,
 +            kvm_state:vm.kvm().save_state(),vm_state:vm.save_state().map_err(invalid)?};
 +        timing.mark("get_state");
-+        let mapper=crate::pool_memory::seal_for_handoff_memory(vm.guest_memory())?;
-+        timing.mark("seal_mapper");
-+        let bytes=bitcode::serialize(&Packet{version:1,ept:ept.clone(),epoch,state,mapper}).map_err(invalid)?;
++        let ram=crate::cxl_ram::seal_for_handoff_memory(vm.guest_memory())?;
++        timing.mark("release_owner");
++        let bytes=bitcode::serialize(&Packet{version:2,ept:ept.clone(),epoch,state,ram}).map_err(invalid)?;
 +        if bytes.len()>=65536 {return Err(invalid("EPT packet exceeds mailbox"));}
 +        timing.mark("serialize");
 +        crate::noncoherent::require(crate::noncoherent::complete(vm.guest_memory(),&bytes,epoch,ept.bump,&ledger));
@@ -1218,7 +1515,7 @@ new file mode 100644
 +        block_irqs(self,false)?;
 +        let VirtioDevices::Mmio(mmio)=&mut self.device_manager.virtio_devices else {unreachable!()};
 +        mmio.unbind_worker_ioevents(vm).map_err(invalid)?;mmio.suspend_events(events);
-+        crate::pool_memory::release_mapping(vm.guest_memory())?;
++        crate::cxl_ram::release_mapping(vm.guest_memory())?;
 +        self.worker_prepared=Some(crate::worker::Prepared{irqfds,generation:epoch});
 +        self.worker_restore_failed=false;
 +        timing.finish();
@@ -1236,13 +1533,13 @@ new file mode 100644
 +        let mut timing=RestoreTiming::new("ept_import");
 +        if bytes.len()>=65536 {return Err(invalid("EPT packet too large"));}
 +        let mut p:Packet=bitcode::deserialize(&bytes).map_err(invalid)?;
-+        if p.version!=1 || (!baseline() && p.ept.base!=number("FC_EPT_PHYS")?) {return Err(invalid("foreign EPT packet"));}
++        if p.version!=2 || (!baseline() && p.ept.base!=number("FC_EPT_PHYS")?) {return Err(invalid("foreign EPT packet"));}
 +        let vm=self.vm.as_kvm().unwrap();
-+        crate::noncoherent::require(crate::noncoherent::prepare(&p.mapper,&bytes,p.epoch));
-+        crate::pool_memory::import_worker_mapping(vm.guest_memory(),p.mapper)?;
++        crate::noncoherent::require(crate::noncoherent::prepare(&p.ram,&bytes,p.epoch));
 +        if !baseline() {maintain(&p.ept,true)?;}
 +        // Kernel metadata is still absent. RAM and table invalidation precede ADOPT.
-+        crate::noncoherent::require(crate::noncoherent::received(p.epoch));
++        crate::noncoherent::require(crate::noncoherent::receive_manifest(&p.ram,p.epoch));
++        crate::cxl_ram::import_worker_mapping(vm.guest_memory(),p.ram)?;
 +        timing.mark("invalidate");
 +        crate::metal::verify(vm.guest_memory(), p.ept.bump, false)?;
 +        match std::env::var("FC_EPT_FAIL").as_deref() {
@@ -1255,12 +1552,14 @@ new file mode 100644
 +        crate::metal::verify(vm.guest_memory(), p.ept.bump, true)?;
 +        crate::noncoherent::require(crate::noncoherent::adopted(vm.guest_memory(),p.ept.bump));
 +        self.restore_worker_state(p.state).map_err(invalid)?;
++        self.worker_restore_failed=true;
 +        timing.mark("set_state");
 +        block_irqs(self,true)?;
 +        let vm=self.vm.as_kvm().unwrap();
 +        let VirtioDevices::Mmio(mmio)=&mut self.device_manager.virtio_devices else {unreachable!()};
 +        mmio.resume_events(vm,events).map_err(invalid)?;
 +        timing.mark("devices");
++        self.worker_restore_failed=false;
 +        self.resume_vm().map_err(invalid)?;
 +        timing.mark("resume");timing.finish();
 +        Ok(())
@@ -1270,7 +1569,7 @@ diff --git a/src/vmm/src/ept_tier.rs b/src/vmm/src/ept_tier.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/vmm/src/ept_tier.rs
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,133 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Stopped-owner 2 MiB overlays. No tier or dirty state enters a handoff packet.
 +use std::collections::{BTreeMap, BTreeSet};
@@ -1293,13 +1592,22 @@ new file mode 100644
 +
 +/// Called at every KVM/device harvest, including intermediate running cleans.
 +pub(crate) fn accumulate(union: &mut [u64]) {
-+    let mut s=STATE.lock().unwrap();
-+    for (chunk,dirty) in &mut s.chunks {
-+        for (a,b) in dirty.iter_mut().zip(&union[*chunk as usize*8..][..8]) {*a|=*b;}
-+    }
-+    for (a,b) in union.iter_mut().zip(&s.pending) {*a|=*b;}
++    STATE.lock().unwrap().accumulate(union);
 +}
 +pub(crate) fn published() {STATE.lock().unwrap().pending.fill(0);}
++impl Tiers {
++    fn accumulate(&mut self,union:&mut [u64]) {
++        for (chunk,dirty) in &mut self.chunks {
++            for (a,b) in dirty.iter_mut().zip(&union[*chunk as usize*8..][..8]) {*a|=*b;}
++        }
++        for (a,b) in union.iter_mut().zip(&self.pending) {*a|=*b;}
++    }
++    fn demoted(&mut self,chunk:u64,record:&[u64;8],pages:u64) {
++        self.chunks.remove(&chunk);
++        self.pending.resize(pages.div_ceil(64) as usize,0);
++        for (a,b) in self.pending[chunk as usize*8..][..8].iter_mut().zip(record) {*a|=*b;}
++    }
++}
 +fn kernel(vm: &KvmVm, chunk: u64, dram: u64, eager: bool) -> io::Result<[u64;6]> {
 +    let flags=u64::from(eager) | if fail("tier-flush") && dram!=2 {2} else {0};
 +    let mut q=[chunk,dram,flags,0,0,0];
@@ -1327,22 +1635,20 @@ new file mode 100644
 +        crate::noncoherent::tier_boundary(mem,*chunk,7,&dirty)?;
 +        let mut copied=dirty;
 +        if fail("demote-copy") { if let Some(w)=copied.iter_mut().find(|w|**w!=0) {*w &= *w-1;} }
-+        let stats=crate::pool_memory::tier_chunk(*chunk,false,&mut copied)?;
++        let stats=crate::cxl_ram::tier_chunk(*chunk,false,&mut copied)?;
 +        kernel(vm,*chunk,0,false)?;
 +        crate::noncoherent::tier_boundary(mem,*chunk,8,&dirty)?;
 +        let mut s=STATE.lock().unwrap();
-+        s.chunks.remove(chunk);
-+        s.pending.resize(pages.div_ceil(64) as usize,0);
 +        let mut record=dirty;
 +        if fail("demote-record") {if let Some(w)=record.iter_mut().find(|w|**w!=0) {*w &= *w-1;}}
-+        for (a,b) in s.pending[*chunk as usize*8..][..8].iter_mut().zip(record) {*a|=b;}
++        s.demoted(*chunk,&record,pages);
 +        crate::logger::info_unrestricted!("EPT_TIER_JSON {}",serde_json::json!({"chunk":chunk,"dram":false,
 +            "local_pt":pt[3],"cxl_pt":pt[4],"dirty_pages":dirty.iter().map(|w|w.count_ones()).sum::<u32>(),"copied_pages":stats[3],
 +            "copy_unmap_ns":stats[4],"ns":start.elapsed().as_nanos() as u64}));
 +    }
 +    for chunk in target.difference(&current) {
 +        let start=Instant::now();let mut bits=[0;8];
-+        let stats=crate::pool_memory::tier_chunk(*chunk,true,&mut bits)?;
++        let stats=crate::cxl_ram::tier_chunk(*chunk,true,&mut bits)?;
 +        let pt=kernel(vm,*chunk,1,eager)?;
 +        STATE.lock().unwrap().chunks.insert(*chunk,[0;8]);
 +        crate::noncoherent::tier_boundary(mem,*chunk,6,&bits)?;
@@ -1381,6 +1687,22 @@ new file mode 100644
 +        Ok(())
 +    }
 +}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn intermediate_harvest_keeps_chunk_writes_and_demote_record() {
++        let mut t=Tiers{chunks:BTreeMap::from([(0,[0;8])]),pending:vec![0;8]};
++        let mut first=[1,0,0,0,0,0,0,0];let mut second=[2,0,0,0,0,0,0,0];
++        t.accumulate(&mut first);t.pending.fill(0); // intermediate record published
++        t.accumulate(&mut second);
++        assert_eq!(t.chunks[&0][0],3);
++        let dirty=t.chunks[&0];t.demoted(0,&dirty,512);
++        let mut next=[0;8];t.accumulate(&mut next);assert_eq!(next[0],3);
++        t.pending.fill(0);assert!(t.pending.iter().all(|w|*w==0));
++    }
++}
 diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
 --- a/src/vmm/src/lib.rs
 +++ b/src/vmm/src/lib.rs
@@ -1389,7 +1711,7 @@ diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
  #[allow(missing_docs)]
  pub mod devices;
 +pub(crate) mod noncoherent;
-+pub(crate) mod pool_memory;
++pub(crate) mod cxl_ram;
 +pub(crate) mod worker;
 +pub(crate) mod ept_adopt;
 +pub(crate) mod ept_tier;
@@ -1418,7 +1740,7 @@ diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
  
      /// VM object.
      pub vm: Vm,
-@@ -459,8 +472,80 @@
+@@ -459,8 +472,82 @@
          }
      }
  
@@ -1441,13 +1763,13 @@ diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
 +
 +    /// Promote the paused private DRAM guest into its CXL RAM grant.
 +    pub fn memory_tier(&mut self) -> Result<(), VmmError> {
-+        if pool_memory::mapping_failed() {
++        if cxl_ram::mapping_failed() || self.worker_restore_failed {
 +            return Err(VmmError::MemoryTier(io::Error::other("failed pool mapping: restart from the last valid snapshot")));
 +        }
 +        if self.instance_info.state != VmState::Paused {
 +            return Err(VmmError::MemoryTier(io::Error::other("MemoryTier requires a paused VM")));
 +        }
-+        if crate::ept_adopt::retained() && pool_memory::active()
++        if crate::ept_adopt::retained() && cxl_ram::active()
 +            && std::env::var("FC_EPT_TIER_REQUEST").is_ok_and(|p|std::path::Path::new(&p).is_file()) {
 +            return self.ept_tier_request().map_err(VmmError::MemoryTier);
 +        }
@@ -1471,9 +1793,10 @@ diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
 +            .ok_or_else(|| VmmError::MemoryTier(io::Error::other("MemoryTier requires KVM")))?;
 +        #[cfg(target_arch = "x86_64")]
 +
-+        let was_active=pool_memory::active();
-+        pool_memory::apply(vm.guest_memory()).map_err(VmmError::MemoryTier)?;
-+        if !was_active && pool_memory::active() {
++        let was_active=cxl_ram::active();
++        self.worker_restore_failed=true;
++        cxl_ram::apply(vm.guest_memory()).map_err(VmmError::MemoryTier)?;
++        if !was_active && cxl_ram::active() {
 +            crate::ept_adopt::init(vm,false).map_err(VmmError::MemoryTier)?;
 +        }
 +        if crate::noncoherent::take_bulk_reset() {
@@ -1483,6 +1806,7 @@ diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
 +            }
 +        }
 +
++        self.worker_restore_failed=false;
 +        #[cfg(target_arch = "x86_64")]
 +
 +        Ok(())
@@ -1490,8 +1814,8 @@ diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
 +
      /// Sends a resume command to the vCPUs.
      pub fn resume_vm(&mut self) -> Result<(), VmmError> {
-+        crate::pool_memory::check_execution_owner().map_err(VmmError::MemoryTier)?;
-+        if crate::pool_memory::mapping_failed() || self.worker_restore_failed {
++        crate::cxl_ram::check_execution_owner().map_err(VmmError::MemoryTier)?;
++        if crate::cxl_ram::mapping_failed() || self.worker_restore_failed {
 +            return Err(VmmError::WorkerRestoreFailed);
 +        }
 +        if self.worker_prepared.is_some() {return Err(VmmError::WorkerPrepared);}
@@ -1499,17 +1823,152 @@ diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
          let kvm_vm = self
              .vm
              .as_kvm()
-@@ -837,3 +922,5 @@
+@@ -837,3 +924,5 @@
          }
      }
  }
 +
 +mod metal;
+diff --git a/src/vmm/src/metal.rs b/src/vmm/src/metal.rs
+new file mode 100644
+--- /dev/null
++++ b/src/vmm/src/metal.rs
+@@ -0,0 +1,130 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Optional bare-metal device geometry and stopped-boundary proof. No lab gates.
++use std::io;
++use std::fs::{File,OpenOptions};
++use std::os::fd::AsRawFd;
++use std::sync::Mutex;
++use serde::{Serialize,Deserialize};
++use vm_memory::{GuestMemoryBackend,GuestMemoryRegion,GuestAddress};
++use crate::vstate::memory::GuestMemoryMmap;
++fn invalid(s: impl ToString)->io::Error {io::Error::other(s.to_string())}
++pub(crate) fn synthetic()->bool {matches!(std::env::var("FC_METAL_WORKLOAD").as_deref(),Ok("dirty"|"race"))}
++pub(crate) fn devices()->Option<Vec<String>> {std::env::var("FC_METAL_DAX_DEVICES").ok().map(|s|s.split(',').map(str::to_owned).collect())}
++pub(crate) fn pool_geometry(path:&str)->io::Result<Option<(u64,u64)>> {
++    let Some(ds)=devices() else {return Ok(None)};
++    if ds.is_empty() || ds.iter().any(|p|p=="/dev/dax32.0") {return Err(invalid("metal pool device mismatch"));}
++    if ds[0]!=path {return Ok(None)}
++    let (base,mut size)=crate::cxl_ram::dax_device_geometry(&ds[0])?;
++    for d in &ds[1..] {
++        let (b,n)=crate::cxl_ram::dax_device_geometry(d)?;
++        if base.checked_add(size)!=Some(b) {return Err(invalid("noncontiguous metal DAX"));}
++        size=size.checked_add(n).ok_or_else(||invalid("DAX overflow"))?;
++    }
++    Ok(Some((base,size)))
++}
++pub(crate) fn metadata_offset(offset:u64)->io::Result<u64> {
++    if devices().is_none() {return Ok(offset)}
++    let name=std::env::var("FC_METADATA_DEVICE").map_err(invalid)?;
++    let (b,n)=crate::cxl_ram::dax_device_geometry(&name)?;
++    let ds=devices().unwrap();let (base,_)=pool_geometry(&ds[0])?.unwrap();
++    let relative=base.checked_add(offset).and_then(|p|p.checked_sub(b)).ok_or_else(||invalid("metadata offset"))?;
++    if relative.checked_add(64<<20).is_none_or(|e|e>n) {return Err(invalid("metadata crosses DAX"));}
++    Ok(relative)
++}
++pub(crate) fn pool_view()->io::Result<(*mut libc::c_void,usize)> {
++    let ds=devices().ok_or_else(||invalid("no metal devices"))?;
++    let (_,size)=pool_geometry(&ds[0])?.unwrap();
++    let ptr=unsafe {libc::mmap(std::ptr::null_mut(),size as usize,libc::PROT_NONE,libc::MAP_PRIVATE|libc::MAP_ANONYMOUS,-1,0)};
++    if ptr==libc::MAP_FAILED {return Err(io::Error::last_os_error())}
++    let result=(|| {
++        let mut offset=0usize;
++        for d in ds {
++            let (_,n)=crate::cxl_ram::dax_device_geometry(&d)?;
++            let f=OpenOptions::new().read(true).write(true).open(d)?;
++            let dest=unsafe {ptr.cast::<u8>().add(offset).cast()};
++            let p=unsafe {libc::mmap(dest,n as usize,libc::PROT_READ|libc::PROT_WRITE,libc::MAP_SHARED|libc::MAP_FIXED,f.as_raw_fd(),0)};
++            if p!=dest {return Err(io::Error::last_os_error())}
++            offset+=n as usize;
++        }
++        Ok((ptr,size as usize))
++    })();
++    if result.is_err() {unsafe {libc::munmap(ptr,size as usize);}}
++    result
++}
++static CHANGED:Mutex<Vec<u64>>=Mutex::new(Vec::new());
++fn proof_path()->Option<String> {std::env::var("FC_METAL_PROOF").ok()}
++pub(crate) fn remember(words:&[u64]) {
++    if proof_path().is_none() {return}
++    let mut bits=CHANGED.lock().unwrap();bits.resize(words.len(),0);
++    for (a,b) in bits.iter_mut().zip(words) {*a|=*b;}
++}
++#[derive(Serialize,Deserialize)]
++struct Proof {pages:Vec<usize>, ram:Vec<u8>, ept:Vec<u8>, bump:u64}
++fn hashes(data:&[u8])->io::Result<Vec<u8>> {
++    let path=proof_path().ok_or_else(||invalid("proof path"))?;
++    let input=format!("{path}.snapshot");let output=format!("{path}.hashes");
++    std::fs::write(&input,data)?;
++    if std::path::Path::new(&output).exists() {std::fs::remove_file(&output)?;}
++    let status=std::process::Command::new(std::env::var("FC_METAL_PAGE_HASH").map_err(invalid)?)
++        .args([&input,&output]).status()?;
++    let result=if status.success() {std::fs::read(&output)} else {Err(invalid("page_hash failed"))};
++    std::fs::remove_file(input)?;if std::path::Path::new(&output).exists() {std::fs::remove_file(output)?;}
++    result
++}
++fn ram_hash(mem:&GuestMemoryMmap,pages:&[usize])->io::Result<Vec<u8>> {
++    let region=mem.iter().next().ok_or_else(||invalid("RAM absent"))?;
++    let mut data=Vec::with_capacity(pages.len()*4096);
++    for &page in pages {
++        if page as u64>=region.len()/4096 {return Err(invalid("proof page outside RAM"));}
++        let p=mem.get_host_address(GuestAddress((page*4096) as u64)).map_err(invalid)?;
++        data.extend_from_slice(unsafe {std::slice::from_raw_parts(p,4096)});
++    }
++    if data.is_empty() {Ok(Vec::new())} else {hashes(&data)}
++}
++fn ept_hash(bump:u64)->io::Result<Vec<u8>> {
++    if bump==0 {return Ok(Vec::new())}
++    let f=File::open(std::env::var("FC_EPT_DEVICE").map_err(invalid)?)?;
++    let off=crate::ept_adopt::number("FC_EPT_OFFSET")?;
++    let p=unsafe {libc::mmap(std::ptr::null_mut(),bump as usize,libc::PROT_READ,libc::MAP_SHARED,f.as_raw_fd(),off as libc::off_t)};
++    if p==libc::MAP_FAILED {return Err(io::Error::last_os_error())}
++    let result=hashes(unsafe {std::slice::from_raw_parts(p.cast::<u8>(),bump as usize)});
++    unsafe {libc::munmap(p,bump as usize);}
++    result
++}
++pub(crate) fn export(mem:&GuestMemoryMmap,bump:u64)->io::Result<()> {
++    let Some(path)=proof_path() else {return Ok(())};
++    let mut changed=CHANGED.lock().unwrap();
++    let pages=changed.iter().enumerate().flat_map(|(w,b)|(0..64).filter_map(move |i|if b&(1<<i)!=0 {Some(w*64+i)}else{None})).collect::<Vec<_>>();
++    let proof=Proof{ram:ram_hash(mem,&pages)?,ept:ept_hash(bump)?,pages,bump};
++    std::fs::write(path,serde_json::to_vec(&proof).map_err(invalid)?)?;
++    changed.fill(0);Ok(())
++}
++fn proof_matches(proof:&Proof,ram:&[u8],ept:&[u8],bump:u64,adopted:bool)->bool {
++    proof.bump==bump && proof.ept==ept && (adopted || proof.ram==ram)
++}
++pub(crate) fn verify(mem:&GuestMemoryMmap,bump:u64,adopted:bool)->io::Result<()> {
++    let Some(path)=proof_path() else {return Ok(())};
++    let proof:Proof=serde_json::from_slice(&std::fs::read(path)?).map_err(invalid)?;
++    let ept=ept_hash(bump)?;let ram=if adopted {Vec::new()} else {ram_hash(mem,&proof.pages)?};
++    if !proof_matches(&proof,&ram,&ept,bump,adopted) {
++        crate::logger::error_unrestricted!("METAL_HASH_REJECT guest_stopped=true");
++        return Err(invalid("metal RAM/EPT page hash mismatch; keep guest stopped"));
++    }
++    crate::logger::info_unrestricted!("METAL_HASH_JSON {}",serde_json::json!({"adopted":adopted,"pages":proof.pages.len(),"bump":bump,"equal":true}));
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn stopped_hashes_detect_ram_ept_and_bump_changes() {
++        let p=Proof{pages:vec![1],ram:vec![1;8],ept:vec![2;8],bump:4096};
++        assert!(proof_matches(&p,&[1;8],&[2;8],4096,false));
++        assert!(!proof_matches(&p,&[9;8],&[2;8],4096,false));
++        assert!(!proof_matches(&p,&[1;8],&[9;8],4096,false));
++        assert!(!proof_matches(&p,&[1;8],&[2;8],8192,false));
++        assert!(proof_matches(&p,&[],&[2;8],4096,true));
++        assert!(!proof_matches(&p,&[],&[9;8],4096,true));
++    }
++}
 diff --git a/src/vmm/src/noncoherent.rs b/src/vmm/src/noncoherent.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/vmm/src/noncoherent.rs
-@@ -0,0 +1,545 @@
+@@ -0,0 +1,539 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Opt-in dirty ledger and a stopped-boundary lab oracle. Never enabled by default.
 +use std::fs::{File, OpenOptions};
@@ -1558,10 +2017,10 @@ new file mode 100644
 +    Ok(Ledger { kvm, device, union, collect_ns })
 +}
 +
-+// A lab-only gate in unused mapper metadata. Header words 0..7 belong to the
++// A lab-only gate in control metadata. Header words 0..7 belong to the
 +// stopped owner. Words 8..15 belong to L0. The final cache line holds owner receipts.
 +// The hashing executable opens backing RO.
-+// Metadata map entries end below +17MiB even for the maximum supported 4GiB RAM.
++// The hardware path never enables this legacy nested-lab gate.
 +const GATE_BYTES: usize = 1024 * 1024;
 +const MIB: usize = 1024 * 1024;
 +const LOG: usize = 32 * MIB;
@@ -1572,10 +2031,10 @@ new file mode 100644
 +
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +pub(crate) struct Identity {
-+    pub cookie: [u64; 2], pub metadata: u64, pub phys_base: u64, pub device_bytes: u64, pub pages: usize,
++    pub cookie: [u64; 2], pub metadata: u64, pub phys_base: u64, pub device_bytes: u64, pub pages: usize, pub ram_offset: u64,
 +}
 +struct Shared {
-+    address: usize, _file: File, observer: File, id: Identity, consumed: u64, control_seen: bool,
++    address: usize, _file: File, home: crate::cxl_ram::View, id: Identity, consumed: u64, control_seen: bool,
 +    epoch: u64, inv_from: u64, inv_to: u64,
 +    wb: Vec<u64>, inv_requested: Vec<u64>, inv: Vec<u64>,
 +    ram_wb_lines: std::cell::Cell<u64>, ram_inv_lines: std::cell::Cell<u64>,
@@ -1640,8 +2099,8 @@ new file mode 100644
 +        let p = unsafe { libc::mmap(std::ptr::null_mut(),64*MIB,libc::PROT_READ|libc::PROT_WRITE,
 +            libc::MAP_SHARED,file.as_raw_fd(),crate::metal::metadata_offset(id.metadata)? as libc::off_t) };
 +        if p == libc::MAP_FAILED { return Err(io::Error::last_os_error()); }
-+        let observer=OpenOptions::new().read(true).write(true).open("/dev/cxl_pool")?;
-+        let mut result = Self { address:p as usize,_file:file,observer,id,consumed:0,control_seen:false,
++        let home=crate::cxl_ram::home_view()?;
++        let mut result = Self { address:p as usize,_file:file,home,id,consumed:0,control_seen:false,
 +            epoch:0,inv_from:0,inv_to:0,wb:vec![],inv_requested:vec![],inv:vec![],
 +            ram_wb_lines: std::cell::Cell::new(0),ram_inv_lines: std::cell::Cell::new(0),
 +            init_control_inv_lines: std::cell::Cell::new(0),
@@ -1653,21 +2112,14 @@ new file mode 100644
 +            Err(e) => return Err(e),
 +        }
 +        result.maintain(&vec![0;id.pages.div_ceil(64)],true)?;
-+        let mut initial = 0u64;
-+        if unsafe {libc::ioctl(result.observer.as_raw_fd(),0x80085081u32 as _,&mut initial)}<0 {
-+            return Err(io::Error::last_os_error());
-+        }
++        let initial=result.cache_metadata(0,4096,true); fence(true);
 +        result.init_control_inv_lines.set(initial);
 +        crate::logger::info_unrestricted!("NONCOHERENT_INIT_JSON {}",serde_json::json!({"control_invalidate_lines":initial}));
 +        Ok(result)
 +    }
 +    fn cache_metadata(&self, offset: usize, bytes: usize, invalidate: bool) -> u64 {
-+        let mut q=[self.id.phys_base,self.id.device_bytes,self.id.metadata,self.id.cookie[0],
-+            self.id.cookie[1],self.id.pages as u64,offset as u64,bytes as u64,u64::from(invalidate),0,0,0];
-+        if unsafe {libc::ioctl(self.observer.as_raw_fd(),0xc0605080u32 as _,q.as_mut_ptr())}<0 {
-+            require::<()>(Err(io::Error::last_os_error()));
-+        }
-+        q[9]
++        assert!(offset<=64*MIB && bytes<=64*MIB-offset);
++        let count=lines(self.address+offset,bytes,invalidate);fence(invalidate);count
 +    }
 +    fn consumed_path(&self) -> String {
 +        format!("{}/noncoherent-{:016x}-{:016x}.epoch",std::env::var("FC_METAL_EPOCH_DIR").unwrap_or_else(|_|"/run".into()),self.id.cookie[0],self.id.cookie[1])
@@ -1711,7 +2163,7 @@ new file mode 100644
 +        Ok(epoch)
 +    }
 +    fn control(&mut self, invalidate: bool) -> u64 {
-+        let bytes=if self.control_seen {4096} else {4096+self.id.pages*16};
++        let bytes=4096;
 +        let n=self.cache_metadata(0,bytes,invalidate); fence(invalidate);
 +        self.control_seen=true;
 +        n
@@ -1769,16 +2221,17 @@ new file mode 100644
 +            if invalidate {self.ram_inv_lines.set(0);} else {self.ram_wb_lines.set(0);}
 +            return Ok(covered);
 +        }
-+        let mut request=[self.id.phys_base,self.id.device_bytes,self.id.metadata,self.id.cookie[0],
-+            self.id.cookie[1],self.id.pages as u64,bitmap.as_ptr() as u64,covered.as_mut_ptr() as u64,0,0,u64::MAX,0];
-+        // CPM_CACHE: independent observer, immutable GPA table, kernel direct map.
-+        if unsafe {libc::ioctl(self.observer.as_raw_fd(),(if invalidate {0xc060507bu32} else {0xc060507eu32}) as _,request.as_mut_ptr())}<0 {
-+            return Err(io::Error::last_os_error());
++        let mut count=0;
++        for (word,bits) in bitmap.iter().enumerate() {
++            for bit in 0..64 {if bits&(1<<bit)!=0 {
++                let page=word*64+bit;
++                if page>=self.id.pages {return Err(invalid("cache page outside RAM"))}
++                count+=lines(self.home.ptr as usize+self.id.ram_offset as usize+page*4096,4096,invalidate);
++                covered[word]|=1<<bit;
++            }}
 +        }
-+        if covered!=bitmap || request[8]!=bitmap.iter().map(|b|b.count_ones() as u64*64).sum::<u64>() {
-+            return Err(invalid("kernel guest maintenance receipt mismatch"));
-+        }
-+        if invalidate {self.ram_inv_lines.set(request[8]);} else {self.ram_wb_lines.set(request[8]);}
++        fence(invalidate);
++        if invalidate {self.ram_inv_lines.set(count);} else {self.ram_wb_lines.set(count);}
 +        Ok(covered)
 +    }
 +
@@ -1790,7 +2243,7 @@ new file mode 100644
 +    f(guard.as_mut().unwrap())
 +}
 +fn identity() -> io::Result<Identity> {
-+    crate::pool_memory::manifest_for_profile().ok_or_else(||invalid("shared RAM absent"))?.noncoherent_identity()
++    crate::cxl_ram::manifest_for_profile().ok_or_else(||invalid("shared RAM absent"))?.noncoherent_identity()
 +}
 +
 +pub(crate) fn send(_mem: &GuestMemoryMmap, ledger: &Ledger) -> io::Result<u64> {
@@ -1822,17 +2275,17 @@ new file mode 100644
 +    BULK_RESET.store(true,std::sync::atomic::Ordering::Release);
 +    Ok(())
 +}
-+pub(crate) fn prepare(manifest: &crate::pool_memory::Manifest, bytes: &[u8], epoch: u64) -> io::Result<()> {
++pub(crate) fn prepare(manifest: &crate::cxl_ram::Manifest, bytes: &[u8], epoch: u64) -> io::Result<()> {
 +    if !active() { return Ok(()); }
 +    with_shared(manifest.noncoherent_identity()?,|s| {
 +        let start=Instant::now(); s.control_lines=s.mailbox_read(bytes,epoch)?; s.control_lines+=s.control(true);
 +        s.control_ns=start.elapsed().as_nanos() as u64; Ok(())
 +    })
 +}
-+pub(crate) fn received(epoch: u64) -> io::Result<()> {
++pub(crate) fn receive_manifest(manifest:&crate::cxl_ram::Manifest,epoch: u64) -> io::Result<()> {
 +    if !active() { return Ok(()); }
 +    let stats=crate::ept_adopt::receipt();
-+    with_shared(identity()?,|s| {
++    with_shared(manifest.noncoherent_identity()?,|s| {
 +        s.kernel=stats;
 +        s.inv_from=s.consumed; s.inv_to=epoch; s.epoch=epoch;
 +        let start=Instant::now(); s.inv_requested=s.replay(epoch)?;
@@ -1880,7 +2333,7 @@ new file mode 100644
 +    boundary_identity(id,id.pages,hva,5,0,None)
 +}
 +
-+pub(crate) fn preinvalidate_cold(manifest: &crate::pool_memory::Manifest) -> io::Result<()> {
++pub(crate) fn preinvalidate_cold(manifest: &crate::cxl_ram::Manifest) -> io::Result<()> {
 +    preinvalidate_identity(manifest.noncoherent_identity()?,0)
 +}
 +pub(crate) fn complete(mem: &GuestMemoryMmap, bytes: &[u8], epoch: u64, arena: u64, ledger: &Ledger) -> io::Result<()> {
@@ -2038,7 +2491,7 @@ new file mode 100644
 +    if guard.is_none() {*guard=Some(Gate::new()?);}
 +    let gate=guard.as_ref().unwrap();
 +    let mut pfns=[0u64;512];
-+    if phase!=8 {crate::pool_memory::tier_pfns(chunk,&mut pfns)?;}
++    if phase!=8 {crate::cxl_ram::tier_pfns(chunk,&mut pfns)?;}
 +    unsafe {
 +        std::ptr::copy_nonoverlapping(pfns.as_ptr(),(gate.address+256) as *mut u64,512);
 +        std::ptr::copy_nonoverlapping(dirty.as_ptr(),(gate.address+4352) as *mut u64,8);
@@ -2108,572 +2561,6 @@ diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
 +}
 +
 +use std::time::Instant;
-diff --git a/src/vmm/src/pool_memory.rs b/src/vmm/src/pool_memory.rs
-new file mode 100644
---- /dev/null
-+++ b/src/vmm/src/pool_memory.rs
-@@ -0,0 +1,561 @@
-+// SPDX-License-Identifier: Apache-2.0
-+//! VM-private persistent CXL logical RAM and whole-RAM tier changes.
-+//! Private controller plans assign exclusive frames. The kernel owns the mapping
-+//! and epoch; handoff carries a bounded handle and never scans guest RAM.
-+use std::fs::{File, OpenOptions};
-+use std::io::{self, BufReader, BufWriter, Write};
-+use std::os::fd::AsRawFd;
-+use std::path::Path;
-+use std::sync::{Arc, Mutex, OnceLock};
-+
-+use crate::vstate::memory::{GuestMemoryMmap};
-+use serde::{Deserialize, Serialize};
-+use vm_memory::bitmap::Bitmap;
-+use vm_memory::{Address, GuestAddress, GuestMemoryBackend, GuestMemoryRegion};
-+
-+const PAGE: u64 = 4096;
-+const MAX_PAGES: usize = 1 << 20;
-+fn invalid(s: impl Into<String>) -> io::Error {
-+    io::Error::new(io::ErrorKind::InvalidInput, s.into())
-+}
-+static RESIDENT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-+fn env(s: &str) -> io::Result<String> {
-+    let epoch = RESIDENT_EPOCH.load(std::sync::atomic::Ordering::Acquire);
-+    if s == "FC_POOL_RUN_EPOCH" && epoch != 0 { return Ok(epoch.to_string()); }
-+    std::env::var(s).map_err(|_| invalid(format!("{s} required")))
-+}
-+fn read_json<T: serde::de::DeserializeOwned>(path: &str) -> io::Result<T> {
-+    let file = File::open(path)?;
-+    if file.metadata()?.len() > 256 * 1024 * 1024 {
-+        return Err(invalid("pool metadata too large"));
-+    }
-+    serde_json::from_reader(BufReader::with_capacity(65536, file)).map_err(io::Error::other)
-+}
-+fn write_json<T: Serialize>(path: &str, value: &T) -> io::Result<()> {
-+    let temporary = format!("{path}.new");
-+    let mut file = BufWriter::with_capacity(65536, File::create(&temporary)?);
-+    serde_json::to_writer(&mut file, value)?;
-+    file.flush()?;
-+    std::fs::rename(temporary, path)
-+}
-+
-+#[repr(C)]
-+#[derive(Clone, Copy, Debug, Default)]
-+struct Entry {
-+    offset: u64,
-+    flags: u64,
-+}
-+#[repr(C)]
-+struct Config {
-+    abi: u64,
-+    phys_base: u64,
-+    device_bytes: u64,
-+    reserved: [u64; 2],
-+    count: u64,
-+    entries: u64,
-+}
-+#[repr(C)]
-+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
-+#[serde(deny_unknown_fields)]
-+struct Handle {
-+    abi: u64, phys_base: u64, device_bytes: u64, metadata_offset: u64, metadata_bytes: u64,
-+    cookie_lo: u64, cookie_hi: u64, owner_epoch: u64, generation: u64, allocation_generation: u64,
-+    count: u64, reserved: [u64; 4],
-+    faults: u64, exhausted: u64, full_scan_pages: u64, state: u64,
-+}
-+#[repr(C)]
-+struct Create { config: Config, metadata_offset: u64, metadata_bytes: u64,
-+    owner_epoch: u64, allocation_generation: u64 }
-+
-+
-+
-+
-+fn ioctl<T>(file: &File, nr: u8, read: bool, value: &mut T) -> io::Result<()> {
-+    let command = 0x4000_0000u64
-+        | if read { 0x8000_0000 } else { 0 }
-+        | ((std::mem::size_of::<T>() as u64) << 16)
-+        | (u64::from(b'P') << 8)
-+        | u64::from(nr);
-+    // SAFETY: each call uses the matching fixed-width UAPI structure; referenced
-+    // buffers remain alive and immutable for this synchronous ioctl.
-+    if unsafe { libc::ioctl(file.as_raw_fd(), command as _, value) } < 0 {
-+        return Err(io::Error::last_os_error());
-+    }
-+    Ok(())
-+}
-+
-+#[derive(Clone, Debug, Deserialize, Serialize)]
-+#[serde(deny_unknown_fields)]
-+pub(crate) struct Mapping {
-+    pub gpa: u64,
-+    pub offset: u64,
-+}
-+#[derive(Debug, Deserialize)]
-+#[serde(deny_unknown_fields)]
-+struct Plan {
-+    operation: String,
-+    vm_id: String,
-+    run_epoch: String,
-+    #[serde(default)]
-+    pool_path: String,
-+    #[serde(default)]
-+    mappings: Vec<Mapping>,
-+    #[serde(default)]
-+    allocation_generation: u64,
-+}
-+#[derive(Clone, Debug, Deserialize, Serialize)]
-+#[serde(deny_unknown_fields)]
-+pub(crate) struct Manifest {
-+    version: u32,
-+    vm_id: String,
-+    run_epoch: String,
-+    pool_path: String,
-+    phys_base: u64,
-+    device_bytes: u64,
-+    reserved: [u64; 2],
-+    #[serde(default)]
-+    mappings: Vec<Mapping>,
-+    #[serde(default)]
-+    handle: Option<Handle>,
-+    generation: u64,
-+    faults: u64,
-+    exhausted: u64,
-+    allocation_generation: u64,
-+}
-+impl Manifest {
-+    pub(crate) fn noncoherent_identity(&self) -> io::Result<crate::noncoherent::Identity> {
-+        let h=self.handle.ok_or_else(||invalid("noncoherent mapper handle absent"))?;
-+        Ok(crate::noncoherent::Identity { cookie:[h.cookie_lo,h.cookie_hi], metadata:h.metadata_offset,
-+            phys_base:h.phys_base,device_bytes:h.device_bytes,pages:h.count as usize })
-+    }
-+}
-+struct Active {
-+    file: Arc<File>,
-+    manifest: Manifest,
-+}
-+static MAPPING_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-+pub(crate) fn mapping_failed() -> bool {
-+    MAPPING_FAILED.load(std::sync::atomic::Ordering::Acquire)
-+}
-+fn set_mapping_failed(value: bool) {
-+    MAPPING_FAILED.store(value, std::sync::atomic::Ordering::Release);
-+}
-+fn state() -> &'static Mutex<Option<Active>> {
-+    static STATE: OnceLock<Mutex<Option<Active>>> = OnceLock::new();
-+    STATE.get_or_init(|| Mutex::new(None))
-+}
-+pub(crate) fn enabled() -> bool {
-+    std::env::var("FC_POOL_MEMORY").as_deref() == Ok("1")
-+}
-+pub(crate) fn active() -> bool {
-+    state().lock().unwrap().is_some()
-+}
-+
-+
-+fn geometry(mem: &GuestMemoryMmap) -> Vec<(GuestAddress, usize)> {
-+    mem.iter()
-+        .map(|r| (r.start_addr(), r.len() as usize))
-+        .collect()
-+}
-+fn validate_geometry(m: &Manifest, regions: &[(GuestAddress, usize)]) -> io::Result<()> {
-+    if regions.len() != 1 {
-+        return Err(invalid(
-+            "private mapper requires one contiguous logical RAM region",
-+        ));
-+    }
-+    if m.version != 4 || m.mappings.len() > MAX_PAGES {
-+        return Err(invalid("manifest version/size"));
-+    }
-+    let (base, size) = regions[0];
-+    if base.raw_value() != 0 || size % PAGE as usize != 0 || size/PAGE as usize != m.mappings.len()
-+        || m.mappings.iter().enumerate().any(|(i,p)|p.gpa != i as u64*PAGE) {
-+        return Err(invalid("manifest does not cover exact RAM geometry"));
-+    }
-+    Ok(())
-+}
-+pub(crate) fn dax_geometry(path: &str) -> io::Result<(u64, u64)> {
-+    if let Some(g) = crate::metal::pool_geometry(path)? {return Ok(g);}
-+    dax_device_geometry(path)
-+}
-+pub(crate) fn dax_device_geometry(path: &str) -> io::Result<(u64, u64)> {
-+    let name = Path::new(path)
-+        .file_name()
-+        .and_then(|s| s.to_str())
-+        .ok_or_else(|| invalid("DAX name"))?;
-+    if !name.starts_with("dax") || !name[3..].chars().all(|c| c.is_ascii_digit() || c == '.') {
-+        return Err(invalid("DAX path required"));
-+    }
-+    let base = format!("/sys/bus/dax/devices/{name}");
-+    let parse = |p: &str| -> io::Result<u64> {
-+        let text = std::fs::read_to_string(p)?;
-+        let t = text.trim();
-+        if let Some(h) = t.strip_prefix("0x") {
-+            u64::from_str_radix(h, 16)
-+        } else {
-+            t.parse()
-+        }
-+        .map_err(io::Error::other)
-+    };
-+    if parse(&format!("{base}/align"))? != PAGE {
-+        return Err(invalid("pool requires 4K DAX"));
-+    }
-+    Ok((
-+        parse(&format!("{base}/resource"))?,
-+        parse(&format!("{base}/size"))?,
-+    ))
-+}
-+fn configure(m: &mut Manifest) -> io::Result<Arc<File>> {
-+    if dax_geometry(&m.pool_path)? != (m.phys_base, m.device_bytes) {
-+        return Err(invalid("DAX physical geometry changed"));
-+    }
-+    let file =
-+        Arc::new(OpenOptions::new().read(true).write(true).open(
-+            std::env::var("FC_POOL_MEMORY_DEVICE").unwrap_or_else(|_| "/dev/cxl_pool".into()),
-+        )?);
-+    let entries: Vec<_> = m
-+        .mappings
-+        .iter()
-+        .map(|p| Entry {
-+            offset: p.offset,
-+            flags: 0,
-+        })
-+        .collect();
-+    let config = Config {
-+        abi: 4,
-+        phys_base: m.phys_base,
-+        device_bytes: m.device_bytes,
-+        reserved: [0; 2],
-+        count: entries.len() as u64,
-+        entries: entries.as_ptr() as u64,
-+    };
-+    let mut create = Create { config,
-+        metadata_offset: env("FC_POOL_MEMORY_METADATA_OFFSET")?.parse().map_err(io::Error::other)?,
-+        metadata_bytes: 64 * 1024 * 1024,
-+        owner_epoch: m.run_epoch.parse().map_err(io::Error::other)?,
-+        allocation_generation: m.allocation_generation,
-+    };
-+    ioctl(&file, 0x75, false, &mut create)?;
-+    let mut handle = Handle::default();
-+    ioctl(&file, 0x76, true, &mut handle)?;
-+    m.handle = Some(handle);
-+    Ok(file)
-+}
-+fn query(a: &mut Active) -> io::Result<()> {
-+    let mut h = a.manifest.handle.ok_or_else(|| invalid("persistent handle required"))?;
-+    ioctl(&a.file, 0x76, true, &mut h)?;
-+    a.manifest.generation = h.generation;
-+    a.manifest.faults = h.faults;
-+    a.manifest.exhausted = h.exhausted;
-+    a.manifest.handle = Some(h);
-+    Ok(())
-+}
-+
-+fn validate_handle_geometry(m: &Manifest, regions: &[(GuestAddress, usize)]) -> io::Result<()> {
-+    let h = m.handle.ok_or_else(|| invalid("persistent mapping handle missing"))?;
-+    if m.version != 4 || m.reserved != [0; 2] || h.abi != 4 || h.reserved != [0; 4] || h.count == 0 || h.count > MAX_PAGES as u64 ||
-+        h.phys_base != m.phys_base || h.device_bytes != m.device_bytes ||
-+        h.allocation_generation != m.allocation_generation ||
-+        regions.len() != 1 || regions[0].0.raw_value() != 0 || regions[0].1 as u64 != h.count*PAGE {
-+        return Err(invalid("persistent mapping geometry/lease"));
-+    }
-+    Ok(())
-+}
-+fn checkpoint(mem: &GuestMemoryMmap, seal: bool) -> io::Result<()> {
-+    checkpoint_inner(mem, seal, true)
-+}
-+fn checkpoint_inner(mem: &GuestMemoryMmap, seal: bool, publish: bool) -> io::Result<()> {
-+    let mut guard = state().lock().unwrap();
-+    let Some(a) = guard.as_mut() else { return Ok(()); };
-+    query(a)?;
-+    validate_handle_geometry(&a.manifest, &geometry(mem))?;
-+    if seal {
-+        let mut h = a.manifest.handle.unwrap();
-+        ioctl(&a.file, 0x77, true, &mut h)?;
-+        a.manifest.handle = Some(h);
-+    }
-+    // Full evidence is explicit. Drop the allocation as well as its contents;
-+    // a 2GiB VM must not retain a spare 524288-entry userspace table.
-+    a.manifest.mappings = Vec::new();
-+    if publish { write_json(&env("FC_POOL_MEMORY_MANIFEST")?, &a.manifest)?; }
-+    Ok(())
-+}
-+/// Revoke every local RAM access after KVM detach, including already present PTEs.
-+/// This changes VMAs, not guest contents, and performs no per-page userspace scan.
-+pub(crate) fn release_mapping(mem: &GuestMemoryMmap) -> io::Result<()> {
-+    {
-+        let guard=state().lock().unwrap();
-+        let a=guard.as_ref().ok_or_else(||invalid("park without mapper"))?;
-+        if unsafe {libc::ioctl(a.file.as_raw_fd(),0x507cu32 as _)}<0 {return Err(io::Error::last_os_error());}
-+    }
-+    for region in mem.iter() {
-+        // SAFETY: vCPUs paused, I/O drained, event subscribers removed, KVM detached.
-+        let p = unsafe { libc::mmap(region.as_ptr().cast(), region.len() as usize, libc::PROT_NONE,
-+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED, -1, 0) };
-+        if p == libc::MAP_FAILED { return Err(io::Error::last_os_error()); }
-+    }
-+    Ok(())
-+}
-+
-+
-+pub(crate) fn import_worker_mapping(mem: &GuestMemoryMmap, mut m: Manifest) -> io::Result<()> {
-+    if !enabled() || m.vm_id != env("FC_POOL_VM_ID")? { return Err(invalid("resident mapper VM mismatch")); }
-+    validate_handle_geometry(&m, &geometry(mem))?;
-+    let old: u64 = m.run_epoch.parse().map_err(io::Error::other)?;
-+    let new = old.checked_add(1).ok_or_else(|| invalid("owner epoch overflow"))?;
-+    let mut guard = state().lock().unwrap();
-+    if let Some(previous) = guard.as_ref() {
-+        let prev_epoch: u64 = previous.manifest.run_epoch.parse().map_err(io::Error::other)?;
-+        if old <= prev_epoch || m.allocation_generation < previous.manifest.allocation_generation {
-+            return Err(invalid("resident mapper stale epoch/lease"));
-+        }
-+    }
-+    // The resident process pins the fixed DAX device for its lifetime. Worker
-+    // the established geometry instead of opening three sysfs files each hop.
-+    // A new allocation/lease is still checked by CPM_IMPORT below.
-+    if let Some(previous) = guard.as_ref() {
-+        if m.pool_path != previous.manifest.pool_path || m.phys_base != previous.manifest.phys_base
-+            || m.device_bytes != previous.manifest.device_bytes {
-+            return Err(invalid("resident DAX geometry changed"));
-+        }
-+    } else if dax_geometry(&m.pool_path)? != (m.phys_base, m.device_bytes) {
-+        return Err(invalid("resident DAX geometry changed"));
-+    }
-+    let file = Arc::new(OpenOptions::new().read(true).write(true).open(env("FC_POOL_MEMORY_DEVICE")?)?);
-+    let mut h = m.handle.unwrap();
-+    if h.owner_epoch != old || h.state != 2 { return Err(invalid("resident unsealed mapper")); }
-+    ioctl(&file, 0x78, true, &mut h)?;
-+    if h.owner_epoch != new { return Err(invalid("resident mapper epoch mismatch")); }
-+    let mut offset = 0;
-+    for region in mem.iter() {
-+        // SAFETY: detached resident retains its logical region at exactly this HVA.
-+        let p = unsafe { libc::mmap(region.as_ptr().cast(), region.len() as usize,
-+            libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED | libc::MAP_FIXED, file.as_raw_fd(), offset) };
-+        if p == libc::MAP_FAILED { return Err(io::Error::last_os_error()); }
-+        offset += region.len() as i64;
-+    }
-+    m.handle = Some(h); m.run_epoch = new.to_string();
-+    m.mappings = Vec::new();
-+    RESIDENT_EPOCH.store(new, std::sync::atomic::Ordering::Release);
-+    *guard = Some(Active {file, manifest:m});
-+    Ok(())
-+}
-+
-+pub(crate) fn check_execution_owner() -> io::Result<()> {
-+    let mut guard = state().lock().unwrap();
-+    if let Some(a) = guard.as_mut() {
-+        query(a)?;
-+        if a.manifest.handle.unwrap().state != 1 {
-+            return Err(invalid("sealed mapper cannot resume on the source"));
-+        }
-+    }
-+    Ok(())
-+}
-+pub(crate) fn checkpoint_ready(mem: &GuestMemoryMmap) -> io::Result<()> { checkpoint(mem, false) }
-+
-+pub(crate) fn seal_for_handoff_memory(mem: &GuestMemoryMmap) -> io::Result<Manifest> {
-+    checkpoint_inner(mem, true, false)?;
-+    manifest_for_profile().ok_or_else(|| invalid("missing sealed mapper"))
-+}
-+/// Existing metadata for optional experiment logs; no query or RAM walk.
-+pub(crate) fn manifest_for_profile() -> Option<Manifest> {
-+    state().lock().unwrap().as_ref().map(|a| a.manifest.clone())
-+}
-+
-+
-+
-+
-+
-+
-+struct View {
-+    ptr: *mut libc::c_void,
-+    bytes: usize,
-+}
-+impl Drop for View {
-+    fn drop(&mut self) {
-+        if self.bytes != 0 {
-+            unsafe {
-+                libc::munmap(self.ptr, self.bytes);
-+            }
-+        }
-+    }
-+}
-+fn view(file: &File, bytes: usize) -> io::Result<View> {
-+    // SAFETY: a new VMA over the validated DAX capacity; lifetime tied to View.
-+    let ptr = unsafe {
-+        libc::mmap(
-+            std::ptr::null_mut(),
-+            bytes,
-+            libc::PROT_READ | libc::PROT_WRITE,
-+            libc::MAP_SHARED,
-+            file.as_raw_fd(),
-+            0,
-+        )
-+    };
-+    if ptr == libc::MAP_FAILED {
-+        return Err(io::Error::last_os_error());
-+    }
-+    Ok(View { ptr, bytes })
-+}
-+
-+
-+
-+pub(crate) fn apply(mem: &GuestMemoryMmap) -> io::Result<()> {
-+    let p: Plan = read_json(&env("FC_POOL_MEMORY_PLAN")?)?;
-+    if p.vm_id != env("FC_POOL_VM_ID")? || p.run_epoch != env("FC_POOL_RUN_EPOCH")? {
-+        return Err(invalid("pool plan VM/epoch mismatch"));
-+    }
-+    let mut copied = 0u64;
-+    match p.operation.as_str() {
-+        "promote" => {
-+            if active() {
-+                return Err(invalid("promote requires private DRAM backing"));
-+            }
-+            if p.allocation_generation == 0 {
-+                return Err(invalid(
-+                    "promotion requires controller allocation generation",
-+                ));
-+            }
-+            let (phys_base, device_bytes) = dax_geometry(&p.pool_path)?;
-+            let mut m = Manifest {
-+                version: 4,
-+                handle: None,
-+                vm_id: p.vm_id.clone(),
-+                run_epoch: p.run_epoch.clone(),
-+                pool_path: p.pool_path.clone(),
-+                phys_base,
-+                device_bytes,
-+                reserved: [0; 2],
-+                mappings: p.mappings.clone(),
-+                generation: 1,
-+                faults: 0,
-+                exhausted: 0,
-+                allocation_generation: p.allocation_generation,
-+            };
-+            validate_geometry(&m, &geometry(mem))?;
-+            let file = configure(&mut m)?; // structural/duplicate allocation preflight before copying
-+            let dax = OpenOptions::new()
-+                .read(true)
-+                .write(true)
-+                .open(&m.pool_path)?;
-+            let target = if crate::metal::devices().is_some() {
-+                let (ptr,bytes)=crate::metal::pool_view()?; View{ptr,bytes}
-+            } else {view(&dax, device_bytes as usize)?};
-+            let mut index = 0;
-+            while index < m.mappings.len() {
-+                let page = &m.mappings[index];
-+                let mut end = index + 1;
-+                while end < m.mappings.len()
-+                    && m.mappings[end].offset == page.offset + (end-index) as u64*PAGE {
-+                    end += 1;
-+                }
-+                let bytes = (end-index)*PAGE as usize;
-+                mem.get_slice(GuestAddress(page.gpa), bytes).map_err(io::Error::other)?;
-+                let source = mem.get_host_address(GuestAddress(page.gpa)).map_err(io::Error::other)?;
-+                // SAFETY: the admitted exclusive extent and paused logical region
-+                // cover this run; no payload comparison or per-page syscall.
-+                unsafe {
-+                    let destination=target.ptr.cast::<u8>().add(page.offset as usize);
-+                    if crate::noncoherent::active() { crate::noncoherent::copy_non_temporal(source,destination,bytes); }
-+                    else {std::ptr::copy_nonoverlapping(source,destination,bytes);}
-+                }
-+                copied += bytes as u64;
-+                index = end;
-+            }
-+            let mut offset = 0;
-+            for region in mem.iter() {
-+                set_mapping_failed(true);
-+                // SAFETY: paused VM, drained devices, same HVA/geometry, complete
-+                // private copies validated above.
-+                let mapped = unsafe {
-+                    libc::mmap(
-+                        region.as_ptr().cast(),
-+                        region.len() as usize,
-+                        libc::PROT_READ | libc::PROT_WRITE,
-+                        libc::MAP_SHARED | libc::MAP_FIXED,
-+                        file.as_raw_fd(),
-+                        offset,
-+                    )
-+                };
-+                if mapped == libc::MAP_FAILED {
-+                    return Err(io::Error::last_os_error());
-+                }
-+                offset += region.len() as i64;
-+            }
-+            set_mapping_failed(false);
-+            *state().lock().unwrap() = Some(Active { file, manifest: m });
-+            // Remapping preserves the bitmap object, but bypassed writes need explicit marks.
-+            for region in mem.iter() { region.bitmap().mark_dirty(0, region.len() as usize); }
-+            checkpoint_ready(mem)?;
-+            crate::noncoherent::require(crate::noncoherent::boundary(mem, 1, 0, None));
-+        }
-+        "export" => {
-+            checkpoint_ready(mem)?;
-+        }
-+
-+
-+        _ => return Err(invalid("unknown pool memory operation")),
-+    }
-+    let summary=state().lock().unwrap().as_ref().map(|a|serde_json::json!({
-+        "generation":a.manifest.generation,
-+        "exhausted":a.manifest.exhausted}));
-+    write_json(
-+        &env("FC_POOL_MEMORY_REPORT")?,
-+        &serde_json::json!({"version":1,"operation":p.operation,
-+        "vm_id":p.vm_id,"run_epoch":p.run_epoch,"copied_private_bytes":copied,
-+        "ram_snapshot_bytes":0,"module":summary,
-+        "result":"passed"}),
-+    )
-+}
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+    fn manifest() -> Manifest {
-+        Manifest { version: 4, vm_id: "1".into(), run_epoch: "2".into(), pool_path: "unused".into(),
-+            phys_base: 0, device_bytes: 4096*PAGE, reserved: [0; 2],
-+            mappings: vec![Mapping { gpa: 0, offset: PAGE }, Mapping { gpa: PAGE, offset: 2*PAGE }],
-+            handle: Some(Handle { abi: 4, count: 2, device_bytes: 4096*PAGE,
-+                allocation_generation: 7, ..Default::default() }),
-+            generation: 1, faults: 0, exhausted: 0, allocation_generation: 7, }
-+    }
-+    #[test]
-+    fn private_promotion_needs_exact_ram_coverage() {
-+        let mut m = manifest();
-+        validate_geometry(&m, &[(GuestAddress(0), 2*PAGE as usize)]).unwrap();
-+        m.mappings[1].gpa = 0;
-+        assert!(validate_geometry(&m, &[(GuestAddress(0), 2*PAGE as usize)]).is_err());
-+        m = manifest(); m.mappings.pop();
-+        assert!(validate_geometry(&m, &[(GuestAddress(0), 2*PAGE as usize)]).is_err());
-+    }
-+    #[test]
-+    fn persistent_handle_rejects_old_abi_and_foreign_lease() {
-+        let mut m = manifest(); let geometry = [(GuestAddress(0), 2*PAGE as usize)];
-+        validate_handle_geometry(&m, &geometry).unwrap();
-+        m.handle.as_mut().unwrap().abi = 2;
-+        assert!(validate_handle_geometry(&m, &geometry).is_err());
-+        m = manifest(); m.handle.as_mut().unwrap().allocation_generation += 1;
-+        assert!(validate_handle_geometry(&m, &geometry).is_err());
-+        m = manifest(); m.handle.as_mut().unwrap().reserved[0] = 1;
-+        assert!(validate_handle_geometry(&m, &geometry).is_err());
-+    }
-+    #[test]
-+    fn uapi_sizes_match_private_mapper() {
-+        assert_eq!(std::mem::size_of::<Config>(), 56);
-+        assert_eq!(std::mem::size_of::<Handle>(), 152);
-+    }
-+}
-+
-+/// Local mapper overlay at the same HVA; persistent home entries stay unchanged.
-+pub(crate) fn tier_chunk(chunk: u64, dram: bool, dirty: &mut [u64;8]) -> io::Result<[u64;6]> {
-+    let guard=state().lock().unwrap();
-+    let a=guard.as_ref().ok_or_else(||invalid("tier without mapper"))?;
-+    let mut q=[chunk,u64::from(dram),dirty.as_mut_ptr() as u64,0,0,0];
-+    ioctl(&a.file,0x82,true,&mut q)?;
-+    Ok(q)
-+}
-+pub(crate) fn tier_pfns(chunk: u64, pfns: &mut [u64;512]) -> io::Result<()> {
-+    let guard=state().lock().unwrap();
-+    let a=guard.as_ref().ok_or_else(||invalid("tier without mapper"))?;
-+    let mut q=[chunk,2,pfns.as_mut_ptr() as u64,0,0,0];
-+    ioctl(&a.file,0x82,true,&mut q)
-+}
 diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
 --- a/src/vmm/src/rpc_interface.rs
 +++ b/src/vmm/src/rpc_interface.rs
@@ -2920,7 +2807,7 @@ diff --git a/src/vmm/src/vstate/memory.rs b/src/vmm/src/vstate/memory.rs
  
 +
 +
-+/// Optional fixed address contract shared by DAX, private RAM and mapper restore.
++/// Optional fixed address contract shared by DAX, private RAM and linear CXL restore.
 +pub(crate) fn fixed_hva() -> Result<Option<usize>, MemoryError> {
 +    std::env::var("FC_DAX_FIXED_HVA").ok().map(|value| {
 +        let parsed = if let Some(hex) = value.strip_prefix("0x") {
@@ -2936,7 +2823,7 @@ diff --git a/src/vmm/src/vstate/memory.rs b/src/vmm/src/vstate/memory.rs
      track_dirty_pages: bool,
      huge_pages: HugePageConfig,
  ) -> Result<Vec<GuestRegionMmap>, MemoryError> {
-+    if crate::pool_memory::enabled() {
++    if crate::cxl_ram::enabled() {
 +        if let Some(mut fixed) = fixed_hva()? {
 +            let mut result=Vec::new();
 +            for (gpa,bytes) in regions {
@@ -3702,8 +3589,8 @@ new file mode 100644
 +            state.vcpu_states.iter().all(controlled_cpu),
 +            "worker requires clock-only PV/no-PMU/no-nested CPU profile",
 +        )?;
-+        ensure(crate::pool_memory::active(), "EPT worker has no imported RAM")?;
-+        crate::pool_memory::check_execution_owner().map_err(|e|e.to_string())?;
++        ensure(crate::cxl_ram::active(), "EPT worker has no imported RAM")?;
++        crate::cxl_ram::check_execution_owner().map_err(|e|e.to_string())?;
 +        let devices = self.device_manager.save();
 +        ensure(
 +            crate::ept_adopt::devices_ok(&devices) && crate::ept_adopt::devices_ok(&state.device_states),
@@ -3955,137 +3842,3 @@ diff --git a/src/vmm/tests/devices.rs b/src/vmm/tests/devices.rs
              },
              SerialOut::new(SerialOutInner::Stdout(std::io::stdout()), None),
          ),
-diff --git a/src/vmm/src/metal.rs b/src/vmm/src/metal.rs
-new file mode 100644
---- /dev/null
-+++ b/src/vmm/src/metal.rs
-@@ -0,0 +1,129 @@
-+// SPDX-License-Identifier: Apache-2.0
-+//! Optional bare-metal device geometry and stopped-boundary proof. No lab gates.
-+use std::io;
-+use std::fs::{File,OpenOptions};
-+use std::os::fd::AsRawFd;
-+use std::sync::Mutex;
-+use serde::{Serialize,Deserialize};
-+use vm_memory::{GuestMemoryBackend,GuestMemoryRegion,GuestAddress};
-+use crate::vstate::memory::GuestMemoryMmap;
-+fn invalid(s: impl ToString)->io::Error {io::Error::other(s.to_string())}
-+pub(crate) fn synthetic()->bool {matches!(std::env::var("FC_METAL_WORKLOAD").as_deref(),Ok("dirty"|"race"))}
-+pub(crate) fn devices()->Option<Vec<String>> {std::env::var("FC_METAL_DAX_DEVICES").ok().map(|s|s.split(',').map(str::to_owned).collect())}
-+pub(crate) fn pool_geometry(path:&str)->io::Result<Option<(u64,u64)>> {
-+    let Some(ds)=devices() else {return Ok(None)};
-+    if ds.is_empty() || ds.iter().any(|p|p=="/dev/dax32.0") {return Err(invalid("metal pool device mismatch"));}
-+    if ds[0]!=path {return Ok(None)}
-+    let (base,mut size)=crate::pool_memory::dax_device_geometry(&ds[0])?;
-+    for d in &ds[1..] {
-+        let (b,n)=crate::pool_memory::dax_device_geometry(d)?;
-+        if base.checked_add(size)!=Some(b) {return Err(invalid("noncontiguous metal DAX"));}
-+        size=size.checked_add(n).ok_or_else(||invalid("DAX overflow"))?;
-+    }
-+    Ok(Some((base,size)))
-+}
-+pub(crate) fn metadata_offset(offset:u64)->io::Result<u64> {
-+    if devices().is_none() {return Ok(offset)}
-+    let name=std::env::var("FC_METADATA_DEVICE").map_err(invalid)?;
-+    let (b,n)=crate::pool_memory::dax_device_geometry(&name)?;
-+    let ds=devices().unwrap();let (base,_)=pool_geometry(&ds[0])?.unwrap();
-+    let relative=base.checked_add(offset).and_then(|p|p.checked_sub(b)).ok_or_else(||invalid("metadata offset"))?;
-+    if relative.checked_add(64<<20).is_none_or(|e|e>n) {return Err(invalid("metadata crosses DAX"));}
-+    Ok(relative)
-+}
-+pub(crate) fn pool_view()->io::Result<(*mut libc::c_void,usize)> {
-+    let ds=devices().ok_or_else(||invalid("no metal devices"))?;
-+    let (_,size)=pool_geometry(&ds[0])?.unwrap();
-+    let ptr=unsafe {libc::mmap(std::ptr::null_mut(),size as usize,libc::PROT_NONE,libc::MAP_PRIVATE|libc::MAP_ANONYMOUS,-1,0)};
-+    if ptr==libc::MAP_FAILED {return Err(io::Error::last_os_error())}
-+    let result=(|| {
-+        let mut offset=0usize;
-+        for d in ds {
-+            let (_,n)=crate::pool_memory::dax_device_geometry(&d)?;
-+            let f=OpenOptions::new().read(true).write(true).open(d)?;
-+            let dest=unsafe {ptr.cast::<u8>().add(offset).cast()};
-+            let p=unsafe {libc::mmap(dest,n as usize,libc::PROT_READ|libc::PROT_WRITE,libc::MAP_SHARED|libc::MAP_FIXED,f.as_raw_fd(),0)};
-+            if p!=dest {return Err(io::Error::last_os_error())}
-+            offset+=n as usize;
-+        }
-+        Ok((ptr,size as usize))
-+    })();
-+    if result.is_err() {unsafe {libc::munmap(ptr,size as usize);}}
-+    result
-+}
-+static CHANGED:Mutex<Vec<u64>>=Mutex::new(Vec::new());
-+fn proof_path()->Option<String> {std::env::var("FC_METAL_PROOF").ok()}
-+pub(crate) fn remember(words:&[u64]) {
-+    if proof_path().is_none() {return}
-+    let mut bits=CHANGED.lock().unwrap();bits.resize(words.len(),0);
-+    for (a,b) in bits.iter_mut().zip(words) {*a|=*b;}
-+}
-+#[derive(Serialize,Deserialize)]
-+struct Proof {pages:Vec<usize>, ram:Vec<u8>, ept:Vec<u8>, bump:u64}
-+fn hashes(data:&[u8])->io::Result<Vec<u8>> {
-+    let path=proof_path().ok_or_else(||invalid("proof path"))?;
-+    let input=format!("{path}.snapshot");let output=format!("{path}.hashes");
-+    std::fs::write(&input,data)?;
-+    if std::path::Path::new(&output).exists() {std::fs::remove_file(&output)?;}
-+    let status=std::process::Command::new(std::env::var("FC_METAL_PAGE_HASH").map_err(invalid)?)
-+        .args([&input,&output]).status()?;
-+    let result=if status.success() {std::fs::read(&output)} else {Err(invalid("page_hash failed"))};
-+    std::fs::remove_file(input)?;if std::path::Path::new(&output).exists() {std::fs::remove_file(output)?;}
-+    result
-+}
-+fn ram_hash(mem:&GuestMemoryMmap,pages:&[usize])->io::Result<Vec<u8>> {
-+    let region=mem.iter().next().ok_or_else(||invalid("RAM absent"))?;
-+    let mut data=Vec::with_capacity(pages.len()*4096);
-+    for &page in pages {
-+        if page as u64>=region.len()/4096 {return Err(invalid("proof page outside RAM"));}
-+        let p=mem.get_host_address(GuestAddress((page*4096) as u64)).map_err(invalid)?;
-+        data.extend_from_slice(unsafe {std::slice::from_raw_parts(p,4096)});
-+    }
-+    if data.is_empty() {Ok(Vec::new())} else {hashes(&data)}
-+}
-+fn ept_hash(bump:u64)->io::Result<Vec<u8>> {
-+    if bump==0 {return Ok(Vec::new())}
-+    let f=File::open(std::env::var("FC_EPT_DEVICE").map_err(invalid)?)?;
-+    let off=crate::ept_adopt::number("FC_EPT_OFFSET")?;
-+    let p=unsafe {libc::mmap(std::ptr::null_mut(),bump as usize,libc::PROT_READ,libc::MAP_SHARED,f.as_raw_fd(),off as libc::off_t)};
-+    if p==libc::MAP_FAILED {return Err(io::Error::last_os_error())}
-+    let result=hashes(unsafe {std::slice::from_raw_parts(p.cast::<u8>(),bump as usize)});
-+    unsafe {libc::munmap(p,bump as usize);}
-+    result
-+}
-+pub(crate) fn export(mem:&GuestMemoryMmap,bump:u64)->io::Result<()> {
-+    let Some(path)=proof_path() else {return Ok(())};
-+    let mut changed=CHANGED.lock().unwrap();
-+    let pages=changed.iter().enumerate().flat_map(|(w,b)|(0..64).filter_map(move |i|if b&(1<<i)!=0 {Some(w*64+i)}else{None})).collect::<Vec<_>>();
-+    let proof=Proof{ram:ram_hash(mem,&pages)?,ept:ept_hash(bump)?,pages,bump};
-+    std::fs::write(path,serde_json::to_vec(&proof).map_err(invalid)?)?;
-+    changed.fill(0);Ok(())
-+}
-+fn proof_matches(proof:&Proof,ram:&[u8],ept:&[u8],bump:u64,adopted:bool)->bool {
-+    proof.bump==bump && proof.ept==ept && (adopted || proof.ram==ram)
-+}
-+pub(crate) fn verify(mem:&GuestMemoryMmap,bump:u64,adopted:bool)->io::Result<()> {
-+    let Some(path)=proof_path() else {return Ok(())};
-+    let proof:Proof=serde_json::from_slice(&std::fs::read(path)?).map_err(invalid)?;
-+    let ept=ept_hash(bump)?;let ram=if adopted {Vec::new()} else {ram_hash(mem,&proof.pages)?};
-+    if !proof_matches(&proof,&ram,&ept,bump,adopted) {
-+        return Err(invalid("metal RAM/EPT page hash mismatch; keep guest stopped"));
-+    }
-+    crate::logger::info_unrestricted!("METAL_HASH_JSON {}",serde_json::json!({"adopted":adopted,"pages":proof.pages.len(),"bump":bump,"equal":true}));
-+    Ok(())
-+}
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+    #[test]
-+    fn stopped_hashes_detect_ram_ept_and_bump_changes() {
-+        let p=Proof{pages:vec![1],ram:vec![1;8],ept:vec![2;8],bump:4096};
-+        assert!(proof_matches(&p,&[1;8],&[2;8],4096,false));
-+        assert!(!proof_matches(&p,&[9;8],&[2;8],4096,false));
-+        assert!(!proof_matches(&p,&[1;8],&[9;8],4096,false));
-+        assert!(!proof_matches(&p,&[1;8],&[2;8],8192,false));
-+        assert!(proof_matches(&p,&[],&[2;8],4096,true));
-+        assert!(!proof_matches(&p,&[],&[9;8],4096,true));
-+    }
-+}

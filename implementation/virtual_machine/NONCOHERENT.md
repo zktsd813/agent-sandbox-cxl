@@ -8,8 +8,8 @@ Promotion의 직접 복사는 전체 RAM을 내려쓰고 새 dirty 경계를 만
 
 보내는 host는 합집합의 page에 `clwb` → `sfence`를 실행하고 쓰기 기록과 epoch를 발행한다.
 받는 host는 아직 소비하지 않은 기록의 합집합에 `clflushopt` → `mfence`를 실행한다.
-기록은 VM별 기존 RAM mapper의 metadata 영역에 있다. 8개를 넘겨 지연되면 RAM 전체를 무효화한다.
-Packet·mailbox·mapper lease의 identity와 발행 순서도 검사한다.
+기록은 Firecracker가 직접 mmap한 VM별 CXL metadata 영역에 있다. 8개를 넘겨 지연되면 RAM 전체를 무효화한다.
+Packet·mailbox·소유자 표시의 identity와 발행 순서도 검사한다.
 공유 kernel 객체 영역이나 host별 공유 장부는 없다.
 
 EPT의 A/D bit는 CPU도 쓰므로 page 목록을 따로 만들지 않는다.
@@ -32,7 +32,7 @@ DRAM으로 에뮬레이트한 일관성 있는 lab의 검증이다. 실제 비�
 
 ## EPT 나누기
 
-Chunk의 DRAM 사본은 mapper fd에만 있고 공유 GPA 표는 계속 CXL 집 주소다.
+Chunk의 DRAM 사본은 로컬 memfd mapping이고 CXL 집 주소는 선형 offset으로 고정된다.
 매 기록 수집의 KVM·장치 합집합을 로컬 chunk 누적 bitmap에 OR한다.
 미리 정리로 현재 기록을 비워도 이 누적 집합은 내릴 때까지 남는다.
 내리기에서 복사한 page를 로컬 pending bitmap에 넣는다. 다음 record 발행 후에만 지운다.
@@ -40,7 +40,8 @@ Chunk의 DRAM 사본은 mapper fd에만 있고 공유 GPA 표는 계속 CXL 집 
 Eager fault는 guest 정지 중 RAM 값을 바꾸지 않는다. 이때 생긴 보수적 dirty bit는
 최종 수집 뒤 새 chunk의 시작 경계에서 지운다. 그 뒤 guest·장치 쓰기는 모두 누적한다.
 
-Lab은 L1 RAM도 파일로 backing하여 L0가 mapper의 실제 DRAM PFN을 읽는다.
+기존 lab은 L1 RAM도 파일로 backing하여 L0가 mapper의 실제 DRAM PFN을 읽었다.
+25번에서는 이 실행 경로를 복구하지 않았다. 아래 내용은 이전 결과의 설명이다.
 올린 사본 = 집, 올린 뒤 변경 ⊆ 누적 bitmap, 내린 집 = 직전 DRAM을 각각 hash로 비교한다.
 내리기 page가 바로 다음 record에 있는지도 별도로 검사한다.
 Q35 RAM의 2~4 GiB hole을 보정한다. L1 mmap·KVM leaf와 독립인 읽기 전용 경로다.
@@ -51,8 +52,21 @@ DRAM 사용 중 미리 발행한 기록은 무효화할 page의 안내다. 집�
 
 
 실제 두 host 경로는 `metal.py`와 [METAL.md](METAL.md)에 있다. EPT와 metadata의 장치를 명시하고,
-연속 DAX 장치들의 같은 HPA window를 기존 mapper에 전달한다. lab gate는 켜지 않는다.
+연속 DAX 장치들을 같은 HPA 순서의 HVA에 직접 이어 붙인다. lab gate는 켜지 않는다.
 선택한 page 집합은 preclean 사이에도 누적한다. 선택적으로 송신 writeback 뒤와 수신 invalidate 뒤
 기존 `page_hash`로 비교하고 adopt 전후 사용된 EPT 구간도 비교한다. hash 실패는 재개 전에 차단한다.
 이 비교는 dirty 기록 자체의 누락을 독립적으로 찾는 L0 정답지가 아니다.
 실제 명령 지점의 line 수를 기록하며, RAM/EPT writeback 또는 invalidate 생략은 합성 부하만 허용한다.
+
+
+25번은 RAM 정리·metadata 정리의 mapper ioctl을 모두 사용자 공간 clwb/clflushopt/fence로 옮겼다.
+RAM 정리는 원래 자리 view에서 선형 offset을 계산한다. metadata 정리는 직접 mmap 주소를 쓴다.
+원래 자리 view와 guest mapping은 같은 물리 byte의 별도 alias다. kernel은 cache 정리를 대행하지 않는다.
+DRAM 사본을 쓰는 동안의 preclean record는 무효화 안내이며 최신 집 값 완료 표시가 아니다.
+내리기는 누적 dirty page만 원래 자리로 복사·clwb+sfence하고 pending record에 다시 OR한다.
+
+metadata 첫64byte의 소유 표시도 cache 정리한다. source의 released 표시를 sfence한 뒤에만
+packet을 보내며, destination은 무효화·대조 후 자신을 owner로 sfence하고 재개한다.
+run 시작의 A zero+writeback → B invalidate는 EPT와 metadata 예약 범위만 대상으로 한다.
+line 수와 시각을 report에 남긴다. 초기화 전 VM0·장치 사용자0과 새 B run 경로를 요구한다.
+협력적 소유권의 한계와 notifier 근거는 [EPT_ADOPT.md](EPT_ADOPT.md)에 있다.
