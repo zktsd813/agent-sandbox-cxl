@@ -1,6 +1,6 @@
-# bud05 ↔ bud04: mapper 없는 실행 runbook
+# bud05 ↔ bud04: 빠른 실험 hand-off runbook (26)
 
-25번은 빌드·파일/memfd 시험·비root preflight·bundle 복사까지 준비한다.
+26번은 빌드·파일/memfd 시험·비root preflight·bundle 복사까지 준비한다.
 아래 module 적재, root 검사, DAX mmap, 실제 suite는 Claude 검토 후 사용자 승인 범위에서 실행한다.
 Codex는 로컬·원격 모두 sudo, module/sysfs 변경, DAX open을 하지 않는다.
 
@@ -10,8 +10,8 @@ Region0, dax32, 다른 세션의 VM·프로세스·파일을 건드리지 않는
 
 ## 산출물과 배치
 
-- bud05: `implementation/virtual_machine/.local/metal/20261123-mapper-free/`
-- bud04: `/home/ijkim/agent-sandbox-cxl-metal/mapper-free-20261123/{code,bundle,runs}/`
+- bud05: `implementation/virtual_machine/.local/metal/20261124-fast/`
+- bud04: `/home/ijkim/agent-sandbox-cxl-metal/fast-20261124/{code,bundle,runs}/`
 - 모듈: 각 bundle의 `modules/{kvm.ko,kvm-intel.ko}`. mapper 모듈과 `/dev/cxl_pool`은 없다.
 - 소스 보존: annotated tag `vm-pre-mapper-removal-20261123` (37ae490), push하지 않음.
 - hash: bundle `SHA256SUMS`, module 감사: bud05 `host-final/build-evidence.json`.
@@ -33,8 +33,8 @@ bud05의 운영자 root shell에서 다음 변수를 설정한다.
 ```bash
 cd /home/ijkim/agent-sandbox-cxl-latest
 V=$PWD/implementation/virtual_machine
-M=$V/.local/metal/20261123-mapper-free
-R=/home/ijkim/agent-sandbox-cxl-metal/mapper-free-20261123
+M=$V/.local/metal/20261124-fast
+R=/home/ijkim/agent-sandbox-cxl-metal/fast-20261124
 N=(numactl --cpunodebind=0 --membind=0)
 P=(--devices dax62.0 dax63.0 --ram-device dax62.0 --ram-offset 0
    --memory-mib 2048 --ept-device dax63.0 --ept-offset 0
@@ -130,8 +130,12 @@ PY
 ```
 
 순서: smoke → dirty1·2vCPU 각400hop → race2vCPU400hop → tier-smoke →
-RAM invalidate/writeback·EPT invalidate/writeback 생략4종 → 원본 SWE3개 →
-hash off adopt/빈EPT ABAB 각400hop. 총 소요는 부하에 따라 대략1–2시간이다.
+RAM invalidate/writeback·EPT invalidate/writeback·release background invalidate 생략5종 →
+원본 SWE3개 → hash off timing4개 설정, 설정마다 adopt/빈EPT ABAB 각400hop이다.
+설정은 1 thread(CPU4), 8 thread(CPU4–11), 8 thread+preclean/선무효화,
+8 thread+release-invalidate다. 29 trial이며 iterations=200은 각 방향200회(400hop)다.
+예상 전체45–90분(측정 전 추정), timeout이나 SWE 부하에 따라 더 걸릴 수 있다.
+timing은 총6400hop이며 대략15–30분, hash trial 약10–20분, 나머지는 boot/초기화/SWE다.
 SWE는 Gin3741, PHP-CS-Fixer8331, MicroPython13039 원본 heavy 경계와 verifier를 쓴다.
 시간 구간은 quiet.lock 독점이다. suite.json과 각 report/verification/raw log를 보존한다.
 
@@ -141,8 +145,16 @@ SSH/boot 오류는 검출 성공으로 세지 않는다. 미검출이나 일반 
 cache eviction 때문에 생략이 항상 값 오류를 만든다는 보장은 없다.
 실패한 worker는 재개하지 않고 자기 PID/starttime이 일치하는 프로세스만 정리한다.
 
-TCP packet/ACK와 준비 worker는 기존 경로다. 소유자는 RAM 내려쓰기·기록 발행 →
-KVM release → EPT 내려쓰기 → released(host,세대) 내려쓰기 → packet 전달 순서를 따른다.
+run 시작에 `metal.py agent`를 host마다 하나씩 띄운다(A local subprocess, B host_command SSH).
+agent의 stdin/stdout은 JSON line이고 stdout에는 프로토콜만 쓴다. 두 agent가 TCP 하나를
+run 종료까지 유지하고 TCP_NODELAY를 쓴다. hop 동안 controller는 source에 명령1개/결과1개만
+주고받는다. API/FIFO/guest event/packet/ACK/preclean도 agent가 처리한다.
+`send`/`receive` per-hop entrypoint는 제거했다. setup·boot·cleanup의 SSH는 유지한다.
+fc.log는 offset과 미완성 line을 보존하며 0.5ms마다 새 부분만 읽는다.
+TCP packet/ACK와 준비 worker의 공개 VMM 상태 packet 형식은 유지한다. 소유자는 RAM 내려쓰기·기록 발행 →
+KVM release → EPT 내려쓰기 → released(host,세대) 내려쓰기 → packet 파일 완성 → agent 송신 순서다.
+agent는 송신 완료 뒤 `EptAdoptRetire` API로 옛 worker를 정리한다. 수신 import는 동시에 진행한다.
+source는 export 뒤 재개할 수 없다. retire를 생략해도 다음 import가 먼저 정리를 완료한다.
 받는 쪽은 RAM/EPT/marker 무효화와 packet 대조 → 자신을 owner로 내려쓰기 → adopt/복원 → 재개한다.
 강제 SIGBUS 차단 대신 VMM 협력에 의존하는 차이는 [EPT_ADOPT.md](EPT_ADOPT.md)에 있다.
 
@@ -161,3 +173,53 @@ host module tree는 현재 Niagara header/config/symvers의 private 사본을 �
 guest 전체 빌드는 별도 순수 DCD `guest-source`와 `guest-build`를 쓴다.
 외부 `/Serverless` tree에서는 make를 실행하지 않는다. 코드의 실제 장비 경로가 기준이며
 mapper를 전제로 한 nested lab과 dirty_oracle의 실행 호환성은 복구하지 않는다.
+
+## 실행 옵션과 측정
+
+- `--flush-cpus 4`(기본): 한 cache worker를 CPU4에 고정. `--flush-cpus 4-11`은8개.
+  `FC_FLUSH_CPUS`가 worker affinity를 정한다. 빈 env는 기존 호출 thread 직렬 경로다.
+  각 thread가 자기 범위의 clwb/clflushopt 뒤 fence하고 join한다. vCPU는2+i,
+  본 thread와 agent는0,1, ACK observer는12다. preflight/실제 affinity 모두 NUMA0를 요구한다.
+- `--preclean`: guest heartbeat 검증·payload 쓰기가 끝난 뒤 running source의 dirty를
+  발행하고, peer에 manifest를 TCP로 보내 선무효화한다. export에서는 이후 쓰기만 처리한다.
+- `--release-invalidate`(기본 꺼짐): packet 송신 뒤 retire가 guest HVA를 PROT_NONE으로 만들고,
+  VMM background thread가 populate된 view의 RAM 전체를 비운다. 다음 import는 아직 진행 중이면
+  join하고 완료 표시를1회 소비해 RAM만 생략한다. EPT/metadata/mailbox 정리는 항상 한다.
+  `--fail release-invalidate --release-invalidate --hashes --workload dirty`는 background만 생략한다.
+- `--heartbeat-poll-us 50`(기본,1..100): guest dirty heartbeat의 usleep을 제어한다.
+  guest 인식은 acknowledged이고 payload 검증·재쓰기는 그 뒤다. race는 기존50us polling이다.
+  host는 resume 직후 observer에서25us 간격으로5초까지 확인한다. watcher 생성/스케줄 지연도
+  관측 ACK에 포함되므로 실제 첫 guest instruction과는 차이가 있다.
+- `--measure`와 `--hashes`는 함께 쓸 수 없다. fault는 hashes를 요구한다. timing launch는
+  상속된 `FC_DIRTY_ORACLE`, `FC_DIRTY_OUTPUT`, proof/bench 설정을 지우고 필요한 설정만 넣는다.
+
+`RESTORE_TIMING`에는 Linux CLOCK_MONOTONIC의 start_ns/end_ns와 stamps_ns가 있다.
+export의 pause_request/packet_ready, import의 시작과 resume를 보존한다.
+`GUEST_ACK_JSON {import_start,resume,ack,epoch}`는 같은 host 시계다(5초 실패 시 ack=null).
+agent는 실패 ACK를 통과시키지 않는다. guest heartbeat 없는 SWE는 observer를 만들지 않는다.
+그 hop은 endpoint=resume로 표시하며 guest ACK 시간으로 해석하지 않는다.
+
+report의 timing hop은 다음 성분을 저장한다.
+
+```
+source_pause_to_sent_ns = source packet sendall 완료 - VMM pause_request
+transport_estimate_ns   = source agent run-start RTT 중앙값 / 2
+receiver_packet_to_ack_ns = destination guest ACK - destination frame 수신 완료
+stop_ns = 위 세 항의 합
+```
+
+서로 다른 host의 절대 시각을 빼지 않는다. RTT는 방향별21회 agent ping/ACK 측정이며,
+network·agent scheduling·JSON 비용이 포함된 추정이다. 비대칭 전송과 scheduling 때문에
+정확한 물리적 downtime의 상한/하한은 아니다. source packet 준비, export/API 반환과 송신 사이,
+수신 파일 쓰기/API와 resume/ACK까지의 모든 local 간격은 포함한다.
+`controller_pause_to_verified_ns`는 controller 명령 직전→guest 검증·payload 재쓰기 확인까지의
+별도 값이다. `release_rcu`와 hop release_receipts는 KVM 기다림/생략 횟수다.
+`RELEASE_INVALIDATE_JSON`과 `NONCOHERENT_JSON.release_clean`은 background 완료와 RAM 생략 증거다.
+
+## agent 실패와 복구
+
+agent 연결/ACK/HTTP/guest event가 실패하면 해당 run을 중단한다. source를 Resume하지 않는다.
+runner는 자기 agent를 종료하고 기존 PID+starttime 검사로 양쪽 자기 VMM만 정리한다.
+그 뒤 앞의 stock-module 복구 절차를 따른다. orphan이 남으면 worker의 fc.pid와 /proc starttime을
+운영자가 대조한 뒤 그 PID만 종료한다. 양쪽 VM/fd/장치 사용자0 확인 후 새 output 경로에서
+초기화한다. 이전 epoch/clean 표시나 TCP 연결은 재사용하지 않는다. crash recovery/동시 claim은 없다.

@@ -180,6 +180,7 @@ test_sources() {
     fc_cargo test -p vmm test_prepare_save_flush_failure_is_reported_and_retryable
     fc_cargo test -p vmm cxl_ram::tests
     fc_cargo test -p vmm noncoherent::tests
+    fc_cargo test -p vmm noncoherent::fast_tests
     fc_cargo test -p vmm metal::tests
     fc_cargo test -p vmm ept_tier::tests
 

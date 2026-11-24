@@ -51,6 +51,10 @@ while read -r OP ARG TOKEN EXTRA; do
     case "$TOKEN" in ''|*[!a-zA-Z0-9_-]*) echo '{"event":"trace_protocol_error"}'; continue ;; esac
     case "$OP" in
         heartbeat)
+            case "$EXTRA" in
+                *@*) export LAB_HEARTBEAT_POLL_US=${EXTRA##*@}; EXTRA=${EXTRA%@*} ;;
+                *) unset LAB_HEARTBEAT_POLL_US ;;
+            esac
             VCPUS=$(awk '/^cpu[0-9]+ / {n++} END {print n}' /proc/stat)
             MODE=1; SLEEP=0
             if [ "$EXTRA" = idle ]; then MODE=0; VCPUS=1; SLEEP=2; fi

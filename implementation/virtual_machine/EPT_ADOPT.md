@@ -12,7 +12,8 @@ RAM·EPT 내용과 kernel pointer는 직렬화하지 않는다.
 
 Release는 모든 vCPU가 멈춘 상태에서 root 참조와 로컬 장부를 제거한다.
 일반 zap은 쓰지 않는다. 표의 칸은 한 byte도 바꾸지 않는다.
-일반 로컬 RCU reader·callback이 끝난 뒤 장부를 반납한다.
+release는 장부를 분리하고 header-only 회수를 call_rcu로 미룬다.
+이 VM의 CXL EPT에 걸린 이전 callback이 남아 있으면 완료를 기다린다.
 그 뒤 root 목록과 vCPU root는 비어 있고, adopt 전 일반 KVM_RUN은 거절한다.
 Notifier, memslot 변경, munmap, fd·VMM 종료가 공유 표에 도달할 경로가 없다.
 그래서 비소유 kernel 진입 감사와 공유 객체 refcount·parking이 필요 없다.
@@ -75,7 +76,7 @@ Release는 등뼈를 걸어 모든 존재하는 PD 칸의 PT 주소가 VM CXL �
 16 MiB 한도는 유지한다. 기존 append-only 방식은 절반 chunk의 반복 왕복 전에 소진된다.
 따라서 변환 비움과 RCU(읽기 경로의 지연 회수) 종료 뒤 도달 불가능한 표를 재사용한다.
 재사용 bitmap도 소유 host 로컬이다. Adopt는 상위 표 순회로 도달 집합을 구하고
-그 밖의 이전 할당 page만 free로 만든다. Release는 이전 owner의 RCU까지 비운다.
+그 밖의 이전 할당 page만 free로 만든다. Release는 공유 page를 건드리는 이전 callback만 조건부로 비운다.
 붙이는 순간 공유 EPT byte는 바꾸지 않는다. 실행 중 새 fault의 할당만 재사용한다.
 
 `KVM_EPT_TIER`는 한 chunk의 PT를 떼고 계층을 바꾸거나 PT 위치를 조회한다.
@@ -85,7 +86,7 @@ PFN은 KVM의 원래 HVA fault/GUP 경로에서 얻는다. 별도 PFN snapshot�
 Eager 옵션은 정지한 vCPU 문맥에서 기존 KVM fault 경로로 512 page를 채운다.
 유효한 root는 reload 검사로 보존한다. 새 root 참조를 중복 획득하지 않는다.
 비동기 RCU callback이 끝난 표만 재사용 가능하므로 chunk마다 RCU를 기다릴 필요는 없다.
-Release는 모든 callback을 기다린 뒤 소유권을 보낸다.
+Release는 CXL EPT callback이 있을 때만 기다린 뒤 소유권을 보낸다.
 
 시험 driver는 `MemoryTier`에 기존 요청 파일을 사용한다.
 `FC_EPT_TIER_REQUEST`가 가리킨 JSON의 `chunks`가 DRAM 목표 집합이고 `eager`는 선택이다.
@@ -143,3 +144,42 @@ KVM에는 EPT 영역 할당·release/adopt·tier bit·release 검사만 남긴�
 INIT 이후 admission은 GPA0·정확한 RAM 크기·고정 HVA인 단일 memslot을 확인한다.
 INIT이 없는 VM의 ept_adopt는 NULL이므로 기존 할당·fault·RUN 경로다.
 물리 실행·비root 준비와 새 module 적재는 [METAL.md](METAL.md)를 따른다.
+
+## 빠른 실험 경로 (26)
+
+Export의 pause 요청부터 packet 파일 완성까지 monotonic 시각을 기록한다.
+정지·장치 save/drain 뒤 subscriber를 event manager에서 제거한다. 이후에는 KVM release,
+RAM/EPT/metadata publication과 상태 저장만 하고 packet을 반환한다.
+agent는 packet을 TCP로 먼저 넘기고 EptAdoptRetire를 호출한다.
+retire는 baseline의 옛 local EPT 폐기, irqfd 해제, PIT 정지, ioevent 해제와 guest HVA의
+PROT_NONE 재매핑을 한다. 완료 여부는 VMM 로컬 ept_retire_epoch에만 있다.
+다음 import도 미완료 retire를 먼저 처리한다. worker_restore_failed는 export부터 retire 완료까지
+Resume와 tier 전환을 거절한다. retired worker도 prepared 상태이므로 일반 Resume가 거절된다.
+
+새 owner가 source retire보다 먼저 실행해도, source vCPU는 pause ACK를 마쳤고 비동기 block I/O는
+drain됐다. guest RAM을 읽고 쓰는 device event subscriber는 packet publication 전에 제거됐다.
+이벤트가 남아 있는 irqfd/PIT는 옛 local APIC/interrupt 상태만 바꾼다. ioeventfd는 정지한 vCPU가
+더 이상 signal하지 않으며 source의 event handler도 없다. serial FIFO는 agent가 새 owner에게만 쓴다.
+따라서 늦춘 정리가 RAM/EPT를 쓰지 않는다. 강제 보호는 cooperative VMM 계약이며 임의 API나
+임의 DAX alias를 허용하는 production fencing은 아니다.
+
+RCU의 두 용도를 나눈다. release는 mmu_lock 쓰기·slots_lock·모든 vCPU mutex를 잡고, 단일 valid
+root와 refcount1(TDP 자체 참조만)을 검사한다. 모든 vCPU root 참조를 제거했고, notifier/MMU의
+writer·root 취득도 mmu_lock으로 배제한다. root를 list_del_rcu하고 local s->pages를 떼어
+page_private를 지운다. lockless RCU reader가 들고 있을 수 있는 local header는 바로 free하지 않는다.
+각 header에 ept_header_free_rcu를 걸어 grace period 뒤 slab만 free한다. 이 callback은 spt,
+page_private, adopt state, CXL byte를 읽거나 쓰지 않는다. 다음 adopt가 새 header/page_private를
+만들어도 이전 callback은 영향을 주지 않는다. root link는 RCU reader를 위해 그대로 둔다.
+
+일반 unlink의 tdp_mmu_free_sp_rcu_callback은 page_private와 재사용 bitmap을 건드린다.
+두 call_rcu 지점(root put과 subtree unlink)에서 CXL extent에 있는 sp만 pending_callbacks를
+증가시키고 callback 마지막 접근 뒤 감소시킨다. DRAM PT callback과 header-only callback은
+세지 않는다. release는 root를 분리한 뒤 이 수가0이면 기다리지 않고,0이 아니면 rcu_barrier한다.
+RUN/slots/root 생성이 배제된 상태이므로0에서 새 CXL callback이 생길 경로가 없다.
+VM 파괴의 원래 rcu_barrier는 유지해 adopt state의 수명을 보호한다. INIT의 기존 barrier도 유지한다.
+release ioctl flags의4/8은 waited/skipped 영수증이다. Firecracker는 이를 기록한 뒤0으로 지워
+기존 packet ABI2와 adopt 입력을 유지한다. 실제 waited/skipped 분포는 물리 suite에서 확인한다.
+
+이전 callback의 종료 없이 EPT page를 재사용하면 안 된다. header-only 회수만 늦췄고 일반 callback의
+조건부 대기는 유지했으므로 EPT 재사용 bitmap과 source 종료 후 byte 불변 조건은 같다.
+새 모듈은 INIT 없는 VM에서 기존 NULL 경로다. 새로운 RCU 경로는 아직 물리 검증 전이다.

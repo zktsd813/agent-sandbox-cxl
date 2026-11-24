@@ -1,23 +1,14 @@
 diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
-@@ -1244,6 +1244,9 @@
- };
- 
- struct kvm_arch {
+@@ -1246,0 +1247,3 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    struct kvm_ept_adopt_state *ept_adopt;
 +#endif
- 	unsigned long n_used_mmu_pages;
- 	unsigned long n_requested_mmu_pages;
- 	unsigned long n_max_mmu_pages;
 diff --git a/arch/x86/kvm/Kconfig b/arch/x86/kvm/Kconfig
 --- a/arch/x86/kvm/Kconfig
 +++ b/arch/x86/kvm/Kconfig
-@@ -62,6 +62,17 @@
- 	  will be called kvm.
- 
- 	  If unsure, say N.
+@@ -64,0 +65,11 @@
 +
 +config KVM_EPT_ADOPT
 +    bool "Experimental per-VM CXL EPT table adoption"
@@ -29,24 +20,12 @@ diff --git a/arch/x86/kvm/Kconfig b/arch/x86/kvm/Kconfig
 +      Adopt reconstructs local metadata around the same shared tables.
 +      All other KVM allocations remain ordinary host-local memory.
 +      Private laboratory ABI; never enable on production kernels.
- 
- config KVM_WERROR
- 	bool "Compile KVM with -Werror"
 diff --git a/arch/x86/kvm/mmu/mmu.c b/arch/x86/kvm/mmu/mmu.c
 --- a/arch/x86/kvm/mmu/mmu.c
 +++ b/arch/x86/kvm/mmu/mmu.c
-@@ -3672,6 +3672,7 @@
- 
- 	if (tdp_mmu_enabled) {
- 		root = kvm_tdp_mmu_get_vcpu_root_hpa(vcpu);
+@@ -3674,0 +3675 @@
 +        if (!VALID_PAGE(root)) { r = -ENOMEM; goto out_unlock; }
- 		mmu->root.hpa = root;
- 	} else if (shadow_root_level >= PT64_ROOT_4LEVEL) {
- 		root = mmu_alloc_root(vcpu, 0, 0, shadow_root_level);
-@@ -7159,3 +7160,17 @@
- 	if (kvm->arch.nx_huge_page_recovery_thread)
- 		kthread_stop(kvm->arch.nx_huge_page_recovery_thread);
- }
+@@ -7161,0 +7163,14 @@
 +
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +/* Nested lab only: L0 shadows L1 EPT writes made by the other L1. */
@@ -64,24 +43,15 @@ diff --git a/arch/x86/kvm/mmu/mmu.c b/arch/x86/kvm/mmu/mmu.c
 diff --git a/arch/x86/kvm/mmu/mmu_internal.h b/arch/x86/kvm/mmu/mmu_internal.h
 --- a/arch/x86/kvm/mmu/mmu_internal.h
 +++ b/arch/x86/kvm/mmu/mmu_internal.h
-@@ -129,6 +129,10 @@
- #ifdef CONFIG_X86_64
- 	/* Used for freeing the page asynchronously if it is a TDP MMU page. */
- 	struct rcu_head rcu_head;
+@@ -131,0 +132,4 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    struct kvm_ept_adopt_state *ept_adopt;
 +    struct list_head ept_adopt_link;
 +#endif
- #endif
- };
- 
 diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 --- a/arch/x86/kvm/mmu/tdp_mmu.c
 +++ b/arch/x86/kvm/mmu/tdp_mmu.c
-@@ -10,6 +10,81 @@
- 
- #include <asm/cmpxchg.h>
- #include <trace/events/kvm.h>
+@@ -12,0 +13,83 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +#include <linux/memremap.h>
 +#include <linux/uaccess.h>
@@ -94,10 +64,18 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    u64 base, bump, data_base, data_bytes;
 +    bool released, failed;
 +    spinlock_t lock;
++    atomic_t pending_callbacks;
 +    struct list_head pages;
 +    unsigned long *dram; /* One bit per 2 MiB, never shared. */
 +    DECLARE_BITMAP(reusable, KVM_EPT_ADOPT_BYTES / PAGE_SIZE);
 +};
++
++static bool ept_cxl_page(struct kvm_mmu_page *sp)
++{
++    struct kvm_ept_adopt_state *s = sp->ept_adopt;
++    return s && __pa(sp->spt) >= s->base &&
++           __pa(sp->spt) - s->base < KVM_EPT_ADOPT_BYTES;
++}
 +
 +bool kvm_ept_adopt_can_run(struct kvm *kvm)
 +{
@@ -157,13 +135,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    return true;
 +}
 +#endif
- 
- /* Initializes the TDP MMU for the VM, if enabled. */
- void kvm_mmu_init_tdp_mmu(struct kvm *kvm)
-@@ -49,10 +124,22 @@
- 	 * zapped roots will create new callbacks.
- 	 */
- 	rcu_barrier();
+@@ -51,0 +135,8 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (kvm->arch.ept_adopt) {
 +        struct kvm_ept_adopt_state *s = kvm->arch.ept_adopt;
@@ -172,28 +144,38 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +        kfree(kvm->arch.ept_adopt);
 +    }
 +#endif
- }
- 
- static void tdp_mmu_free_sp(struct kvm_mmu_page *sp)
- {
+@@ -55,0 +147,4 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (ept_adopt_free(sp))
 +        return;
 +#endif
- 	free_page((unsigned long)sp->spt);
- 	kmem_cache_free(mmu_page_header_cache, sp);
- }
-@@ -178,13 +265,26 @@
- 		    kvm_mmu_page_as_id(_root) != _as_id) {		\
- 		} else
- 
+@@ -67,0 +163,10 @@
++#ifdef CONFIG_KVM_EPT_ADOPT
++static void ept_header_free_rcu(struct rcu_head *head)
++{
++    struct kvm_mmu_page *sp = container_of(head, struct kvm_mmu_page, rcu_head);
++    /* Header only: no shared table, page_private, or adopt-state access. */
++    kmem_cache_free(mmu_page_header_cache, sp);
++}
++
++#endif
++
+@@ -72,0 +178,3 @@
++#ifdef CONFIG_KVM_EPT_ADOPT
++    struct kvm_ept_adopt_state *s = ept_cxl_page(sp) ? sp->ept_adopt : NULL;
++#endif
+@@ -73,0 +182,3 @@
++#ifdef CONFIG_KVM_EPT_ADOPT
++    if (s) atomic_dec(&s->pending_callbacks);
++#endif
+@@ -93,0 +205,3 @@
++#ifdef CONFIG_KVM_EPT_ADOPT
++    if (ept_cxl_page(root)) atomic_inc(&root->ept_adopt->pending_callbacks);
++#endif
+@@ -181 +295 @@
 -static struct kvm_mmu_page *tdp_mmu_alloc_sp(struct kvm_vcpu *vcpu)
 +static struct kvm_mmu_page *tdp_mmu_alloc_sp(struct kvm_vcpu *vcpu, int level, gfn_t gfn)
- {
- 	struct kvm_mmu_page *sp;
- 
- 	sp = kvm_mmu_memory_cache_alloc(&vcpu->arch.mmu_page_header_cache);
- 	sp->spt = kvm_mmu_memory_cache_alloc(&vcpu->arch.mmu_shadow_page_cache);
+@@ -187 +301,14 @@
 -
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    sp->ept_adopt = vcpu->kvm->arch.ept_adopt;
@@ -209,13 +191,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    }
 +    INIT_LIST_HEAD(&sp->ept_adopt_link);
 +#endif
- 	return sp;
- }
- 
-@@ -199,6 +299,15 @@
- 	sp->gfn = gfn;
- 	sp->ptep = sptep;
- 	sp->tdp_mmu_page = true;
+@@ -201,0 +329,9 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (sp->ept_adopt) {
 +        unsigned long flags;
@@ -225,35 +201,21 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    }
 +#endif
 +
- 
- 	trace_kvm_mmu_get_page(sp, true);
- }
-@@ -235,7 +344,10 @@
- 			goto out;
- 	}
- 
+@@ -238 +374,4 @@
 -	root = tdp_mmu_alloc_sp(vcpu);
 +	root = tdp_mmu_alloc_sp(vcpu, role.level, 0);
 +    if (!root) {
 +        return INVALID_PAGE;
 +    }
- 	tdp_mmu_init_sp(root, NULL, 0, role);
- 
- 	/*
-@@ -284,6 +396,9 @@
- 			      bool shared)
- {
- 	tdp_unaccount_mmu_page(kvm, sp);
+@@ -286,0 +426,3 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    ept_adopt_forget(sp);
 +#endif
- 
- 	if (!sp->nx_huge_page_disallowed)
- 		return;
-@@ -1047,6 +1162,26 @@
- 	int ret = RET_PF_RETRY;
- 
- 	kvm_mmu_hugepage_adjust(vcpu, fault);
+@@ -399,0 +542,3 @@
++#ifdef CONFIG_KVM_EPT_ADOPT
++    if (ept_cxl_page(sp)) atomic_inc(&sp->ept_adopt->pending_callbacks);
++#endif
+@@ -1049,0 +1195,20 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (kvm->arch.ept_adopt && !is_error_noslot_pfn(fault->pfn)) {
 +        struct kvm_ept_adopt_state *s = kvm->arch.ept_adopt;
@@ -274,35 +236,17 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    }
 +#endif
 +
- 
- 	trace_kvm_mmu_spte_requested(fault);
- 
-@@ -1077,7 +1212,8 @@
- 		 * The SPTE is either non-present or points to a huge page that
- 		 * needs to be split.
- 		 */
+@@ -1080 +1245,2 @@
 -		sp = tdp_mmu_alloc_sp(vcpu);
 +		sp = tdp_mmu_alloc_sp(vcpu, iter.level - 1, fault->gfn);
 +        if (!sp) { ret = -ENOMEM; goto retry; }
- 		tdp_mmu_init_child_sp(sp, &iter);
- 
- 		sp->nx_huge_page_disallowed = fault->huge_page_disallowed;
-@@ -1321,17 +1457,27 @@
- 	return spte_set;
- }
- 
+@@ -1324 +1490 @@
 -static struct kvm_mmu_page *__tdp_mmu_alloc_sp_for_split(gfp_t gfp)
 +static struct kvm_mmu_page *__tdp_mmu_alloc_sp_for_split(struct kvm *kvm, gfp_t gfp)
- {
- 	struct kvm_mmu_page *sp;
- 
- 	gfp |= __GFP_ZERO;
- 
+@@ -1330 +1496 @@
 -	sp = kmem_cache_alloc(mmu_page_header_cache, gfp);
 +	sp = kmem_cache_zalloc(mmu_page_header_cache, gfp);
- 	if (!sp)
- 		return NULL;
- 
+@@ -1334 +1500,11 @@
 -	sp->spt = (void *)__get_free_page(gfp);
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    sp->ept_adopt = kvm->arch.ept_adopt;
@@ -315,31 +259,13 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +#else
 +    sp->spt = (void *)get_zeroed_page(gfp);
 +#endif
- 	if (!sp->spt) {
- 		kmem_cache_free(mmu_page_header_cache, sp);
- 		return NULL;
-@@ -1355,7 +1501,7 @@
- 	 * If this allocation fails we drop the lock and retry with reclaim
- 	 * allowed.
- 	 */
+@@ -1358 +1534 @@
 -	sp = __tdp_mmu_alloc_sp_for_split(GFP_NOWAIT | __GFP_ACCOUNT);
 +	sp = __tdp_mmu_alloc_sp_for_split(kvm, GFP_NOWAIT | __GFP_ACCOUNT);
- 	if (sp)
- 		return sp;
- 
-@@ -1367,7 +1513,7 @@
- 		write_unlock(&kvm->mmu_lock);
- 
- 	iter->yielded = true;
+@@ -1370 +1546 @@
 -	sp = __tdp_mmu_alloc_sp_for_split(GFP_KERNEL_ACCOUNT);
 +	sp = __tdp_mmu_alloc_sp_for_split(kvm, GFP_KERNEL_ACCOUNT);
- 
- 	if (shared)
- 		read_lock(&kvm->mmu_lock);
-@@ -1815,3 +1961,394 @@
- 	 */
- 	return rcu_dereference(sptep);
- }
+@@ -1817,0 +1994,399 @@
 +
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +/* Walk only non-leaf tables. Leaf contents never participate in adoption. */
@@ -503,14 +429,22 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    list_for_each_entry(sp, &pages, ept_adopt_link)
 +        if (sp->ptep)
 +            tdp_unaccount_mmu_page(kvm, sp);
-+    write_unlock(&kvm->mmu_lock);
-+    synchronize_rcu();
++    /* Detach local page metadata before publication. RCU readers may still
++     * hold headers, so defer header free; that callback never touches CXL. */
 +    list_for_each_entry_safe(sp, next, &pages, ept_adopt_link) {
 +        set_page_private(virt_to_page(sp->spt), 0);
-+        kmem_cache_free(mmu_page_header_cache, sp);
++        list_del_init(&sp->ept_adopt_link);
++        call_rcu(&sp->rcu_head, ept_header_free_rcu);
 +    }
-+    /* Prior ordinary unlinks can have callbacks. None may survive release. */
-+    rcu_barrier();
++    write_unlock(&kvm->mmu_lock);
++    /* RUNs/slots and root acquisition are excluded. A zero count now cannot
++     * become nonzero until the next adopt. Count decrements after last access. */
++    if (atomic_read(&s->pending_callbacks)) {
++        q->flags = 4;
++        rcu_barrier();
++    } else {
++        q->flags = 8;
++    }
 +    return 0;
 +}
 +
@@ -734,10 +668,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -6781,6 +6781,13 @@
- 	} u;
- 
- 	switch (ioctl) {
+@@ -6783,0 +6784,7 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    case KVM_EPT_TIER:
 +        return kvm_ept_tier_ioctl(kvm, arg);
@@ -745,21 +676,12 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +    case KVM_EPT_ADOPT:
 +        return kvm_ept_adopt_ioctl(kvm, ioctl, arg);
 +#endif
- 	case KVM_SET_TSS_ADDR:
- 		r = kvm_vm_ioctl_set_tss_addr(kvm, arg);
- 		break;
-@@ -11104,7 +11111,10 @@
- 	struct kvm_queued_exception *ex = &vcpu->arch.exception;
- 	struct kvm_run *kvm_run = vcpu->run;
- 	int r;
+@@ -11107 +11114,4 @@
 -
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (!kvm_ept_adopt_can_run(vcpu->kvm) && !kvm_run->immediate_exit)
 +        return -EIO;
 +#endif
- 	vcpu_load(vcpu);
- 	kvm_sigset_activate(vcpu);
- 	kvm_run->flags = 0;
 diff --git a/include/linux/kvm_dax.h b/include/linux/kvm_dax.h
 new file mode 100644
 --- /dev/null
@@ -783,19 +705,13 @@ new file mode 100644
 diff --git a/include/linux/kvm_host.h b/include/linux/kvm_host.h
 --- a/include/linux/kvm_host.h
 +++ b/include/linux/kvm_host.h
-@@ -38,6 +38,7 @@
- #include <asm/signal.h>
- 
- #include <linux/kvm.h>
+@@ -40,0 +41 @@
 +#include <linux/kvm_dax.h>
- #include <linux/kvm_para.h>
- 
- #include <linux/kvm_types.h>
 diff --git a/include/uapi/linux/kvm_dax.h b/include/uapi/linux/kvm_dax.h
 new file mode 100644
 --- /dev/null
 +++ b/include/uapi/linux/kvm_dax.h
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,24 @@
 +/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 +#ifndef _UAPI_LINUX_KVM_DAX_H
 +#define _UAPI_LINUX_KVM_DAX_H
@@ -805,6 +721,8 @@ new file mode 100644
 +#define KVM_EPT_MAX_VCPUS 8
 +#define KVM_EPT_ADOPT_INIT 1
 +#define KVM_EPT_ADOPT_WAIT 2
++#define KVM_EPT_RELEASE_RCU_WAITED 4
++#define KVM_EPT_RELEASE_RCU_SKIPPED 8
 +#define KVM_EPT_ADOPT_BYTES (16ULL << 20)
 +struct kvm_ept_adopt {
 +    __u64 base, bump, root; /* Physical extent base; byte offsets bump/root. */
@@ -821,10 +739,7 @@ new file mode 100644
 diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
 --- a/virt/kvm/kvm_main.c
 +++ b/virt/kvm/kvm_main.c
-@@ -6264,3 +6264,20 @@
- 
- 	return init_context.err;
- }
+@@ -6266,0 +6267,17 @@
 +
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +/* One linear memslot may span multiple devdax and local-overlay VMAs.

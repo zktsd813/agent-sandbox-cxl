@@ -70,3 +70,37 @@ packet을 보내며, destination은 무효화·대조 후 자신을 owner로 sfe
 run 시작의 A zero+writeback → B invalidate는 EPT와 metadata 예약 범위만 대상으로 한다.
 line 수와 시각을 report에 남긴다. 초기화 전 VM0·장치 사용자0과 새 B run 경로를 요구한다.
 협력적 소유권의 한계와 notifier 근거는 [EPT_ADOPT.md](EPT_ADOPT.md)에 있다.
+
+## 병렬 정리와 release 무효화 (26)
+
+원래 자리 RAM view와 EPT 정리 view는 promotion/EptAdoptInit에서 MAP_POPULATE하고 run 동안 재사용한다.
+hash도 같은 populate된 alias를 쓴다. import마다 home view를 새 mmap하지 않는다.
+RAM bitmap을 word 단위로 N개의 연속 구간에 나누므로 page가 빠지거나 겹치지 않는다.
+FC_FLUSH_CPUS로 각 worker에 NUMA0 affinity를 명시한다. 모든 worker가 자기 cache 명령 뒤 fence하고
+parent가 전부 join한다. parent의 fence만으로 다른 core의 writeback 완료를 보장한다고 가정하지 않는다.
+빈 CPU env는 기존 한 thread 경로다. line 수는 실제 cache 명령을 발행한 page 수×64로 센다.
+
+선택적 release-invalidate는 packet 송신 뒤 retire의 PROT_NONE 이후 RAM 전체를 background로 비운다.
+다음 import는 진행 중인 작업을 join하고 local clean 표시를 한 번만 소비한다. 표시가 없으면 기존
+record 기반 RAM 무효화다. 어느 경우든 EPT·metadata·mailbox 무효화와 owner 대조는 생략하지 않는다.
+표시는 process-local이며 source generation을 넘겨 공유하지 않고 새 VMM은 항상 표시 없이 시작한다.
+실험 run 중 crash recovery나 임의 RAM alias 접근을 지원하지 않는다.
+
+source는 release 전에 모든 dirty line을 내려썼다. retire 뒤 guest mapping은 PROT_NONE이고 vCPU·I/O·
+subscriber는 RAM을 만지지 않는다. maintenance view는 flush와 owning 상태의 hash/계층 복사에만 쓴다.
+따라서 정상 코드에서 nonowner 기간에 그 host에 새 stale RAM line을 만드는 load가 없다.
+남는 위험은 CPU의 speculative load·hardware prefetch다. 다른 metadata는 RAM 밖에 떨어져 있고,
+background는 load 대신 clflushopt만 발행하지만 이것이 모든 마이크로아키텍처의 speculative refill을
+금지하는 증명은 아니다. 이 모드는 실험용 기본 꺼짐이며 반복 hash·guest 검증으로 물리 효과를 검증한다.
+
+`release-invalidate` fault는 background 명령만 건너뛰고 완료 표시를 거짓으로 남긴다.
+다음 import는 RAM 무효화를 건너뛰므로 source가 보유한 stale line이 남으면 hash가 재개 전에 검출해야 한다.
+첫 hop의 B에는 clean 표시가 없으므로 검출 지점은 보통 다음 A import다. eviction으로 항상 mismatch가
+생기는 것은 아니다. suite는 일반 오류/SSH 실패를 성공으로 세지 않고 METAL_HASH_REJECT와 정지·cleanup
+영수증을 요구하며 미검출이면 중단한다. coherent memfd 시험은 실제 비일관 검출을 입증하지 않는다.
+
+preclean은 source running dirty 발행 → 같은 persistent TCP로 manifest 전송 → observer EptAdoptClean의
+preinvalidate까지 연결한다. guest 쓰기 완료 후 호출하고 마지막 export record는 이후 쓰기를 포함한다.
+consumed epoch의 임시파일·rename은 제거했다. run-scoped Shared의 메모리 값만 보존하며 crash 복구는 없다.
+`noncoherent::complete`의 mailbox/identity 검사는 정확성 계약이므로 timing에도 남긴다. lab oracle gate와
+hash executable은 timing에 실행하지 않는다. 세부 hot-path 점검표는 `.codex-runs/26.report.md`에 있다.

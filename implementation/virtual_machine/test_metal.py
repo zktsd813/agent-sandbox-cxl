@@ -27,7 +27,7 @@ class MetalTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):metal.thread_cpus('fc_vcpu 2',2)
 
     def test_all_cli_entrypoints_parse(self):
-        for command in ['plan','preflight','run','root-check','dry-run','inspect','send','receive','probe','suite','initialize','idle']:
+        for command in ['plan','preflight','run','root-check','dry-run','inspect','agent','probe','suite','initialize','idle']:
             proc=subprocess.run(['python3',str(metal.HERE/'metal.py'),command,'--help'],capture_output=True,text=True)
             self.assertEqual(proc.returncode,0,proc.stderr)
 
@@ -56,25 +56,43 @@ class MetalTests(unittest.TestCase):
                 for c in struct.pack('!I',5)+b'hello':b.send(bytes([c]))
             thread=threading.Thread(target=writer);thread.start()
             self.assertEqual(metal.receive_frame(a),b'hello');thread.join()
-    def test_tcp_packet_proof_and_ack(self):
+    def test_resident_agents_reuse_tcp_and_processes_for_both_directions(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp);source=root/'a';target=root/'b';source.mkdir();target.mkdir()
-            (source/'ept.packet').write_bytes(b'existing-worker-packet')
-            proof={'pages':[1,4],'ram':[7]*16,'ept':[8]*8,'bump':4096}
-            (source/'proof.json').write_text(json.dumps(proof))
-            # Use a local accepted socket; mock only binding to discover an ephemeral port.
-            probe=socket.socket();probe.bind(('127.0.0.1',0));port=probe.getsockname()[1];probe.close()
-            failures=[]
-            def receiver():
-                try:metal.transfer_receive('127.0.0.1',port,'nonce',target,False)
-                except Exception as e:failures.append(e)
-            t=threading.Thread(target=receiver);t.start()
-            for _ in range(100):
-                try:row=metal.transfer_send('127.0.0.1',port,'nonce',source,True);break
-                except ConnectionRefusedError:time.sleep(.01)
-            t.join(5);self.assertFalse(t.is_alive());self.assertFalse(failures)
-            self.assertEqual(row['receiver']['packet_sha256'],metal.sha(b'existing-worker-packet'))
-            self.assertEqual(json.loads((target/'proof.json').read_text()),proof)
+            result=metal.dry_agent_hops(Path(tmp))
+        self.assertEqual([r['source'] for r in result['hops']],['A','B','A','B'])
+        self.assertEqual(len(set(result['agent_pids'].values())),2)
+        for row in result['hops']:
+            self.assertGreater(row['stop_ns'],0)
+            self.assertEqual(row['endpoint'],'guest_ack')
+        self.assertTrue(result['guest_fifo_event'])
+
+    def test_agent_rejects_foreign_tokens_and_unknown_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent=metal.Agent(tmp,'expected')
+            with self.assertRaisesRegex(RuntimeError,'Unknown agent command'):agent.command(dict(op='bad'))
+            left,right=socket.socketpair()
+            with left,right:
+                agent.peer=left;thread=threading.Thread(target=agent.peer_loop);thread.start()
+                metal.send_frame(right,json.dumps(dict(op='ping',token='foreign')).encode())
+                error=agent.replies.get(timeout=1);thread.join(1)
+                self.assertIn('Foreign agent token',str(error));self.assertFalse(thread.is_alive())
+        self.assertEqual(metal.flush_cpu_list('4-6,8'),[4,5,6,8])
+        for spec in ['','garbage','4-2']:
+            with self.assertRaises(RuntimeError):metal.flush_cpu_list(spec)
+
+    def test_log_partial_lines_and_monotonic_components(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/'log';p.write_text('prefix GUEST_ACK_JSON {"ack":')
+            tail=metal.LogTail(p);tail.poll();self.assertEqual(tail.rows,[])
+            with p.open('a') as f:f.write('9}\n')
+            self.assertEqual(tail.wait('GUEST_ACK_JSON',lambda r:True,.1),{'ack':9})
+            tail.poll();self.assertEqual(tail.rows,[])
+        row=dict(packet_sent_ns=200,export_timing=dict(start_ns=100,stamps_ns=dict(pause_request=100)),receiver=dict(packet_received_ns=9000,
+            import_timing=dict(stamps_ns=dict(resume=9200)),guest_ack=dict(ack=9300)))
+        result=metal.stop_components(row,20)
+        self.assertEqual(result['stop_ns'],410)  # Clocks deliberately differ by 9us.
+        with self.assertRaises(RuntimeError):metal.stop_components(dict(row,packet_sent_ns=0),20)
+
     def test_cleanup_attempts_both_hosts_after_one_failure(self):
         c=metal.Metal.__new__(metal.Metal);c.active=[('A','/owned/a'),('B','/owned/b')]
         with patch.object(c,'shell',side_effect=[RuntimeError('A unavailable'),('','b-cleanup')]) as shell,patch.object(c,'fetch_bytes'):
@@ -99,11 +117,13 @@ class MetalTests(unittest.TestCase):
     def test_suite_order_and_400_hop_blocks(self):
         cases=metal.suite_cases();names=[name for name,_ in cases]
         self.assertEqual(names[:5],['smoke','dirty-1','dirty-2','race-2','tier-smoke'])
-        self.assertEqual(len(cases),16)
-        self.assertTrue(all(name.startswith('fault-') for name in names[5:9]))
-        self.assertTrue(all(name.startswith('swe-') for name in names[9:12]))
-        self.assertEqual(names[12:],['time-A1','time-B1','time-A2','time-B2'])
-        self.assertEqual([row['baseline'] for _,row in cases[12:]],[False,True,False,True])
+        self.assertEqual(len(cases),29)
+        self.assertTrue(all(name.startswith('fault-') for name in names[5:10]))
+        self.assertTrue(all(name.startswith('swe-') for name in names[10:13]))
+        for i in range(13,29,4):
+            self.assertEqual([row['baseline'] for _,row in cases[i:i+4]],[False,True,False,True])
+        self.assertTrue(all(row['preclean'] for _,row in cases[21:25]))
+        self.assertTrue(all(row['release_invalidate'] for _,row in cases[25:29]))
 
     def test_initialization_rejects_open_devices_and_visibility_errors(self):
         from types import SimpleNamespace

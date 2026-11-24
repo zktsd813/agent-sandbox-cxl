@@ -581,6 +581,9 @@ static void guest_heartbeat(int sleeping, int quiet)
     if(changed_pages>dirty_words/512) {fprintf(stderr,"dirty page count outside payload\n");exit(1);}
     uint64_t dirty_epoch=0;
     int timing=env_enabled("LAB_HEARTBEAT_TIMING");
+    const char *poll_setting=getenv("LAB_HEARTBEAT_POLL_US");
+    unsigned poll_us=poll_setting?strtoul(poll_setting,NULL,10):(sleeping==2?1000:100);
+    if (poll_us>1000000) {fprintf(stderr,"heartbeat polling interval\n");exit(1);}
     const unsigned spins=128;
     uint64_t previous_clock=0,previous_tsc=0;
     atomic_store_explicit(&hb->magic, HB_MAGIC, memory_order_release);
@@ -640,7 +643,7 @@ static void guest_heartbeat(int sleeping, int quiet)
             }
             previous = epoch;
         }
-        if (sleeping) usleep(sleeping == 2 ? 1000 : 100);
+        if (sleeping) usleep(poll_us);
         else for (unsigned spin = 0; spin < spins; spin++) __asm__ __volatile__("pause");
     }
 }

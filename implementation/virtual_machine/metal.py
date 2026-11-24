@@ -12,6 +12,8 @@ import json
 import os
 from pathlib import Path
 import re
+import queue
+import statistics
 import secrets
 import shlex
 import socket
@@ -121,35 +123,164 @@ def receive_frame(s):
     size=struct.unpack('!I',exact(s,4))[0];require(size<=MAX_FRAME,'Oversized TCP frame')
     return exact(s,size)
 
-def transfer_send(peer, port, token, directory, proof):
-    start=time.monotonic_ns();packet=(Path(directory)/'ept.packet').read_bytes()
-    require(0<len(packet)<65536,'State packet bounds')
-    envelope=json.dumps(dict(token=token,packet=base64.b64encode(packet).decode(),
-        proof=(Path(directory)/'proof.json').read_text() if proof else None)).encode()
-    with socket.create_connection((peer,port),timeout=180) as s:
-        connected=time.monotonic_ns();send_frame(s,envelope);sent=time.monotonic_ns()
-        ack=receive_frame(s);finished=time.monotonic_ns()
-    result=json.loads(ack);require(result['ok'] and result['packet_sha256']==sha(packet),'Peer rejected handoff')
-    return dict(packet_bytes=len(packet),wire_bytes=4+len(envelope),ack_bytes=4+len(ack),
-        connect_ns=connected-start,send_ns=sent-connected,ack_wait_ns=finished-sent,
-        source_monotonic_ns=[start,connected,sent,finished],source_wall_ns=time.time_ns(),receiver=result)
+class LogTail:
+    """Keep offsets and partial lines; a poll never rescans an old log."""
+    def __init__(self, path):
+        self.path=Path(path);self.offset=0;self.pending='';self.rows=[]
+    def poll(self):
+        if not self.path.exists():return
+        with self.path.open() as stream:
+            stream.seek(self.offset);data=stream.read();self.offset=stream.tell()
+        lines=(self.pending+data).split('\n');self.pending=lines.pop()
+        for line in lines:
+            require('Kernel panic' not in line and 'TRACE_FATAL' not in line,'Guest failed: '+line)
+            for marker in ['RESTORE_TIMING ', 'GUEST_ACK_JSON ', 'EPT_RELEASE_JSON ']:
+                if marker in line:
+                    self.rows.append((marker.strip(),json.loads(line.split(marker,1)[1])));break
+            else:
+                start=line.find('{"event":')
+                if start>=0:
+                    try:self.rows.append(('guest',json.loads(line[start:])))
+                    except json.JSONDecodeError:pass
+    def wait(self, marker, match, timeout):
+        deadline=time.monotonic()+timeout
+        while True:
+            self.poll()
+            for i,(kind,row) in enumerate(self.rows):
+                if kind==marker and match(row):
+                    self.rows.pop(i);return row
+            require(time.monotonic()<deadline,'Log event timeout: '+marker)
+            time.sleep(.0005)
 
-def transfer_receive(bind, port, token, directory, import_packet=True):
-    with socket.socket() as listener:
-        listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
-        listener.bind((bind,port));listener.listen(1);listener.settimeout(180)
-        print(json.dumps({'listening':listener.getsockname()[1]}),flush=True)
-        with listener.accept()[0] as s:
-            s.settimeout(180);received=time.monotonic_ns();raw=receive_frame(s)
-            message=json.loads(raw);require(secrets.compare_digest(message['token'],token),'Foreign handoff token')
-            packet=base64.b64decode(message['packet'],validate=True);require(0<len(packet)<65536,'Invalid state packet')
-            (Path(directory)/'ept.packet').write_bytes(packet)
-            if message['proof'] is not None: (Path(directory)/'proof.json').write_text(message['proof'])
-            if import_packet: api(directory,'/actions','PUT',{'action_type':'EptAdoptImport'})
-            done=time.monotonic_ns();reply=dict(ok=True,packet_sha256=sha(packet),wire_bytes=len(raw)+4,
-                receiver_monotonic_ns=[received,done],receiver_wall_ns=time.time_ns())
-            send_frame(s,json.dumps(reply).encode())
-            return reply
+class Agent:
+    """One run-scoped process per host; one full-duplex TCP connection."""
+    def __init__(self, directory, token, hashes=False, heartbeat=False):
+        self.directory=Path(directory);self.token=token;self.hashes=hashes;self.heartbeat=heartbeat
+        self.guest=LogTail(self.directory/'fc.log');self.vmm=LogTail(self.directory/'vmm.log')
+        self.peer=None;self.ready=threading.Event();self.replies=queue.Queue();self.send_lock=threading.Lock()
+    def attach(self, connection):
+        self.peer=connection;connection.settimeout(None);connection.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
+        threading.Thread(target=self.peer_loop,daemon=True).start();self.ready.set()
+    def send(self, message):
+        require(self.ready.wait(30),'Agent peer unavailable')
+        data=json.dumps(dict(message,token=self.token)).encode()
+        with self.send_lock:send_frame(self.peer,data)
+        return len(data)+4
+    def request(self, op, **body):
+        self.send(dict(op=op,**body));reply=self.replies.get(timeout=180)
+        if isinstance(reply,Exception):raise reply
+        require(reply.get('ok'),str(reply));return reply['result']
+    def action(self, name):return api(self.directory,'/actions','PUT',dict(action_type=name))
+    def peer_loop(self):
+        try:
+            while True:
+                raw=receive_frame(self.peer);received=time.monotonic_ns();message=json.loads(raw)
+                require(secrets.compare_digest(message['token'],self.token),'Foreign agent token')
+                if 'ok' in message:self.replies.put(message);continue
+                try:
+                    if message['op']=='ping':result={}
+                    elif message['op']=='preinvalidate':
+                        (self.directory/'memory-manifest.json').write_text(message['manifest'])
+                        self.action('EptAdoptRetire');self.action('EptAdoptClean');result={}
+                    elif message['op']=='packet':
+                        packet=base64.b64decode(message['packet'],validate=True)
+                        require(0<len(packet)<65536,'State packet bounds')
+                        (self.directory/'ept.packet').write_bytes(packet)
+                        if message['proof'] is not None:(self.directory/'proof.json').write_text(message['proof'])
+                        self.action('EptAdoptImport')
+                        timing=self.vmm.wait('RESTORE_TIMING',lambda r:r['scope']=='ept_import',5)
+                        ack=None
+                        if self.heartbeat:
+                            ack=self.vmm.wait('GUEST_ACK_JSON',lambda r:r['import_start']==timing['start_ns'],6)
+                            require(ack.get('ack') is not None,'Guest ACK timeout')
+                        result=dict(ok=True,wire_bytes=len(raw)+4,packet_sha256=sha(packet),packet_received_ns=received,import_timing=timing,guest_ack=ack)
+                    else:raise RuntimeError('Unknown peer operation')
+                    self.send(dict(ok=True,result=result))
+                except Exception as e:self.send(dict(ok=False,error=str(e)))
+        except Exception as e:self.replies.put(e)
+    def command(self, message):
+        op=message['op']
+        if op=='api':return api(self.directory,message['path'],message['method'],message['body'])
+        if op=='write':
+            (self.directory/message['name']).write_bytes(base64.b64decode(message['data'],validate=True));return {}
+        if op=='read':return dict(data=base64.b64encode((self.directory/message['name']).read_bytes()).decode())
+        if op=='event':return self.guest.wait('guest',lambda r:r.get('event')==message['event'] and (message.get('label') is None or r.get('label')==message['label']),message.get('timeout',180))
+        if op=='guest':
+            fd=os.open(self.directory/'input',os.O_WRONLY|os.O_NONBLOCK)
+            try:os.write(fd,(message['command']+'\n').encode())
+            finally:os.close(fd)
+            return self.command(dict(op='event',event=message['event'],label=message['label'],timeout=message['timeout']))
+        if op=='rtt':
+            samples=[]
+            for _ in range(message.get('samples',21)):
+                started=time.monotonic_ns();self.request('ping');samples.append(time.monotonic_ns()-started)
+            return dict(samples_ns=samples,median_ns=int(statistics.median(samples)))
+        if op=='preclean':
+            self.action('EptAdoptClean')
+            return self.request('preinvalidate',manifest=(self.directory/'memory-manifest.json').read_text())
+        if op=='hop':
+            self.action('EptAdoptExport')
+            packet=(self.directory/'ept.packet').read_bytes();require(0<len(packet)<65536,'State packet bounds')
+            proof=(self.directory/'proof.json').read_text() if self.hashes else None
+            timing=self.vmm.wait('RESTORE_TIMING',lambda r:r['scope']=='ept_export',5)
+            self.vmm.poll()
+            releases=[r for kind,r in self.vmm.rows if kind=='EPT_RELEASE_JSON'];self.vmm.rows=[(k,r) for k,r in self.vmm.rows if k!='EPT_RELEASE_JSON']
+            wire_bytes=self.send(dict(op='packet',packet=base64.b64encode(packet).decode(),proof=proof));sent=time.monotonic_ns()
+            # This API begins only after sendall. The destination imports concurrently.
+            self.action('EptAdoptRetire')
+            reply=self.replies.get(timeout=180)
+            if isinstance(reply,Exception):raise reply
+            require(reply.get('ok'),str(reply));receiver=reply['result']
+            require(receiver['packet_sha256']==sha(packet),'Peer packet mismatch')
+            return dict(packet_bytes=len(packet),wire_bytes=wire_bytes,packet_sent_ns=sent,export_timing=timing,receiver=receiver,proof=proof,release_receipts=releases)
+        raise RuntimeError('Unknown agent command: '+op)
+
+def agent_main(a):
+    agent=Agent(a.directory,a.token,a.hashes,a.heartbeat)
+    if a.bind:
+        listener=socket.socket();listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+        listener.bind((a.bind,a.port));listener.listen(1);listener.settimeout(60)
+        print(json.dumps(dict(listening=listener.getsockname()[1])),flush=True)
+        connection,_=listener.accept();listener.close();agent.attach(connection)
+    else:
+        agent.attach(socket.create_connection((a.peer_ip,a.port),timeout=60))
+    print(json.dumps(dict(ready=True)),flush=True)
+    try:
+        for line in sys.stdin:
+            message=json.loads(line)
+            if message['op']=='quit':print(json.dumps(dict(ok=True,result={})),flush=True);break
+            try:reply=dict(ok=True,result=agent.command(message))
+            except Exception as e:reply=dict(ok=False,error=str(e))
+            print(json.dumps(reply),flush=True)
+    finally:
+        agent.peer.shutdown(socket.SHUT_RDWR);agent.peer.close()
+
+class AgentClient:
+    def __init__(self, argv, stderr):
+        self.process=subprocess.Popen(argv,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=stderr,text=True,bufsize=1)
+    def read(self, timeout=180):
+        import select
+        require(select.select([self.process.stdout],[],[],timeout)[0],'Agent response timeout')
+        line=self.process.stdout.readline();require(line,'Agent exited');return json.loads(line)
+    def call(self, op, **body):
+        self.process.stdin.write(json.dumps(dict(op=op,**body))+'\n');self.process.stdin.flush()
+        reply=self.read(body.get('timeout',180)+10);require(reply.get('ok'),str(reply));return reply['result']
+    def close(self):
+        try:
+            if self.process.poll() is None:self.call('quit')
+        finally:
+            try:self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:self.process.terminate();self.process.wait(timeout=10)
+            self.process.stdin.close();self.process.stdout.close()
+
+def stop_components(row, rtt_ns):
+    source=row['packet_sent_ns']-row['export_timing']['stamps_ns']['pause_request']
+    r=row['receiver'];ack=r['guest_ack']
+    target=(ack['ack'] if ack else r['import_timing']['stamps_ns']['resume'])-r['packet_received_ns']
+    require(source>=0 and target>=0,'Invalid local monotonic interval')
+    return dict(source_pause_to_sent_ns=source,rtt_median_ns=rtt_ns,transport_estimate_ns=rtt_ns//2,
+                receiver_packet_to_ack_ns=target,stop_ns=source+rtt_ns//2+target,
+                endpoint='guest_ack' if ack else 'resume',transport_is_estimate=True)
 
 def build_id(path):
     data=Path(path).read_bytes()
@@ -166,7 +297,17 @@ def build_id(path):
             return note[16:].hex()
     raise ValueError('Module build ID missing')
 
-def inspect_host(devices, bundle, budget_gib):
+def flush_cpu_list(spec):
+    cpus=[]
+    for part in spec.split(','):
+        require(re.fullmatch(r'\d+(?:-\d+)?',part) is not None,'Invalid flush CPU list')
+        ends=part.split('-');first=int(ends[0]);last=int(ends[-1])
+        require(first<=last<1024,'Invalid flush CPU range')
+        cpus.extend(range(first,last+1))
+    require(len(cpus)==len(set(cpus)),'Duplicate flush CPUs')
+    return cpus
+
+def inspect_host(devices, bundle, budget_gib, flush_spec="4"):
     """Read sysfs/proc and ordinary files; never open /dev/dax or /dev/kvm."""
     def text(path):
         try: return Path(path).read_text().strip()
@@ -186,6 +327,9 @@ def inspect_host(devices, bundle, budget_gib):
         if len(fields)>2 and (fields[2]=='firecracker' or fields[2].startswith('qemu-system')): result['processes'].append(line)
     result['code_hashes']={name:file_sha(HERE/name) for name in ['metal.py','handoff_bench.py','ept_adopt.py','lab.py','nfs_bench.py','verify_swe_handoff.py','experiment_sources.py']}
     result['lsmod']=command('lsmod')
+    result['flush_cpus']=flush_cpu_list(flush_spec)
+    for cpu in [*result['flush_cpus'],12]:
+        if not Path(f'/sys/devices/system/cpu/cpu{cpu}/node0').exists():result['failures'].append(f'CPU {cpu} is not on NUMA0')
     for name in ['kvm','kvm_intel','kvm_amd','pool_memory_module']:
         p=Path('/sys/module')/name
         if p.exists():
@@ -208,7 +352,7 @@ def inspect_host(devices, bundle, budget_gib):
             if actual!=expected:result['failures'].append('asset mismatch '+name)
     else: result['failures'].append('missing bundle SHA256SUMS')
     result['kvm_parameters']={str(p):text(p) for p in [Path('/sys/module/kvm/parameters/dax_nested_root_sync'),Path('/sys/module/kvm/parameters/nx_huge_pages')]}
-    result['cpu_topology']={str(i):[text(f'/sys/devices/system/cpu/cpu{i}/topology/{field}') for field in ['physical_package_id','core_id','thread_siblings_list']] for i in range(4)}
+    result['cpu_topology']={str(i):[text(f'/sys/devices/system/cpu/cpu{i}/topology/{field}') for field in ['physical_package_id','core_id','thread_siblings_list']] for i in sorted(set(range(4))|set(result['flush_cpus'])|{12})}
     return result
 
 def compare_hosts(a,b):
@@ -232,7 +376,7 @@ class Metal(HandoffController):
         self.fixture=read_json(self.bundle/'manifest.json');self.trace=self.fixture['traces'][a.name]
         self.root=self.out/'workers';self.remote_run=remote_run(a)
         self.workers={r:Sandbox(vm=1,role=r,epoch=1,tier='dram') for r in ['A','B']}
-        self.config={};self.token=secrets.token_hex(16)
+        self.config={};self.token=secrets.token_hex(16);self.agents={};self.agent_logs=[];self.rtt={}
         for role,s in self.workers.items():
             s.directory=str((self.root if role=='A' else self.remote_run)/role)
             s.plan=s.directory+'/memory-plan.json';s.report=s.directory+'/memory-report.json';s.manifest_path=s.directory+'/memory-manifest.json'
@@ -244,14 +388,22 @@ class Metal(HandoffController):
         raw=r.stdout.decode();file=self.raw(kind,raw+r.stderr.decode());require(r.returncode==0,f'{role} {kind} failed: {r.stderr.decode()}')
         return raw,file
     def fetch_bytes(self,role,path,kind='fetch'):
+        if role in self.agents:
+            data=base64.b64decode(self.agents[role].call('read',name=Path(path).name)['data'])
+            name=f'{len(self.receipts):04d}-{kind}.bin';(self.out/name).write_bytes(data)
+            self.receipts.append(dict(file=name,kind=kind,sha256=sha(data)));return data
         r=subprocess.run(self.host_command(role,['cat',path]),capture_output=True,check=True,timeout=180)
         data=r.stdout;name=f'{len(self.receipts):04d}-{kind}.bin';(self.out/name).write_bytes(data)
         self.receipts.append(dict(file=name,kind=kind,sha256=sha(data)));return data
     def write_bytes(self,role,path,data,kind='write',after=''):
         require(not after,'No lab shell callbacks')
+        if role in self.agents:
+            self.agents[role].call('write',name=Path(path).name,data=base64.b64encode(data).decode());return
         script='from pathlib import Path;import sys;p=Path(sys.argv[1]);p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(sys.stdin.buffer.read())'
         subprocess.run(self.host_command(role,['python3','-c',script,path]),input=data,check=True,timeout=180)
     def api(self,role,directory,path,method,body):
+        if role in self.agents:
+            row=self.agents[role].call('api',path=path,method=method,body=body);self.api_events.append(dict(row,role=role,path=path));return row
         script="import sys;sys.path.insert(0,sys.argv[1]);import metal,json;metal.api(*sys.argv[2:5],json.loads(sys.argv[5]))"
         code=HERE if role=='A' else self.args.remote_root/'code'
         started=time.monotonic_ns()
@@ -267,6 +419,7 @@ class Metal(HandoffController):
             FC_EPT_DEVICE=l['ept']['device'],FC_EPT_OFFSET=str(l['ept']['offset']),FC_EPT_PHYS=str(l['ept']['phys']),
             FC_EPT_DATA_BASE=str(l['ram']['phys']),FC_EPT_DATA_BYTES=str(l['ram']['bytes']),
             FC_METADATA_DEVICE=l['metadata']['device'],FC_METAL_DAX_DEVICES=','.join(l['devices']),
+            FC_FLUSH_CPUS=a.flush_cpus,FC_RELEASE_INVALIDATE=str(int(a.release_invalidate)),
             FC_EPT_TIER_REQUEST=s.directory+'/tier.json',FC_EPT_FAIL=a.fail or '',FC_METAL_WORKLOAD=a.workload or 'swe')
         if a.hashes:env.update(FC_METAL_PROOF=s.directory+'/proof.json',FC_METAL_PAGE_HASH=str(b/'page-hash'))
         if a.workload:env.update(FC_BENCH_EPOCH_GPA=str(64*MIB),FC_BENCH_INITIAL_EPOCH='1')
@@ -275,7 +428,8 @@ class Metal(HandoffController):
         s.api_sock='/tmp/fcm-'+sha(s.directory.encode())[:16]+'.sock'
         self.shell(role,f'test ! -e {shlex.quote(s.directory)}\nmkdir -p {shlex.quote(s.directory)}\nmkfifo {s.directory}/input\nln -s {shlex.quote(str(image_path))} {s.directory}/data.raw\nrm -f {s.api_sock}\nln -s {s.api_sock} {s.directory}/api.sock','worker-directory')
         self.write_bytes(role,s.directory+'/environment.json',json.dumps(env).encode())
-        launch='\n'.join('export '+shlex.quote(k+'='+v) for k,v in env.items())
+        launch='unset FC_DIRTY_ORACLE FC_DIRTY_OUTPUT FC_METAL_PROOF FC_METAL_PAGE_HASH FC_BENCH_EPOCH_GPA\n'
+        launch+='\n'.join('export '+shlex.quote(k+'='+v) for k,v in env.items())
         launch+='\ncd '+shlex.quote(s.directory)+'\nexec '+quoted([b/'firecracker','--no-seccomp','--api-sock',s.api_sock,'--log-path',s.directory+'/vmm.log'])+'\n'
         self.write_bytes(role,s.directory+'/launch.sh',launch.encode())
         self.shell(role,f'nohup bash -c {shlex.quote("exec 3<>"+s.directory+"/input; exec bash "+s.directory+"/launch.sh <&3")} > {s.directory}/fc.log 2> {s.directory}/stderr.log &\np=$!\npython3 - "$p" {s.directory}/fc.pid <<\'PID\'\nimport pathlib,sys\np=sys.argv[1];text=pathlib.Path("/proc/"+p+"/stat").read_text();start=text[text.rfind(")")+2:].split()[19];pathlib.Path(sys.argv[2]).write_text(p+" "+start+"\\n")\nPID\nfor i in $(seq 1 1000); do test ! -S {s.directory}/api.sock || exit 0; kill -0 "$p"; sleep .02; done\nexit 1','launch')
@@ -303,37 +457,52 @@ class Metal(HandoffController):
         self.write_json('A',s.plan,dict(operation='export',vm_id='1',run_epoch='1',pool_path=l['devices'][0]))
         self.api('A',s.directory,'/actions','PUT',{'action_type':'MemoryTier'})
         self.resume(s);s.tier='cxl'
+    def start_agents(self):
+        for role in ['B','A']:
+            code=HERE/'metal.py' if role=='A' else self.args.remote_root/'code/metal.py'
+            argv=['python3','-u',code,'agent','--directory',self.workers[role].directory,'--token',self.token,'--port',str(self.args.port)]
+            argv+=['--bind',self.args.b_ip] if role=='B' else ['--peer-ip',self.args.b_ip]
+            if self.args.hashes:argv+=['--hashes']
+            if self.args.workload:argv+=['--heartbeat']
+            log=(self.out/('agent-'+role+'.stderr')).open('w');self.agent_logs.append(log)
+            self.agents[role]=AgentClient(self.host_command(role,argv),log)
+            ready=self.agents[role].read(60);require(('listening' in ready) if role=='B' else ready.get('ready'),'Agent startup failed')
+        require(self.agents['B'].read(60).get('ready'),'Peer agent not ready')
+        self.rtt={role:agent.call('rtt') for role,agent in self.agents.items()}
+    def event(self,s,event,label=None):
+        if not self.agents:return super().event(s,event,label)
+        receipt=self.agents[s.role].call('event',event=event,label=label,timeout=180)
+        file=self.raw('guest',json.dumps(receipt)+'\n')
+        return dict(file=file,receipt=receipt,vm=s.vm,role=s.role,tier=s.tier,epoch=s.epoch)
+    def trace_command(self,s,operation,*args,event=None,timeout=180):
+        if not self.agents:return super().trace_command(s,operation,*args,event=event,timeout=timeout)
+        self.serial_number+=1;token=f'v{s.vm}e{s.epoch}c{self.serial_number}'
+        command=f'{operation} {args[0]} {token}' if operation in ('run','run_async') else ' '.join([operation,token,*map(str,args)])
+        sent=time.monotonic_ns()
+        receipt=self.agents[s.role].call('guest',command=command,event=event or 'trace_identity',label=token,timeout=timeout)
+        received=time.monotonic_ns();require(receipt.get('ok',True),'Guest event failed')
+        row=dict(file=self.raw('guest',json.dumps(receipt)+'\n'),receipt=receipt,vm=s.vm,role=s.role,tier=s.tier,epoch=s.epoch,
+                 operation=operation,arguments=list(args),host_send_ns=sent,host_receive_ns=received)
+        self.commands.append(row);return row
     def hop(self,s):
         source=s.role;dest='B' if source=='A' else 'A';target=self.workers[dest]
-        # One receiver process and TCP connection for this hop, existing VMM packet APIs.
-        code=HERE/'metal.py' if dest=='A' else self.args.remote_root/'code/metal.py'
-        bind=self.args.a_ip if dest=='A' else self.args.b_ip
-        argv=['python3',code,'receive','--bind',bind,'--port',str(self.args.port),'--token',self.token,'--directory',target.directory]
-        receiver=subprocess.Popen(self.host_command(dest,argv),stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
-        try:
-            # Socket readiness, no connection probe that could consume the single accept.
-            import select
-            require(select.select([receiver.stdout],[],[],30)[0],'TCP listener readiness timeout')
-            ready=receiver.stdout.readline();require('listening' in json.loads(ready),'TCP receiver not ready')
-            pause_request_ns=time.monotonic_ns()
-            self.api(source,s.directory,'/actions','PUT',{'action_type':'EptAdoptExport'})
-            proof_file=None
-            if self.args.hashes:
-                self.fetch_bytes(source,s.directory+'/proof.json','metal-proof');proof_file=self.receipts[-1]['file']
-            code=HERE/'metal.py' if source=='A' else self.args.remote_root/'code/metal.py'
-            argv=['python3',code,'send','--peer-ip',bind,'--port',str(self.args.port),'--token',self.token,'--directory',s.directory]
-            if self.args.hashes:argv+=['--hashes']
-            raw,file=self.shell(source,quoted(argv),'tcp-hop')
-            stdout,stderr=receiver.communicate(timeout=180);require(receiver.returncode==0,'Receiver failed: '+stderr)
-            row=json.loads(raw);row.update(pause_request_ns=pause_request_ns,controller_resume_ack_ns=time.monotonic_ns());row['proof_file']=proof_file;row.update(source=source,destination=dest,epoch=s.epoch+1,file=file)
-            self.transitions.append(row)
-            for key in ['directory','plan','report','manifest_path']:setattr(s,key,getattr(target,key))
-            s.role=dest;s.epoch+=1
-            return row
-        finally:
-            if receiver.poll() is None:receiver.terminate();receiver.wait(timeout=10)
+        pause_request_ns=time.monotonic_ns()
+        row=self.agents[source].call('hop')
+        proof=row.pop('proof')
+        row.update(pause_request_ns=pause_request_ns,controller_resume_ack_ns=time.monotonic_ns(),
+                   source=source,destination=dest,epoch=s.epoch+1,proof_file=self.raw('metal-proof',proof) if proof else None)
+        row.update(stop_components(row,self.rtt[source]['median_ns']))
+        row['file']=self.raw('tcp-hop',json.dumps(row)+'\n');self.transitions.append(row)
+        for key in ['directory','plan','report','manifest_path']:setattr(s,key,getattr(target,key))
+        s.role=dest;s.epoch+=1
+        return row
     def close(self):
         cleanup=[];failures=[];self.cleanup_rows=cleanup
+        for role,agent in getattr(self,'agents',{}).items():
+            try:agent.close()
+            except Exception as e:failures.append(role+' agent: '+str(e))
+        self.agents={}
+        for log in getattr(self,'agent_logs',[]):log.close()
         for role,directory in self.active:
             # PID and kernel start time must both match; never kill by process name.
             script='''import os,pathlib,signal,time,sys
@@ -419,10 +588,14 @@ def suite_cases():
            ('tier-smoke',dict(workload='dirty',iterations=2,hashes=True,tier_chunks='16',tier_start=64,tier_refault='eager',tier_pre_demote=True))]
     for fault in ['ram-invalidate','ram-writeback','ept-invalidate','ept-writeback']:
         cases.append(('fault-'+fault,dict(workload='dirty',iterations=2,hashes=True,fail=fault)))
+    cases.append(('fault-release-invalidate',dict(workload='dirty',iterations=2,hashes=True,fail='release-invalidate',release_invalidate=True)))
     for name in ['gin-gonic__gin-3741','php-cs-fixer__php-cs-fixer-8331','micropython__micropython-13039']:
         cases.append(('swe-'+name,dict(name=name,workload=None,hashes=True)))
-    for arm in ['A1','B1','A2','B2']:
-        cases.append(('time-'+arm,dict(workload='dirty',measure=True,baseline=arm.startswith('B'))))
+    for mode,cpus,preclean,release in [('single','4',False,False),('flush8','4-11',False,False),
+                                        ('preclean8','4-11',True,False),('release8','4-11',False,True)]:
+        for arm in ['A1','B1','A2','B2']:
+            cases.append(('time-'+mode+'-'+arm,dict(workload='dirty',measure=True,baseline=arm.startswith('B'),
+                flush_cpus=cpus,preclean=preclean,release_invalidate=release,heartbeat_poll_us=50)))
     return cases
 
 def run_suite(a):
@@ -434,7 +607,7 @@ def run_suite(a):
         for name,changes in suite_cases():
             trial=copy.copy(a);trial.command='run';trial.output=root/name
             trial.workload=None;trial.hashes=False;trial.measure=False;trial.baseline=False;trial.fail=None
-            trial.tier_chunks='0';trial.tier_pre_demote=False;trial.vcpus=2
+            trial.tier_chunks='0';trial.tier_pre_demote=False;trial.vcpus=2;trial.preclean=False;trial.release_invalidate=False;trial.flush_cpus='4'
             for key,value in changes.items():setattr(trial,key,value)
             evidence={}
             for role in ['A','B']:
@@ -448,7 +621,11 @@ def run_suite(a):
                 evidence[role]=json.loads(raw)
             trial.root_evidence=root/(name+'-root.json');save(trial.root_evidence,evidence)
             error=None
-            try:run_trial(trial)
+            try:
+                import fcntl
+                with (HERE.parents[1]/'.codex-runs/quiet.lock').open('a') as lock:
+                    fcntl.flock(lock,fcntl.LOCK_EX if trial.measure else fcntl.LOCK_SH)
+                    run_trial(trial)
             except Exception as e:error=str(e)
             path=trial.output/'report.json'
             row=read_json(path) if path.exists() else {}
@@ -467,8 +644,11 @@ def run_suite(a):
 
 def run_trial(a):
     require(not a.fail or a.workload in ['dirty','race'],'Fault injection only for synthetic workloads')
+    require(not a.fail or a.hashes,'Fault runs require hashes')
     require(a.tier_chunks=='0' or not a.baseline,'Tier split needs retained EPT')
     require(a.iterations>0,'iterations must be positive')
+    require(0<a.heartbeat_poll_us<=100,'heartbeat poll must be 1..100us')
+    require(a.fail!='release-invalidate' or a.release_invalidate,'release-invalidate fault needs its mode')
     require(not (a.measure and a.hashes),'Timing runs must disable hashes')
     require(re.fullmatch(r'[A-Za-z0-9_.-]+',a.output.name),'Use a simple output directory name')
     require(a.output.resolve().is_relative_to(HERE/'.local/metal'),'Run output must stay in this repo .local/metal')
@@ -481,7 +661,7 @@ def run_trial(a):
     c=Metal(a);s=copy.copy(c.workers['A'])
     report=dict(schema='metal-ept-v1',mode='ept-adopt',result='running',layout=l,preflight=checks,initialization={},
         baseline=a.baseline,arguments={k:str(v) if isinstance(v,Path) else v for k,v in vars(a).items()},
-        timing='per-host CLOCK_MONOTONIC; TCP durations local to each host; wall_ns for correlation only',
+        timing='CLOCK_MONOTONIC: local source pause-to-send + run-start agent RTT median/2 estimate + local receive-to-guest-ACK; no subtraction across host clocks',
         transitions=c.transitions,receipts=c.receipts,launches=c.launches,control_commands=c.commands,
         commands=c.trace_commands,trace=c.trace,scope='physical hosts; explicit shared HPA; no nested or L0 oracle')
     from experiment_sources import record_sources
@@ -493,9 +673,11 @@ def run_trial(a):
         c.api('B',b.directory,'/actions','PUT',{'action_type':'EptAdoptInit'})
         prefix=c.fetch_bytes('B',b.directory+'/fc.log','prepared-seed-log')
         report['prepared_seed']=dict(directory=b.directory,file=c.receipts[-1]['file'],bytes=len(prefix),sha256=sha(prefix),ready=seed)
+        c.start_agents();report['agent_rtt']=c.rtt
         report['initial_identity']=c.command_vm(s,'identity')
         if a.workload:
             mode='dirty256:64:write' if a.workload=='dirty' else 'race'
+            mode+='@'+str(a.heartbeat_poll_us)
             report['heartbeat']=c.trace_command(s,'heartbeat',mode,event='trace_heartbeat')
         c.promote_metal(s)
         if a.workload:
@@ -534,7 +716,10 @@ def run_trial(a):
         try: report['cleanup']=c.close()
         except Exception as e:
             report.update(result='failed',cleanup_error=str(e),cleanup=c.cleanup_rows);raise
-        finally: save(c.out/'report.json',report)
+        finally:
+            releases=[r for hop in c.transitions for r in hop['release_receipts']]
+            report['release_rcu']=dict(waited=sum(r['waited'] for r in releases),skipped=sum(r['skipped'] for r in releases))
+            save(c.out/'report.json',report)
     if not a.workload:
         import verify_swe_handoff
         try:save(c.out/'verification.json',verify_swe_handoff.verify_metal_trace(c.out/'report.json'))
@@ -554,18 +739,14 @@ def set_tier(c,s,count,start,eager):
     c.api(s.role,s.directory,'/actions','PUT',{'action_type':'MemoryTier'});c.resume(s)
 
 def clean_metal(c,s):
-    c.api(s.role,s.directory,'/actions','PUT',{'action_type':'EptAdoptClean'})
-    other='B' if s.role=='A' else 'A';target=c.workers[other]
-    data=c.fetch_bytes(s.role,s.manifest_path,'observer-manifest')
-    c.write_bytes(other,target.manifest_path,data)
-    c.api(other,target.directory,'/actions','PUT',{'action_type':'EptAdoptClean'})
+    return c.agents[s.role].call('preclean')
 
 def remote_command(a,argv):
     return [*shlex.split(a.ssh_command),a.peer,quoted([*shlex.split(a.remote_exec_prefix),'numactl','--cpunodebind=0','--membind=0',*map(str,argv)])]
 
 def preflight(a,ready=False):
-    l=get_layout(a);local=inspect_host(l['devices'],a.bundle,a.budget_gib)
-    argv=['python3',a.remote_root/'code/metal.py','inspect','--bundle',a.remote_root/'bundle','--budget-gib',str(a.budget_gib),'--devices',*l['devices']]
+    l=get_layout(a);local=inspect_host(l['devices'],a.bundle,a.budget_gib,getattr(a,'flush_cpus','4'))
+    argv=['python3',a.remote_root/'code/metal.py','inspect','--flush-cpus',getattr(a,'flush_cpus','4'),'--bundle',a.remote_root/'bundle','--budget-gib',str(a.budget_gib),'--devices',*l['devices']]
     raw=subprocess.check_output(remote_command(a,argv),text=True,stdin=subprocess.DEVNULL);peer=json.loads(raw)
     failures=compare_hosts(local,peer)+['A: '+x for x in local['failures']]+['B: '+x for x in peer['failures']]
     for role,row in [('A',local),('B',peer)]:
@@ -658,6 +839,74 @@ def probe(a):
                 except subprocess.TimeoutExpired:p.terminate();p.wait(timeout=10)
         save(a.output,result)
 
+def dry_agent_hops(root):
+    """Real agent processes/TCP with file-backed fake VMM HTTP endpoints, no KVM."""
+    done=threading.Event();threads=[];clients={};listeners=[];fifo_fds=[];actions=[];failures=[]
+    with tempfile.TemporaryDirectory(prefix='metal-api-') as short:
+        def server(role,directory,listener):
+            try:
+                while not done.is_set():
+                    try:conn,_=listener.accept()
+                    except socket.timeout:continue
+                    with conn:
+                        data=bytearray()
+                        while b'\r\n\r\n' not in data:data.extend(conn.recv(4096))
+                        head,body=bytes(data).split(b'\r\n\r\n',1)
+                        length=int(re.search(rb'Content-Length: (\d+)',head)[1])
+                        while len(body)<length:body+=conn.recv(length-len(body))
+                        action=json.loads(body)['action_type'];start=time.monotonic_ns()
+                        actions.append(dict(role=role,action=action,start_ns=start))
+                        row=None
+                        if action=='EptAdoptExport':
+                            row=dict(scope='ept_export',start_ns=start,stamps_ns=dict(pause_request=start,packet_ready=time.monotonic_ns()))
+                        elif action=='EptAdoptImport':
+                            row=dict(scope='ept_import',start_ns=start,stamps_ns=dict(resume=time.monotonic_ns()))
+                        with (directory/'vmm.log').open('a') as log:
+                            if row:log.write('RESTORE_TIMING '+json.dumps(row)+'\n')
+                            if action=='EptAdoptImport':log.write('GUEST_ACK_JSON '+json.dumps(dict(import_start=start,resume=row['stamps_ns']['resume'],ack=time.monotonic_ns()))+'\n')
+                        conn.sendall(b'HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n')
+            except Exception as e:failures.append(str(e))
+        try:
+            token=secrets.token_hex(16)
+            for role in ['B','A']:
+                directory=root/role;directory.mkdir(exist_ok=True)
+                if not (directory/'ept.packet').exists():(directory/'ept.packet').write_bytes(b'dry-worker-state')
+                if not (directory/'proof.json').exists():(directory/'proof.json').write_text('{"dry":true}')
+                (directory/'memory-manifest.json').write_text('{"dry":true}')
+                (directory/'fc.log').write_text('{"event":"trace_identity","label":"dry","ok":true}\n')
+                os.mkfifo(directory/'input');fifo_fds.append(os.open(directory/'input',os.O_RDWR|os.O_NONBLOCK))
+                listener=socket.socket(socket.AF_UNIX);listener.bind(short+'/'+role);listener.listen(1);listener.settimeout(.1);listeners.append(listener)
+                (directory/'api.sock').symlink_to(short+'/'+role)
+                thread=threading.Thread(target=server,args=(role,directory,listener));thread.start();threads.append(thread)
+                argv=['python3','-u',HERE/'metal.py','agent','--directory',directory,'--token',token,'--port','0' if role=='B' else str(port),'--hashes','--heartbeat']
+                argv+=['--bind','127.0.0.1'] if role=='B' else ['--peer-ip','127.0.0.1']
+                clients[role]=AgentClient(list(map(str,argv)),subprocess.DEVNULL)
+                ready=clients[role].read(10)
+                if role=='B':port=ready['listening']
+                else:require(ready.get('ready'),'Dry agent not ready')
+            require(clients['B'].read(10).get('ready'),'Dry peer not ready')
+            rtt={r:c.call('rtt',samples=7) for r,c in clients.items()}
+            event=clients['A'].call('guest',command='identity dry',event='trace_identity',label='dry',timeout=1)
+            require(event['ok'] and os.read(fifo_fds[1],4096)==b'identity dry\n','Guest FIFO/event protocol')
+            rows=[]
+            for role in ['A','B','A','B']:
+                clients[role].call('preclean');row=clients[role].call('hop')
+                row.update(source=role,**stop_components(row,rtt[role]['median_ns']));rows.append(row)
+                target=root/('B' if role=='A' else 'A')
+                require((target/'ept.packet').read_bytes()==(root/role/'ept.packet').read_bytes(),'Agent packet mismatch')
+                require((target/'proof.json').read_bytes()==(root/role/'proof.json').read_bytes(),'Agent proof mismatch')
+            retires=[a for a in actions if a['action']=='EptAdoptRetire']
+            for row in rows:
+                require(any(a['role']==row['source'] and a['start_ns']>=row['packet_sent_ns'] for a in retires),'Retire preceded send')
+            require(not failures,'Fake endpoint failure: '+str(failures))
+            return dict(hops=rows,rtt=rtt,actions=actions,agent_pids={r:c.process.pid for r,c in clients.items()},guest_fifo_event=True)
+        finally:
+            for client in clients.values():client.close()
+            done.set()
+            for thread in threads:thread.join(2)
+            for listener in listeners:listener.close()
+            for fd in fifo_fds:os.close(fd)
+
 def dry_run(a):
     """Two loopback TCP directions, packet/proof equality and sparse-file placement."""
     l=get_layout(a)
@@ -670,23 +919,7 @@ def dry_run(a):
         hashes=root/'hashes';subprocess.run([str(a.bundle/'page-hash'),str(snapshot),str(hashes)],check=True)
         proof=dict(pages=changed,hashes=hashes.read_bytes().hex(),layout=l)
         (left/'proof.json').write_text(json.dumps(proof));(left/'ept.packet').write_bytes(b'bounded-worker-state\0'*800)
-        rows=[]
-        for src,dest in [(left,right),(right,left)]:
-            token=secrets.token_hex(16);port=[];error=[]
-            # Reserve a loopback port and use the production framed transport.
-            with socket.socket() as listener:listener.bind(('127.0.0.1',0));chosen=listener.getsockname()[1]
-            def receive():
-                try:transfer_receive('127.0.0.1',chosen,token,dest,False)
-                except Exception as e:error.append(str(e))
-            thread=threading.Thread(target=receive);thread.start()
-            for _ in range(100):
-                try:
-                    row=transfer_send('127.0.0.1',chosen,token,src,True);break
-                except ConnectionRefusedError:time.sleep(.01)
-            else:raise RuntimeError('Dry-run listener timeout')
-            thread.join(5);require(not thread.is_alive() and not error,'Dry-run receive failed '+str(error))
-            require((dest/'proof.json').read_bytes()==(src/'proof.json').read_bytes(),'Proof transport mismatch')
-            require(read_json(dest/'proof.json')==proof,'Hash comparison mismatch');rows.append(row)
+        agents=dry_agent_hops(root);rows=agents['hops']
         import mmap
         memory=mmap.mmap(fd,l['device_bytes'])
         for page in changed:
@@ -704,7 +937,7 @@ def dry_run(a):
         require(page_hashes(corrupted,'omission')!=expected,'Hash failed to detect stale page')
         memory.close();os.close(fd)
         save(a.output,dict(result='passed',layout=l,changed_pages=changed,xxh64=expected.hex(),hops=rows,
-            injected_stale_page_detected=True,scope='file/loopback and real page_hash; cache noncoherence and KVM untested'))
+            agents=agents,injected_stale_page_detected=True,scope='file/loopback and real page_hash; cache noncoherence and KVM untested'))
 
 def arguments():
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest='command',required=True)
@@ -722,6 +955,7 @@ def arguments():
         q=sub.add_parser(name);placement(q)
         if name in ['preflight','run','suite','dry-run','initialize']:hosts(q)
         if name!='plan':q.add_argument('--output',type=Path,required=True)
+        if name=='preflight':q.add_argument('--flush-cpus',default='4')
         if name in ['run','suite']:
             q.add_argument('--root-evidence',type=Path,required=True)
             q.add_argument('--a-ip',default='143.248.188.122');q.add_argument('--b-ip',default='143.248.188.22');q.add_argument('--port',type=int,default=19124)
@@ -731,14 +965,15 @@ def arguments():
             q.add_argument('--tier-history',type=Path);q.add_argument('--preclean',action='store_true');q.add_argument('--hashes',action='store_true')
             q.add_argument('--iterations',type=int,default=200);q.add_argument('--measure',action='store_true')
             q.add_argument('--vcpus',type=int,choices=[1,2],default=2);q.add_argument('--baseline',action='store_true')
-            q.add_argument('--fail',choices=['ram-invalidate','ram-writeback','ept-invalidate','ept-writeback'])
+            q.add_argument('--flush-cpus',default='4');q.add_argument('--release-invalidate',action='store_true')
+            q.add_argument('--heartbeat-poll-us',type=int,default=50)
+            q.add_argument('--fail',choices=['ram-invalidate','ram-writeback','ept-invalidate','ept-writeback','release-invalidate'])
         if name=='initialize':q.add_argument('--role',choices=['B'],required=True)
     q=sub.add_parser('idle');q.add_argument('--devices',nargs='+',required=True)
-    q=sub.add_parser('inspect');q.add_argument('--devices',nargs='+',required=True);hosts(q)
-    for name in ['send','receive']:
-        q=sub.add_parser(name);q.add_argument('--directory',type=Path,required=True);q.add_argument('--token',required=True);q.add_argument('--port',type=int,required=True)
-        if name=='send':q.add_argument('--peer-ip',required=True);q.add_argument('--hashes',action='store_true')
-        else:q.add_argument('--bind',required=True)
+    q=sub.add_parser('inspect');q.add_argument('--devices',nargs='+',required=True);q.add_argument('--flush-cpus',default='4');hosts(q)
+    q=sub.add_parser('agent');q.add_argument('--directory',type=Path,required=True);q.add_argument('--token',required=True)
+    q.add_argument('--port',type=int,required=True);q.add_argument('--bind');q.add_argument('--peer-ip')
+    q.add_argument('--hashes',action='store_true');q.add_argument('--heartbeat',action='store_true')
     q=sub.add_parser('probe');hosts(q);q.add_argument('--probe-device',required=True);q.add_argument('--probe-offset',type=lambda s:int(s,0),required=True)
     q.add_argument('--probe-bytes',type=lambda s:int(s,0),required=True);q.add_argument('--output',type=Path,required=True)
     a=p.parse_args()
@@ -748,7 +983,7 @@ def arguments():
 def main():
     a=arguments()
     if a.command=='plan':print(json.dumps(get_layout(a),indent=2))
-    elif a.command=='inspect':print(json.dumps(inspect_host(a.devices,a.bundle,a.budget_gib)))
+    elif a.command=='inspect':print(json.dumps(inspect_host(a.devices,a.bundle,a.budget_gib,a.flush_cpus)))
     elif a.command=='preflight':
         result=preflight(a);print(json.dumps(result,indent=2));return bool(result['failures'])
     elif a.command=='root-check':return root_check(a)
@@ -759,7 +994,9 @@ def main():
         import fcntl
         from contextlib import ExitStack
         with ExitStack() as stack:
-            for filename,mode in [('lab.lock',fcntl.LOCK_EX),('quiet.lock',fcntl.LOCK_EX if a.measure else fcntl.LOCK_SH)]:
+            locks=[('lab.lock',fcntl.LOCK_EX)]
+            if a.command=='run':locks.append(('quiet.lock',fcntl.LOCK_EX if a.measure else fcntl.LOCK_SH))
+            for filename,mode in locks:
                 lock=stack.enter_context((HERE.parents[1]/'.codex-runs'/filename).open('a'))
                 fcntl.flock(lock,mode)
             (run_suite if a.command=='suite' else run_trial)(a)
@@ -769,8 +1006,7 @@ def main():
         require(0<=a.probe_offset and a.probe_bytes>0 and a.probe_offset+a.probe_bytes<=DAX_BYTES,'Probe outside device')
         probe(a)
     elif a.command=='dry-run':dry_run(a)
-    elif a.command=='receive':transfer_receive(a.bind,a.port,a.token,a.directory)
-    elif a.command=='send':print(json.dumps(transfer_send(a.peer_ip,a.port,a.token,a.directory,a.hashes)))
+    elif a.command=='agent':agent_main(a)
     return 0
 
 if __name__=='__main__':sys.exit(main())

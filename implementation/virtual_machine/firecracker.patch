@@ -1,7 +1,7 @@
 diff --git a/src/firecracker/src/api_server/request/actions.rs b/src/firecracker/src/api_server/request/actions.rs
 --- a/src/firecracker/src/api_server/request/actions.rs
 +++ b/src/firecracker/src/api_server/request/actions.rs
-@@ -16,6 +16,12 @@
+@@ -16,6 +16,13 @@
  #[derive(Debug, Deserialize, Serialize)]
  enum ActionType {
      FlushMetrics,
@@ -10,11 +10,12 @@ diff --git a/src/firecracker/src/api_server/request/actions.rs b/src/firecracker
 +    EptAdoptExport,
 +    EptAdoptImport,
 +    EptAdoptClean,
++    EptAdoptRetire,
 +
      InstanceStart,
      SendCtrlAltDel,
  }
-@@ -35,6 +41,12 @@
+@@ -35,6 +42,13 @@
      })?;
  
      match action_body.action_type {
@@ -22,16 +23,17 @@ diff --git a/src/firecracker/src/api_server/request/actions.rs b/src/firecracker
 +        ActionType::EptAdoptInit => Ok(ParsedRequest::new_sync(VmmAction::EptAdoptInit)),
 +        ActionType::EptAdoptExport => Ok(ParsedRequest::new_sync(VmmAction::EptAdoptExport)),
 +        ActionType::EptAdoptImport => Ok(ParsedRequest::new_sync(VmmAction::EptAdoptImport)),
++        ActionType::EptAdoptRetire => Ok(ParsedRequest::new_sync(VmmAction::EptAdoptRetire)),
 +        ActionType::EptAdoptClean => Ok(ParsedRequest::new_sync(VmmAction::EptAdoptClean)),
 +
          ActionType::FlushMetrics => Ok(ParsedRequest::new_sync(VmmAction::FlushMetrics)),
          ActionType::InstanceStart => Ok(ParsedRequest::new_sync(VmmAction::StartMicroVm)),
          ActionType::SendCtrlAltDel => {
-@@ -57,6 +69,10 @@
+@@ -57,6 +71,10 @@
  
      #[test]
      fn test_parse_put_actions_request() {
-+        for action in ["EptAdoptInit", "EptAdoptExport", "EptAdoptImport", "EptAdoptClean"] {
++        for action in ["EptAdoptInit", "EptAdoptExport", "EptAdoptImport", "EptAdoptClean", "EptAdoptRetire"] {
 +            parse_put_actions(&Body::new(format!("{{\"action_type\":\"{action}\"}}"))).unwrap();
 +        }
 +
@@ -476,39 +478,43 @@ diff --git a/src/vmm/src/arch/x86_64/vm.rs b/src/vmm/src/arch/x86_64/vm.rs
 diff --git a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
 --- a/src/vmm/src/builder.rs
 +++ b/src/vmm/src/builder.rs
-@@ -325,6 +325,8 @@
+@@ -325,6 +325,9 @@
          machine_config: vm_resources.machine_config.clone(),
          boot_source_config: vm_resources.boot_source.config.clone(),
          shutdown_exit_code: None,
 +        worker_restore_failed: false,
 +        worker_prepared: None,
++            ept_retire_epoch: None,
          vm,
          device_manager,
      };
-@@ -515,6 +517,8 @@
+@@ -515,6 +518,9 @@
          machine_config: vm_resources.machine_config.clone(),
          boot_source_config: vm_resources.boot_source.config.clone(),
          shutdown_exit_code: None,
 +        worker_restore_failed: false,
 +        worker_prepared: None,
++            ept_retire_epoch: None,
          vm,
          device_manager,
      };
-@@ -853,6 +857,8 @@
+@@ -853,6 +859,9 @@
              machine_config: MachineConfig::default(),
              boot_source_config: BootSourceConfig::default(),
              shutdown_exit_code: None,
 +        worker_restore_failed: false,
 +        worker_prepared: None,
++            ept_retire_epoch: None,
              vm: Vm::Kvm(Arc::new(vm)),
              device_manager: default_device_manager(),
          }
-@@ -871,6 +877,8 @@
+@@ -871,6 +880,9 @@
              machine_config: MachineConfig::default(),
              boot_source_config: BootSourceConfig::default(),
              shutdown_exit_code: None,
 +        worker_restore_failed: false,
 +        worker_prepared: None,
++            ept_retire_epoch: None,
              vm: Vm::Kvm(vm),
              device_manager,
          }
@@ -516,7 +522,7 @@ diff --git a/src/vmm/src/cxl_ram.rs b/src/vmm/src/cxl_ram.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/vmm/src/cxl_ram.rs
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,304 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Direct linear CXL RAM. Ownership is a cooperative stopped-worker protocol.
 +use std::fs::{File, OpenOptions};
@@ -564,6 +570,7 @@ new file mode 100644
 +    }
 +}
 +pub(crate) struct View {pub ptr: *mut libc::c_void, pub bytes: usize}
++unsafe impl Sync for View {} // Shared aliases used for disjoint cache operations, not Rust references.
 +unsafe impl Send for View {} // Access serialized by STATE or noncoherent's mutex.
 +impl Drop for View {fn drop(&mut self) {unsafe {libc::munmap(self.ptr,self.bytes);}}}
 +fn map(file:&File, offset:u64, bytes:usize, at:Option<usize>, flags:i32)->io::Result<*mut libc::c_void> {
@@ -572,6 +579,12 @@ new file mode 100644
 +    if p==libc::MAP_FAILED {Err(io::Error::last_os_error())} else {Ok(p)}
 +}
 +pub(crate) fn dax_device_geometry(path:&str)->io::Result<(u64,u64)> {
++    static GEOMETRY:OnceLock<Mutex<std::collections::BTreeMap<String,(u64,u64)>>>=OnceLock::new();
++    let mut cache=GEOMETRY.get_or_init(||Mutex::new(std::collections::BTreeMap::new())).lock().unwrap();
++    if let Some(value)=cache.get(path) {return Ok(*value)}
++    let value=read_dax_geometry(path)?;cache.insert(path.to_owned(),value);Ok(value)
++}
++fn read_dax_geometry(path:&str)->io::Result<(u64,u64)> {
 +    let name=Path::new(path).file_name().and_then(|s|s.to_str()).ok_or_else(||invalid("DAX name"))?;
 +    if !name.starts_with("dax") || !name[3..].chars().all(|c|c.is_ascii_digit()||c=='.') {return Err(invalid("DAX path required"))}
 +    let read=|field:&str|->io::Result<u64> {
@@ -582,8 +595,13 @@ new file mode 100644
 +    Ok((read("resource")?,read("size")?))
 +}
 +pub(crate) fn dax_geometry(path:&str)->io::Result<(u64,u64)> {crate::metal::pool_geometry(path)?.map(Ok).unwrap_or_else(||dax_device_geometry(path))}
-+pub(crate) fn home_view()->io::Result<View> {let (ptr,bytes)=crate::metal::pool_view()?;Ok(View{ptr,bytes})}
-+struct Active {manifest:Manifest, home:View, metadata:View, local:BTreeSet<u64>}
++pub(crate) fn home_view()->io::Result<std::sync::Arc<View>> {
++    static HOME:OnceLock<Mutex<Option<std::sync::Arc<View>>>>=OnceLock::new();
++    let mut guard=HOME.get_or_init(||Mutex::new(None)).lock().unwrap();
++    if guard.is_none() {let (ptr,bytes)=crate::metal::pool_view()?;*guard=Some(std::sync::Arc::new(View{ptr,bytes}));}
++    Ok(guard.as_ref().unwrap().clone())
++}
++struct Active {manifest:Manifest, home:std::sync::Arc<View>, metadata:View, local:BTreeSet<u64>}
 +static FAILED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 +pub(crate) fn mapping_failed()->bool {FAILED.load(std::sync::atomic::Ordering::Acquire)}
 +fn state()-> &'static Mutex<Option<Active>> {static S:OnceLock<Mutex<Option<Active>>>=OnceLock::new();S.get_or_init(||Mutex::new(None))}
@@ -1307,7 +1325,7 @@ diff --git a/src/vmm/src/ept_adopt.rs b/src/vmm/src/ept_adopt.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/vmm/src/ept_adopt.rs
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,328 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! CXL RAM/EPT only. Semantic state enters an ordinary prepared KVM worker.
 +use std::fs::OpenOptions;
@@ -1316,7 +1334,7 @@ new file mode 100644
 +use std::sync::Mutex;
 +use std::time::Instant;
 +use serde::{Deserialize, Serialize};
-+use vm_memory::{Bytes, GuestAddress};
++use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend};
 +use crate::device_manager::{DevicesState, VirtioDevices, VirtioDevicesState};
 +use crate::snapshot::Persist;
 +use crate::persist::{MicrovmState, RestoreTiming, VmInfo};
@@ -1333,6 +1351,7 @@ new file mode 100644
 +#[derive(Serialize, Deserialize)]
 +struct Packet { version: u32, ept: Ept, epoch: u64, state: MicrovmState,
 +    ram: crate::cxl_ram::Manifest }
++static ACK_WATCH:Mutex<Option<std::thread::JoinHandle<()>>>=Mutex::new(None);
 +static RECEIPT: Mutex<[u64;8]> = Mutex::new([0;8]);
 +pub(crate) fn receipt() -> [u64;8] { *RECEIPT.lock().unwrap() }
 +pub(crate) fn enabled() -> bool { std::env::var("FC_EPT_ADOPT").as_deref() == Ok("1") }
@@ -1373,6 +1392,8 @@ new file mode 100644
 +    if !crate::noncoherent::enabled() {
 +        return Err(invalid("EPT adoption requires dirty logging"));
 +    }
++    crate::cxl_ram::home_view()?;
++    cache_view()?;
 +    if baseline() { let mut r=RECEIPT.lock().unwrap();r[6]=1;r[7]=1;return Ok(()); }
 +    let mut q=Ept {base:number("FC_EPT_PHYS")?,data_base:number("FC_EPT_DATA_BASE")?,
 +        data_bytes:number("FC_EPT_DATA_BYTES")?,flags:1|if wait {2} else {0},..Default::default()};
@@ -1381,14 +1402,23 @@ new file mode 100644
 +
 +fn device() -> String {std::env::var("FC_EPT_DEVICE").unwrap_or_else(|_|"/dev/dax0.0".into())}
 +
++pub(crate) fn cache_view()->io::Result<std::sync::Arc<crate::cxl_ram::View>> {
++    static VIEW:std::sync::OnceLock<Mutex<Option<std::sync::Arc<crate::cxl_ram::View>>>>=std::sync::OnceLock::new();
++    let mut guard=VIEW.get_or_init(||Mutex::new(None)).lock().unwrap();
++    if guard.is_none() {
++        let file=OpenOptions::new().read(true).write(true).open(device())?;
++        let ptr=unsafe {libc::mmap(std::ptr::null_mut(),BYTES as usize,libc::PROT_READ|libc::PROT_WRITE,
++            libc::MAP_SHARED|libc::MAP_POPULATE,file.as_raw_fd(),number("FC_EPT_OFFSET")? as libc::off_t)};
++        if ptr==libc::MAP_FAILED {return Err(io::Error::last_os_error())}
++        *guard=Some(std::sync::Arc::new(crate::cxl_ram::View{ptr,bytes:BYTES as usize}));
++    }
++    Ok(guard.as_ref().unwrap().clone())
++}
++
 +fn maintain(ept: &Ept, invalidate: bool) -> io::Result<()> {
 +    if ept.bump==0 || ept.bump>BYTES || ept.bump%4096!=0 {return Err(invalid("EPT bump geometry"));}
 +    if std::arch::x86_64::__cpuid_count(7,0).ebx & (3<<23) != 3<<23 {return Err(invalid("cache instructions absent"));}
-+    let file=OpenOptions::new().read(true).write(true).open(device())?;
-+    let offset=number("FC_EPT_OFFSET")?;
-+    let address=unsafe {libc::mmap(std::ptr::null_mut(),BYTES as usize,libc::PROT_READ|libc::PROT_WRITE,
-+        libc::MAP_SHARED,file.as_raw_fd(),offset as libc::off_t)};
-+    if address==libc::MAP_FAILED {return Err(io::Error::last_os_error());}
++    let view=cache_view()?;let address=view.ptr;
 +    let start=Instant::now();let mut emitted=0;
 +    let skip=std::env::var("FC_EPT_FAIL").as_deref()==Ok(if invalidate {"ept-invalidate"} else {"ept-writeback"});
 +    if !skip && crate::noncoherent::active() {
@@ -1404,7 +1434,7 @@ new file mode 100644
 +    unsafe {
 +        if invalidate {std::arch::asm!("mfence",options(nostack,preserves_flags));}
 +        else {std::arch::asm!("sfence",options(nostack,preserves_flags));}
-+        libc::munmap(address,BYTES as usize);
++
 +    }
 +    let mut r=RECEIPT.lock().unwrap();let i=usize::from(invalidate);
 +    r[i]=start.elapsed().as_nanos() as u64;r[2+i]=ept.bump;r[4+i]=emitted;r[6+i]=1;
@@ -1430,6 +1460,7 @@ new file mode 100644
 +impl Vmm {
 +    /// Publish owner writes, or preinvalidate RAM on the prepared observer.
 +    pub fn ept_clean(&mut self) -> io::Result<()> {
++        if self.ept_retire_epoch.is_some() {return Err(invalid("retire source before preinvalidate"));}
 +        if !enabled() || self.worker_restore_failed {return Err(invalid("EPT clean unavailable"));}
 +        if self.worker_prepared.is_some() {
 +            let bytes=std::fs::read(std::env::var("FC_POOL_MEMORY_MANIFEST").map_err(invalid)?)?;
@@ -1438,6 +1469,7 @@ new file mode 100644
 +        }
 +        if self.instance_info.state!=VmState::Running {return Err(invalid("EPT owner is not running"));}
 +        let vm=self.vm.as_kvm().unwrap();
++        crate::cxl_ram::checkpoint_ready(vm.guest_memory())?;
 +        self.device_manager.mark_virtio_queue_memory_dirty(vm.guest_memory());
 +        let ledger=crate::noncoherent::require(crate::noncoherent::collect(vm));
 +        crate::noncoherent::require(crate::noncoherent::send(vm.guest_memory(),&ledger));
@@ -1458,19 +1490,32 @@ new file mode 100644
 +    }
 +
 +    pub(crate) fn ept_export(&mut self, events: &mut EventManager) -> io::Result<()> {
-+        let bytes=self.ept_send_memory(events)?;
-+        std::fs::write(packet_path()?,bytes)
++        let mut timing=RestoreTiming::new("ept_export");
++        let bytes=self.ept_send_timed(events,&mut timing)?;
++        std::fs::write(packet_path()?,bytes)?;
++        timing.mark("packet_ready");timing.finish();Ok(())
 +    }
 +
 +    /// Export semantic CPU/device state and a retained EPT root to the existing worker transport.
 +    pub fn ept_send_memory(&mut self, events: &mut EventManager) -> io::Result<Vec<u8>> {
-+        if !enabled() || self.worker_prepared.is_some() || self.worker_restore_failed {return Err(invalid("EPT source unavailable"));}
-+        self.pause_vm().map_err(invalid)?;
 +        let mut timing=RestoreTiming::new("ept_export");
++        let bytes=self.ept_send_timed(events,&mut timing)?;
++        timing.mark("packet_ready");timing.finish();Ok(bytes)
++    }
++    fn ept_send_timed(&mut self, events:&mut EventManager, timing:&mut RestoreTiming)->io::Result<Vec<u8>> {
++        if !enabled() || self.worker_prepared.is_some() || self.worker_restore_failed {return Err(invalid("EPT source unavailable"));}
++        if let Some(watch)=ACK_WATCH.lock().unwrap().take() {watch.join().map_err(|_|invalid("guest ACK watcher panic"))?;}
++        timing.mark("pause_request");
++        self.pause_vm().map_err(invalid)?;
++        timing.mark("pause");
 +        let devices=self.device_manager.save();
 +        self.check_block_snapshot_preparation().map_err(invalid)?;
 +        if !self.machine_config.track_dirty_pages || !devices_ok(&devices) {return Err(invalid("EPT device/dirty contract"));}
 +        self.worker_restore_failed=true; // Fence every error after the stopped/drained boundary.
++        // Stop queued event-loop callbacks before releasing ownership. Unbinding
++        // irqfd/ioevent and PIT teardown can then run after packet publication.
++        let VirtioDevices::Mmio(mmio)=&mut self.device_manager.virtio_devices else {unreachable!()};
++        mmio.suspend_events(events);
 +        let vm=self.vm.as_kvm().unwrap();
 +        if let Ok(gpa)=std::env::var("FC_BENCH_EPOCH_GPA") {
 +            let gpa=gpa.parse::<u64>().map_err(invalid)?;
@@ -1483,7 +1528,11 @@ new file mode 100644
 +        let epoch=crate::noncoherent::require(crate::noncoherent::send(vm.guest_memory(),&ledger));
 +        timing.mark("ram_writeback_publish");
 +        let mut ept=Ept::default();
-+        if !baseline() {ioctl(vm,RELEASE,&mut ept)?;}
++        if !baseline() {
++            ioctl(vm,RELEASE,&mut ept)?;
++            crate::logger::info_unrestricted!("EPT_RELEASE_JSON {}",serde_json::json!({"waited":ept.flags==4,"skipped":ept.flags==8}));
++            ept.flags=0;
++        }
 +        timing.mark("release");
 +        if !baseline() {maintain(&ept,false)?;}
 +        timing.mark("ept_writeback");
@@ -1498,7 +1547,16 @@ new file mode 100644
 +        if bytes.len()>=65536 {return Err(invalid("EPT packet exceeds mailbox"));}
 +        timing.mark("serialize");
 +        crate::noncoherent::require(crate::noncoherent::complete(vm.guest_memory(),&bytes,epoch,ept.bump,&ledger));
-+        timing.mark("oracle_export");
++        timing.mark("mailbox_publish");
++        self.ept_retire_epoch=Some(epoch);
++        Ok(bytes)
++    }
++
++    /// No guest RAM access: paused vCPUs, drained I/O and sealed ownership.
++    pub(crate) fn ept_retire(&mut self, events:&mut EventManager)->io::Result<()> {
++        let Some(epoch)=self.ept_retire_epoch.take() else {return Ok(())};
++        let mut timing=RestoreTiming::new("ept_retire");
++        let vm=self.vm.as_kvm().unwrap();
 +        // Only the local-EPT comparison retires its old translation context.
 +        if baseline() {
 +            let mut handles=vm.vcpus_handles();
@@ -1518,8 +1576,9 @@ new file mode 100644
 +        crate::cxl_ram::release_mapping(vm.guest_memory())?;
 +        self.worker_prepared=Some(crate::worker::Prepared{irqfds,generation:epoch});
 +        self.worker_restore_failed=false;
-+        timing.finish();
-+        Ok(bytes)
++        timing.mark("retire");timing.finish();
++        crate::noncoherent::release_invalidate()?;
++        Ok(())
 +    }
 +
 +    pub(crate) fn ept_import(&mut self, events: &mut EventManager) -> io::Result<()> {
@@ -1529,8 +1588,10 @@ new file mode 100644
 +
 +    /// Import into a prepared local VM/vCPU. All KVM objects are local.
 +    pub fn ept_receive_memory(&mut self, events: &mut EventManager, bytes: &[u8]) -> io::Result<()> {
++        self.ept_retire(events)?;
 +        if !enabled() || self.worker_prepared.is_none() || self.worker_restore_failed {return Err(invalid("EPT receiver unprepared"));}
 +        let mut timing=RestoreTiming::new("ept_import");
++        let import_start=timing.start_ns;
 +        if bytes.len()>=65536 {return Err(invalid("EPT packet too large"));}
 +        let mut p:Packet=bitcode::deserialize(&bytes).map_err(invalid)?;
 +        if p.version!=2 || (!baseline() && p.ept.base!=number("FC_EPT_PHYS")?) {return Err(invalid("foreign EPT packet"));}
@@ -1561,9 +1622,37 @@ new file mode 100644
 +        timing.mark("devices");
 +        self.worker_restore_failed=false;
 +        self.resume_vm().map_err(invalid)?;
++        let resume=crate::persist::monotonic_ns();
 +        timing.mark("resume");timing.finish();
++        watch_guest_ack(self.vm.as_kvm().unwrap().guest_memory(),import_start,resume)?;
 +        Ok(())
 +    }
++}
++
++fn watch_guest_ack(mem:&crate::vstate::memory::GuestMemoryMmap,import_start:u64,resume:u64)->io::Result<()> {
++    use std::sync::atomic::{AtomicU64,Ordering};
++    let Ok(gpa)=std::env::var("FC_BENCH_EPOCH_GPA") else {return Ok(())};
++    let gpa=gpa.parse::<u64>().map_err(invalid)?;
++    let epoch:u64=mem.read_obj(GuestAddress(gpa+16)).map_err(invalid)?;
++    let ptr=mem.get_host_address(GuestAddress(gpa+24)).map_err(invalid)? as usize;
++    // Hold a clone until the short observer exits. Runner waits for this ACK
++    // before the next export, so the GPA cannot be retired under this reader.
++    let memory=mem.clone();
++    let watch=std::thread::Builder::new().name("guest_ack".into()).spawn(move || {
++        let _memory=memory;
++        crate::noncoherent::pin_cpu(12).expect("guest ACK affinity");
++        let deadline=resume+5_000_000_000;
++        let ack=loop {
++            if unsafe {(*(ptr as *const AtomicU64)).load(Ordering::Acquire)}==epoch {break Some(crate::persist::monotonic_ns())}
++            if crate::persist::monotonic_ns()>=deadline {break None}
++            // Absolute 25us polling interval; scheduler overshoot is recorded in the observed ACK.
++            let next=crate::persist::monotonic_ns()+25_000;
++            while crate::persist::monotonic_ns()<next {std::hint::spin_loop();}
++        };
++        crate::logger::info_unrestricted!("GUEST_ACK_JSON {}",serde_json::json!({"import_start":import_start,"resume":resume,"ack":ack,"epoch":epoch}));
++    })?;
++    *ACK_WATCH.lock().unwrap()=Some(watch);
++    Ok(())
 +}
 diff --git a/src/vmm/src/ept_tier.rs b/src/vmm/src/ept_tier.rs
 new file mode 100644
@@ -1731,16 +1820,17 @@ diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
      #[cfg(target_arch = "aarch64")]
      /// Invalid command line error.
      Cmdline,
-@@ -303,6 +314,8 @@
+@@ -303,6 +314,9 @@
      pub machine_config: MachineConfig,
      boot_source_config: BootSourceConfig,
      shutdown_exit_code: Option<FcExitCode>,
 +    pub(crate) worker_restore_failed: bool,
++    pub(crate) ept_retire_epoch: Option<u64>,
 +    pub(crate) worker_prepared: Option<worker::Prepared>,
  
      /// VM object.
      pub vm: Vm,
-@@ -459,8 +472,82 @@
+@@ -459,8 +473,82 @@
          }
      }
  
@@ -1823,7 +1913,7 @@ diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
          let kvm_vm = self
              .vm
              .as_kvm()
-@@ -837,3 +924,5 @@
+@@ -837,3 +925,5 @@
          }
      }
  }
@@ -1833,15 +1923,15 @@ diff --git a/src/vmm/src/metal.rs b/src/vmm/src/metal.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/vmm/src/metal.rs
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,128 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Optional bare-metal device geometry and stopped-boundary proof. No lab gates.
 +use std::io;
-+use std::fs::{File,OpenOptions};
++use std::fs::OpenOptions;
 +use std::os::fd::AsRawFd;
 +use std::sync::Mutex;
 +use serde::{Serialize,Deserialize};
-+use vm_memory::{GuestMemoryBackend,GuestMemoryRegion,GuestAddress};
++use vm_memory::{GuestMemoryBackend,GuestMemoryRegion};
 +use crate::vstate::memory::GuestMemoryMmap;
 +fn invalid(s: impl ToString)->io::Error {io::Error::other(s.to_string())}
 +pub(crate) fn synthetic()->bool {matches!(std::env::var("FC_METAL_WORKLOAD").as_deref(),Ok("dirty"|"race"))}
@@ -1878,7 +1968,7 @@ new file mode 100644
 +            let (_,n)=crate::cxl_ram::dax_device_geometry(&d)?;
 +            let f=OpenOptions::new().read(true).write(true).open(d)?;
 +            let dest=unsafe {ptr.cast::<u8>().add(offset).cast()};
-+            let p=unsafe {libc::mmap(dest,n as usize,libc::PROT_READ|libc::PROT_WRITE,libc::MAP_SHARED|libc::MAP_FIXED,f.as_raw_fd(),0)};
++            let p=unsafe {libc::mmap(dest,n as usize,libc::PROT_READ|libc::PROT_WRITE,libc::MAP_SHARED|libc::MAP_FIXED|libc::MAP_POPULATE,f.as_raw_fd(),0)};
 +            if p!=dest {return Err(io::Error::last_os_error())}
 +            offset+=n as usize;
 +        }
@@ -1909,23 +1999,21 @@ new file mode 100644
 +}
 +fn ram_hash(mem:&GuestMemoryMmap,pages:&[usize])->io::Result<Vec<u8>> {
 +    let region=mem.iter().next().ok_or_else(||invalid("RAM absent"))?;
++    let home=crate::cxl_ram::home_view()?;
++    let manifest=crate::cxl_ram::manifest_for_profile().ok_or_else(||invalid("hash RAM absent"))?;
++    let offset=manifest.noncoherent_identity()?.ram_offset as usize;
 +    let mut data=Vec::with_capacity(pages.len()*4096);
 +    for &page in pages {
 +        if page as u64>=region.len()/4096 {return Err(invalid("proof page outside RAM"));}
-+        let p=mem.get_host_address(GuestAddress((page*4096) as u64)).map_err(invalid)?;
++        let p=unsafe {home.ptr.cast::<u8>().add(offset+page*4096)};
 +        data.extend_from_slice(unsafe {std::slice::from_raw_parts(p,4096)});
 +    }
 +    if data.is_empty() {Ok(Vec::new())} else {hashes(&data)}
 +}
 +fn ept_hash(bump:u64)->io::Result<Vec<u8>> {
 +    if bump==0 {return Ok(Vec::new())}
-+    let f=File::open(std::env::var("FC_EPT_DEVICE").map_err(invalid)?)?;
-+    let off=crate::ept_adopt::number("FC_EPT_OFFSET")?;
-+    let p=unsafe {libc::mmap(std::ptr::null_mut(),bump as usize,libc::PROT_READ,libc::MAP_SHARED,f.as_raw_fd(),off as libc::off_t)};
-+    if p==libc::MAP_FAILED {return Err(io::Error::last_os_error())}
-+    let result=hashes(unsafe {std::slice::from_raw_parts(p.cast::<u8>(),bump as usize)});
-+    unsafe {libc::munmap(p,bump as usize);}
-+    result
++    let view=crate::ept_adopt::cache_view()?;
++    hashes(unsafe {std::slice::from_raw_parts(view.ptr.cast::<u8>(),bump as usize)})
 +}
 +pub(crate) fn export(mem:&GuestMemoryMmap,bump:u64)->io::Result<()> {
 +    let Some(path)=proof_path() else {return Ok(())};
@@ -1968,7 +2056,7 @@ diff --git a/src/vmm/src/noncoherent.rs b/src/vmm/src/noncoherent.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/vmm/src/noncoherent.rs
-@@ -0,0 +1,539 @@
+@@ -0,0 +1,646 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Opt-in dirty ledger and a stopped-boundary lab oracle. Never enabled by default.
 +use std::fs::{File, OpenOptions};
@@ -2034,7 +2122,7 @@ new file mode 100644
 +    pub cookie: [u64; 2], pub metadata: u64, pub phys_base: u64, pub device_bytes: u64, pub pages: usize, pub ram_offset: u64,
 +}
 +struct Shared {
-+    address: usize, _file: File, home: crate::cxl_ram::View, id: Identity, consumed: u64, control_seen: bool,
++    address: usize, _file: File, home: std::sync::Arc<crate::cxl_ram::View>, id: Identity, consumed: u64, control_seen: bool,
 +    epoch: u64, inv_from: u64, inv_to: u64,
 +    wb: Vec<u64>, inv_requested: Vec<u64>, inv: Vec<u64>,
 +    ram_wb_lines: std::cell::Cell<u64>, ram_inv_lines: std::cell::Cell<u64>,
@@ -2100,17 +2188,11 @@ new file mode 100644
 +            libc::MAP_SHARED,file.as_raw_fd(),crate::metal::metadata_offset(id.metadata)? as libc::off_t) };
 +        if p == libc::MAP_FAILED { return Err(io::Error::last_os_error()); }
 +        let home=crate::cxl_ram::home_view()?;
-+        let mut result = Self { address:p as usize,_file:file,home,id,consumed:0,control_seen:false,
++        let result = Self { address:p as usize,_file:file,home,id,consumed:0,control_seen:false,
 +            epoch:0,inv_from:0,inv_to:0,wb:vec![],inv_requested:vec![],inv:vec![],
 +            ram_wb_lines: std::cell::Cell::new(0),ram_inv_lines: std::cell::Cell::new(0),
 +            init_control_inv_lines: std::cell::Cell::new(0),
 +            wb_ns:0,log_ns:0,read_ns:0,inv_ns:0,control_ns:0,log_lines:0,read_lines:0,control_lines:0,kernel:[0;8] };
-+        match std::fs::read(result.consumed_path()) {
-+            Ok(bytes) if bytes.len()==8 => result.consumed=u64::from_le_bytes(bytes.try_into().unwrap()),
-+            Ok(_) => return Err(invalid("invalid host-local consumed epoch")),
-+            Err(e) if e.kind()==io::ErrorKind::NotFound => {},
-+            Err(e) => return Err(e),
-+        }
 +        result.maintain(&vec![0;id.pages.div_ceil(64)],true)?;
 +        let initial=result.cache_metadata(0,4096,true); fence(true);
 +        result.init_control_inv_lines.set(initial);
@@ -2121,16 +2203,7 @@ new file mode 100644
 +        assert!(offset<=64*MIB && bytes<=64*MIB-offset);
 +        let count=lines(self.address+offset,bytes,invalidate);fence(invalidate);count
 +    }
-+    fn consumed_path(&self) -> String {
-+        format!("{}/noncoherent-{:016x}-{:016x}.epoch",std::env::var("FC_METAL_EPOCH_DIR").unwrap_or_else(|_|"/run".into()),self.id.cookie[0],self.id.cookie[1])
-+    }
-+    fn consume(&mut self, epoch: u64) -> io::Result<()> {
-+        let path=self.consumed_path();
-+        std::fs::write(format!("{path}.new"),epoch.to_le_bytes())?;
-+        std::fs::rename(format!("{path}.new"),path)?;
-+        self.consumed=epoch;
-+        Ok(())
-+    }
++    fn consume(&mut self, epoch:u64)->io::Result<()> {self.consumed=epoch;Ok(())}
 +    fn read(&self, offset: usize) -> u64 { unsafe { ((self.address+offset) as *const u64).read_volatile() } }
 +    fn write(&self, offset: usize, value: u64) { unsafe { ((self.address+offset) as *mut u64).write_volatile(value); } }
 +    fn stride(&self) -> usize { (16+self.id.pages.div_ceil(64)*8+63)&!63 }
@@ -2221,16 +2294,8 @@ new file mode 100644
 +            if invalidate {self.ram_inv_lines.set(0);} else {self.ram_wb_lines.set(0);}
 +            return Ok(covered);
 +        }
-+        let mut count=0;
-+        for (word,bits) in bitmap.iter().enumerate() {
-+            for bit in 0..64 {if bits&(1<<bit)!=0 {
-+                let page=word*64+bit;
-+                if page>=self.id.pages {return Err(invalid("cache page outside RAM"))}
-+                count+=lines(self.home.ptr as usize+self.id.ram_offset as usize+page*4096,4096,invalidate);
-+                covered[word]|=1<<bit;
-+            }}
-+        }
-+        fence(invalidate);
++        let count=parallel_maintain(self.home.ptr as usize+self.id.ram_offset as usize,self.id.pages,bitmap,invalidate)?;
++        covered.copy_from_slice(bitmap);
 +        if invalidate {self.ram_inv_lines.set(count);} else {self.ram_wb_lines.set(count);}
 +        Ok(covered)
 +    }
@@ -2285,17 +2350,20 @@ new file mode 100644
 +pub(crate) fn receive_manifest(manifest:&crate::cxl_ram::Manifest,epoch: u64) -> io::Result<()> {
 +    if !active() { return Ok(()); }
 +    let stats=crate::ept_adopt::receipt();
++    let release_clean=take_release_clean()?;
 +    with_shared(manifest.noncoherent_identity()?,|s| {
 +        s.kernel=stats;
 +        s.inv_from=s.consumed; s.inv_to=epoch; s.epoch=epoch;
 +        let start=Instant::now(); s.inv_requested=s.replay(epoch)?;
 +        s.read_ns=start.elapsed().as_nanos() as u64;
-+        let start=Instant::now(); s.inv=s.maintain(&s.inv_requested,true)?;
++        let start=Instant::now();
++        if release_clean {s.inv=s.inv_requested.clone();s.ram_inv_lines.set(0);}
++        else {s.inv=s.maintain(&s.inv_requested,true)?;}
 +        s.inv_ns=start.elapsed().as_nanos() as u64;
 +        let consumed_started=Instant::now(); s.consume(epoch)?;
 +        s.read_ns+=consumed_started.elapsed().as_nanos() as u64;
 +        crate::logger::info_unrestricted!("NONCOHERENT_JSON {}",serde_json::json!({
-+            "event":"import","epoch":epoch,"log_read_ns":s.read_ns,"invalidate_ns":s.inv_ns,
++            "event":"import","epoch":epoch,"release_clean":release_clean,"log_read_ns":s.read_ns,"invalidate_ns":s.inv_ns,
 +            "lines":s.ram_inv_lines.get(),"kernel":s.kernel,"control_ns":s.control_ns,"read_lines":s.read_lines,"control_lines":s.control_lines}));
 +        Ok(())
 +    })?;
@@ -2315,6 +2383,7 @@ new file mode 100644
 +    boundary(mem,4,0,Some(ledger))
 +}
 +fn preinvalidate_identity(id: Identity, hva: u64) -> io::Result<()> {
++    wait_release()?;
 +    with_shared(id,|s| {
 +        let header_lines=s.cache_metadata(LOG,64,true); fence(true);
 +        let epoch=s.header()?-1;
@@ -2508,10 +2577,136 @@ new file mode 100644
 +    if gate.read(9)!=1 {return Err(invalid("tier oracle rejected transition"));}
 +    Ok(())
 +}
++
++fn cpu_list(spec:&str)->io::Result<Vec<usize>> {
++    let mut cpus=Vec::new();
++    if spec.is_empty() {return Ok(cpus)}
++    for part in spec.split(',') {
++        let (first,last)=part.split_once('-').unwrap_or((part,part));
++        let first=first.parse::<usize>().map_err(invalid)?;let last=last.parse::<usize>().map_err(invalid)?;
++        if first>last || last>=libc::CPU_SETSIZE as usize {return Err(invalid("flush CPU range"))}
++        for cpu in first..=last {
++            let node=std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{cpu}/node0")).exists();
++            if !node || cpus.contains(&cpu) {return Err(invalid("flush CPUs must be distinct NUMA0 CPUs"))}
++            cpus.push(cpu);
++        }
++    }
++    Ok(cpus)
++}
++pub(crate) fn pin_cpu(cpu:usize)->io::Result<()> {
++    let mut set:libc::cpu_set_t=unsafe {std::mem::zeroed()};
++    unsafe {libc::CPU_SET(cpu,&mut set);}
++    if unsafe {libc::sched_setaffinity(0,std::mem::size_of_val(&set),&set)}!=0 {return Err(io::Error::last_os_error())}
++    Ok(())
++}
++fn word_ranges(words:usize,n:usize)->Vec<std::ops::Range<usize>> {
++    (0..n).map(|i|words*i/n..words*(i+1)/n).collect()
++}
++fn maintain_words(base:usize,pages:usize,bitmap:&[u64],first:usize,invalidate:bool)->io::Result<u64> {
++    let mut count=0;
++    for (index,&bits) in bitmap.iter().enumerate() {
++        let mut bits=bits;
++        while bits!=0 {
++            let bit=bits.trailing_zeros() as usize;bits&=bits-1;
++            let page=(first+index)*64+bit;
++            if page>=pages {return Err(invalid("cache page outside RAM"))}
++            count+=lines(base+page*4096,4096,invalidate);
++        }
++    }
++    fence(invalidate);Ok(count)
++}
++fn parallel_maintain(base:usize,pages:usize,bitmap:&[u64],invalidate:bool)->io::Result<u64> {
++    static CPUS:OnceLock<Result<Vec<usize>,String>>=OnceLock::new();
++    let cpus=CPUS.get_or_init(||cpu_list(&std::env::var("FC_FLUSH_CPUS").unwrap_or_default()).map_err(|e|e.to_string())).as_ref().map_err(invalid)?;
++    maintain_on_cpus(base,pages,bitmap,invalidate,cpus)
++}
++fn maintain_on_cpus(base:usize,pages:usize,bitmap:&[u64],invalidate:bool,cpus:&[usize])->io::Result<u64> {
++    if cpus.is_empty() {return maintain_words(base,pages,bitmap,0,invalidate)}
++    std::thread::scope(|scope| {
++        let handles=word_ranges(bitmap.len(),cpus.len()).into_iter().zip(cpus.iter().copied()).map(|(range,cpu)| {
++            let words=&bitmap[range.clone()];
++            scope.spawn(move || {pin_cpu(cpu)?;maintain_words(base,pages,words,range.start,invalidate)})
++        }).collect::<Vec<_>>();
++        let mut total=0;
++        for handle in handles {total+=handle.join().map_err(|_|invalid("flush worker panic"))??;}
++        fence(invalidate);Ok(total)
++    })
++}
++
++// A local receipt only. Metadata/EPT/mailbox always follow their normal path.
++#[derive(Default)]
++struct ReleaseClean { worker:Option<std::thread::JoinHandle<io::Result<()>>>, clean:bool }
++static RELEASE_CLEAN:Mutex<ReleaseClean>=Mutex::new(ReleaseClean{worker:None,clean:false});
++fn wait_release()->io::Result<()> {
++    let mut state=RELEASE_CLEAN.lock().unwrap();
++    if let Some(worker)=state.worker.take() {worker.join().map_err(|_|invalid("release flush panic"))??;state.clean=true;}
++    Ok(())
++}
++fn take_release_clean()->io::Result<bool> {
++    wait_release()?;
++    let mut state=RELEASE_CLEAN.lock().unwrap();let clean=state.clean;state.clean=false;Ok(clean)
++}
++pub(crate) fn release_invalidate()->io::Result<()> {
++    if std::env::var("FC_RELEASE_INVALIDATE").as_deref()!=Ok("1") {return Ok(())}
++    let id=identity()?;let home=crate::cxl_ram::home_view()?;
++    let mut state=RELEASE_CLEAN.lock().unwrap();
++    if state.worker.is_some() || state.clean {return Err(invalid("release clean receipt already present"))}
++    state.worker=Some(std::thread::Builder::new().name("release_flush".into()).spawn(move || {
++        let started=crate::persist::monotonic_ns();
++        let skipped=std::env::var("FC_EPT_FAIL").as_deref()==Ok("release-invalidate");
++        let count=if skipped {0} else {parallel_maintain(home.ptr as usize+id.ram_offset as usize,id.pages,&full(id.pages),true)?};
++        crate::logger::info_unrestricted!("RELEASE_INVALIDATE_JSON {}",serde_json::json!({"start_ns":started,"end_ns":crate::persist::monotonic_ns(),"lines":count,"injected_skip":skipped}));
++        Ok(())
++    })?);
++    Ok(())
++}
++
++#[cfg(test)]
++mod fast_tests {
++    use super::*;
++    fn aligned_ram()->crate::cxl_ram::View {
++        let bytes=130*4096;
++        let ptr=unsafe {libc::mmap(std::ptr::null_mut(),bytes,libc::PROT_READ|libc::PROT_WRITE,
++            libc::MAP_PRIVATE|libc::MAP_ANONYMOUS|libc::MAP_POPULATE,-1,0)};
++        assert_ne!(ptr,libc::MAP_FAILED);
++        unsafe {std::ptr::write_bytes(ptr.cast::<u8>(),0,bytes);}
++        crate::cxl_ram::View{ptr,bytes}
++    }
++    #[test]
++    fn ranges_cover_every_bitmap_word_once() {
++        for words in [0,1,7,65,8192] {for n in [1,2,8,17] {
++            let covered=word_ranges(words,n).into_iter().flatten().collect::<Vec<_>>();
++            assert_eq!(covered,(0..words).collect::<Vec<_>>());
++        }}
++    }
++    #[test]
++    fn cache_workers_cover_sparse_pages_and_reject_padding() {
++        let data=aligned_ram();let base=data.ptr as usize;
++        assert_eq!(maintain_words(base,130,&[1,1,2],0,false).unwrap(),192);
++        assert_eq!(maintain_words(base,130,&[1,1,2],0,true).unwrap(),192);
++        assert!(maintain_words(base,130,&[0,0,4],0,true).is_err());
++    }
++    #[test]
++    fn actual_parallel_cache_workers_match_single_thread() {
++        let cpus=cpu_list("4-11").unwrap();
++        let data=aligned_ram();let base=data.ptr as usize;
++        for invalidate in [false,true] {
++            for n in [1,2,8] {assert_eq!(maintain_on_cpus(base,130,&[1,1,2],invalidate,&cpus[..n]).unwrap(),192);}
++        }
++    }
++    #[test]
++    fn clean_receipt_waits_and_is_consumed_once() {
++        let mut state=RELEASE_CLEAN.lock().unwrap();
++        state.clean=false;state.worker=Some(std::thread::spawn(||{std::thread::sleep(Duration::from_millis(5));Ok(())}));drop(state);
++        assert!(take_release_clean().unwrap());assert!(!take_release_clean().unwrap());
++        RELEASE_CLEAN.lock().unwrap().worker=Some(std::thread::spawn(||Err(invalid("injected flush failure"))));
++        assert!(take_release_clean().is_err());assert!(!take_release_clean().unwrap());
++    }
++}
 diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
 --- a/src/vmm/src/persist.rs
 +++ b/src/vmm/src/persist.rs
-@@ -852,3 +852,49 @@
+@@ -852,3 +852,63 @@
          assert_eq!(uffd_regions, deserialized);
      }
  }
@@ -2520,6 +2715,8 @@ diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
 +    scope: &'static str,
 +    start: Option<Instant>,
 +    last: Option<Instant>,
++    pub(crate) start_ns: u64,
++    stamps_ns: Vec<(&'static str,u64)>,
 +    stages: Vec<(&'static str, f64)>,
 +}
 +impl RestoreTiming {
@@ -2527,6 +2724,8 @@ diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
 +        let start = (std::env::var("FC_RESTORE_TIMING").as_deref() == Ok("1")).then(Instant::now);
 +        Self {
 +            scope,
++            start_ns: monotonic_ns(),
++            stamps_ns: Vec::new(),
 +            start,
 +            last: start,
 +            stages: Vec::new(),
@@ -2536,6 +2735,7 @@ diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
 +    pub(crate) fn mark(&mut self, stage: &'static str) {
 +        if let Some(last) = self.last {
 +            let now = Instant::now();
++            self.stamps_ns.push((stage,monotonic_ns()));
 +            self.stages
 +                .push((stage, now.duration_since(last).as_secs_f64() * 1e6));
 +            self.last = Some(now);
@@ -2554,6 +2754,8 @@ diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
 +                "RESTORE_TIMING {}",
 +                serde_json::json!({
 +                    "scope": self.scope, "total_us": total_us, "stages_us": stages_us,
++                    "start_ns":self.start_ns,"end_ns":monotonic_ns(),
++                    "stamps_ns":self.stamps_ns.into_iter().collect::<std::collections::BTreeMap<_,_>>(),
 +                })
 +            );
 +        }
@@ -2561,10 +2763,17 @@ diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
 +}
 +
 +use std::time::Instant;
++
++/// Linux CLOCK_MONOTONIC, shared with Python time.monotonic_ns() on this host.
++pub(crate) fn monotonic_ns()->u64 {
++    let mut t:libc::timespec=unsafe {std::mem::zeroed()};
++    assert_eq!(unsafe {libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut t)},0);
++    t.tv_sec as u64*1_000_000_000+t.tv_nsec as u64
++}
 diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
 --- a/src/vmm/src/rpc_interface.rs
 +++ b/src/vmm/src/rpc_interface.rs
-@@ -100,6 +100,20 @@
+@@ -100,6 +100,23 @@
      PatchMMDS(Value),
      /// Pause the guest, by pausing the microVM VCPUs.
      Pause,
@@ -2582,10 +2791,13 @@ diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
 +    #[cfg(target_arch = "x86_64")]
 +    /// Publish running-owner RAM writes without pausing.
 +    EptAdoptClean,
++    #[cfg(target_arch = "x86_64")]
++    /// Retire the stopped source after the packet has been sent.
++    EptAdoptRetire,
      /// Repopulate the MMDS contents.
      PutMMDS(Value),
      /// Configure the guest vCPU features.
-@@ -495,7 +509,10 @@
+@@ -495,7 +512,10 @@
              SetBalloonDevice(config) => self.set_balloon_device(config),
              SetVsockDevice(config) => self.set_vsock_device(config),
              SetMmdsConfiguration(config) => self.set_mmds_config(config),
@@ -2596,7 +2808,7 @@ diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
              UpdateMachineConfiguration(config) => self.update_machine_config(config),
              SetEntropyDevice(config) => self.set_entropy_device(config),
              SetMemoryHotplugDevice(config) => self.set_memory_hotplug_device(config),
-@@ -503,6 +520,10 @@
+@@ -503,6 +523,10 @@
              CreateSnapshot(_)
              | FlushMetrics
              | Pause
@@ -2607,16 +2819,16 @@ diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
              | Resume
              | GetBalloonStats
              | GetMemoryHotplugStatus
-@@ -518,6 +539,8 @@
+@@ -518,6 +542,8 @@
              | HotUnplugDevice(_) => Err(VmmActionError::OperationNotSupportedPreBoot),
              #[cfg(target_arch = "x86_64")]
              SendCtrlAltDel => Err(VmmActionError::OperationNotSupportedPreBoot),
 +            #[cfg(target_arch = "x86_64")]
-+            EptAdoptInit | EptAdoptExport | EptAdoptImport | EptAdoptClean => Err(VmmActionError::OperationNotSupportedPreBoot),
++            EptAdoptInit | EptAdoptExport | EptAdoptImport | EptAdoptClean | EptAdoptRetire => Err(VmmActionError::OperationNotSupportedPreBoot),
          }
      }
  
-@@ -700,6 +723,15 @@
+@@ -700,6 +726,15 @@
          event_manager: &mut EventManager,
      ) -> Result<VmmData, VmmActionError> {
          use self::VmmAction::*;
@@ -2632,7 +2844,7 @@ diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
          match request {
              // Supported operations allowed post-boot.
              CreateSnapshot(snapshot_create_cfg) => self.create_snapshot(&snapshot_create_cfg),
-@@ -786,6 +818,44 @@
+@@ -786,6 +821,50 @@
                  .hot_unplug_device(device_id, event_manager)
                  .map(|()| VmmData::Empty),
              Pause => self.pause(),
@@ -2658,6 +2870,12 @@ diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
 +            EptAdoptExport => {
 +                let mut vmm=self.vmm.lock().expect("Poisoned lock");
 +                crate::noncoherent::require(vmm.ept_export(event_manager));
++                Ok(VmmData::Empty)
++            }
++            #[cfg(target_arch = "x86_64")]
++            EptAdoptRetire => {
++                let mut vmm=self.vmm.lock().expect("Poisoned lock");
++                crate::noncoherent::require(vmm.ept_retire(event_manager));
 +                Ok(VmmData::Empty)
 +            }
 +            #[cfg(target_arch = "x86_64")]
