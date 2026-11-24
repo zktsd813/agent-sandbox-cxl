@@ -1640,7 +1640,7 @@ new file mode 100644
 +    let memory=mem.clone();
 +    let watch=std::thread::Builder::new().name("guest_ack".into()).spawn(move || {
 +        let _memory=memory;
-+        crate::noncoherent::pin_cpu(12).expect("guest ACK affinity");
++        crate::noncoherent::pin_cpu(std::env::var("FC_ACK_CPU").unwrap_or("12".into()).parse().expect("ACK CPU")).expect("guest ACK affinity");
 +        let deadline=resume+5_000_000_000;
 +        let ack=loop {
 +            if unsafe {(*(ptr as *const AtomicU64)).load(Ordering::Acquire)}==epoch {break Some(crate::persist::monotonic_ns())}

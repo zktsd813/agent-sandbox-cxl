@@ -130,8 +130,11 @@ class MetalTests(unittest.TestCase):
         for rc,out,err in [(0,'123',''),(2,'','failed'),(1,'','permission denied')]:
             with patch.object(metal.os,'geteuid',return_value=0),patch.object(metal.Path,'iterdir',return_value=[]),patch.object(metal.subprocess,'run',return_value=SimpleNamespace(returncode=rc,stdout=out,stderr=err)):
                 with self.assertRaises(RuntimeError):metal.assert_idle(['/dev/dax63.0'])
-        with patch.object(metal.os,'geteuid',return_value=0),patch.object(metal.Path,'iterdir',side_effect=PermissionError('hidden proc')):
-            with self.assertRaises(PermissionError):metal.assert_idle(['/dev/dax63.0'])
+        with patch.object(metal.os,'geteuid',return_value=1000):
+            with self.assertRaisesRegex(RuntimeError,'root process visibility'):metal.assert_idle(['/dev/dax63.0'])
+        # Other lane VMs are permitted: only the selected device's fuser matters.
+        with patch.object(metal.os,'geteuid',return_value=0),patch.object(metal.subprocess,'run',return_value=SimpleNamespace(returncode=1,stdout='',stderr='')) as fuser:
+            metal.assert_idle(['/dev/dax61.0']);self.assertEqual(fuser.call_args.args[0],['fuser','-v','/dev/dax61.0'])
 
     def test_existing_B_run_refused_before_any_reset(self):
         from types import SimpleNamespace

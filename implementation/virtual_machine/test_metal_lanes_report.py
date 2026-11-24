@@ -1,0 +1,174 @@
+"""Lane scheduling and archived physical measurements; no VM or device access."""
+import ast
+import copy
+import gzip
+import json
+import shutil
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
+
+import metal
+import metal_report
+
+
+class LaneTests(unittest.TestCase):
+    def test_resources_are_disjoint_and_avoid_numa1(self):
+        lanes=[metal.lane_resources(n) for n in range(3)]
+        for left in lanes:
+            self.assertFalse(set(left['cpus']) & (set(range(32,64))|set(range(96,128))))
+            roles=[set(left['main_cpus']),set(left['vcpu_cpus']),{left['flush_cpu']},{left['observer_cpu']}]
+            self.assertEqual(sum(map(len,roles)),len(set.union(*roles)))
+            for right in lanes:
+                if left is right:continue
+                self.assertFalse(set(left['cpus']) & set(right['cpus']))
+                self.assertFalse(set(left['devices']) & set(right['devices']))
+                self.assertNotEqual(left['port'],right['port'])
+                self.assertNotEqual(metal.lane_socket('/same/run',left['lane']),metal.lane_socket('/same/run',right['lane']))
+            self.assertEqual(metal.thread_cpus('fc_vcpu 1',2,left['lane']),{left['vcpu_cpus'][1]})
+        for spec in [[1],[0,0],[0,3]]:
+            with self.assertRaises(RuntimeError):metal.lane_numbers(spec)
+        for lane in [1,2]:
+            a=metal.configure_lane(SimpleNamespace(),lane)
+            with self.assertRaises(RuntimeError):metal.validate_lane_cpus(SimpleNamespace(lane=lane,flush_cpus='4-11'))
+            metal.validate_lane_cpus(a)
+
+    def test_lane_cli_alone_selects_placement_port_and_run_name(self):
+        with patch('sys.argv',['metal.py','plan','--lane','2']):
+            a=metal.arguments();self.assertEqual(a.devices,['dax58.0','dax59.0'])
+        with patch('sys.argv',['metal.py','run','--lane','1','--bundle','/tmp/bundle','--root-evidence','/tmp/root.json','--output','/tmp/run']):
+            a=metal.arguments();self.assertEqual(a.port,19125);self.assertEqual(a.output,Path('/tmp/run/lane1'))
+            self.assertEqual(a.flush_cpus,'12')
+        with patch('sys.argv',['metal.py','suite','--lanes','0','1','2','--bundle','/tmp/bundle','--output','/tmp/suite']):
+            a=metal.arguments();self.assertEqual(a.lane,0);self.assertEqual(a.lanes,[0,1,2])
+        with patch('sys.argv',['metal.py','plan','--lane','2','--devices','dax62.0','dax63.0']):
+            with self.assertRaisesRegex(RuntimeError,'conflicts'):metal.arguments()
+
+    def test_timing_admission_checks_every_selected_lane_device_on_both_hosts(self):
+        a=SimpleNamespace(remote_root=Path('/remote'))
+        with patch.object(metal,'assert_idle') as idle,patch.object(metal,'remote_command',side_effect=lambda _,cmd:cmd),patch.object(metal.subprocess,'run') as remote:
+            metal.assert_suite_idle(a,[0,1,2])
+            devices=['/dev/dax62.0','/dev/dax63.0','/dev/dax60.0','/dev/dax61.0','/dev/dax58.0','/dev/dax59.0']
+            idle.assert_called_once_with(devices)
+            self.assertEqual(remote.call_args.args[0][-6:],devices)
+
+    def test_free_lane_takes_next_case_and_timing_has_a_barrier(self):
+        slow=threading.Event();active=set();mutex=threading.Lock();rows=[];starts=[]
+        cases=[('smoke',{}),('slow',{}),('fails',{}),('next',{}),('time',{'measure':True}),('time2',{'measure':True})]
+        def execute(name,changes,lane):
+            with mutex:
+                if name.startswith('time'):self.assertFalse(active);self.assertEqual(lane,0)
+                self.assertNotIn(lane,active);active.add(lane);starts.append(name)
+            if name=='slow':self.assertTrue(slow.wait(3))
+            if name=='next':slow.set()
+            with mutex:active.remove(lane)
+            if name=='fails':raise RuntimeError('injected')
+            return {'result':'passed'}
+        metal.schedule_suite(cases,[0,1],execute,rows.append)
+        self.assertEqual(starts[0],'smoke');self.assertEqual(starts[-2:],['time','time2'])
+        self.assertLess(starts.index('next'),starts.index('time'))
+        byname={r['name']:r for r in rows}
+        self.assertEqual(byname['fails']['result'],'failed')
+        self.assertEqual(byname['fails']['lane'],byname['next']['lane'])
+        self.assertGreater(byname['slow']['ended_wall_ns'],byname['next']['started_wall_ns'])
+        self.assertGreaterEqual(byname['time']['started_wall_ns'],max(r['ended_wall_ns'] for r in rows if r['phase']=='correctness'))
+        self.assertTrue(all(r['duration_ns']>=0 for r in rows))
+
+    def test_smoke_failure_stops_before_queue(self):
+        rows=[];calls=[]
+        def execute(name,changes,lane):calls.append(name);raise RuntimeError('boot')
+        metal.schedule_suite([('smoke',{}),('dirty',{}),('time',{'measure':True})],[0,1],execute,rows.append)
+        self.assertEqual(calls,['smoke']);self.assertEqual(rows[0]['result'],'failed')
+
+    def test_suite_saves_all_failures_and_continues_to_timing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)/'suite';a=SimpleNamespace(output=root,lanes=[0,1],lane=0)
+            cases=[('smoke',{}),('bad1',{}),('bad2',{}),('good',{}),('time',{'measure':True})]
+            def trial(a,root,name,changes,lane):return SimpleNamespace(name=name)
+            def run(a):return dict(result='failed' if a.name.startswith('bad') else 'passed')
+            with patch.object(metal,'remote_run',return_value=Path('/unused')),patch.object(metal,'remote_command',return_value=['true']),patch.object(metal,'suite_cases',return_value=cases),patch.object(metal,'suite_trial',side_effect=trial),patch.object(metal,'suite_case',side_effect=run),patch.object(metal,'assert_suite_idle'):
+                with self.assertRaisesRegex(RuntimeError,'Suite failures:'):metal.run_suite(a)
+            result=json.loads((root/'suite.json').read_text())
+            self.assertEqual({r['name'] for r in result['failures']},{'bad1','bad2'})
+            self.assertEqual(len(result['cases']),5);self.assertEqual(result['cases'][-1]['name'],'time')
+            self.assertEqual(result['result'],'failed')
+
+    def test_lane_trial_changes_all_placements_and_cpu_offsets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            for lane in [0,1,2]:
+                a=metal.configure_lane(SimpleNamespace(),0)
+                t=metal.suite_trial(a,root,'case',{'flush_cpus':'4-11'},lane)
+                self.assertEqual(t.output,root/f'lane{lane}'/'case')
+                self.assertEqual(metal.flush_cpu_list(t.flush_cpus),metal.lane_resources(lane)['flush_cpus'])
+                self.assertEqual(metal.get_layout(t)['ram']['device'],'/dev/'+metal.lane_resources(lane)['ram_device'])
+
+    def test_embedded_thread_pinning_script_compiles(self):
+        tree=ast.parse((metal.HERE/'metal.py').read_text())
+        snippets=[n.value for n in ast.walk(tree) if isinstance(n,ast.Constant) and isinstance(n.value,str) and 'metal.pin_threads(' in n.value]
+        self.assertEqual(len(snippets),1)
+        compile(snippets[0],'<pin-script>','exec')
+
+
+class ReportTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp=tempfile.TemporaryDirectory();cls.root=Path(cls.temp.name)
+        with gzip.open(metal.HERE/'fixtures/metal-baseline.json.gz','rt') as f:cls.fixture=json.load(f)
+        (cls.root/'suite.json').write_text(json.dumps(cls.fixture['suite']))
+        for name,text in cls.fixture['files'].items():
+            p=cls.root/name;p.parent.mkdir(exist_ok=True);p.write_text(text)
+        cls.result=metal_report.compare([cls.root])
+    @classmethod
+    def tearDownClass(cls):cls.temp.cleanup()
+
+    def test_baseline_all_table_values_are_reproduced(self):
+        expected=copy.deepcopy(self.fixture['expected']);actual=copy.deepcopy(self.result)
+        for result in [expected,actual]:
+            for table in ['suites','correctness','timing']:
+                for row in result[table]:row['suite']='baseline'
+        self.assertEqual(actual,expected)
+        def metric(name,direction='A→B',cohort='steady'):
+            return next(r for r in self.result['timing'] if r['arm']=='adopt' and r['direction']==direction and r['cohort']==cohort and r['metric']==name)
+        self.assertAlmostEqual(metric('tcp_ack_wait_ns')['median']/1e6,33.888272,places=4)
+        self.assertTrue(42<metric('export_ns')['median']/1e6<43)
+        self.assertIsNone(metric('stop_ns')['median'])
+        self.assertEqual(metric('tcp_ack_wait_ns')['n'],398)
+        first=metal_report.samples(json.loads(self.fixture['files']['time-A1/report.json']),[])[0]
+        self.assertAlmostEqual(first['metrics']['tcp_ack_wait_ns']/1e9,1.681524397,places=9)
+        self.assertEqual(next(r for r in self.result['correctness'] if r['case']=='dirty-2')['hash_records'],800)
+        self.assertTrue(all(r['swe_verifier']=='passed' for r in self.result['correctness'] if r['case'].startswith('swe-')))
+
+    def test_new_monotonic_stop_ack_components_and_tail(self):
+        hop=dict(source='A',destination='B',epoch=2,stop_ns=50,source_pause_to_sent_ns=10,
+            transport_estimate_ns=5,receiver_packet_to_ack_ns=35,controller_pause_to_verified_ns=90,
+            export_timing=dict(total_us=5,stages_us={'release':3}),receiver=dict(
+                import_timing=dict(total_us=7,stages_us={'adopt':4}),guest_ack=dict(resume=10000,ack=10025)))
+        rows=metal_report.samples({'transitions':[hop]},[]);metrics=rows[0]['metrics']
+        self.assertEqual(metrics['stop_ns'],50);self.assertEqual(metrics['export_tail_ns'],2000)
+        self.assertEqual(metrics['guest_ack_monotonic_ns'],10025);self.assertEqual(metrics['resume_to_guest_ack_ns'],25)
+        self.assertNotIn('tcp_ack_wait_ns',metrics)
+        self.assertEqual(rows[0]['cohort'],'first')
+        self.assertAlmostEqual(metal_report.quantile([1,2,3,4],.9),3.7)
+
+    def test_parser_truncated_line_missing_measurements_and_multiple_suites(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            second=Path(tmp)/'suite';shutil.copytree(self.root,second)
+            result=metal_report.compare([self.root,second])
+        self.assertEqual(len(result['correctness']),2*len(self.result['correctness']))
+        self.assertEqual(len(result['timing']),2*len(self.result['timing']))
+        self.assertNotEqual(result['suites'][0]['suite'],result['suites'][1]['suite'])
+        text=metal_report.markdown(self.result)
+        self.assertIn('| stop | ms | 0 |  |  |',text)
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/'0002-final-vmm-log.bin'
+            p.write_text('METAL_HASH_JSON {"equal":false}\nRESTORE_TIMING {broken\nMETAL_HASH_REJECT guest_stopped=true\n')
+            records,faults=metal_report.log_records(Path(tmp),{'cleanup':[{'file':'0000-cleanup.txt','role':'B'}]})
+            self.assertEqual(records,[('B','METAL_HASH_JSON',{'equal':False})])
+            self.assertEqual(faults,['METAL_HASH_REJECT guest_stopped=true'])
+
+
+if __name__=='__main__':unittest.main()
