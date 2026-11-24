@@ -1,0 +1,467 @@
+===== n0-1g; PID 4087429; exit 0; reaped True =====
+[    0.000274] ACPI: RSDP 0x00000000000E0000 000024 (v02 FIRECK)
+[    0.000282] ACPI: XSDT 0x00000000000A0193 00004C (v01 FIRECK FCMVXSDT 00000000 FCAT 20240119)
+[    0.000307] ACPI: SRAT 0x00000000000A00C3 0000A0 (v03 FIRECK FCVMSRAT 00000000 FCAT 20240119)
+[    0.000309] ACPI: SLIT 0x00000000000A0163 000030 (v01 FIRECK FCVMSLIT 00000000 FCAT 20240119)
+[    0.000368] SRAT: PXM 0 -> APIC 0x00 -> Node 0
+[    0.000370] SRAT: PXM 0 -> APIC 0x01 -> Node 0
+[    0.000372] ACPI: SRAT: Node 0 PXM 0 [mem 0x00000000-0x3fffffff]
+[    0.000375] ACPI: SRAT: Node 1 PXM 1 [mem 0x40000000-0x7fffffff]
+[    0.000454] Initmem setup node 0 [mem 0x0000000000001000-0x000000003fffffff]
+[    0.000457] Initmem setup node 1 [mem 0x0000000040000000-0x000000007fffffff]
+2026-11-24T05:27:26.461842940 [anonymous-instance:main] Firecracker exiting successfully. exit_code=0
+NUMA_PROBE_BEGIN
+NODE /sys/devices/system/node/node0
+FIELD cpulist
+0-1
+FIELD meminfo
+Node 0 MemTotal:         995904 kB
+Node 0 MemFree:          976260 kB
+Node 0 MemUsed:           19644 kB
+Node 0 SwapCached:            0 kB
+Node 0 Active:             1564 kB
+Node 0 Inactive:            544 kB
+Node 0 Active(anon):       1564 kB
+Node 0 Inactive(anon):      544 kB
+Node 0 Active(file):          0 kB
+Node 0 Inactive(file):        0 kB
+Node 0 Unevictable:           0 kB
+Node 0 Mlocked:               0 kB
+Node 0 Dirty:                 0 kB
+Node 0 Writeback:             0 kB
+Node 0 FilePages:          2040 kB
+Node 0 Mapped:             1564 kB
+Node 0 AnonPages:            68 kB
+Node 0 Shmem:              2040 kB
+Node 0 KernelStack:         860 kB
+Node 0 PageTables:           80 kB
+Node 0 SecPageTables:         0 kB
+Node 0 NFS_Unstable:          0 kB
+Node 0 Bounce:                0 kB
+Node 0 WritebackTmp:          0 kB
+Node 0 KReclaimable:        488 kB
+Node 0 Slab:               6044 kB
+Node 0 SReclaimable:        488 kB
+Node 0 SUnreclaim:         5556 kB
+Node 0 AnonHugePages:         0 kB
+Node 0 ShmemHugePages:        0 kB
+Node 0 ShmemPmdMapped:        0 kB
+Node 0 FileHugePages:         0 kB
+Node 0 FilePmdMapped:         0 kB
+Node 0 HugePages_Total:     0
+Node 0 HugePages_Free:      0
+Node 0 HugePages_Surp:      0
+FIELD distance
+10 14
+NODE /sys/devices/system/node/node1
+FIELD cpulist
+
+FIELD meminfo
+Node 1 MemTotal:        1032136 kB
+Node 1 MemFree:         1024640 kB
+Node 1 MemUsed:            7496 kB
+Node 1 SwapCached:            0 kB
+Node 1 Active:                0 kB
+Node 1 Inactive:              0 kB
+Node 1 Active(anon):          0 kB
+Node 1 Inactive(anon):        0 kB
+Node 1 Active(file):          0 kB
+Node 1 Inactive(file):        0 kB
+Node 1 Unevictable:           0 kB
+Node 1 Mlocked:               0 kB
+Node 1 Dirty:                 0 kB
+Node 1 Writeback:             0 kB
+Node 1 FilePages:             0 kB
+Node 1 Mapped:                0 kB
+Node 1 AnonPages:             0 kB
+Node 1 Shmem:                 0 kB
+Node 1 KernelStack:           8 kB
+Node 1 PageTables:            0 kB
+Node 1 SecPageTables:         0 kB
+Node 1 NFS_Unstable:          0 kB
+Node 1 Bounce:                0 kB
+Node 1 WritebackTmp:          0 kB
+Node 1 KReclaimable:        152 kB
+Node 1 Slab:               1328 kB
+Node 1 SReclaimable:        152 kB
+Node 1 SUnreclaim:         1176 kB
+Node 1 AnonHugePages:         0 kB
+Node 1 ShmemHugePages:        0 kB
+Node 1 ShmemPmdMapped:        0 kB
+Node 1 FileHugePages:         0 kB
+Node 1 FilePmdMapped:         0 kB
+Node 1 HugePages_Total:     0
+Node 1 HugePages_Free:      0
+Node 1 HugePages_Surp:      0
+FIELD distance
+14 10
+NUMA_PROBE_END
+
+===== n0-256m; PID 4087444; exit 0; reaped True =====
+[    0.000273] ACPI: RSDP 0x00000000000E0000 000024 (v02 FIRECK)
+[    0.000280] ACPI: XSDT 0x00000000000A0193 00004C (v01 FIRECK FCMVXSDT 00000000 FCAT 20240119)
+[    0.000305] ACPI: SRAT 0x00000000000A00C3 0000A0 (v03 FIRECK FCVMSRAT 00000000 FCAT 20240119)
+[    0.000307] ACPI: SLIT 0x00000000000A0163 000030 (v01 FIRECK FCVMSLIT 00000000 FCAT 20240119)
+[    0.000362] SRAT: PXM 0 -> APIC 0x00 -> Node 0
+[    0.000364] SRAT: PXM 0 -> APIC 0x01 -> Node 0
+[    0.000366] ACPI: SRAT: Node 0 PXM 0 [mem 0x00000000-0x0fffffff]
+[    0.000369] ACPI: SRAT: Node 1 PXM 1 [mem 0x10000000-0x7fffffff]
+[    0.000447] Initmem setup node 0 [mem 0x0000000000001000-0x000000000fffffff]
+[    0.000450] Initmem setup node 1 [mem 0x0000000010000000-0x000000007fffffff]
+2026-11-24T05:27:27.257800409 [anonymous-instance:main] Firecracker exiting successfully. exit_code=0
+NUMA_PROBE_BEGIN
+NODE /sys/devices/system/node/node0
+FIELD cpulist
+0-1
+FIELD meminfo
+Node 0 MemTotal:         221760 kB
+Node 0 MemFree:          204268 kB
+Node 0 MemUsed:           17492 kB
+Node 0 SwapCached:            0 kB
+Node 0 Active:             1584 kB
+Node 0 Inactive:            540 kB
+Node 0 Active(anon):       1584 kB
+Node 0 Inactive(anon):      540 kB
+Node 0 Active(file):          0 kB
+Node 0 Inactive(file):        0 kB
+Node 0 Unevictable:           0 kB
+Node 0 Mlocked:               0 kB
+Node 0 Dirty:                 0 kB
+Node 0 Writeback:             0 kB
+Node 0 FilePages:          2052 kB
+Node 0 Mapped:             1584 kB
+Node 0 AnonPages:            72 kB
+Node 0 Shmem:              2052 kB
+Node 0 KernelStack:         876 kB
+Node 0 PageTables:           48 kB
+Node 0 SecPageTables:         0 kB
+Node 0 NFS_Unstable:          0 kB
+Node 0 Bounce:                0 kB
+Node 0 WritebackTmp:          0 kB
+Node 0 KReclaimable:        568 kB
+Node 0 Slab:               6356 kB
+Node 0 SReclaimable:        568 kB
+Node 0 SUnreclaim:         5788 kB
+Node 0 AnonHugePages:         0 kB
+Node 0 ShmemHugePages:        0 kB
+Node 0 ShmemPmdMapped:        0 kB
+Node 0 FileHugePages:         0 kB
+Node 0 FilePmdMapped:         0 kB
+Node 0 HugePages_Total:     0
+Node 0 HugePages_Free:      0
+Node 0 HugePages_Surp:      0
+FIELD distance
+10 14
+NODE /sys/devices/system/node/node1
+FIELD cpulist
+
+FIELD meminfo
+Node 1 MemTotal:        1806280 kB
+Node 1 MemFree:         1799236 kB
+Node 1 MemUsed:            7044 kB
+Node 1 SwapCached:            0 kB
+Node 1 Active:                0 kB
+Node 1 Inactive:              0 kB
+Node 1 Active(anon):          0 kB
+Node 1 Inactive(anon):        0 kB
+Node 1 Active(file):          0 kB
+Node 1 Inactive(file):        0 kB
+Node 1 Unevictable:           0 kB
+Node 1 Mlocked:               0 kB
+Node 1 Dirty:                 0 kB
+Node 1 Writeback:             0 kB
+Node 1 FilePages:             0 kB
+Node 1 Mapped:                0 kB
+Node 1 AnonPages:             0 kB
+Node 1 Shmem:                 0 kB
+Node 1 KernelStack:           8 kB
+Node 1 PageTables:            0 kB
+Node 1 SecPageTables:         0 kB
+Node 1 NFS_Unstable:          0 kB
+Node 1 Bounce:                0 kB
+Node 1 WritebackTmp:          0 kB
+Node 1 KReclaimable:         84 kB
+Node 1 Slab:               1064 kB
+Node 1 SReclaimable:         84 kB
+Node 1 SUnreclaim:          980 kB
+Node 1 AnonHugePages:         0 kB
+Node 1 ShmemHugePages:        0 kB
+Node 1 ShmemPmdMapped:        0 kB
+Node 1 FileHugePages:         0 kB
+Node 1 FilePmdMapped:         0 kB
+Node 1 HugePages_Total:     0
+Node 1 HugePages_Free:      0
+Node 1 HugePages_Surp:      0
+FIELD distance
+14 10
+NUMA_PROBE_END
+
+===== absent; PID 4087457; exit 0; reaped True =====
+[    0.000272] ACPI: RSDP 0x00000000000E0000 000024 (v02 FIRECK)
+[    0.000280] ACPI: XSDT 0x00000000000A00C3 00003C (v01 FIRECK FCMVXSDT 00000000 FCAT 20240119)
+[    0.000417] Initmem setup node 0 [mem 0x0000000000001000-0x000000007fffffff]
+2026-11-24T05:27:28.066866576 [anonymous-instance:main] Firecracker exiting successfully. exit_code=0
+NUMA_PROBE_BEGIN
+NODE /sys/devices/system/node/node0
+FIELD cpulist
+0-1
+FIELD meminfo
+Node 0 MemTotal:        2024992 kB
+Node 0 MemFree:         2002700 kB
+Node 0 MemUsed:           22292 kB
+Node 0 SwapCached:            0 kB
+Node 0 Active:             1596 kB
+Node 0 Inactive:            588 kB
+Node 0 Active(anon):       1596 kB
+Node 0 Inactive(anon):      588 kB
+Node 0 Active(file):          0 kB
+Node 0 Inactive(file):        0 kB
+Node 0 Unevictable:           0 kB
+Node 0 Mlocked:               0 kB
+Node 0 Dirty:                 0 kB
+Node 0 Writeback:             0 kB
+Node 0 FilePages:          2016 kB
+Node 0 Mapped:             1596 kB
+Node 0 AnonPages:            84 kB
+Node 0 Shmem:              2016 kB
+Node 0 KernelStack:         848 kB
+Node 0 PageTables:           12 kB
+Node 0 SecPageTables:         0 kB
+Node 0 NFS_Unstable:          0 kB
+Node 0 Bounce:                0 kB
+Node 0 WritebackTmp:          0 kB
+Node 0 KReclaimable:        664 kB
+Node 0 Slab:               7360 kB
+Node 0 SReclaimable:        664 kB
+Node 0 SUnreclaim:         6696 kB
+Node 0 AnonHugePages:         0 kB
+Node 0 ShmemHugePages:        0 kB
+Node 0 ShmemPmdMapped:        0 kB
+Node 0 FileHugePages:         0 kB
+Node 0 FilePmdMapped:         0 kB
+Node 0 HugePages_Total:     0
+Node 0 HugePages_Free:      0
+Node 0 HugePages_Surp:      0
+FIELD distance
+10
+NUMA_PROBE_END
+
+===== zero; PID 4087476; exit 0; reaped True =====
+[    0.000278] ACPI: RSDP 0x00000000000E0000 000024 (v02 FIRECK)
+[    0.000286] ACPI: XSDT 0x00000000000A00C3 00003C (v01 FIRECK FCMVXSDT 00000000 FCAT 20240119)
+[    0.000422] Initmem setup node 0 [mem 0x0000000000001000-0x000000007fffffff]
+2026-11-24T05:27:28.878970690 [anonymous-instance:main] Firecracker exiting successfully. exit_code=0
+NUMA_PROBE_BEGIN
+NODE /sys/devices/system/node/node0
+FIELD cpulist
+0-1
+FIELD meminfo
+Node 0 MemTotal:        2024992 kB
+Node 0 MemFree:         2002476 kB
+Node 0 MemUsed:           22516 kB
+Node 0 SwapCached:            0 kB
+Node 0 Active:             1596 kB
+Node 0 Inactive:            588 kB
+Node 0 Active(anon):       1596 kB
+Node 0 Inactive(anon):      588 kB
+Node 0 Active(file):          0 kB
+Node 0 Inactive(file):        0 kB
+Node 0 Unevictable:           0 kB
+Node 0 Mlocked:               0 kB
+Node 0 Dirty:                 0 kB
+Node 0 Writeback:             0 kB
+Node 0 FilePages:          2016 kB
+Node 0 Mapped:             1596 kB
+Node 0 AnonPages:            84 kB
+Node 0 Shmem:              2016 kB
+Node 0 KernelStack:         824 kB
+Node 0 PageTables:           12 kB
+Node 0 SecPageTables:         0 kB
+Node 0 NFS_Unstable:          0 kB
+Node 0 Bounce:                0 kB
+Node 0 WritebackTmp:          0 kB
+Node 0 KReclaimable:        684 kB
+Node 0 Slab:               7348 kB
+Node 0 SReclaimable:        684 kB
+Node 0 SUnreclaim:         6664 kB
+Node 0 AnonHugePages:         0 kB
+Node 0 ShmemHugePages:        0 kB
+Node 0 ShmemPmdMapped:        0 kB
+Node 0 FileHugePages:         0 kB
+Node 0 FilePmdMapped:         0 kB
+Node 0 HugePages_Total:     0
+Node 0 HugePages_Free:      0
+Node 0 HugePages_Surp:      0
+FIELD distance
+10
+NUMA_PROBE_END
+
+===== before; PID 4087485; exit 0; reaped True =====
+[    0.000273] ACPI: RSDP 0x00000000000E0000 000024 (v02 FIRECK)
+[    0.000281] ACPI: XSDT 0x00000000000A00C3 00003C (v01 FIRECK FCMVXSDT 00000000 FCAT 20240119)
+[    0.000417] Initmem setup node 0 [mem 0x0000000000001000-0x000000007fffffff]
+2026-11-24T05:27:29.684777067 [anonymous-instance:main] Firecracker exiting successfully. exit_code=0
+NUMA_PROBE_BEGIN
+NODE /sys/devices/system/node/node0
+FIELD cpulist
+0-1
+FIELD meminfo
+Node 0 MemTotal:        2024992 kB
+Node 0 MemFree:         2002924 kB
+Node 0 MemUsed:           22068 kB
+Node 0 SwapCached:            0 kB
+Node 0 Active:             1596 kB
+Node 0 Inactive:            588 kB
+Node 0 Active(anon):       1596 kB
+Node 0 Inactive(anon):      588 kB
+Node 0 Active(file):          0 kB
+Node 0 Inactive(file):        0 kB
+Node 0 Unevictable:           0 kB
+Node 0 Mlocked:               0 kB
+Node 0 Dirty:                 0 kB
+Node 0 Writeback:             0 kB
+Node 0 FilePages:          2016 kB
+Node 0 Mapped:             1596 kB
+Node 0 AnonPages:            84 kB
+Node 0 Shmem:              2016 kB
+Node 0 KernelStack:         848 kB
+Node 0 PageTables:           12 kB
+Node 0 SecPageTables:         0 kB
+Node 0 NFS_Unstable:          0 kB
+Node 0 Bounce:                0 kB
+Node 0 WritebackTmp:          0 kB
+Node 0 KReclaimable:        580 kB
+Node 0 Slab:               7312 kB
+Node 0 SReclaimable:        580 kB
+Node 0 SUnreclaim:         6732 kB
+Node 0 AnonHugePages:         0 kB
+Node 0 ShmemHugePages:        0 kB
+Node 0 ShmemPmdMapped:        0 kB
+Node 0 FileHugePages:         0 kB
+Node 0 FilePmdMapped:         0 kB
+Node 0 HugePages_Total:     0
+Node 0 HugePages_Free:      0
+Node 0 HugePages_Surp:      0
+FIELD distance
+10
+NUMA_PROBE_END
+
+===== remote20; PID 4087495; exit 0; reaped True =====
+[    0.000273] ACPI: RSDP 0x00000000000E0000 000024 (v02 FIRECK)
+[    0.000281] ACPI: XSDT 0x00000000000A0193 00004C (v01 FIRECK FCMVXSDT 00000000 FCAT 20240119)
+[    0.000305] ACPI: SRAT 0x00000000000A00C3 0000A0 (v03 FIRECK FCVMSRAT 00000000 FCAT 20240119)
+[    0.000307] ACPI: SLIT 0x00000000000A0163 000030 (v01 FIRECK FCVMSLIT 00000000 FCAT 20240119)
+[    0.000362] SRAT: PXM 0 -> APIC 0x00 -> Node 0
+[    0.000364] SRAT: PXM 0 -> APIC 0x01 -> Node 0
+[    0.000366] ACPI: SRAT: Node 0 PXM 0 [mem 0x00000000-0x0fffffff]
+[    0.000369] ACPI: SRAT: Node 1 PXM 1 [mem 0x10000000-0x7fffffff]
+[    0.000444] Initmem setup node 0 [mem 0x0000000000001000-0x000000000fffffff]
+[    0.000448] Initmem setup node 1 [mem 0x0000000010000000-0x000000007fffffff]
+2026-11-24T05:27:30.492865490 [anonymous-instance:main] Firecracker exiting successfully. exit_code=0
+NUMA_PROBE_BEGIN
+NODE /sys/devices/system/node/node0
+FIELD cpulist
+0-1
+FIELD meminfo
+Node 0 MemTotal:         221760 kB
+Node 0 MemFree:          204332 kB
+Node 0 MemUsed:           17428 kB
+Node 0 SwapCached:            0 kB
+Node 0 Active:             1584 kB
+Node 0 Inactive:            540 kB
+Node 0 Active(anon):       1584 kB
+Node 0 Inactive(anon):      540 kB
+Node 0 Active(file):          0 kB
+Node 0 Inactive(file):        0 kB
+Node 0 Unevictable:           0 kB
+Node 0 Mlocked:               0 kB
+Node 0 Dirty:                 0 kB
+Node 0 Writeback:             0 kB
+Node 0 FilePages:          2052 kB
+Node 0 Mapped:             1584 kB
+Node 0 AnonPages:            72 kB
+Node 0 Shmem:              2052 kB
+Node 0 KernelStack:         864 kB
+Node 0 PageTables:           48 kB
+Node 0 SecPageTables:         0 kB
+Node 0 NFS_Unstable:          0 kB
+Node 0 Bounce:                0 kB
+Node 0 WritebackTmp:          0 kB
+Node 0 KReclaimable:        448 kB
+Node 0 Slab:               6144 kB
+Node 0 SReclaimable:        448 kB
+Node 0 SUnreclaim:         5696 kB
+Node 0 AnonHugePages:         0 kB
+Node 0 ShmemHugePages:        0 kB
+Node 0 ShmemPmdMapped:        0 kB
+Node 0 FileHugePages:         0 kB
+Node 0 FilePmdMapped:         0 kB
+Node 0 HugePages_Total:     0
+Node 0 HugePages_Free:      0
+Node 0 HugePages_Surp:      0
+FIELD distance
+10 20
+NODE /sys/devices/system/node/node1
+FIELD cpulist
+
+FIELD meminfo
+Node 1 MemTotal:        1806280 kB
+Node 1 MemFree:         1798076 kB
+Node 1 MemUsed:            8204 kB
+Node 1 SwapCached:            0 kB
+Node 1 Active:                0 kB
+Node 1 Inactive:              0 kB
+Node 1 Active(anon):          0 kB
+Node 1 Inactive(anon):        0 kB
+Node 1 Active(file):          0 kB
+Node 1 Inactive(file):        0 kB
+Node 1 Unevictable:           0 kB
+Node 1 Mlocked:               0 kB
+Node 1 Dirty:                 0 kB
+Node 1 Writeback:             0 kB
+Node 1 FilePages:             0 kB
+Node 1 Mapped:                0 kB
+Node 1 AnonPages:             0 kB
+Node 1 Shmem:                 0 kB
+Node 1 KernelStack:           8 kB
+Node 1 PageTables:            0 kB
+Node 1 SecPageTables:         0 kB
+Node 1 NFS_Unstable:          0 kB
+Node 1 Bounce:                0 kB
+Node 1 WritebackTmp:          0 kB
+Node 1 KReclaimable:        304 kB
+Node 1 Slab:               1296 kB
+Node 1 SReclaimable:        304 kB
+Node 1 SUnreclaim:          992 kB
+Node 1 AnonHugePages:         0 kB
+Node 1 ShmemHugePages:        0 kB
+Node 1 ShmemPmdMapped:        0 kB
+Node 1 FileHugePages:         0 kB
+Node 1 FilePmdMapped:         0 kB
+Node 1 HugePages_Total:     0
+Node 1 HugePages_Free:      0
+Node 1 HugePages_Surp:      0
+FIELD distance
+20 10
+NUMA_PROBE_END
+
+===== unaligned; PID 4087501; exit 1; reaped True =====
+2026-11-24T05:27:30.603855980 [anonymous-instance:main] RunWithoutApiError error: Failed to build MicroVM from Json: Could not Start MicroVM from one single json: System configuration error: Error configuring ACPI: Invalid guest NUMA configuration: FC_GUEST_NODE0_BYTES=4194305: require a 2 MiB multiple, >= 4 MiB and < RAM (2147483648); RAM must be <= 3 GiB
+2026-11-24T05:27:30.603888584 [anonymous-instance:main] Firecracker exiting with error. exit_code=1
+
+===== too-small; PID 4087504; exit 1; reaped True =====
+2026-11-24T05:27:30.709807951 [anonymous-instance:main] RunWithoutApiError error: Failed to build MicroVM from Json: Could not Start MicroVM from one single json: System configuration error: Error configuring ACPI: Invalid guest NUMA configuration: FC_GUEST_NODE0_BYTES=2097152: require a 2 MiB multiple, >= 4 MiB and < RAM (2147483648); RAM must be <= 3 GiB
+2026-11-24T05:27:30.709837020 [anonymous-instance:main] Firecracker exiting with error. exit_code=1
+
+===== equals-ram; PID 4087507; exit 1; reaped True =====
+2026-11-24T05:27:30.803896610 [anonymous-instance:main] RunWithoutApiError error: Failed to build MicroVM from Json: Could not Start MicroVM from one single json: System configuration error: Error configuring ACPI: Invalid guest NUMA configuration: FC_GUEST_NODE0_BYTES=2147483648: require a 2 MiB multiple, >= 4 MiB and < RAM (2147483648); RAM must be <= 3 GiB
+2026-11-24T05:27:30.803925944 [anonymous-instance:main] Firecracker exiting with error. exit_code=1
+
+===== ram-over-3g; PID 4087510; exit 1; reaped True =====
+2026-11-24T05:27:30.914011267 [anonymous-instance:main] RunWithoutApiError error: Failed to build MicroVM from Json: Could not Start MicroVM from one single json: System configuration error: Error configuring ACPI: Invalid guest NUMA configuration: FC_GUEST_NODE0_BYTES=1073741824: require a 2 MiB multiple, >= 4 MiB and < RAM (3223322624); RAM must be <= 3 GiB
+2026-11-24T05:27:30.914036987 [anonymous-instance:main] Firecracker exiting with error. exit_code=1
+
+===== remote-invalid; PID 4087513; exit 1; reaped True =====
+2026-11-24T05:27:31.006862479 [anonymous-instance:main] RunWithoutApiError error: Failed to build MicroVM from Json: Could not Start MicroVM from one single json: System configuration error: Error configuring ACPI: Invalid guest NUMA configuration: FC_GUEST_SLIT_REMOTE must be in 11..=255
+2026-11-24T05:27:31.006888509 [anonymous-instance:main] Firecracker exiting with error. exit_code=1
+
