@@ -1,0 +1,20 @@
+{
+  "run": "/home/ijkim/agent-sandbox-cxl-wt/33/implementation/virtual_machine/.local/metal/20261124-bg3/20261124T082419Z-165587-correct/lane0/numa-bg-correct-complete",
+  "cases": [
+    {
+      "file": "/home/ijkim/agent-sandbox-cxl-wt/33/implementation/virtual_machine/.local/metal/20261124-bg3/20261124T082419Z-165587-correct/lane0/numa-bg-correct-complete/report.json",
+      "result": "passed",
+      "engine": "cpu",
+      "mode": "background",
+      "hops": 100,
+      "fallbacks": 0
+    }
+  ],
+  "failures": [],
+  "arenas": [],
+  "dsa_batches": 0,
+  "dsa_drained_batches": 0,
+  "copy_samples": 0,
+  "unequal_pages_while_running": 0,
+  "mismatches": []
+}

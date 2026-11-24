@@ -1,0 +1,83 @@
+[
+  {
+    "label": "correct-dsa-lane0",
+    "lane": 0,
+    "name": "numa-bg-correct-complete-dsa",
+    "iterations": 50,
+    "hashes": true,
+    "guest_debug": true,
+    "engine": "dsa"
+  },
+  {
+    "label": "correct-dsa-lane2",
+    "lane": 2,
+    "name": "numa-bg-correct-complete-dsa",
+    "iterations": 50,
+    "hashes": true,
+    "guest_debug": true,
+    "engine": "dsa"
+  },
+  {
+    "label": "correct-cancel-lane1",
+    "lane": 1,
+    "name": "numa-bg-correct-cancel",
+    "iterations": 25,
+    "hashes": true,
+    "guest_debug": true,
+    "engine": "cpu"
+  },
+  {
+    "label": "swe-dsa",
+    "lane": 0,
+    "name": "numa-bg-swe-n1024-dsa",
+    "iterations": 25,
+    "hashes": true,
+    "guest_debug": false,
+    "engine": "dsa"
+  },
+  {
+    "label": "swe-cpu",
+    "lane": 0,
+    "name": "numa-bg-swe-n1024",
+    "iterations": 25,
+    "hashes": true,
+    "guest_debug": false,
+    "engine": "cpu"
+  },
+  {
+    "label": "time-background-1",
+    "lane": 0,
+    "name": "numa-bg-time-n1024-dsa-background-1",
+    "iterations": 25,
+    "hashes": false,
+    "guest_debug": false,
+    "engine": "dsa"
+  },
+  {
+    "label": "time-background-2",
+    "lane": 0,
+    "name": "numa-bg-time-n1024-dsa-background-2",
+    "iterations": 25,
+    "hashes": false,
+    "guest_debug": false,
+    "engine": "dsa"
+  },
+  {
+    "label": "time-stopped-1",
+    "lane": 0,
+    "name": "numa-bg-time-n1024-dsa-stopped-1",
+    "iterations": 25,
+    "hashes": false,
+    "guest_debug": false,
+    "engine": "dsa"
+  },
+  {
+    "label": "time-stopped-2",
+    "lane": 0,
+    "name": "numa-bg-time-n1024-dsa-stopped-2",
+    "iterations": 25,
+    "hashes": false,
+    "guest_debug": false,
+    "engine": "dsa"
+  }
+]

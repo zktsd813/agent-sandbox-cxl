@@ -111,6 +111,31 @@ class MetalTests(unittest.TestCase):
                     conn.recv(1)  # A correct client closes without waiting for EOF.
             t=threading.Thread(target=server);t.start()
             self.assertEqual(metal.api(tmp,'/actions','PUT',{}),{'status':204});t.join(2);listener.close();self.assertFalse(t.is_alive())
+
+    def test_timeout_persists_proc_before_action_and_includes_uart_snapshots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory=Path(tmp);pid=os.getpid();stat=Path(f'/proc/{pid}/stat').read_text()
+            (directory/'fc.pid').write_text(f'{pid} '+stat[stat.rfind(')')+2:].split()[19]+'\n')
+            listener=socket.socket(socket.AF_UNIX);listener.bind(tmp+'/api.sock');listener.listen(1)
+            observed=[]
+            uart=dict(ier=3,iir=196,lcr=3,mcr=11,lsr=97,rx_fifo_len=17,interrupt_count=42)
+            def server():
+                with listener.accept()[0] as conn:
+                    request=conn.recv(4096)
+                    observed.append((request,json.loads((directory/'timeout-diagnostics.json').read_text())))
+                    rows=[dict(phase='requested',uart=uart),dict(phase='uart_stopped',uart=uart)]
+                    (directory/'vmm.log').write_text(''.join('prefix VCPU_DIAGNOSTICS_JSON '+json.dumps(r)+'\n' for r in rows))
+                    conn.sendall(b'HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n')
+            thread=threading.Thread(target=server);thread.start()
+            agent=metal.Agent(directory,'test');agent.diagnose_timeout('serial timeout')
+            thread.join(2);listener.close();self.assertFalse(thread.is_alive())
+            request,before=observed[0]
+            self.assertIn(b'VcpuDiagnostics',request);self.assertTrue(before['threads']);self.assertNotIn('api',before)
+            result=json.loads((directory/'timeout-diagnostics.json').read_text())
+            self.assertEqual(result['api'],dict(status=204))
+            self.assertEqual(result['uart'],[dict(phase=phase,**uart) for phase in ['requested','uart_stopped']])
+            agent.diagnose_timeout('duplicate')  # no second API call; first failure remains
+            self.assertEqual(json.loads((directory/'timeout-diagnostics.json').read_text()),result)
     def test_host_mismatch_refused_even_when_root_uuid_differs(self):
         a=dict(uname_v='same',kernel='same',microcode=['same'],smt_active='0',hashes={'disk':'x'},cpu_topology={},cmdline='ro root=UUID=a nosmt')
         b=dict(a,cmdline='ro root=UUID=b nosmt');self.assertEqual(metal.compare_hosts(a,b),[])

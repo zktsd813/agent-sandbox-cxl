@@ -13,8 +13,10 @@ for log in sorted(a.run.rglob('*final-vmm-log*')):
 for path in sorted(a.run.rglob('report.json')):
  r=json.loads(path.read_text());args=r.get('arguments',{})
  if not args:continue
- receipts=[h['bg_promotion'] for h in r.get('transitions',[]) if 'bg_promotion' in h]
- case=dict(file=str(path),result=r.get('result'),engine=args.get('copy_engine','cpu'),hops=len(receipts),
+ stopped=args.get('promote_node0',False) and not args.get('bg_promote',False)
+ receipts=([h['promotion']['receipt'] for h in r.get('transitions',[]) if 'promotion' in h] if stopped else
+           [h['bg_promotion'] for h in r.get('transitions',[]) if 'bg_promotion' in h])
+ case=dict(file=str(path),result=r.get('result'),engine=args.get('copy_engine','cpu'),mode='stopped' if stopped else 'background',hops=len(receipts),
            fallbacks=sum(x.get('dsa_fallbacks',0) for x in receipts))
  cases.append(case)
  if r.get('result')!='passed':failures.append(str(path)+': '+str(r.get('error','not passed')))

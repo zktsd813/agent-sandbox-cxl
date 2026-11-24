@@ -1,0 +1,603 @@
+{
+  "natural_timeout_reproduced": false,
+  "hardware_cxl_or_ept_adoption_tested": false,
+  "scope": "stock KVM; API pause_vm -> pause_vm_inner -> resume_vm; worker-drain arms enable immediate-exit IO drain only",
+  "total_pause_resume_pairs": 94000,
+  "total_serial_round_trips": 238998,
+  "all_owned_pids_gone": true,
+  "runs": {
+    "before-plain": {
+      "binary": "/home/ijkim/agent-sandbox-cxl-wt/35/.local/35/firecracker-before",
+      "binary_sha256": "bad208f09a5b3fec6b97265680fb75c85394a8fcc53bc3e62ae2e46f11a6618a",
+      "kernel_sha256": "654057b5ea2eeb63f27d215caf39bb5e844ac97adf3f3dd0c46028db341bf9c0",
+      "initrd_sha256": "b52334e6ce1b73b269dc541bc546db565dc34790adcdd6f224b2f2c244729dde",
+      "worker_drain": false,
+      "payload_bytes": 512,
+      "planned_cycles": {
+        "fast": 4000,
+        "duty": 2000
+      },
+      "clock": "host CLOCK_MONOTONIC; dwell after ACK; duty start-to-start target 30ms",
+      "started_utc": "2026-11-24 09:30:20 UTC",
+      "stock_modules": {
+        "kvm": "7E528258FF03D6FE3AD9E5A",
+        "kvm_intel": "390AC658FAB3461BDC5A951"
+      },
+      "pid": 213677,
+      "threads": {
+        "213677": "firecracker-bef",
+        "213678": "fc_api",
+        "213682": "fc_vcpu 0",
+        "213683": "fc_vcpu 1"
+      },
+      "resources_verified": "all threads CPU24-31/nice19/no_new_privs1; anonymous bind0/N0",
+      "diagnostics": [],
+      "result": "passed",
+      "returncode": -15,
+      "pid_gone": true,
+      "elapsed_s": 87.92123053595424,
+      "serial_round_trips": {
+        "count": 5808,
+        "min": 0.0033434871584177017,
+        "max": 0.11678319098427892,
+        "p50": 0.010195831069722772,
+        "p99": 0.029546140925958753
+      },
+      "serial_errors": [],
+      "cycles": {
+        "fast": {
+          "pause_api_s": {
+            "count": 4000,
+            "min": 9.472598321735859e-05,
+            "max": 0.010125403059646487,
+            "p50": 0.0003710098098963499,
+            "p99": 0.0007070139981806278
+          },
+          "paused_s": {
+            "count": 4000,
+            "min": 0.0011638139840215445,
+            "max": 0.02048487914726138,
+            "p50": 0.00348822888918221,
+            "p99": 0.0057920608669519424
+          },
+          "cycle_s": {
+            "count": 4000,
+            "min": 0.0022974831517785788,
+            "max": 0.03182409214787185,
+            "p50": 0.006859726971015334,
+            "p99": 0.010173741960898042
+          }
+        },
+        "duty": {
+          "pause_api_s": {
+            "count": 2000,
+            "min": 0.00011188210919499397,
+            "max": 0.0009960820898413658,
+            "p50": 0.00040459795854985714,
+            "p99": 0.000866779824718833
+          },
+          "paused_s": {
+            "count": 2000,
+            "min": 0.023188797989860177,
+            "max": 0.024526736000552773,
+            "p50": 0.023672417039051652,
+            "p99": 0.023973406990990043
+          },
+          "cycle_s": {
+            "count": 2000,
+            "min": 0.03001052583567798,
+            "max": 0.030203850008547306,
+            "p50": 0.03006017697043717,
+            "p99": 0.03013986791484058
+          }
+        }
+      }
+    },
+    "after-plain": {
+      "binary": "/home/ijkim/agent-sandbox-cxl-wt/35/.local/35/fc/build/cargo_target/x86_64-unknown-linux-musl/release/firecracker",
+      "binary_sha256": "4b1f4c406f0fde9a6a113811b975ca130c93b23bc896018e808a4848d9e4f382",
+      "kernel_sha256": "654057b5ea2eeb63f27d215caf39bb5e844ac97adf3f3dd0c46028db341bf9c0",
+      "initrd_sha256": "b52334e6ce1b73b269dc541bc546db565dc34790adcdd6f224b2f2c244729dde",
+      "worker_drain": false,
+      "payload_bytes": 512,
+      "planned_cycles": {
+        "fast": 4000,
+        "duty": 2000
+      },
+      "clock": "host CLOCK_MONOTONIC; dwell after ACK; duty start-to-start target 30ms",
+      "started_utc": "2026-11-24 09:31:03 UTC",
+      "stock_modules": {
+        "kvm": "7E528258FF03D6FE3AD9E5A",
+        "kvm_intel": "390AC658FAB3461BDC5A951"
+      },
+      "pid": 214171,
+      "threads": {
+        "214171": "firecracker",
+        "214172": "fc_api",
+        "214176": "fc_vcpu 0",
+        "214177": "fc_vcpu 1"
+      },
+      "resources_verified": "all threads CPU24-31/nice19/no_new_privs1; anonymous bind0/N0",
+      "diagnostics": [
+        {
+          "phase": "requested",
+          "ier": 5,
+          "iir": 193,
+          "interrupt_count": 254366,
+          "interrupt_count_scope": "successful host eventfd trigger writes; includes resume kicks; not deliveries",
+          "lcr": 19,
+          "lsr": 96,
+          "mcr": 11,
+          "rx_fifo_len": 0
+        },
+        {
+          "phase": "uart_stopped",
+          "ier": 5,
+          "iir": 193,
+          "interrupt_count": 254366,
+          "interrupt_count_scope": "successful host eventfd trigger writes; includes resume kicks; not deliveries",
+          "lcr": 19,
+          "lsr": 96,
+          "mcr": 11,
+          "rx_fifo_len": 0
+        }
+      ],
+      "result": "passed",
+      "returncode": -15,
+      "pid_gone": true,
+      "elapsed_s": 87.55044148210436,
+      "serial_round_trips": {
+        "count": 5804,
+        "min": 0.003352748928591609,
+        "max": 0.030063180020079017,
+        "p50": 0.010059431893751025,
+        "p99": 0.029545356053858995
+      },
+      "serial_errors": [],
+      "cycles": {
+        "fast": {
+          "pause_api_s": {
+            "count": 4000,
+            "min": 9.495601989328861e-05,
+            "max": 0.0008585180621594191,
+            "p50": 0.0002754058223217726,
+            "p99": 0.0006721438840031624
+          },
+          "paused_s": {
+            "count": 4000,
+            "min": 0.0011622491292655468,
+            "max": 0.005865465849637985,
+            "p50": 0.0034317858517169952,
+            "p99": 0.005716745043173432
+          },
+          "cycle_s": {
+            "count": 4000,
+            "min": 0.002330248011276126,
+            "max": 0.010540078859776258,
+            "p50": 0.006711761001497507,
+            "p99": 0.010150994872674346
+          }
+        },
+        "duty": {
+          "pause_api_s": {
+            "count": 2000,
+            "min": 0.00011390005238354206,
+            "max": 0.0010258778929710388,
+            "p50": 0.00047417590394616127,
+            "p99": 0.000891632866114378
+          },
+          "paused_s": {
+            "count": 2000,
+            "min": 0.02319773891940713,
+            "max": 0.024697275832295418,
+            "p50": 0.023713536094874144,
+            "p99": 0.023948427056893706
+          },
+          "cycle_s": {
+            "count": 2000,
+            "min": 0.030008829897269607,
+            "max": 0.0301827450748533,
+            "p50": 0.030065310187637806,
+            "p99": 0.03011298319324851
+          }
+        }
+      }
+    },
+    "before-drain": {
+      "binary": "/home/ijkim/agent-sandbox-cxl-wt/35/.local/35/firecracker-before",
+      "binary_sha256": "bad208f09a5b3fec6b97265680fb75c85394a8fcc53bc3e62ae2e46f11a6618a",
+      "kernel_sha256": "654057b5ea2eeb63f27d215caf39bb5e844ac97adf3f3dd0c46028db341bf9c0",
+      "initrd_sha256": "b52334e6ce1b73b269dc541bc546db565dc34790adcdd6f224b2f2c244729dde",
+      "worker_drain": true,
+      "payload_bytes": 2048,
+      "planned_cycles": {
+        "fast": 12000,
+        "duty": 3000
+      },
+      "clock": "host CLOCK_MONOTONIC; dwell after ACK; duty start-to-start target 30ms",
+      "started_utc": "2026-11-24 09:32:15 UTC",
+      "stock_modules": {
+        "kvm": "7E528258FF03D6FE3AD9E5A",
+        "kvm_intel": "390AC658FAB3461BDC5A951"
+      },
+      "pid": 214918,
+      "threads": {
+        "214918": "firecracker-bef",
+        "214919": "fc_api",
+        "214923": "fc_vcpu 0",
+        "214924": "fc_vcpu 1"
+      },
+      "resources_verified": "all threads CPU24-31/nice19/no_new_privs1; anonymous bind0/N0",
+      "diagnostics": [],
+      "result": "passed",
+      "returncode": -15,
+      "pid_gone": true,
+      "elapsed_s": 171.99199150782079,
+      "serial_round_trips": {
+        "count": 3973,
+        "min": 0.01441886997781694,
+        "max": 0.11469509592279792,
+        "p50": 0.033028709003701806,
+        "p99": 0.08965191105380654
+      },
+      "serial_errors": [],
+      "cycles": {
+        "fast": {
+          "pause_api_s": {
+            "count": 12000,
+            "min": 9.560585021972656e-05,
+            "max": 0.0014376770704984665,
+            "p50": 0.00026968796737492085,
+            "p99": 0.0006896620616316795
+          },
+          "paused_s": {
+            "count": 12000,
+            "min": 0.0011337040923535824,
+            "max": 0.021400816971436143,
+            "p50": 0.0034303059801459312,
+            "p99": 0.005758201004937291
+          },
+          "cycle_s": {
+            "count": 12000,
+            "min": 0.002324596978724003,
+            "max": 0.022744360845535994,
+            "p50": 0.006721067009493709,
+            "p99": 0.010137798031792045
+          }
+        },
+        "duty": {
+          "pause_api_s": {
+            "count": 3000,
+            "min": 0.00010641198605298996,
+            "max": 0.0009775410871952772,
+            "p50": 0.0004067670088261366,
+            "p99": 0.0008149119094014168
+          },
+          "paused_s": {
+            "count": 3000,
+            "min": 0.023195073008537292,
+            "max": 0.0421197977848351,
+            "p50": 0.023673593997955322,
+            "p99": 0.02392255491577089
+          },
+          "cycle_s": {
+            "count": 3000,
+            "min": 0.030009594978764653,
+            "max": 0.042399504920467734,
+            "p50": 0.030059712007641792,
+            "p99": 0.030132428975775838
+          }
+        }
+      }
+    },
+    "after-drain": {
+      "binary": "/home/ijkim/agent-sandbox-cxl-wt/35/.local/35/fc/build/cargo_target/x86_64-unknown-linux-musl/release/firecracker",
+      "binary_sha256": "4b1f4c406f0fde9a6a113811b975ca130c93b23bc896018e808a4848d9e4f382",
+      "kernel_sha256": "654057b5ea2eeb63f27d215caf39bb5e844ac97adf3f3dd0c46028db341bf9c0",
+      "initrd_sha256": "b52334e6ce1b73b269dc541bc546db565dc34790adcdd6f224b2f2c244729dde",
+      "worker_drain": true,
+      "payload_bytes": 2048,
+      "planned_cycles": {
+        "fast": 12000,
+        "duty": 3000
+      },
+      "clock": "host CLOCK_MONOTONIC; dwell after ACK; duty start-to-start target 30ms",
+      "started_utc": "2026-11-24 09:33:05 UTC",
+      "stock_modules": {
+        "kvm": "7E528258FF03D6FE3AD9E5A",
+        "kvm_intel": "390AC658FAB3461BDC5A951"
+      },
+      "pid": 215199,
+      "threads": {
+        "215199": "firecracker",
+        "215200": "fc_api",
+        "215204": "fc_vcpu 0",
+        "215205": "fc_vcpu 1"
+      },
+      "resources_verified": "all threads CPU24-31/nice19/no_new_privs1; anonymous bind0/N0",
+      "diagnostics": [
+        {
+          "phase": "requested",
+          "ier": 5,
+          "iir": 193,
+          "interrupt_count": 662866,
+          "interrupt_count_scope": "successful host eventfd trigger writes; includes resume kicks; not deliveries",
+          "lcr": 19,
+          "lsr": 96,
+          "mcr": 11,
+          "rx_fifo_len": 0
+        },
+        {
+          "phase": "uart_stopped",
+          "ier": 5,
+          "iir": 193,
+          "interrupt_count": 662866,
+          "interrupt_count_scope": "successful host eventfd trigger writes; includes resume kicks; not deliveries",
+          "lcr": 19,
+          "lsr": 96,
+          "mcr": 11,
+          "rx_fifo_len": 0
+        }
+      ],
+      "result": "passed",
+      "returncode": -15,
+      "pid_gone": true,
+      "elapsed_s": 171.33234453899786,
+      "serial_round_trips": {
+        "count": 3985,
+        "min": 0.014104299945756793,
+        "max": 0.11445413087494671,
+        "p50": 0.03135704598389566,
+        "p99": 0.08967264695093036
+      },
+      "serial_errors": [],
+      "cycles": {
+        "fast": {
+          "pause_api_s": {
+            "count": 12000,
+            "min": 9.498209692537785e-05,
+            "max": 0.0009836219251155853,
+            "p50": 0.00022811489179730415,
+            "p99": 0.0006420230492949486
+          },
+          "paused_s": {
+            "count": 12000,
+            "min": 0.0011620467994362116,
+            "max": 0.02850571391172707,
+            "p50": 0.003379249945282936,
+            "p99": 0.005687365075573325
+          },
+          "cycle_s": {
+            "count": 12000,
+            "min": 0.0022912260610610247,
+            "max": 0.031985819805413485,
+            "p50": 0.006640712963417172,
+            "p99": 0.010087150847539306
+          }
+        },
+        "duty": {
+          "pause_api_s": {
+            "count": 3000,
+            "min": 0.00012402399443089962,
+            "max": 0.0011602870654314756,
+            "p50": 0.0005826049018651247,
+            "p99": 0.0009096849244087934
+          },
+          "paused_s": {
+            "count": 3000,
+            "min": 0.02330802590586245,
+            "max": 0.024404472904279828,
+            "p50": 0.02380807581357658,
+            "p99": 0.02396455896086991
+          },
+          "cycle_s": {
+            "count": 3000,
+            "min": 0.03000669414177537,
+            "max": 0.03018293296918273,
+            "p50": 0.030065587954595685,
+            "p99": 0.03007438499480486
+          }
+        }
+      }
+    },
+    "before-controller": {
+      "binary": "/home/ijkim/agent-sandbox-cxl-wt/35/.local/35/firecracker-before",
+      "binary_sha256": "bad208f09a5b3fec6b97265680fb75c85394a8fcc53bc3e62ae2e46f11a6618a",
+      "kernel_sha256": "654057b5ea2eeb63f27d215caf39bb5e844ac97adf3f3dd0c46028db341bf9c0",
+      "initrd_sha256": "7ba91f3908feede0b6b82aabb36225bbac31b858ce7d9e143ea2937337585688",
+      "worker_drain": true,
+      "payload_bytes": 512,
+      "protocol": "archived SWE controller ping (canonical tty)",
+      "planned_cycles": {
+        "fast": 20000,
+        "duty": 6000
+      },
+      "clock": "host CLOCK_MONOTONIC; dwell after ACK; duty start-to-start target 30ms",
+      "started_utc": "2026-11-24 09:35:54 UTC",
+      "stock_modules": {
+        "kvm": "7E528258FF03D6FE3AD9E5A",
+        "kvm_intel": "390AC658FAB3461BDC5A951"
+      },
+      "pid": 216402,
+      "threads": {
+        "216402": "firecracker-bef",
+        "216403": "fc_api",
+        "216407": "fc_vcpu 0",
+        "216408": "fc_vcpu 1"
+      },
+      "resources_verified": "all threads CPU24-31/nice19/no_new_privs1; anonymous bind0/N0",
+      "diagnostics": [],
+      "result": "passed",
+      "returncode": -15,
+      "pid_gone": true,
+      "elapsed_s": 319.51551347994246,
+      "serial_round_trips": {
+        "count": 109350,
+        "min": 0.0005102870054543018,
+        "max": 0.025733498856425285,
+        "p50": 0.0011246041394770145,
+        "p99": 0.024708254961296916
+      },
+      "serial_errors": [],
+      "cycles": {
+        "fast": {
+          "pause_api_s": {
+            "count": 20000,
+            "min": 9.48500819504261e-05,
+            "max": 0.0009800789412111044,
+            "p50": 0.0004237119574099779,
+            "p99": 0.0007409378886222839
+          },
+          "paused_s": {
+            "count": 20000,
+            "min": 0.0011549950577318668,
+            "max": 0.007258308120071888,
+            "p50": 0.003488358808681369,
+            "p99": 0.00580440298654139
+          },
+          "cycle_s": {
+            "count": 20000,
+            "min": 0.002310642972588539,
+            "max": 0.01136038196273148,
+            "p50": 0.00693246815353632,
+            "p99": 0.010214940179139376
+          }
+        },
+        "duty": {
+          "pause_api_s": {
+            "count": 6000,
+            "min": 0.00011287117376923561,
+            "max": 0.0012105528730899096,
+            "p50": 0.00038644392043352127,
+            "p99": 0.0008853038307279348
+          },
+          "paused_s": {
+            "count": 6000,
+            "min": 0.0231606790330261,
+            "max": 0.024388007121160626,
+            "p50": 0.023631863994523883,
+            "p99": 0.024032278917729855
+          },
+          "cycle_s": {
+            "count": 6000,
+            "min": 0.030005743028596044,
+            "max": 0.030291496077552438,
+            "p50": 0.030059854965656996,
+            "p99": 0.030174114974215627
+          }
+        }
+      }
+    },
+    "after-controller": {
+      "binary": "/home/ijkim/agent-sandbox-cxl-wt/35/.local/35/fc/build/cargo_target/x86_64-unknown-linux-musl/release/firecracker",
+      "binary_sha256": "4b1f4c406f0fde9a6a113811b975ca130c93b23bc896018e808a4848d9e4f382",
+      "kernel_sha256": "654057b5ea2eeb63f27d215caf39bb5e844ac97adf3f3dd0c46028db341bf9c0",
+      "initrd_sha256": "7ba91f3908feede0b6b82aabb36225bbac31b858ce7d9e143ea2937337585688",
+      "worker_drain": true,
+      "payload_bytes": 512,
+      "protocol": "archived SWE controller ping (canonical tty)",
+      "planned_cycles": {
+        "fast": 20000,
+        "duty": 6000
+      },
+      "clock": "host CLOCK_MONOTONIC; dwell after ACK; duty start-to-start target 30ms",
+      "started_utc": "2026-11-24 09:37:27 UTC",
+      "stock_modules": {
+        "kvm": "7E528258FF03D6FE3AD9E5A",
+        "kvm_intel": "390AC658FAB3461BDC5A951"
+      },
+      "pid": 216852,
+      "threads": {
+        "216852": "firecracker",
+        "216853": "fc_api",
+        "216857": "fc_vcpu 0",
+        "216858": "fc_vcpu 1"
+      },
+      "resources_verified": "all threads CPU24-31/nice19/no_new_privs1; anonymous bind0/N0",
+      "diagnostics": [
+        {
+          "phase": "requested",
+          "ier": 5,
+          "iir": 193,
+          "interrupt_count": 1071346,
+          "interrupt_count_scope": "successful host eventfd trigger writes; includes resume kicks; not deliveries",
+          "lcr": 19,
+          "lsr": 96,
+          "mcr": 11,
+          "rx_fifo_len": 0
+        },
+        {
+          "phase": "uart_stopped",
+          "ier": 5,
+          "iir": 193,
+          "interrupt_count": 1071346,
+          "interrupt_count_scope": "successful host eventfd trigger writes; includes resume kicks; not deliveries",
+          "lcr": 19,
+          "lsr": 96,
+          "mcr": 11,
+          "rx_fifo_len": 0
+        }
+      ],
+      "result": "passed",
+      "returncode": -15,
+      "pid_gone": true,
+      "elapsed_s": 316.7234529859852,
+      "serial_round_trips": {
+        "count": 110078,
+        "min": 0.000510527053847909,
+        "max": 0.02616313984617591,
+        "p50": 0.0011250181123614311,
+        "p99": 0.025053818942978978
+      },
+      "serial_errors": [],
+      "cycles": {
+        "fast": {
+          "pause_api_s": {
+            "count": 20000,
+            "min": 9.92720015347004e-05,
+            "max": 0.0010696740355342627,
+            "p50": 0.00029229908250272274,
+            "p99": 0.0006775918882340193
+          },
+          "paused_s": {
+            "count": 20000,
+            "min": 0.0011467121075838804,
+            "max": 0.0059382489416748285,
+            "p50": 0.0034249259624630213,
+            "p99": 0.005726036848500371
+          },
+          "cycle_s": {
+            "count": 20000,
+            "min": 0.0023025469854474068,
+            "max": 0.010697468183934689,
+            "p50": 0.006748691899701953,
+            "p99": 0.010161060839891434
+          }
+        },
+        "duty": {
+          "pause_api_s": {
+            "count": 6000,
+            "min": 0.00013252301141619682,
+            "max": 0.0010980330407619476,
+            "p50": 0.0005567320622503757,
+            "p99": 0.0009099019225686789
+          },
+          "paused_s": {
+            "count": 6000,
+            "min": 0.023228454869240522,
+            "max": 0.024608678882941604,
+            "p50": 0.02380493702366948,
+            "p99": 0.024052083026617765
+          },
+          "cycle_s": {
+            "count": 6000,
+            "min": 0.030009170062839985,
+            "max": 0.030380956828594208,
+            "p50": 0.03006514790467918,
+            "p99": 0.03016319894231856
+          }
+        }
+      }
+    }
+  }
+}

@@ -47,6 +47,20 @@ class LaneTests(unittest.TestCase):
         with patch('sys.argv',['metal.py','plan','--lane','2','--devices','dax62.0','dax63.0']):
             with self.assertRaisesRegex(RuntimeError,'conflicts'):metal.arguments()
 
+    def test_nonzero_lane_correctness_cli_and_schedule(self):
+        for lane,case in [(1,'numa-bg-correct-cancel'),(2,'numa-bg-correct-complete-dsa')]:
+            argv=['metal.py','suite','--lanes',str(lane),'--bundle','/tmp/bundle','--output','/tmp/suite','--only','^'+case+'$']
+            with patch('sys.argv',argv):
+                args=metal.arguments()
+            rows=[]
+            metal.schedule_suite(metal.select_suite_cases(args.only),args.lanes,
+                                 lambda name,changes,number:dict(result='passed'),rows.append)
+            self.assertEqual([(r['name'],r['lane']) for r in rows],[(case,lane)])
+        for case in ['smoke','numa-bg-time-n1024-dsa-stopped-1']:
+            with patch('sys.argv',['metal.py','suite','--lanes','2','--bundle','/tmp/bundle','--output','/tmp/suite','--only','^'+case+'$']):
+                with self.assertRaisesRegex(RuntimeError,'requires lane0'):
+                    metal.arguments()
+
     def test_timing_admission_checks_every_selected_lane_device_on_both_hosts(self):
         a=SimpleNamespace(remote_root=Path('/remote'))
         with patch.object(metal,'assert_idle') as idle,patch.object(metal,'remote_command',side_effect=lambda _,cmd:cmd),patch.object(metal.subprocess,'run') as remote:

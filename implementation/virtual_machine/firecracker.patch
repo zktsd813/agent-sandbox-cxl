@@ -2908,6 +2908,75 @@
      /// Constructs an i8042 device that will signal the given event when the guest requests it.
      pub fn new(reset_evt: EventFd) -> Result<I8042Device, std::io::Error> {
          Ok(I8042Device {
+--- a/src/vmm/src/devices/legacy/mod.rs
++++ b/src/vmm/src/devices/legacy/mod.rs
+@@ -13,6 +13,8 @@
+
+ use std::io;
+ use std::ops::Deref;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicU64, Ordering};
+
+ use serde::Serializer;
+ use serde::ser::SerializeMap;
+@@ -28,37 +30,51 @@
+ ///
+ /// The trigger is used for handling events in the legacy devices.
+ #[derive(Debug)]
+-pub struct EventFdTrigger(EventFd);
++pub struct EventFdTrigger {
++    event: EventFd,
++    // Host lifetime count, shared by dup() and worker restore; never snapshotted.
++    count: Arc<AtomicU64>,
++}
+
+ impl Trigger for EventFdTrigger {
+     type E = io::Error;
+
+     fn trigger(&self) -> io::Result<()> {
+-        self.write(1)
++        self.write(1)?;
++        self.count.fetch_add(1, Ordering::Relaxed);
++        Ok(())
+     }
+ }
+
+ impl Deref for EventFdTrigger {
+     type Target = EventFd;
+     fn deref(&self) -> &Self::Target {
+-        &self.0
++        &self.event
+     }
+ }
+
+ impl EventFdTrigger {
+     /// Clone an `EventFdTrigger`.
+     pub fn try_clone(&self) -> io::Result<Self> {
+-        Ok(EventFdTrigger((**self).try_clone()?))
++        Ok(Self {
++            event: (**self).try_clone()?,
++            count: self.count.clone(),
++        })
+     }
+
+     /// Create an `EventFdTrigger`.
+     pub fn new(evt: EventFd) -> Self {
+-        Self(evt)
++        Self { event: evt, count: Arc::new(AtomicU64::new(0)) }
++    }
++
++    /// Successful trigger writes, including resume kicks, not guest IRQ deliveries.
++    pub fn trigger_count(&self) -> u64 {
++        self.count.load(Ordering::Relaxed)
+     }
+
+     /// Get the associated event fd out of an `EventFdTrigger`.
+     pub fn get_event(&self) -> EventFd {
+-        self.0.try_clone().unwrap()
++        self.event.try_clone().unwrap()
+     }
+ }
+
 --- a/src/vmm/src/devices/legacy/serial.rs
 +++ b/src/vmm/src/devices/legacy/serial.rs
 @@ -94,7 +94,7 @@
@@ -2919,10 +2988,35 @@
  }
 
  impl SerialEvents for SerialEventsWrapper {
-@@ -265,6 +265,24 @@
+@@ -265,6 +265,49 @@
  pub type SerialDevice = SerialWrapper<EventFdTrigger, SerialEventsWrapper, Stdin>;
 
  impl SerialDevice {
++    /// Re-signal an edge after vCPU resume without acknowledging IIR or consuming RX.
++    /// vm-superio suppresses another edge while an IIR pending bit remains set.
++    pub(crate) fn kick_after_resume(&self) -> io::Result<()> {
++        let state = self.serial.state();
++        if !state.in_buffer.is_empty()
++            || (state.line_status & 0x20 != 0 && state.interrupt_enable & 0x02 != 0)
++        {
++            self.serial.interrupt_evt().trigger()?;
++        }
++        Ok(())
++    }
++
++    /// Non-destructive UART snapshot: reading IIR through PIO would clear it.
++    pub(crate) fn diagnostics(&self) -> serde_json::Value {
++        let state = self.serial.state();
++        serde_json::json!({
++            "ier": state.interrupt_enable,
++            "iir": state.interrupt_identification | 0xc0,
++            "lcr": state.line_control, "mcr": state.modem_control,
++            "lsr": state.line_status, "rx_fifo_len": state.in_buffer.len(),
++            "interrupt_count": self.serial.interrupt_evt().trigger_count(),
++            "interrupt_count_scope": "successful host eventfd trigger writes; includes resume kicks; not deliveries"
++        })
++    }
++
 +    /// Restore UART registers while retaining the host's epoll registration.
 +    pub(crate) fn restore_worker(&mut self, state: &SerialState) -> io::Result<()> {
 +        assert!(self.input.is_none() || crate::ept_adopt::enabled());
@@ -2944,7 +3038,7 @@
      pub fn new(
          serial_in: Option<Stdin>,
          serial_out: SerialOut,
-@@ -273,7 +291,7 @@
+@@ -273,7 +316,7 @@
          let interrupt_evt = EventFdTrigger::new(EventFd::new(EFD_NONBLOCK)?);
          let buffer_read_event_fd = EventFdTrigger::new(EventFd::new(EFD_NONBLOCK)?);
          let events = SerialEventsWrapper {
@@ -2953,10 +3047,47 @@
          };
 
          let serial =
-@@ -502,6 +520,27 @@
+@@ -502,6 +545,64 @@
      }
 
      #[test]
++    fn test_resume_kick_reissues_lost_rx_and_thre_edges_without_changing_uart() {
++        let mut serial = SerialDevice::new(None, test_serial_out_sink(), None).unwrap();
++        let irq = serial.serial.interrupt_evt().try_clone().unwrap();
++        serial.kick_after_resume().unwrap();
++        assert!(irq.read().is_err()); // idle, interrupts disabled
++        serial.serial.write(1, 1).unwrap(); // RX interrupt enable
++        serial.serial.raw_input(b"command\n").unwrap();
++        assert_eq!(irq.read().unwrap(), 1); // model a consumed/lost edge
++        let before = serial.serial.state();
++        let diagnostics = serial.diagnostics();
++        assert_eq!(diagnostics["rx_fifo_len"], 8);
++        assert_eq!(diagnostics["iir"], 0xc4);
++        assert_eq!(diagnostics["interrupt_count"], 1);
++        assert_eq!(serial.serial.state(), before); // diagnostic IIR is non-destructive
++        serial.kick_after_resume().unwrap();
++        assert_eq!(irq.read().unwrap(), 1);
++        assert_eq!(serial.serial.state(), before);
++        assert_eq!(serial.diagnostics()["interrupt_count"], 2);
++        for byte in b"command\n" { assert_eq!(serial.serial.read(0), *byte); }
++        serial.serial.write(1, 2).unwrap(); // ETBEI
++        serial.serial.write(0, b'x').unwrap();
++        assert_eq!(irq.read().unwrap(), 1);
++        let before = serial.serial.state();
++        serial.kick_after_resume().unwrap();
++        assert_eq!(irq.read().unwrap(), 1);
++        assert_eq!(serial.serial.state(), before);
++        assert_eq!(serial.serial.read(2), 0xc2);
++        // Guest may have acknowledged IIR before resume; a spurious edge is safe.
++        serial.kick_after_resume().unwrap();
++        assert_eq!(irq.read().unwrap(), 1);
++        assert_eq!(serial.serial.read(2), 0xc1);
++        serial.serial.write(1, 0).unwrap();
++        serial.kick_after_resume().unwrap();
++        assert!(irq.read().is_err());
++    }
++
++    #[test]
 +    fn test_repeated_restore_retains_registered_buffer_event() {
 +        use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent};
 +        let mut serial = SerialDevice::new(None, test_serial_out_sink(), None).unwrap();
@@ -4482,14 +4613,30 @@
          let kvm_vm = self
              .vm
              .as_kvm()
-@@ -471,8 +563,68 @@
-         Ok(())
-     }
-
+@@ -468,11 +560,90 @@
+         self.device_manager.kick_virtio_devices();
+         kvm_vm.resume_vcpus()?;
+         self.instance_info.state = VmState::Running;
++        // Also covers background promotion's pause_vm_inner()/resume_vm() commit.
++        // Take the UART lock after resume ACK, so guest PIO cannot race the check.
++        #[cfg(target_arch = "x86_64")]
++        if let Some(legacy) = self.device_manager.legacy_devices.as_ref() {
++            legacy.stdio_serial.lock().expect("Poisoned serial lock")
++                .kick_after_resume().map_err(VmmError::Serial)?;
++        }
++        Ok(())
++    }
++
 +    /// Lab-only timeout snapshot. Registers and kvm_run are read only after pause ACK.
 +    pub fn vcpu_diagnostics(&mut self)->Result<(),VmmError> {
++        #[cfg(target_arch = "x86_64")]
++        let uart = self.device_manager.legacy_devices.as_ref().map(|legacy| {
++            legacy.stdio_serial.lock().expect("Poisoned serial lock").diagnostics()
++        });
++        #[cfg(not(target_arch = "x86_64"))]
++        let uart: Option<serde_json::Value> = None;
 +        crate::logger::info_unrestricted!("VCPU_DIAGNOSTICS_JSON {}",serde_json::json!({
-+            "phase":"requested","state":format!("{:?}",self.instance_info.state),
++            "uart":uart,"phase":"requested","state":format!("{:?}",self.instance_info.state),
 +            "prepared":self.worker_prepared.is_some(),"failed":self.worker_restore_failed}));
 +        // Two live samples distinguish a serial/controller stall from a stopped guest.
 +        // This action holds the Vmm mutex, so MAP_FIXED cannot race these addresses.
@@ -4516,6 +4663,12 @@
 +            return Err(error)
 +        }
 +        #[cfg(target_arch = "x86_64")]
++        if let Some(legacy) = self.device_manager.legacy_devices.as_ref() {
++            crate::logger::info_unrestricted!("VCPU_DIAGNOSTICS_JSON {}",serde_json::json!({
++                "phase":"uart_stopped",
++                "uart":legacy.stdio_serial.lock().expect("Poisoned serial lock").diagnostics()}));
++        }
++        #[cfg(target_arch = "x86_64")]
 +        if let Some(vm)=self.vm.as_kvm() {
 +            for (index,handle) in vm.vcpus_handles().iter_mut().enumerate() {
 +                let fd=&mut handle.vcpu_fd;
@@ -4539,9 +4692,9 @@
 +                    "lapic":lapic_words,"tsc_deadline":deadline}));
 +            }
 +        }
-+        Ok(())
-+    }
-+
+         Ok(())
+     }
+
      /// Sends a pause command to the vCPUs.
      pub fn pause_vm(&mut self) -> Result<(), VmmError> {
 +        self.stop_bg_promoter().map_err(VmmError::MemoryTier)?;
@@ -4551,7 +4704,7 @@
          let kvm_vm = self
              .vm
              .as_kvm()
-@@ -764,6 +916,7 @@
+@@ -764,6 +935,7 @@
 
  impl Drop for Vmm {
      fn drop(&mut self) {
@@ -4559,7 +4712,7 @@
          if let Some(kvm_vm) = self.vm.as_kvm() {
              info!("Killing vCPU threads");
              kvm_vm.shutdown_vcpus();
-@@ -791,6 +944,10 @@
+@@ -791,6 +963,10 @@
      fn process(&mut self, event: Events, _: &mut EventOps) {
          let source = event.fd();
          let event_set = event.event_set();
@@ -4570,7 +4723,7 @@
 
          match &self.vm {
              Vm::Kvm(kvm_vm) => {
-@@ -828,6 +985,9 @@
+@@ -828,6 +1004,9 @@
      }
 
      fn init(&mut self, ops: &mut EventOps) {
@@ -4580,7 +4733,7 @@
          match &self.vm {
              Vm::Kvm(kvm_vm) => {
                  if let Err(err) = ops.add(Events::new(kvm_vm.vcpus_exit_evt(), EventSet::IN)) {
-@@ -837,3 +997,5 @@
+@@ -837,3 +1016,5 @@
          }
      }
  }

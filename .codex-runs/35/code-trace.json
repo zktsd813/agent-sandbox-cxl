@@ -1,0 +1,136 @@
+[
+  {
+    "path": "/home/ijkim/agent-sandbox-cxl-wt/35/.local/35/fc/src/vmm/src/devices/legacy/serial.rs",
+    "sha256": "219c9c972ed1dc9f2ead10aeac8dcfcdbd53760235b70dad514ecb7135e45305",
+    "symbols": {
+      "fn kick_after_resume": [
+        270
+      ],
+      "fn diagnostics": [
+        281
+      ]
+    }
+  },
+  {
+    "path": "/home/ijkim/agent-sandbox-cxl-wt/35/.local/35/fc/src/vmm/src/devices/legacy/mod.rs",
+    "sha256": "3fcfdf88c567276ac42568fb1f5028a6d05f40bb6e6a52baa9527ca53a1b5292",
+    "symbols": {
+      "fn trigger(": [
+        42
+      ]
+    }
+  },
+  {
+    "path": "/home/ijkim/agent-sandbox-cxl-wt/35/.local/35/fc/src/vmm/src/device_manager/legacy.rs",
+    "sha256": "3bae132112b964ffe8f9f9b543c3873655fdf0bc126d72cd6e2e9a053f38c514",
+    "symbols": {
+      "COM1_GSI:": [
+        39
+      ]
+    }
+  },
+  {
+    "path": "/home/ijkim/agent-sandbox-cxl-wt/35/.local/35/fc/src/vmm/src/vstate/vm.rs",
+    "sha256": "e44ba4128f774c1409e7a70f608765f178ec37c9e604fe403ad6bc0c1b541b0b",
+    "symbols": {
+      "pub fn register_irq(": [
+        682
+      ],
+      "fn pause_vcpus": [
+        285
+      ],
+      "fn resume_vcpus": [
+        307
+      ]
+    }
+  },
+  {
+    "path": "/home/ijkim/agent-sandbox-cxl-wt/35/.local/35/fc/src/vmm/src/vstate/vcpu.rs",
+    "sha256": "14caa744ca747da775600a11a7865d26d0a2a06dbaee3b5b78ad05c36a9aa727",
+    "symbols": {
+      "Ok(VcpuEvent::Pause)": [
+        303,
+        397
+      ]
+    }
+  },
+  {
+    "path": "/home/ijkim/agent-sandbox-cxl-wt/35/.local/35/fc/src/vmm/src/lib.rs",
+    "sha256": "f6855ba1a252178d1a13373b43931eda6540a31e33fd095eacbeffe74e9c4d4e",
+    "symbols": {
+      "pub fn resume_vm": [
+        549
+      ],
+      "pub fn vcpu_diagnostics": [
+        574
+      ],
+      "pause_vm_inner()": [
+        563,
+        644
+      ]
+    }
+  },
+  {
+    "path": "/home/ijkim/agent-sandbox-cxl-wt/35/.local/35/fc/src/vmm/src/ept_tier.rs",
+    "sha256": "bbfd69e602afa59a2f3c91ba29277a1092f02f516cd41a603e14fa8598715ec6",
+    "symbols": {
+      "pause_vm_inner()": [
+        340
+      ],
+      "self.resume_vm()": [
+        370
+      ]
+    }
+  },
+  {
+    "path": "/home/ijkim/agent-sandbox-cxl-wt/33/implementation/virtual_machine/.local/metal/20261124-bg3/guest-source/drivers/tty/serial/8250/8250_port.c",
+    "sha256": "25012485d1c5fdc54010708fc320be64edaba6ea8ebd6d5d1f20770da4e9d8fa",
+    "symbols": {
+      "int serial8250_handle_irq": [
+        1910
+      ],
+      "static int serial8250_default_handle_irq": [
+        426,
+        1961
+      ]
+    }
+  },
+  {
+    "path": "/home/ijkim/agent-sandbox-cxl-wt/33/implementation/virtual_machine/.local/metal/20261124-bg3/guest-source/virt/kvm/eventfd.c",
+    "sha256": "3eec09bd9760615c05b94587cee23b9743cc3ddf1126020242fb029151673e42",
+    "symbols": {
+      "irqfd_inject(": [
+        42
+      ]
+    }
+  },
+  {
+    "path": "/home/ijkim/agent-sandbox-cxl-wt/35/implementation/virtual_machine/.local/cargo/registry/src/rsproxy.cn-e3de039b2554c837/vm-superio-0.8.1/src/serial.rs",
+    "sha256": "07e1d3b495b405d2f1a0c54c21f6298a34c82e716a0f12ab44474ed0fb21d477",
+    "symbols": {
+      "fn trigger(": [
+        223,
+        426,
+        447,
+        470,
+        772
+      ],
+      "fn thr_empty_interrupt": [
+        549
+      ],
+      "fn received_data_interrupt": [
+        561
+      ],
+      "IER_OFFSET =>": [
+        623,
+        664
+      ],
+      "IIR_OFFSET =>": [
+        665
+      ],
+      "pub fn enqueue_raw_bytes": [
+        735
+      ]
+    }
+  }
+]

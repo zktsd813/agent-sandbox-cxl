@@ -113,10 +113,10 @@ def validate_lane_cpus(a):
     cpus=flush_cpu_list(a.flush_cpus)
     require(set(cpus)<=set(selected_lane(a)['flush_cpus']), 'flush CPUs must stay in the lane flush worker range')
 
-def lane_numbers(numbers):
+def lane_numbers(numbers,require_zero=True):
     require(numbers and len(numbers)==len(set(numbers)), 'lanes must be nonempty and unique')
     for number in numbers:lane_resources(number)
-    require(0 in numbers,'suite requires lane0 for smoke and timing')
+    if require_zero:require(0 in numbers,'suite requires lane0 for smoke and timing')
     return numbers
 
 def thread_cpus(name, vcpus, lane=0):
@@ -248,6 +248,14 @@ class Agent:
             save(self.directory/'timeout-diagnostics.json',result)
             try:result['api']=api(self.directory,'/actions','PUT',dict(action_type='VcpuDiagnostics'),timeout=10)
             except Exception as e:result['api_error']=str(e)
+            try:
+                result['uart']=[]
+                for line in (self.directory/'vmm.log').read_text(errors='replace').splitlines():
+                    if 'VCPU_DIAGNOSTICS_JSON ' not in line:continue
+                    row=json.loads(line.split('VCPU_DIAGNOSTICS_JSON ',1)[1])
+                    if row.get('uart') is not None:result['uart'].append(dict(phase=row['phase'],**row['uart']))
+                result['uart']=result['uart'][-2:]
+            except Exception as e:result['uart_error']=str(e)
             save(self.directory/'timeout-diagnostics.json',result)
     def peer_loop(self):
         try:
@@ -1121,7 +1129,7 @@ def schedule_suite(cases,lanes,execute,record):
     Only this controller writes suite.json, under record's mutex.
     """
     from concurrent.futures import ThreadPoolExecutor
-    lane_numbers(lanes)
+    lane_numbers(lanes,require_zero=any(n=='smoke' or c.get('measure') for n,c in cases))
     def run(case,lane,phase):
         name,changes=case;start=time.time_ns();clock=time.monotonic_ns()
         try:result=execute(name,changes,lane)
@@ -1156,7 +1164,7 @@ def assert_suite_idle(a,lanes):
 def run_suite(a):
     selected=select_suite_cases(a.only)
     root=a.output.resolve();root.mkdir(parents=True,exist_ok=False)
-    lanes=lane_numbers(a.lanes or [a.lane or 0]);lock=threading.Lock()
+    lanes=lane_numbers(a.lanes or [a.lane or 0],require_zero=any(n=='smoke' or c.get('measure') for n,c in selected));lock=threading.Lock()
     report=dict(result='running',only=a.only,selected_cases=[name for name,_ in selected],lanes=[lane_resources(n) for n in lanes],cases=[],started_wall_ns=time.time_ns(),
                 clock='wall ns: Unix UTC; duration ns: controller CLOCK_MONOTONIC')
     save(root/'suite.json',report)
@@ -1581,7 +1589,7 @@ def arguments():
     q.add_argument('--probe-bytes',type=lambda s:int(s,0),required=True);q.add_argument('--output',type=Path,required=True)
     a=p.parse_args()
     if getattr(a,'lanes',None):
-        lane_numbers(a.lanes)
+        lane_numbers(a.lanes,require_zero=any(n=='smoke' or c.get('measure') for n,c in select_suite_cases(a.only)))
         require(a.lane in [None,0],'suite --lane conflicts with --lanes')
         a.lane=0
     if getattr(a,'lane',None) is not None:
