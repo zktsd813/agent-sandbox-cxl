@@ -184,6 +184,7 @@ test_sources() {
     fc_cargo test -p vmm noncoherent::fast_tests
     fc_cargo test -p vmm metal::tests
     fc_cargo test -p vmm ept_tier::tests
+    fc_cargo test -p vmm ept_adopt::tests
 
 }
 
