@@ -153,6 +153,10 @@ class ReportTests(unittest.TestCase):
         for result in [expected,actual]:
             for table in ['suites','correctness','timing']:
                 for row in result[table]:row['suite']='baseline'
+        # The archived numerical evidence is unchanged; only the engine label is new.
+        for table in ['correctness','timing']:
+            for row in actual[table]:self.assertEqual(row.pop('engine'),'cpu')
+        for row in actual['timing']:row['options']=row['options'].removeprefix('engine=cpu, ')
         self.assertEqual(actual,expected)
         def metric(name,direction='A→B',cohort='steady'):
             return next(r for r in self.result['timing'] if r['arm']=='adopt' and r['direction']==direction and r['cohort']==cohort and r['metric']==name)
@@ -196,6 +200,16 @@ class ReportTests(unittest.TestCase):
                 self.assertEqual(len(rows),3);self.assertTrue(all(r['median']==value for r in rows))
             self.assertIn('| 0 MiB | 4 MiB | 256 MiB |',text)
             self.assertIn('Dirty MiB',text)
+
+    def test_dsa_receipt_engine_is_a_label_and_fallbacks_are_numeric(self):
+        hop=dict(promotion=dict(receipt=dict(engine='dsa',dsa_fallbacks=2,copy_ns=100,total_ns=200,node0_promoted=4)),
+                 bg_promotion=dict(engine='dsa',dsa_fallbacks=3,copy_ns=100,prepare_ns=20))
+        metrics=metal_report.timing_metrics(hop,{}, {},None,None)
+        self.assertNotIn('promotion_engine',metrics)
+        self.assertEqual(metrics['promotion_dsa_fallbacks'],2)
+        self.assertEqual(metrics['bg_dsa_fallbacks'],3)
+        self.assertEqual(metrics['bg_prepare_ns'],20)
+        self.assertEqual(metrics['promotion_per_chunk_ns'],50)
 
     def test_numa_receipts_mapping_tiers_pf_fixed_and_capacity_table(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -549,6 +549,17 @@
 +
 +
 +}
+--- a/src/firecracker/src/main.rs
++++ b/src/firecracker/src/main.rs
+@@ -331,6 +331,8 @@
+         })
+         .map_err(MainError::LoggerInitialization)?;
+     info_unrestricted!("Running Firecracker v{FIRECRACKER_VERSION}");
++    // Open the dedicated SVA WQ in the owning mm, before sandbox/thread startup.
++    vmm::dsa::init();
+
+     #[cfg(feature = "fuzzing")]
+     warn_unrestricted!(
 --- a/src/vmm/src/acpi/mod.rs
 +++ b/src/vmm/src/acpi/mod.rs
 @@ -2,8 +2,9 @@
@@ -1021,7 +1032,7 @@
          }
 --- /dev/null
 +++ b/src/vmm/src/cxl_ram.rs
-@@ -0,0 +1,782 @@
+@@ -0,0 +1,825 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Linear node1 RAM and process-local node0 CXL homes. Ownership is a cooperative stopped-worker protocol.
 +use std::fs::{File, OpenOptions};
@@ -1379,16 +1390,20 @@
 +// A staged memfd gives fallible populate/mlock a rollback point before MAP_FIXED.
 +struct Overlay {file:File,view:View,copy_ns:u64}
 +impl Overlay {
-+    fn copy(source:*const u8)->io::Result<Self> {
++    fn empty()->io::Result<Self> {
 +        let fd=unsafe {libc::memfd_create(c"cxl-tier".as_ptr(),libc::MFD_CLOEXEC)};
 +        if fd<0 {return Err(io::Error::last_os_error())}
 +        use std::os::fd::FromRawFd;
 +        let file=unsafe {File::from_raw_fd(fd)};file.set_len(CHUNK as u64)?;
 +        let view=View{ptr:map(&file,0,CHUNK,None,libc::MAP_SHARED|libc::MAP_POPULATE)?,bytes:CHUNK};
 +        if unsafe {libc::mlock(view.ptr,CHUNK)}<0 {return Err(io::Error::last_os_error())}
++        Ok(Self{file,view,copy_ns:0})
++    }
++    fn copy(source:*const u8)->io::Result<Self> {
++        let mut overlay=Self::empty()?;
 +        let copy=std::time::Instant::now();
-+        unsafe {std::ptr::copy_nonoverlapping(source,view.ptr.cast(),CHUNK);}
-+        Ok(Self{file,view,copy_ns:copy.elapsed().as_nanos() as u64})
++        unsafe {std::ptr::copy_nonoverlapping(source,overlay.view.ptr.cast(),CHUNK);}
++        overlay.copy_ns=copy.elapsed().as_nanos() as u64;Ok(overlay)
 +    }
 +    fn install(&self,address:usize)->io::Result<()> {
 +        FAILED.store(true,std::sync::atomic::Ordering::Release);
@@ -1403,7 +1418,7 @@
 +    Ok((overlay.copy_ns,start.elapsed().as_nanos() as u64-overlay.copy_ns))
 +}
 +/// Staging owns its memfd and keeps the old home alias alive until post-resume flush.
-+pub(crate) struct Promotion {pub chunk:u64,offset:u64,span:usize,home:std::sync::Arc<View>,overlay:Overlay}
++pub(crate) struct Promotion {pub chunk:u64,offset:u64,span:usize,home:std::sync::Arc<View>,overlay:Overlay,dsa_ready:bool}
 +pub(crate) fn promotion_chunks()->Vec<u64> {
 +    manifest_for_profile().map_or_else(Vec::new,|m|m.homes.iter().enumerate()
 +        .filter_map(|(c,h)|(*h!=u64::MAX).then_some(c as u64)).collect())
@@ -1416,6 +1431,16 @@
 +        (offset,(a.manifest.ram_offset+offset) as usize,a.home.clone())
 +    };
 +    Promotion::stage(chunk,offset,span,home)
++}
++/// Import's receive_manifest invalidates by physical home before ownership/resume.
++/// DSA reads are coherent with subsequent local guest writes; paused dirty recopy
++/// below still uses CPU loads. No new invalidate is allowed while a guest writes.
++pub(crate) fn copy_promotions(batch:&mut [Promotion])->crate::dsa::CopyStats {
++    let ranges:Vec<_>=batch.iter().map(|p|crate::dsa::CopyRange {
++        source:unsafe {p.home.ptr.cast::<u8>().add(p.span)},target:p.overlay.view.ptr.cast(),populated:p.dsa_ready,
++    }).collect();
++    // All ranges are live, disjoint 2 MiB mappings until synchronous completion.
++    unsafe {crate::dsa::copy(&ranges)}
 +}
 +/// Used by the real pause boundary and tests; dirty bits are GPA page bits.
 +fn recopy_pages(source:*const u8,target:*mut u8,dirty:&[u64])->u64 {
@@ -1431,10 +1456,12 @@
 +}
 +impl Promotion {
 +    fn stage(chunk:u64,offset:u64,span:usize,home:std::sync::Arc<View>)->io::Result<Self> {
-+        let overlay=Overlay::copy(unsafe {home.ptr.cast::<u8>().add(span)})?;
-+        Ok(Self{chunk,offset,span,home,overlay})
++        let source=unsafe {home.ptr.cast::<u8>().add(span)};
++        // Populate PTEs without fetching CXL cache lines or changing cache ownership.
++        let dsa_ready=unsafe {libc::madvise(source.cast(),CHUNK,libc::MADV_POPULATE_READ)}==0;
++        let overlay=Overlay::empty()?;
++        Ok(Self{chunk,offset,span,home,overlay,dsa_ready})
 +    }
-+    pub(crate) fn copy_ns(&self)->u64 {self.overlay.copy_ns}
 +    pub(crate) fn install(&self,dirty:&[u64])->io::Result<u64> {
 +        let copied=recopy_pages(unsafe {self.home.ptr.cast::<u8>().add(self.span)},self.overlay.view.ptr.cast(),dirty);
 +        self.overlay.install(HVA+self.chunk as usize*CHUNK)?;Ok(copied)
@@ -1443,6 +1470,12 @@
 +        let mut guard=state().lock().unwrap();let a=guard.as_mut().unwrap();
 +        commit_promotion(a,self.chunk,self.offset)?;
 +        FAILED.store(false,std::sync::atomic::Ordering::Release);Ok(())
++    }
++    pub(crate) fn release_stopped(self)->io::Result<()> {
++        // change() published/writebacked the dirty ledger with every writer
++        // stopped before this copy. No post-copy guest write can dirty this home.
++        // Preserve the existing stopped path: return the already clean home.
++        pool().lock().unwrap().as_mut().unwrap().put(self.offset)
 +    }
 +    pub(crate) fn release(self)->io::Result<()> {
 +        // The guest has resumed on DRAM. Flush before another allocation can use this home.
@@ -1521,8 +1554,11 @@
 +    let start=std::time::Instant::now();
 +    if dram {
 +        if a.local.contains(&chunk) {return Err(invalid("already local"))}
-+        let (copy_ns,map_ns)=local_overlay(address,address as *const u8)?;
-+        return Ok([chunk,1,offset,512,copy_ns,map_ns]);
++        // MAP_POPULATE already covers staging, but the old CXL guest VMA may
++        // still be cold. Move its first-touch PTE faults out of the copy interval.
++        unsafe {libc::madvise(address as *mut _,CHUNK,libc::MADV_POPULATE_READ);}
++        let (copy_ns,_)=local_overlay(address,address as *const u8)?;
++        return Ok([chunk,1,offset,512,copy_ns,start.elapsed().as_nanos() as u64-copy_ns]);
 +    } else {
 +        if !a.local.contains(&chunk) {return Err(invalid("not local"))}
 +        if node0 {offset=pool().lock().unwrap().as_mut().unwrap().allocate(1)?[0];}
@@ -1577,6 +1613,24 @@
 +        let fd=unsafe {libc::memfd_create(c"bg-test".as_ptr(),libc::MFD_CLOEXEC)};assert!(fd>=0);
 +        let file=unsafe {File::from_raw_fd(fd)};file.set_len(bytes as u64).unwrap();
 +        let view=View{ptr:map(&file,0,bytes,None,libc::MAP_SHARED).unwrap(),bytes};(file,view)
++    }
++    #[test]
++    fn prepared_batch_copies_actual_memfd_aliases_and_populates_staging() {
++        let (_file,view)=memfd_view(2*CHUNK);
++        unsafe {std::ptr::write_bytes(view.ptr,0x19,CHUNK);std::ptr::write_bytes(view.ptr.cast::<u8>().add(CHUNK),0xa3,CHUNK);}
++        let home=std::sync::Arc::new(view);
++        let mut batch=vec![Promotion::stage(0,0,0,home.clone()).unwrap(),Promotion::stage(1,CHUNK as u64,CHUNK,home).unwrap()];
++        for p in &batch {
++            let mut residency=vec![0u8;CHUNK/4096];
++            assert!(p.dsa_ready);
++            assert_eq!(unsafe {libc::mincore(p.overlay.view.ptr,CHUNK,residency.as_mut_ptr())},0);
++            assert!(residency.iter().all(|v|v&1==1));
++        }
++        let stats=copy_promotions(&mut batch);assert_eq!(stats.dsa_fallbacks,0);assert!(stats.copy_ns>0);
++        for (p,expected) in batch.iter().zip([0x19,0xa3]) {
++            let bytes=unsafe {std::slice::from_raw_parts(p.overlay.view.ptr.cast::<u8>(),CHUNK)};
++            assert!(bytes.iter().all(|b|*b==expected));
++        }
 +    }
 +    #[test]
 +    fn background_recopy_selects_actual_dirty_pages_in_memfd_overlay() {
@@ -2287,6 +2341,185 @@
      type State = MmioTransportState;
      type ConstructorArgs = MmioTransportConstructorArgs;
 --- /dev/null
++++ b/src/vmm/src/dsa.rs
+@@ -0,0 +1,176 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Synchronous, dedicated SVA DSA batches for node0 CXL -> DRAM promotion only.
++use std::fs::{File, OpenOptions};
++use std::io;
++use std::os::fd::AsRawFd;
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant};
++const CHUNK:usize=2<<20;
++const SUCCESS:u8=1;
++const COMPLETION:u32=0x0c; // CRAV | RCR; CC=0
++const BOF:u32=2;
++
++#[repr(C,align(64))]
++#[derive(Clone)]
++struct Descriptor([u8;64]);
++#[repr(C,align(64))]
++struct Completion(std::cell::UnsafeCell<[u8;64]>);
++impl Completion {
++    fn completed(&self)->u32 {
++        unsafe {self.0.get().cast::<u8>().add(4).cast::<u32>().read_volatile()}
++    }
++    fn status(&self)->u8 {
++        // Device writes are external to Rust; status is written last by hardware.
++        let status=unsafe {self.0.get().cast::<u8>().read_volatile()} & 0x7f;
++        if status!=0 {std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);}
++        status
++    }
++}
++fn descriptor(op:u8,done:&Completion,source:u64,target:u64,count:u32)->Descriptor {
++    let mut d=Descriptor([0;64]);
++    let flags=COMPLETION|if op==3 {BOF} else {0};
++    d.0[4..8].copy_from_slice(&(flags|((op as u32)<<24)).to_le_bytes());
++    d.0[8..16].copy_from_slice(&(done as *const _ as u64).to_le_bytes());
++    d.0[16..24].copy_from_slice(&source.to_le_bytes());
++    d.0[24..32].copy_from_slice(&target.to_le_bytes());
++    d.0[32..36].copy_from_slice(&count.to_le_bytes());d
++}
++struct Queue {file:Option<File>,portal:usize,max_batch:usize}
++impl Drop for Queue {
++    fn drop(&mut self) {
++        // VMA holds a file reference: unmap AND close before backing buffers die.
++        // idxd_file_dev_release disables/drains the dedicated PASID WQ before
++        // iommu_sva_unbind_device. Also used on timeout/batch errors before CPU.
++        if self.portal!=0 {unsafe {libc::munmap(self.portal as *mut _,4096);}}
++        drop(self.file.take());
++    }
++}
++fn invalid(s:impl ToString)->io::Error {io::Error::other(s.to_string())}
++fn attr(base:&str,name:&str)->io::Result<String> {Ok(std::fs::read_to_string(format!("{base}/{name}"))?.trim().into())}
++fn require(base:&str,name:&str,value:&str)->io::Result<()> {
++    if attr(base,name)?!=value {return Err(invalid(format!("DSA {base}/{name} requires {value}")))} Ok(())
++}
++impl Queue {
++    fn open(path:&str)->io::Result<Self> {
++        let name=path.strip_prefix("/dev/dsa/").ok_or_else(||invalid("FC_DSA_WQ path"))?;
++        let suffix=name.strip_prefix("wq0.").ok_or_else(||invalid("DSA0 WQ required"))?;
++        if suffix.is_empty() || !suffix.bytes().all(|c|c.is_ascii_digit()) {return Err(invalid("DSA WQ number"))}
++        if std::arch::x86_64::__cpuid_count(7,0).ecx&(1<<28)==0 {return Err(invalid("MOVDIR64B unavailable"))}
++        let dev="/sys/bus/dsa/devices/dsa0";
++        require(dev,"numa_node","0")?;require(dev,"state","enabled")?;require(dev,"pasid_enabled","1")?;
++        let base=format!("/sys/bus/dsa/devices/{name}");
++        for (field,value) in [("mode","dedicated"),("type","user"),("state","enabled"),("block_on_fault","1")] {require(&base,field,value)?;}
++        let max_batch=attr(&base,"max_batch_size")?.parse::<usize>().map_err(invalid)?.min(1024);
++        let max_transfer=attr(&base,"max_transfer_size")?.parse::<usize>().map_err(invalid)?;
++        if max_batch<2 || max_transfer<CHUNK {return Err(invalid("DSA WQ transfer/batch limit"))}
++        let file=OpenOptions::new().read(true).write(true).open(path)?;
++        let portal=unsafe {libc::mmap(std::ptr::null_mut(),4096,libc::PROT_WRITE,libc::MAP_SHARED,file.as_raw_fd(),0)};
++        if portal==libc::MAP_FAILED {return Err(io::Error::last_os_error())}
++        Ok(Self{file:Some(file),portal:portal as usize,max_batch})
++    }
++    fn submit(&self,top:&Descriptor) {
++        unsafe {
++            std::arch::x86_64::_mm_sfence();
++            std::arch::asm!("movdir64b {portal}, [{desc}]",portal=in(reg) self.portal,desc=in(reg) top.0.as_ptr(),options(nostack));
++        }
++    }
++}
++struct Engine {requested:bool,queue:Option<Queue>}
++static ENGINE:OnceLock<Mutex<Engine>>=OnceLock::new();
++fn state()->&'static Mutex<Engine> {
++    ENGINE.get_or_init(|| {
++        let requested=std::env::var("FC_COPY_ENGINE").as_deref()==Ok("dsa");
++        let queue=if requested {
++            let result=std::env::var("FC_DSA_WQ").map_err(invalid).and_then(|path|Queue::open(&path));
++            match result {Ok(q)=>Some(q),Err(e)=>{crate::logger::warn_unrestricted!("DSA unavailable; promotion CPU fallback: {e}");None}}
++        } else {None};
++        Mutex::new(Engine{requested,queue})
++    })
++}
++/// Called by Firecracker before sandbox/thread startup. CPU default opens nothing.
++pub fn init() {let _=state();}
++pub(crate) fn engine()->&'static str {if state().lock().unwrap().requested {"dsa"} else {"cpu"}}
++pub(crate) struct CopyRange {pub source:*const u8,pub target:*mut u8,pub populated:bool}
++#[derive(Default)]
++pub(crate) struct CopyStats {pub copy_ns:u64,pub dsa_fallbacks:u64}
++fn needs_fallback(parent:u8,leaf:u8)->bool {parent!=SUCCESS || leaf!=SUCCESS}
++unsafe fn cpu(range:&CopyRange) {unsafe {std::ptr::copy_nonoverlapping(range.source,range.target,CHUNK);}}
++/// Caller owns populated, disjoint source/destination ranges through completion.
++/// No DMA can outlive this function, including error and timeout fallback.
++pub(crate) unsafe fn copy(ranges:&[CopyRange])->CopyStats {
++    if ranges.is_empty() {return CopyStats::default()}
++    unsafe {copy_with_engine(&mut state().lock().unwrap(),ranges)}
++}
++unsafe fn copy_with_engine(engine:&mut Engine,ranges:&[CopyRange])->CopyStats {
++    let start=Instant::now();let mut fallbacks=0;
++    let mut at=0;
++    while at<ranges.len() {
++        let Some(queue)=engine.queue.as_ref() else {
++            for range in &ranges[at..] {unsafe {cpu(range);}}
++            if engine.requested {fallbacks+=(ranges.len()-at) as u64;}
++            break
++        };
++        let count=(ranges.len()-at).min(queue.max_batch);let n=count.max(2);
++        // Vec storage is aligned, zeroed/prefaulted, and never resized after submit.
++        let done=Completion(std::cell::UnsafeCell::new([0;64]));
++        let completions:Vec<_>=(0..n).map(|_|Completion(std::cell::UnsafeCell::new([0;64]))).collect();
++        let leaves:Vec<_>=(0..n).map(|i| {
++            if i<count && ranges[at+i].populated {let r=&ranges[at+i];descriptor(3,&completions[i],r.source as u64,r.target as u64,CHUNK as u32)}
++            else {descriptor(0,&completions[i],0,0,0)} // batch needs >=2 descriptors
++        }).collect();
++        let top=descriptor(1,&done,leaves.as_ptr() as u64,0,n as u32);
++        queue.submit(&top);
++        let deadline=Instant::now()+Duration::from_secs(30);
++        while done.status()==0 && Instant::now()<deadline {std::hint::spin_loop();}
++        let status=done.status();
++        let parent=if status==SUCCESS && done.completed()!=n as u32 {0xff} else {status};
++        let bad=parent!=SUCCESS || completions[..count].iter().any(|c|c.status()!=SUCCESS);
++        if bad {
++            crate::logger::warn_unrestricted!("DSA batch failed status={parent}; draining WQ before CPU fallback");
++            // Batch faults can leave later leaves unexecuted. Drain before any
++            // fallback, reading leaf results, or freeing descriptors/completions.
++            drop(engine.queue.take());
++        }
++        for i in 0..count {
++            if !ranges[at+i].populated || needs_fallback(parent,completions[i].status()) {
++                unsafe {cpu(&ranges[at+i]);} fallbacks+=1;
++            }
++        }
++        at+=count;
++    }
++    CopyStats{copy_ns:start.elapsed().as_nanos() as u64,dsa_fallbacks:fallbacks}
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn descriptor_abi_and_error_policy() {
++        assert_eq!(std::mem::size_of::<Descriptor>(),64);assert_eq!(std::mem::align_of::<Descriptor>(),64);
++        assert_eq!(std::mem::size_of::<Completion>(),64);
++        let done=Completion(std::cell::UnsafeCell::new([0;64]));let d=descriptor(3,&done,0x1234,0x5678,CHUNK as u32);
++        assert_eq!(u32::from_le_bytes(d.0[4..8].try_into().unwrap()),0x0300000e);
++        assert_eq!(u64::from_le_bytes(d.0[8..16].try_into().unwrap()),&done as *const _ as u64);
++        assert_eq!(u64::from_le_bytes(d.0[16..24].try_into().unwrap()),0x1234);
++        assert_eq!(u64::from_le_bytes(d.0[24..32].try_into().unwrap()),0x5678);
++        assert_eq!(u32::from_le_bytes(d.0[32..36].try_into().unwrap()),CHUNK as u32);
++        let batch=descriptor(1,&done,0x1000,0,2);
++        assert_eq!(u32::from_le_bytes(batch.0[4..8].try_into().unwrap()),0x0100000c);
++        assert!(!needs_fallback(1,1));
++        for (parent,leaf) in [(0,0),(3,1),(1,3),(1,0),(6,0)] {assert!(needs_fallback(parent,leaf));}
++    }
++    #[test]
++    fn actual_cpu_copy_and_no_queue_fallback() {
++        let source=vec![0x5au8;CHUNK];let mut target=vec![0u8;CHUNK];
++        let range=CopyRange{source:source.as_ptr(),target:target.as_mut_ptr(),populated:true};
++        unsafe {cpu(&range);};assert_eq!(source,target);
++        // Exercise the real copy entrypoint, without env mutation or DSA access.
++        assert!(!state().lock().unwrap().requested);
++        target.fill(0);let stats=unsafe {copy(&[range])};
++        assert_eq!(source,target);assert_eq!(stats.dsa_fallbacks,0);assert!(stats.copy_ns>0);
++        target.fill(0);
++        let mut unavailable=Engine{requested:true,queue:None};
++        let stats=unsafe {copy_with_engine(&mut unavailable,&[CopyRange{source:source.as_ptr(),target:target.as_mut_ptr(),populated:true}])};
++        assert_eq!(source,target);assert_eq!(stats.dsa_fallbacks,1);
++    }
++}
+--- /dev/null
 +++ b/src/vmm/src/ept_adopt.rs
 @@ -0,0 +1,360 @@
 +// SPDX-License-Identifier: Apache-2.0
@@ -2651,7 +2884,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/ept_tier.rs
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,439 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Stopped-owner 2 MiB overlays with node0 homes carried by the RAM manifest.
 +use std::collections::{BTreeMap, BTreeSet};
@@ -2778,7 +3011,25 @@
 +            demoted+=1;node0_demoted+=u64::from(chunk<n0);
 +        }
 +    }
-+    for chunk in target.difference(&current) {
++    let mut dsa_fallbacks=0;
++    let mut prepare_ns=0;
++    let node0:Vec<_>=target.difference(&current).copied().filter(|c|*c<n0 && crate::dsa::engine()=="dsa").collect();
++    let prepare=Instant::now();
++    let mut batch=node0.iter().map(|c|crate::cxl_ram::stage_promotion(*c)).collect::<io::Result<Vec<_>>>()?;
++    if !batch.is_empty() {prepare_ns=prepare.elapsed().as_nanos() as u64;}
++    let copied=crate::cxl_ram::copy_promotions(&mut batch);
++    copy_ns+=copied.copy_ns;dsa_fallbacks+=copied.dsa_fallbacks;
++    for staged in batch {
++        let chunk=staged.chunk;
++        let map=Instant::now();staged.install(&[0;8])?;map_ns+=map.elapsed().as_nanos() as u64;
++        let k=Instant::now();let pt=kernel(vm,chunk,1,eager)?;kvm_ns+=k.elapsed().as_nanos() as u64;eager_pages+=pt[5];
++        staged.commit()?;
++        STATE.lock().unwrap().chunks.insert(chunk,[0;8]);
++        crate::noncoherent::tier_boundary(mem,chunk,6,&[0;8])?;
++        staged.release_stopped()?;
++        promoted+=1;node0_promoted+=1;
++    }
++    for chunk in target.difference(&current).filter(|c|!node0.contains(c)) {
 +        let mut bits=[0;8];
 +        let stats=crate::cxl_ram::tier_chunk(*chunk,true,&mut bits)?;
 +        copy_ns+=stats[4];map_ns+=stats[5];
@@ -2797,6 +3048,7 @@
 +    let (homes,free)=crate::cxl_ram::pool_counts();
 +    crate::logger::info_unrestricted!("EPT_TIER_JSON {}",serde_json::json!({"demoted":demoted,"promoted":promoted,
 +        "node0_demoted":node0_demoted,"node0_promoted":node0_promoted,"homes":homes,"free":free,
++        "engine":if node0_promoted>0 {crate::dsa::engine()} else {"cpu"},"dsa_fallbacks":dsa_fallbacks,"prepare_ns":prepare_ns,
 +        "copy_ns":copy_ns,"map_ns":map_ns,"kvm_ns":kvm_ns,"eager_pages":eager_pages,"total_ns":started.elapsed().as_nanos() as u64}));
 +    crate::cxl_ram::pool_state()?;Ok(())
 +}
@@ -2846,7 +3098,7 @@
 +}
 +pub(crate) struct Promoter {progress:Arc<Mutex<Progress>>,handle:JoinHandle<io::Result<PromotionStats>>}
 +#[derive(Default)]
-+struct PromotionStats {chunks:usize,promoted:usize,batches:usize,copy_ns:u64,recopy_pages:u64,pause_ns:Vec<u64>,start_mono_ns:u64,end_mono_ns:u64}
++struct PromotionStats {chunks:usize,promoted:usize,batches:usize,copy_ns:u64,prepare_ns:u64,dsa_fallbacks:u64,recopy_pages:u64,pause_ns:Vec<u64>,start_mono_ns:u64,end_mono_ns:u64}
 +pub(crate) fn bg_enabled()->bool {std::env::var("FC_BG_PROMOTE").as_deref()==Ok("1")}
 +pub(crate) fn bg_event()->&'static EventFd {
 +    static EVENT:std::sync::OnceLock<EventFd>=std::sync::OnceLock::new();
@@ -2864,12 +3116,17 @@
 +fn run_promoter(progress:&Mutex<Progress>,plan:Vec<Vec<u64>>,mut stats:PromotionStats,cpu:Option<usize>)->io::Result<PromotionStats> {
 +    if let Some(cpu)=cpu {crate::noncoherent::pin_cpu(cpu)?;}
 +    for chunks in plan {
++        let prepare=Instant::now();
 +        let mut batch=Vec::new();
 +        for chunk in chunks {
 +            if progress.lock().unwrap().cancelled {return Ok(stats)}
 +            let staged=crate::cxl_ram::stage_promotion(chunk)?;
-+            stats.copy_ns+=staged.copy_ns();batch.push(staged);
++            batch.push(staged);
 +        }
++        stats.prepare_ns+=prepare.elapsed().as_nanos() as u64;
++        if progress.lock().unwrap().cancelled {return Ok(stats)}
++        let copied=crate::cxl_ram::copy_promotions(&mut batch);
++        stats.copy_ns+=copied.copy_ns;stats.dsa_fallbacks+=copied.dsa_fallbacks;
 +        let Some(wait)=submit_batch(progress,batch) else {return Ok(stats)};
 +        bg_event().write(1)?;
 +        let Ok((committed,pages,pause))=wait.recv() else {return Ok(stats)};
@@ -2905,6 +3162,7 @@
 +        crate::cxl_ram::pool_state()?;
 +        crate::logger::info_unrestricted!("EPT_BGPROMOTE_JSON {}",serde_json::json!({
 +            "chunks":stats.chunks,"promoted":stats.promoted,"batches":stats.batches,"cancelled":cancelled,
++            "engine":crate::dsa::engine(),"dsa_fallbacks":stats.dsa_fallbacks,"prepare_ns":stats.prepare_ns,
 +            "copy_ns":stats.copy_ns,"recopy_pages":stats.recopy_pages,"pause_ns":stats.pause_ns,
 +            "pause_max_ns":stats.pause_ns.iter().max().copied().unwrap_or(0),
 +            "start_mono_ns":stats.start_mono_ns,"end_mono_ns":end,"total_ns":end-stats.start_mono_ns}));
@@ -3068,19 +3326,20 @@
 +}
 --- a/src/vmm/src/lib.rs
 +++ b/src/vmm/src/lib.rs
-@@ -81,6 +81,11 @@
+@@ -81,6 +81,12 @@
  /// Emulates virtual and hardware devices.
  #[allow(missing_docs)]
  pub mod devices;
 +pub(crate) mod noncoherent;
 +pub(crate) mod cxl_ram;
++pub mod dsa;
 +pub(crate) mod worker;
 +pub(crate) mod ept_adopt;
 +pub(crate) mod ept_tier;
  /// minimalist HTTP/TCP/IPv4 stack named DUMBO
  pub mod dumbo;
  /// Support for GDB debugging the guest
-@@ -217,6 +222,12 @@
+@@ -217,6 +223,12 @@
  /// have permissions to open the KVM fd).
  #[derive(Debug, thiserror::Error, displaydoc::Display)]
  pub enum VmmError {
@@ -3093,7 +3352,7 @@
      #[cfg(target_arch = "aarch64")]
      /// Invalid command line error.
      Cmdline,
-@@ -303,6 +314,10 @@
+@@ -303,6 +315,10 @@
      pub machine_config: MachineConfig,
      boot_source_config: BootSourceConfig,
      shutdown_exit_code: Option<FcExitCode>,
@@ -3104,7 +3363,7 @@
 
      /// VM object.
      pub vm: Vm,
-@@ -459,8 +474,84 @@
+@@ -459,8 +475,84 @@
          }
      }
 
@@ -3189,7 +3448,7 @@
          let kvm_vm = self
              .vm
              .as_kvm()
-@@ -473,6 +564,10 @@
+@@ -473,6 +565,10 @@
 
      /// Sends a pause command to the vCPUs.
      pub fn pause_vm(&mut self) -> Result<(), VmmError> {
@@ -3200,7 +3459,7 @@
          let kvm_vm = self
              .vm
              .as_kvm()
-@@ -764,6 +859,7 @@
+@@ -764,6 +860,7 @@
 
  impl Drop for Vmm {
      fn drop(&mut self) {
@@ -3208,7 +3467,7 @@
          if let Some(kvm_vm) = self.vm.as_kvm() {
              info!("Killing vCPU threads");
              kvm_vm.shutdown_vcpus();
-@@ -791,6 +887,10 @@
+@@ -791,6 +888,10 @@
      fn process(&mut self, event: Events, _: &mut EventOps) {
          let source = event.fd();
          let event_set = event.event_set();
@@ -3219,7 +3478,7 @@
 
          match &self.vm {
              Vm::Kvm(kvm_vm) => {
-@@ -828,6 +928,9 @@
+@@ -828,6 +929,9 @@
      }
 
      fn init(&mut self, ops: &mut EventOps) {
@@ -3229,7 +3488,7 @@
          match &self.vm {
              Vm::Kvm(kvm_vm) => {
                  if let Err(err) = ops.add(Events::new(kvm_vm.vcpus_exit_evt(), EventSet::IN)) {
-@@ -837,3 +940,5 @@
+@@ -837,3 +941,5 @@
          }
      }
  }

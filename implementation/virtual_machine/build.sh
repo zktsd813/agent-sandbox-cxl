@@ -179,6 +179,7 @@ test_sources() {
     fc_cargo test -p firecracker resident_control_reassembles_fragments_and_rejects_oversized_frames
     fc_cargo test -p vmm test_repeated_restore_retains_registered_buffer_event
     fc_cargo test -p vmm test_prepare_save_flush_failure_is_reported_and_retryable
+    fc_cargo test -p vmm dsa::tests
     fc_cargo test -p vmm cxl_ram::tests
     fc_cargo test -p vmm noncoherent::tests
     fc_cargo test -p vmm noncoherent::fast_tests

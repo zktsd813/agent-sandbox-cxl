@@ -93,7 +93,7 @@ def lane_resources(number):
     return dict(lane=number,devices=[f'dax{ram}.0',f'dax{ept}.0'],
         ram_device=f'dax{ram}.0',ram_offset=0,memory_mib=2048,
         ept_device=f'dax{ept}.0',ept_offset=1968*MIB,metadata_device=f'dax{ept}.0',metadata_offset=1984*MIB,
-        port=19124+number,cpus=list(range(base,base+8)),main_cpus=[base,base+1],
+        dsa_wq=f'/dev/dsa/wq0.{number}',port=19124+number,cpus=list(range(base,base+8)),main_cpus=[base,base+1],
         vcpu_cpus=[base+2,base+3],promote_cpu=base+5,copy_cpus=list(range(base+2,base+7)),observer_cpu=base+7,flush_cpu=base+4,flush_cpus=list(range(base,base+8)))
 
 def configure_lane(a,number):
@@ -407,8 +407,8 @@ def flush_cpu_list(spec):
     require(len(cpus)==len(set(cpus)),'Duplicate flush CPUs')
     return cpus
 
-def inspect_host(devices, bundle, budget_gib, flush_spec="4", lane=0):
-    """Read sysfs/proc and ordinary files; never open /dev/dax or /dev/kvm."""
+def inspect_host(devices, bundle, budget_gib, flush_spec="4", lane=0, copy_engine="cpu"):
+    """Read sysfs/proc and ordinary files; stat devices without opening DAX/DSA/KVM."""
     def text(path):
         try: return Path(path).read_text().strip()
         except OSError as e: return {'unavailable':str(e)}
@@ -435,6 +435,26 @@ def inspect_host(devices, bundle, budget_gib, flush_spec="4", lane=0):
         result['device_users'][device]=dict(rc=r.returncode,stdout=r.stdout,stderr=r.stderr)
     result['flush_cpus']=flush_cpu_list(flush_spec)
     resource=lane_resources(lane)
+    result['copy_engine']=copy_engine
+    if copy_engine=='dsa':
+        import stat
+        device=Path(resource['dsa_wq']);base=Path('/sys/bus/dsa/devices')/device.name
+        fields=dict(mode='dedicated',type='user',state='enabled',block_on_fault='1')
+        result['dsa']=dict(device=str(device),attributes={key:text(base/key) for key in fields})
+        try:present=stat.S_ISCHR(device.stat().st_mode)
+        except OSError:present=False
+        result['dsa']['present']=present
+        result['dsa']['accessible']=os.access(device,os.R_OK|os.W_OK)
+        if not present:result['failures'].append('missing DSA WQ character device '+str(device))
+        for key,value in fields.items():
+            if result['dsa']['attributes'][key]!=value:result['failures'].append('DSA '+device.name+' requires '+key+'='+value)
+        for key,minimum in [('max_batch_size',2),('max_transfer_size',CHUNK)]:
+            value=text(base/key);result['dsa']['attributes'][key]=value
+            if not isinstance(value,str) or not value.isdecimal() or int(value)<minimum:result['failures'].append('DSA '+device.name+' requires '+key+'>='+str(minimum))
+        for key,value in dict(numa_node='0',state='enabled',pasid_enabled='1').items():
+            actual=text(Path('/sys/bus/dsa/devices/dsa0')/key)
+            result['dsa'][key]=actual
+            if actual!=value:result['failures'].append('DSA0 requires '+key+'='+value)
     for cpu in resource['cpus']:
         if not Path(f'/sys/devices/system/cpu/cpu{cpu}/node0').exists():result['failures'].append(f'CPU {cpu} is not on NUMA0')
     for name in ['kvm','kvm_intel','kvm_amd','pool_memory_module']:
@@ -537,7 +557,7 @@ class Metal(HandoffController):
         s.api_sock=lane_socket(s.directory,getattr(a,'lane',None) or 0)
         self.shell(role,f'test ! -e {shlex.quote(s.directory)}\nmkdir -p {shlex.quote(s.directory)}\nmkfifo {s.directory}/input\nln -s {shlex.quote(str(image_path))} {s.directory}/data.raw\nrm -f {s.api_sock}\nln -s {s.api_sock} {s.directory}/api.sock','worker-directory')
         self.write_bytes(role,s.directory+'/environment.json',json.dumps(env).encode())
-        launch='unset FC_DIRTY_ORACLE FC_DIRTY_OUTPUT FC_METAL_PROOF FC_METAL_PAGE_HASH FC_BENCH_EPOCH_GPA FC_GUEST_NODE0_BYTES FC_GUEST_SLIT_REMOTE FC_POOL_FREE FC_POOL_STATE FC_BG_PROMOTE FC_BG_PROMOTE_BATCH FC_BG_PROMOTE_CPU FC_COPY_CPUS\n'
+        launch='unset FC_DIRTY_ORACLE FC_DIRTY_OUTPUT FC_METAL_PROOF FC_METAL_PAGE_HASH FC_BENCH_EPOCH_GPA FC_GUEST_NODE0_BYTES FC_GUEST_SLIT_REMOTE FC_POOL_FREE FC_POOL_STATE FC_BG_PROMOTE FC_BG_PROMOTE_BATCH FC_BG_PROMOTE_CPU FC_COPY_CPUS FC_COPY_ENGINE FC_DSA_WQ\n'
         launch+='\n'.join('export '+shlex.quote(k+'='+v) for k,v in env.items())
         launch+='\ncd '+shlex.quote(s.directory)+'\nexec '+quoted([b/'firecracker','--no-seccomp','--api-sock',s.api_sock,'--log-path',s.directory+'/vmm.log'])+'\n'
         self.write_bytes(role,s.directory+'/launch.sh',launch.encode())
@@ -724,6 +744,7 @@ def numa_environment(a,role,directory):
     env=dict(FC_GUEST_NODE0_BYTES=str(a.node0_mib*MIB),FC_GUEST_SLIT_REMOTE=str(a.slit_remote),
              FC_POOL_FREE=pool_spec(chunks[:half] if role=='A' else chunks[half:]),
              FC_COPY_CPUS=','.join(map(str,selected_lane(a)['copy_cpus'])))
+    if getattr(a,'copy_engine','cpu')=='dsa':env.update(FC_COPY_ENGINE='dsa',FC_DSA_WQ=selected_lane(a)['dsa_wq'])
     if getattr(a,'bg_promote',False):env.update(FC_BG_PROMOTE='1',FC_BG_PROMOTE_BATCH=str(a.bg_promote_batch),FC_BG_PROMOTE_CPU=str(selected_lane(a)['promote_cpu']))
     if getattr(a,'hashes',False) and not getattr(a,'measure',False):env['FC_POOL_STATE']=str(Path(directory)/'pool-state.json')
     return env
@@ -846,6 +867,12 @@ def bg_cases():
                 cases.append((f'numa-bg-time-n{node0}-{mode}-{repeat}',dict(common,node0_mib=node0,dirty_node=1,
                     bg_promote=mode=='background',promote_node0=mode=='stopped',measure=True,hashes=False)))
     cases.append(('numa-bg-swe-n1024',dict(common,workload=None,bg_promote=True,hashes=True,guest_meminfo=True)))
+    for repeat in [1,2]:
+        for mode in ['background','stopped']:
+            cases.append((f'numa-bg-time-n1024-dsa-{mode}-{repeat}',dict(common,dirty_node=1,copy_engine='dsa',
+                bg_promote=mode=='background',promote_node0=mode=='stopped',measure=True,hashes=False,baseline=False)))
+    cases.append(('numa-bg-correct-complete-dsa',dict(common,copy_engine='dsa',bg_promote=True,bg_promote_wait='complete',dirty_node=0,hashes=True)))
+    cases.append(('numa-bg-swe-n1024-dsa',dict(common,copy_engine='dsa',workload=None,bg_promote=True,hashes=True,guest_meminfo=True)))
     return cases
 
 
@@ -1241,8 +1268,9 @@ def remote_command(a,argv):
     return [*shlex.split(a.ssh_command),a.peer,quoted([*shlex.split(a.remote_exec_prefix),'numactl','--cpunodebind=0','--membind=0',*map(str,argv)])]
 
 def preflight(a,ready=False):
-    l=get_layout(a);local=inspect_host(l['devices'],a.bundle,a.budget_gib,getattr(a,'flush_cpus','4'),getattr(a,'lane',None) or 0)
+    l=get_layout(a);local=inspect_host(l['devices'],a.bundle,a.budget_gib,getattr(a,'flush_cpus','4'),getattr(a,'lane',None) or 0,getattr(a,'copy_engine','cpu'))
     argv=['python3',a.remote_root/'code/metal.py','inspect','--flush-cpus',getattr(a,'flush_cpus','4'),'--bundle',a.remote_root/'bundle','--budget-gib',str(a.budget_gib),'--devices',*l['devices']]
+    argv+=['--copy-engine',getattr(a,'copy_engine','cpu')]
     if getattr(a,'lane',None) is not None:argv+=['--lane',str(a.lane)]
     raw=subprocess.check_output(remote_command(a,argv),text=True,stdin=subprocess.DEVNULL);peer=json.loads(raw)
     failures=compare_hosts(local,peer)+['A: '+x for x in local['failures']]+['B: '+x for x in peer['failures']]
@@ -1451,6 +1479,7 @@ def dry_run(a):
 def arguments():
     p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest='command',required=True)
     def placement(q):
+        q.add_argument('--copy-engine',choices=['cpu','dsa'],default='cpu')
         q.add_argument('--devices',nargs='+')
         q.add_argument('--lane',type=int,choices=[0,1,2]);q.add_argument('--ram-device');q.add_argument('--ram-offset',type=lambda s:int(s,0))
         q.add_argument('--memory-mib',type=int)
@@ -1494,7 +1523,7 @@ def arguments():
         if name=='suite':q.add_argument('--only',default='.*',help='Run case names matching this regex (search); no matches is an error')
         if name=='initialize':q.add_argument('--role',choices=['B'],required=True)
     q=sub.add_parser('idle');q.add_argument('--devices',nargs='+',required=True)
-    q=sub.add_parser('inspect');q.add_argument('--lane',type=int,choices=[0,1,2]);q.add_argument('--devices',nargs='+');q.add_argument('--flush-cpus');hosts(q)
+    q=sub.add_parser('inspect');q.add_argument('--copy-engine',choices=['cpu','dsa'],default='cpu');q.add_argument('--lane',type=int,choices=[0,1,2]);q.add_argument('--devices',nargs='+');q.add_argument('--flush-cpus');hosts(q)
     q=sub.add_parser('agent');q.add_argument('--directory',type=Path,required=True);q.add_argument('--token',required=True)
     q.add_argument('--port',type=int,required=True);q.add_argument('--bind');q.add_argument('--peer-ip')
     q.add_argument('--hashes',action='store_true');q.add_argument('--heartbeat',action='store_true');q.add_argument('--pf-fixed',action='store_true')
@@ -1530,7 +1559,7 @@ def main():
     a=arguments()
     if a.command=='plan':print(json.dumps(dict(layout=get_layout(a),resources=selected_lane(a),
         numa_environment={role:numa_environment(a,role,Path('/run')/role) for role in ['A','B']}),indent=2))
-    elif a.command=='inspect':print(json.dumps(inspect_host(a.devices,a.bundle,a.budget_gib,a.flush_cpus,a.lane or 0)))
+    elif a.command=='inspect':print(json.dumps(inspect_host(a.devices,a.bundle,a.budget_gib,a.flush_cpus,a.lane or 0,a.copy_engine)))
     elif a.command=='preflight':
         result=preflight(a);print(json.dumps(result,indent=2));return bool(result['failures'])
     elif a.command=='root-check':return root_check(a)

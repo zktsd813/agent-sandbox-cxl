@@ -160,7 +160,7 @@ class MetalTests(unittest.TestCase):
         self.assertEqual([name for name,_ in metal.select_suite_cases('^smoke$')],['smoke'])
         for pattern in ['[','^missing$']:
             with self.assertRaises(RuntimeError):metal.select_suite_cases(pattern)
-        self.assertEqual(len(metal.select_suite_cases('.*')),110)
+        self.assertEqual(len(metal.select_suite_cases('.*')),115)
 
     def test_v2_cases_keep_abab_modes_sizes_and_fixed_iterations(self):
         cases=metal.v2_cases();self.assertEqual(len(cases),51)
@@ -313,11 +313,27 @@ class BackgroundPromotionTests(unittest.TestCase):
         self.assertEqual(metal.node0_bench_region('dirty',64,1024,0),(192,256))
         with self.assertRaises(RuntimeError):metal.node0_bench_region('dirty',64,4,0)
 
+    def test_dsa_cases_and_actual_lane_environments(self):
+        from types import SimpleNamespace
+        cases=[(name,row) for name,row in metal.bg_cases() if row.get('copy_engine')=='dsa']
+        self.assertEqual(len(cases),6)
+        self.assertEqual({name for name,row in cases if row.get('measure')},
+            {f'numa-bg-time-n1024-dsa-{mode}-{repeat}' for mode in ['background','stopped'] for repeat in [1,2]})
+        for lane in [0,1,2]:
+            for role in ['A','B']:
+                a=SimpleNamespace(lane=lane,node0_mib=1024,memory_mib=2048,slit_remote=14,copy_engine='dsa')
+                env=metal.numa_environment(a,role,Path('/tmp/unused'))
+                self.assertEqual(env['FC_DSA_WQ'],f'/dev/dsa/wq0.{lane}')
+                self.assertEqual(env['FC_COPY_ENGINE'],'dsa')
+                a.copy_engine='cpu';env=metal.numa_environment(a,role,Path('/tmp/unused'))
+                self.assertNotIn('FC_DSA_WQ',env);self.assertNotIn('FC_COPY_ENGINE',env)
+        self.assertTrue(all(row['iterations']==25 and not row.get('baseline') for _,row in cases))
+
     def test_case_counts_scheduler_and_optional_swe(self):
-        cases=metal.select_suite_cases('^numa-bg-');self.assertEqual(len(cases),11)
+        cases=metal.select_suite_cases('^numa-bg-');self.assertEqual(len(cases),17)
         correct=[(n,c) for n,c in cases if n.startswith('numa-bg-correct')]
         timing=[(n,c) for n,c in cases if c.get('measure')]
-        self.assertEqual(len(correct),2);self.assertEqual(len(timing),8)
+        self.assertEqual(len(correct),3);self.assertEqual(len(timing),12)
         self.assertTrue(all(c['iterations']==25 and c['hashes'] and c['dirty_node']==0 and c['node0_bench'] for _,c in correct))
         self.assertTrue(all(c['iterations']==25 and not c['hashes'] and not c.get('baseline',False) for _,c in timing))
         calls=[];metal.schedule_suite(correct+timing,[0,1,2],lambda n,c,l:(calls.append((n,l)) or dict(result='passed')),lambda r:None)

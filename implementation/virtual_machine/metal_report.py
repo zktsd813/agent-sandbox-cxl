@@ -89,12 +89,13 @@ def timing_metrics(hop, export, imported, cache_export, cache_import):
         for key in ['control_ns','paused_ns']:
             if key in tier:metrics[operation+'_'+key]=tier[key]
         receipt=tier['receipt']
-        for key,value in receipt.items():metrics[operation+'_'+key]=value
+        for key,value in receipt.items():
+            if isinstance(value,(int,float)):metrics[operation+'_'+key]=value
         count=receipt.get('node0_demoted' if operation=='demotion' else 'node0_promoted',0)
         if count:metrics[operation+'_per_chunk_ns']=receipt['total_ns']/count
     bg=hop.get('bg_promotion')
     if bg:
-        for key in ['total_ns','copy_ns','recopy_pages','promoted','chunks','batches','pause_max_ns','cancelled']:
+        for key in ['total_ns','copy_ns','prepare_ns','dsa_fallbacks','recopy_pages','promoted','chunks','batches','pause_max_ns','cancelled']:
             if key in bg:metrics['bg_'+key]=int(bg[key])
         if bg.get('pause_ns'):metrics['bg_pause_median_ns']=statistics.median(bg['pause_ns'])
     if 'bg_cancel_control_ns' in hop:metrics['bg_cancel_control_ns']=hop['bg_cancel_control_ns']
@@ -194,7 +195,7 @@ def compare(directories):
                 stops=[h['stop_ns'] for h in bg_hops if 'stop_ns' in h]
                 demotion=[h['demotion']['receipt']['total_ns']/h['demotion']['receipt']['node0_demoted'] for h in bg_hops
                           if h.get('demotion',{}).get('receipt',{}).get('node0_demoted')]
-                background.append(dict(suite=label,case=case['name'],node0_mib=args.get('node0_mib'),hops=len(bg_hops),
+                background.append(dict(suite=label,case=case['name'],engine=bg_hops[0]['bg_promotion'].get('engine',args.get('copy_engine','cpu')),dsa_fallbacks=sum(h['bg_promotion'].get('dsa_fallbacks',0) for h in bg_hops),node0_mib=args.get('node0_mib'),hops=len(bg_hops),
                     stop_median_ns=statistics.median(stops) if stops else None,
                     demotion_per_chunk_ns=statistics.median(demotion) if demotion else None,
                     completion_median_ns=statistics.median(h['bg_promotion']['total_ns'] for h in bg_hops),
@@ -204,12 +205,12 @@ def compare(directories):
             for hop in report.get('transitions',[]):
                 for point in bench_samples(hop):
                     mode='background' if args.get('bg_promote') else 'stopped' if args.get('promote_node0') else 'all_cxl'
-                    key=label,case['name'],args.get('node0_mib'),mode,point['phase'],point['bytes']
+                    key=label,case['name'],args.get('copy_engine','cpu'),args.get('node0_mib'),mode,point['phase'],point['bytes']
                     benches[key].append(point)
             if not args.get('measure',case['name'].startswith(('time-','v2-time-','numa-time-','numa-bg-time-'))):
-                correct.append(dict(suite=label,**correctness(case['name'],case,report,folder,records,faults)));continue
+                correct.append(dict(suite=label,engine=args.get('copy_engine','cpu'),**correctness(case['name'],case,report,folder,records,faults)));continue
             arm='baseline' if report.get('baseline',args.get('baseline',False)) else 'adopt'
-            options=dict(vcpus=args.get('vcpus'),flush_cpus=args.get('flush_cpus','4'),
+            options=dict(engine=args.get('copy_engine','cpu'),vcpus=args.get('vcpus'),flush_cpus=args.get('flush_cpus','4'),
                 preclean=args.get('preclean',False),release_invalidate=args.get('release_invalidate',False),
                 coherence=args.get('coherence','noncoherent'),heartbeat_poll_us=args.get('heartbeat_poll_us'))
             for key in ['dirty_mib','node0_mib','dirty_node','demote_before_hop','promote_node0','bg_promote','bg_promote_batch','bg_promote_wait']:
@@ -223,12 +224,13 @@ def compare(directories):
     for (suite,arm,options,direction,cohort,metric),values in sorted(groups.items()):
         dirty=re.search(r'(?:^|, )dirty_mib=(\d+)(?:,|$)',options)
         node0=re.search(r'(?:^|, )node0_mib=(\d+)(?:,|$)',options)
-        timing.append(dict(**({'node0_mib':int(node0[1])} if node0 else {}),**({'dirty_mib':int(dirty[1])} if dirty else {}),suite=suite,arm=arm,options=options,direction=direction,cohort=cohort,
+        engine=re.search(r'(?:^|, )engine=(cpu|dsa)(?:,|$)',options)
+        timing.append(dict(engine=engine[1] if engine else 'cpu',**({'node0_mib':int(node0[1])} if node0 else {}),**({'dirty_mib':int(dirty[1])} if dirty else {}),suite=suite,arm=arm,options=options,direction=direction,cohort=cohort,
             metric=metric,n=len(values),median=statistics.median(values) if values else None,p90=quantile(values,.9) if values else None))
-    bench_table=[dict(suite=suite,case=case,node0_mib=node0,mode=mode,phase=phase,bytes=size,n=len(points),
+    bench_table=[dict(suite=suite,case=case,engine=engine,node0_mib=node0,mode=mode,phase=phase,bytes=size,n=len(points),
                       median_ns=statistics.median(p['ns'] for p in points),p90_ns=quantile([p['ns'] for p in points],.9),
                       alignment_max_ns=max(p['alignment_bound_ns'] for p in points))
-                 for (suite,case,node0,mode,phase,size),points in sorted(benches.items())]
+                 for (suite,case,engine,node0,mode,phase,size),points in sorted(benches.items())]
     return dict(**({'background_promotion':background} if background else {}),**({'node0_bench':bench_table} if bench_table else {}),**({'cxl_timeline':capacity} if capacity else {}),schema='metal-comparison-v1',suites=suites,correctness=correct,timing=timing,
         semantics='first = first hop of each trial; steady excludes those hops; p90 = linear interpolation; ns use host-local monotonic clocks; old tcp_ack_wait_ns is TCP ACK wait, not guest ACK or stop; absent metrics are blank')
 
@@ -247,7 +249,7 @@ def markdown(result):
                 elif isinstance(value,float):value=f'{value:.3f}'
                 values.append(str(value).replace('|','\\|').replace('\n',' '))
             lines.append('| '+' | '.join(values)+' |')
-    table('Correctness',[('Suite','suite'),('Case','case'),('Lane','lane'),('Result','result'),('Hops','hops'),('N0 MiB','node0_mib'),('Pool checks','conservation_checks'),('NUMA errors','numa_region_errors'),
+    table('Correctness',[('Suite','suite'),('Case','case'),('Engine','engine'),('Lane','lane'),('Result','result'),('Hops','hops'),('N0 MiB','node0_mib'),('Pool checks','conservation_checks'),('NUMA errors','numa_region_errors'),
         ('Hashes','hash_records'),('Mismatch','hash_mismatches'),('Guest errors','guest_errors'),
         ('Fault detection','fault_detection'),('SWE verifier','swe_verifier')],
         [dict(r,suite=labels[r['suite']]) for r in result['correctness']])
@@ -262,7 +264,7 @@ def markdown(result):
             median=r['median']/scale if r['median'] is not None else None,p90=r['p90']/scale if r['p90'] is not None else None))
     lines.extend(['','Options:'])
     for (suite,description),label in options.items():lines.append(f'- {label} ({suite}): {description}')
-    table('Timing',[('Suite','suite'),('Arm','arm'),('Options','options'),('Dirty MiB','dirty_mib'),('Direction','direction'),('Hops','cohort'),
+    table('Timing',[('Suite','suite'),('Arm','arm'),('Engine','engine'),('Options','options'),('Dirty MiB','dirty_mib'),('Direction','direction'),('Hops','cohort'),
         ('Metric','metric'),('Unit','unit'),('N','n'),('Median','median'),('p90','p90')],timing)
     sizes=sorted({r['dirty_mib'] for r in timing if r.get('dirty_mib') is not None})
     if sizes:
@@ -274,7 +276,7 @@ def markdown(result):
             key=tuple(r[k] for k in ['suite','arm','direction','cohort','metric','unit'])+(description,)
             row=pivot.setdefault(key,dict(r,options=description))
             row[str(r['dirty_mib'])]=f"{r['median']:.3f} / {r['p90']:.3f} (n={r['n']})" if r['median'] is not None else ''
-        table('Dirty size comparison (median / p90)',[('Suite','suite'),('Arm','arm'),('Options','options'),
+        table('Dirty size comparison (median / p90)',[('Suite','suite'),('Arm','arm'),('Engine','engine'),('Options','options'),
             ('Direction','direction'),('Hops','cohort'),('Metric','metric'),('Unit','unit')]+[(f'{size} MiB',str(size)) for size in sizes],pivot.values())
     numa={}
     columns=[('N0 MiB','node0_mib'),('Stop ms','stop'),('Demote ms/chunk','demotion_per_chunk'),
@@ -286,13 +288,13 @@ def markdown(result):
     for r in timing:
         if 'node0_mib' not in r:continue
         key=tuple(r[k] for k in ['suite','arm','options','direction','cohort'])
-        row=numa.setdefault(key,{k:r[k] for k in ['suite','arm','options','direction','cohort','node0_mib']})
+        row=numa.setdefault(key,{k:r[k] for k in ['suite','arm','engine','options','direction','cohort','node0_mib']})
         value=r['median']
         if value is not None and r['metric'].startswith('cxl_') and r['metric'].endswith('_bytes'):value/=1024**2
         row[r['metric']]=value
     if numa:
         table('NUMA (medians; demotion and promotion separate from VM stop)',
-              [('Suite','suite'),('Arm','arm'),('Options','options'),('Direction','direction'),('Hops','cohort')]+columns,numa.values())
+              [('Suite','suite'),('Arm','arm'),('Engine','engine'),('Options','options'),('Direction','direction'),('Hops','cohort')]+columns,numa.values())
     if result.get('background_promotion'):
         rows=[]
         for r in result['background_promotion']:
@@ -301,13 +303,13 @@ def markdown(result):
                 if key.endswith('_ns'):row[key]=value/1e6 if value is not None else None
             rows.append(row)
         table('Background promotion (all batch pauses pooled; completion includes cancellation)',
-              [('Suite','suite'),('Case','case'),('N0 MiB','node0_mib'),('Hops','hops'),('Stop ms','stop_median_ns'),
+              [('Suite','suite'),('Case','case'),('Engine','engine'),('N0 MiB','node0_mib'),('Hops','hops'),('Stop ms','stop_median_ns'),
                ('Demote ms/chunk','demotion_per_chunk_ns'),('Completion median ms','completion_median_ns'),
                ('Batch pause median ms','pause_median_ns'),('Batch pause maximum ms','pause_max_ns'),
-               ('Recopy pages total','recopy_pages'),('Cancelled','cancelled')],rows)
+               ('Recopy pages total','recopy_pages'),('DSA fallbacks','dsa_fallbacks'),('Cancelled','cancelled')],rows)
     if result.get('node0_bench'):
         table('node0_bench (whole passes; boundary includes clock uncertainty)',
-              [('Suite','suite'),('Case','case'),('N0 MiB','node0_mib'),('Mode','mode'),('Phase','phase'),
+              [('Suite','suite'),('Case','case'),('Engine','engine'),('N0 MiB','node0_mib'),('Mode','mode'),('Phase','phase'),
                ('Span MiB','mib'),('Passes','n'),('Median ms','median_ms'),('p90 ms','p90_ms'),('Clock bound ms','bound_ms')],
               [dict(r,suite=labels[r['suite']],mib=r['bytes']/1024**2,median_ms=r['median_ns']/1e6,
                     p90_ms=r['p90_ns']/1e6,bound_ms=r['alignment_max_ns']/1e6) for r in result['node0_bench']])
