@@ -1,0 +1,14 @@
+# 31d progress
+- 2026-11-24: codex31d-merge / base 0ee1fa9 확인. 31a tip 3d6b005, 31b/31c tip 병합, 충돌 없음.
+- 고정 env/receipt, 실제 direct leaf make_spte→dirty bitmap/PML→FC collect→pending 코드 추적.
+- Firecracker EAGAIN: direct 요청 3회 추가 재시도, 소진하면 flags bit4만 제거. EINVAL 즉시 fallback 유지. 실제 결정 함수 시험 수정.
+- private KVM source/build로 모듈 빌드 완료. FC musl release 빌드 중. 두 patch를 실제 source에서 재생성하고 fuzz0 apply/reverse/apply 및 byte roundtrip 확인.
+- FC musl release 성공. 새 shared-probe와 initramfs 3개 실제 재포장/내용 byte 검증 완료. 이전 bundle 21개 중 11개 byte 동일 재사용; raw 3개만 read-only hardlink.
+- bud04 6.1GB 여유 확인 후 raw 3개 hardlink, 나머지 독립 복사. code53 + bundle21 = 74개 SHA256 모두 일치.
+- bud05/bud04 stock KVM에서 합친 FC + 새 initramfs 실제 boot: GUEST_NUMA_JSON, controller numa_meminfo, node0_bench pass+summary 성공. CPU24–31/anonymous N0 확인. 각 생성 PID만 terminate/wait, PID 소멸 확인.
+- Python header extraction 시험은 재생성 patch의 git 경계 복원 후 전체 재실행 중. lane0/1/2 nonroot preflight 진행 중.
+- 최종 build.sh test exit0: Python90개, Rust39개/40회, failed/ignored0. 실제 fallback/dirty 누적 함수 시험 통과.
+- lane0/1/2 비root preflight ready=true/failures=[], 양쪽 stock modules/build ID 확인.
+- 최종 artifact/source/manifest SHA 일치, 빌드재료100208쌍 공유inode0, Niagara 외부변경0, nice19/CPU24–31/bind0 확인.
+- 31d.report.md에 env/receipt grep 짝, flags/dirty 실제 추적, hop guard·handler·반환, pool in-flight 전제 및 Claude root 명령 기록.
+- 로컬 commit 완료, working tree clean 확인. 최종 디스크 bud05 약35GB/bud04 약6GB. CXL 물리 검증 및 module 교체는 root 후속 명령으로 남김.

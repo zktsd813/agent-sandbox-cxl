@@ -1,0 +1,17 @@
+[
+  {
+    "archive": "php-cs-fixer__php-cs-fixer-8331-initramfs.cpio",
+    "sha256": "a8cdd936789f83f1bb97218d985e2fdc089b82119e88e5894cce3aae21a503e9",
+    "contents_verified": true
+  },
+  {
+    "archive": "micropython__micropython-13039-initramfs.cpio",
+    "sha256": "fc59cdfe588fe0593ba073e3da4f634464bd436c5ebfad07a8856c99ca6166c8",
+    "contents_verified": true
+  },
+  {
+    "archive": "gin-gonic__gin-3741-initramfs.cpio",
+    "sha256": "942f50edf88d601c4ca4c3296245804a0fc6afb53eebf190c351f408f0b2c611",
+    "contents_verified": true
+  }
+]

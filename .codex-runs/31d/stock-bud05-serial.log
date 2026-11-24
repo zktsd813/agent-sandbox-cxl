@@ -1,0 +1,34 @@
+2026-11-24T07:10:45.977118617 [anonymous-instance:main] Running Firecracker v1.17.0
+2026-11-24T07:10:46.005005636 [anonymous-instance:main] Artificially kick devices
+2026-11-24T07:10:46.005044016 [anonymous-instance:fc_vcpu 1] Received a VcpuEvent::Resume message with immediate_exit enabled. immediate_exit was disabled before proceeding
+2026-11-24T07:10:46.005047243 [anonymous-instance:fc_vcpu 0] Received a VcpuEvent::Resume message with immediate_exit enabled. immediate_exit was disabled before proceeding
+2026-11-24T07:10:46.005220553 [anonymous-instance:main] Successfully started microvm that was configured from one single json
+2026-11-24T07:10:46.013367890 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0xcf8:0x4 failed: Failed to find address range.
+2026-11-24T07:10:46.013384939 [anonymous-instance:fc_vcpu 0] vcpu: IO read @ 0xcfc:0x2 failed: Failed to find address range.
+2026-11-24T07:10:46.061855936 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x70:0x1 failed: Failed to find address range.
+2026-11-24T07:10:46.061871000 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x71:0x1 failed: Failed to find address range.
+2026-11-24T07:10:46.062093250 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x70:0x1 failed: Failed to find address range.
+2026-11-24T07:10:46.062097608 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x71:0x1 failed: Failed to find address range.
+2026-11-24T07:10:46.062972197 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x70:0x1 failed: Failed to find address range.
+2026-11-24T07:10:46.062980942 [anonymous-instance:fc_vcpu 0] vcpu: IO read @ 0x71:0x1 failed: Failed to find address range.
+2026-11-24T07:10:46.062985599 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x70:0x1 failed: Failed to find address range.
+2026-11-24T07:10:46.062989798 [anonymous-instance:fc_vcpu 0] vcpu: IO read @ 0x71:0x1 failed: Failed to find address range.
+2026-11-24T07:10:46.062993725 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x70:0x1 failed: Failed to find address range.
+2026-11-24T07:10:46.062997711 [anonymous-instance:fc_vcpu 0] vcpu: IO read @ 0x71:0x1 failed: Failed to find address range.
+2026-11-24T07:10:46.063001623 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x70:0x1 failed: Failed to find address range.
+2026-11-24T07:10:46.063005533 [anonymous-instance:fc_vcpu 0] vcpu: IO read @ 0x71:0x1 failed: Failed to find address range.
+2026-11-24T07:10:46.063009396 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x70:0x1 failed: Failed to find address range.
+2026-11-24T07:10:46.063013176 [anonymous-instance:fc_vcpu 0] vcpu: IO read @ 0x71:0x1 failed: Failed to find address range.
+2026-11-24T07:10:46.063018749 [anonymous-instance:fc_vcpu 0] vcpu: IO read @ 0x71:0x1 failed: Failed to find address range.
+2026-11-24T07:10:46.063024223 [anonymous-instance:fc_vcpu 0] vcpu: IO read @ 0x71:0x1 failed: Failed to find address range.
+2026-11-24T07:10:46.063029653 [anonymous-instance:fc_vcpu 0] vcpu: IO read @ 0x71:0x1 failed: Failed to find address range.
+2026-11-24T07:10:46.063035122 [anonymous-instance:fc_vcpu 0] vcpu: IO read @ 0x71:0x1 failed: Failed to find address range.
+[    0.029439] PCI: Fatal: No config space access function found
+2026-11-24T07:10:46.136486111 [anonymous-instance:fc_vcpu 1] [Block:data] notifying queues
+GUEST_NUMA_JSON {"nodes":[{"node":0,"cpulist":"0-1","mem_total_kib":735808,"mem_free_kib":712708,"distance":[10,14]},{"node":1,"cpulist":"","mem_total_kib":1032136,"mem_free_kib":1021224,"distance":[14,10]}]}
+{"event":"trace_ready","boot_id":"791d55d8-51a3-40df-b0ae-d91f91a63e3b","pid":1,"command_count":27}
+{"event":"trace_numa_meminfo","label":"stockprobe","position":"before","index":0,"status":{"nodes":[{"node":0,"cpulist":"0-1","mem_total_kib":735808,"mem_free_kib":708468,"distance":[10,14]},{"node":1,"cpulist":"","mem_total_kib":1032136,"mem_free_kib":1021224,"distance":[14,10]}]}}
+{"event":"trace_node0_bench","label":"stockbench","start_ns":246760670}
+NODE0_BENCH_JSON {"pass":0,"start_ns":246773008,"ns":326211881,"bytes":268435456}
+NODE0_BENCH_JSON {"summary":true,"passes":1,"start_ns":246760670,"end_ns":572995608,"ns":326211881,"bytes":268435456}
+{"event":"trace_node0_bench_end","label":"stockbench"}

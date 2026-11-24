@@ -1,0 +1,83 @@
+{
+  "command": [
+    "nice",
+    "-n",
+    "19",
+    "numactl",
+    "--cpunodebind=0",
+    "--membind=0",
+    "taskset",
+    "-c",
+    "24-31",
+    "/home/ijkim/agent-sandbox-cxl-metal/bg-20261124/bundle/firecracker",
+    "--no-api",
+    "--no-seccomp",
+    "--config-file",
+    "/home/ijkim/agent-sandbox-cxl-metal/bg-20261124/stock-bud04/config.json"
+  ],
+  "environment": {
+    "FC_GUEST_NODE0_BYTES": "1073741824",
+    "FC_GUEST_SLIT_REMOTE": "14"
+  },
+  "loaded_modules": {
+    "kvm": "7E528258FF03D6FE3AD9E5A",
+    "kvm_intel": "390AC658FAB3461BDC5A951"
+  },
+  "pid": 1261143,
+  "threads": {
+    "1261143": {
+      "name": "firecracker",
+      "cpus": "24-31"
+    },
+    "1261147": {
+      "name": "fc_vcpu 0",
+      "cpus": "24-31"
+    },
+    "1261148": {
+      "name": "fc_vcpu 1",
+      "cpus": "24-31"
+    }
+  },
+  "node0_bench": {
+    "passes": 1,
+    "summary": {
+      "summary": true,
+      "passes": 1,
+      "start_ns": 342174760,
+      "end_ns": 685145528,
+      "ns": 342954077,
+      "bytes": 268435456
+    }
+  },
+  "result": "passed",
+  "guest": {
+    "nodes": [
+      {
+        "node": 0,
+        "cpulist": "0-1",
+        "mem_total_kib": 735808,
+        "mem_free_kib": 712244,
+        "distance": [
+          10,
+          14
+        ]
+      },
+      {
+        "node": 1,
+        "cpulist": "",
+        "mem_total_kib": 1032136,
+        "mem_free_kib": 1021216,
+        "distance": [
+          14,
+          10
+        ]
+      }
+    ]
+  },
+  "controller_meminfo": true,
+  "anonymous_memory_node0": true,
+  "returncode": -15,
+  "pid_reaped": true,
+  "pid_gone": true,
+  "elapsed_s": 0.8211160270002438
+}

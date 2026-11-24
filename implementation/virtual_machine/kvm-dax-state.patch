@@ -8,8 +8,7 @@ diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 diff --git a/arch/x86/kvm/Kconfig b/arch/x86/kvm/Kconfig
 --- a/arch/x86/kvm/Kconfig
 +++ b/arch/x86/kvm/Kconfig
-@@ -64,0 +65,11 @@
-+
+@@ -65,0 +66,11 @@
 +config KVM_EPT_ADOPT
 +    bool "Experimental per-VM CXL EPT table adoption"
 +    depends on KVM && X86_64 && ZONE_DEVICE
@@ -20,10 +19,11 @@ diff --git a/arch/x86/kvm/Kconfig b/arch/x86/kvm/Kconfig
 +      Adopt reconstructs local metadata around the same shared tables.
 +      All other KVM allocations remain ordinary host-local memory.
 +      Private laboratory ABI; never enable on production kernels.
++
 diff --git a/arch/x86/kvm/mmu/mmu.c b/arch/x86/kvm/mmu/mmu.c
 --- a/arch/x86/kvm/mmu/mmu.c
 +++ b/arch/x86/kvm/mmu/mmu.c
-@@ -3674,0 +3675,1 @@
+@@ -3674,0 +3675 @@
 +        if (!VALID_PAGE(root)) { r = -ENOMEM; goto out_unlock; }
 @@ -7161,0 +7163,14 @@
 +
@@ -172,10 +172,10 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (ept_cxl_page(root)) atomic_inc(&root->ept_adopt->pending_callbacks);
 +#endif
-@@ -181,1 +295,1 @@
+@@ -181 +295 @@
 -static struct kvm_mmu_page *tdp_mmu_alloc_sp(struct kvm_vcpu *vcpu)
 +static struct kvm_mmu_page *tdp_mmu_alloc_sp(struct kvm_vcpu *vcpu, int level, gfn_t gfn)
-@@ -187,1 +301,14 @@
+@@ -187 +301,14 @@
 -
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    sp->ept_adopt = vcpu->kvm->arch.ept_adopt;
@@ -201,7 +201,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    }
 +#endif
 +
-@@ -238,1 +374,4 @@
+@@ -238 +374,4 @@
 -	root = tdp_mmu_alloc_sp(vcpu);
 +	root = tdp_mmu_alloc_sp(vcpu, role.level, 0);
 +    if (!root) {
@@ -237,17 +237,17 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    }
 +#endif
 +
-@@ -1080,1 +1246,2 @@
+@@ -1080 +1246,2 @@
 -		sp = tdp_mmu_alloc_sp(vcpu);
 +		sp = tdp_mmu_alloc_sp(vcpu, iter.level - 1, fault->gfn);
 +        if (!sp) { ret = -ENOMEM; goto retry; }
-@@ -1324,1 +1491,1 @@
+@@ -1324 +1491 @@
 -static struct kvm_mmu_page *__tdp_mmu_alloc_sp_for_split(gfp_t gfp)
 +static struct kvm_mmu_page *__tdp_mmu_alloc_sp_for_split(struct kvm *kvm, gfp_t gfp)
-@@ -1330,1 +1497,1 @@
+@@ -1330 +1497 @@
 -	sp = kmem_cache_alloc(mmu_page_header_cache, gfp);
 +	sp = kmem_cache_zalloc(mmu_page_header_cache, gfp);
-@@ -1334,1 +1501,11 @@
+@@ -1334 +1501,11 @@
 -	sp->spt = (void *)__get_free_page(gfp);
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    sp->ept_adopt = kvm->arch.ept_adopt;
@@ -260,10 +260,10 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +#else
 +    sp->spt = (void *)get_zeroed_page(gfp);
 +#endif
-@@ -1358,1 +1535,1 @@
+@@ -1358 +1535 @@
 -	sp = __tdp_mmu_alloc_sp_for_split(GFP_NOWAIT | __GFP_ACCOUNT);
 +	sp = __tdp_mmu_alloc_sp_for_split(kvm, GFP_NOWAIT | __GFP_ACCOUNT);
-@@ -1370,1 +1547,1 @@
+@@ -1370 +1547 @@
 -	sp = __tdp_mmu_alloc_sp_for_split(GFP_KERNEL_ACCOUNT);
 +	sp = __tdp_mmu_alloc_sp_for_split(kvm, GFP_KERNEL_ACCOUNT);
 @@ -1817,0 +1995,556 @@
@@ -834,14 +834,13 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +    case KVM_EPT_ADOPT:
 +        return kvm_ept_adopt_ioctl(kvm, ioctl, arg);
 +#endif
-@@ -11107,1 +11114,4 @@
+@@ -11107 +11114,4 @@
 -
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (!kvm_ept_adopt_can_run(vcpu->kvm) && !kvm_run->immediate_exit)
 +        return -EIO;
 +#endif
 diff --git a/include/linux/kvm_dax.h b/include/linux/kvm_dax.h
-new file mode 100644
 --- /dev/null
 +++ b/include/linux/kvm_dax.h
 @@ -0,0 +1,15 @@
@@ -863,10 +862,9 @@ new file mode 100644
 diff --git a/include/linux/kvm_host.h b/include/linux/kvm_host.h
 --- a/include/linux/kvm_host.h
 +++ b/include/linux/kvm_host.h
-@@ -40,0 +41,1 @@
+@@ -40,0 +41 @@
 +#include <linux/kvm_dax.h>
 diff --git a/include/uapi/linux/kvm_dax.h b/include/uapi/linux/kvm_dax.h
-new file mode 100644
 --- /dev/null
 +++ b/include/uapi/linux/kvm_dax.h
 @@ -0,0 +1,25 @@
