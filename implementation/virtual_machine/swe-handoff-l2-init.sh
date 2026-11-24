@@ -9,6 +9,8 @@ mount -t devtmpfs devtmpfs /dev
 for arg in $(cat /proc/cmdline); do
     case "$arg" in
         lab_node0_mib=*) export LAB_GUEST_NODE0_MIB=${arg#*=} ;;
+        lab_node0_bench_gpa=*) export LAB_NODE0_BENCH_GPA=${arg#*=} ;;
+        lab_node0_bench_bytes=*) export LAB_NODE0_BENCH_BYTES=${arg#*=} ;;
         lab_dirty_gpa=*) export LAB_HEARTBEAT_DIRTY_GPA=${arg#*=} ;;
     esac
 done

@@ -698,6 +698,63 @@ static void numa_payload(int seed, uint64_t previous, uint64_t next)
     if(errors[0]+errors[1])exit(1);
 }
 
+/* A reserved physical span: one read and one write per guest 4 KiB page. */
+static volatile sig_atomic_t node0_bench_stop;
+static void stop_node0_bench(int sig) { (void)sig;node0_bench_stop=1; }
+static uint64_t bench_number(const char *text)
+{
+    char *end=NULL;errno=0;
+    uint64_t n=text?strtoull(text,&end,10):0;
+    if(!text || !*text || *text=='-' || errno || *end) {
+        fprintf(stderr,"Invalid node0 benchmark number\n");exit(1);
+    }
+    return n;
+}
+static void node0_bench(const char *passes_text,const char *ms_text,const char *label)
+{
+    uint64_t gpa=bench_number(getenv("LAB_NODE0_BENCH_GPA"));
+    uint64_t bytes=bench_number(getenv("LAB_NODE0_BENCH_BYTES"));
+    uint64_t node0=bench_number(getenv("LAB_GUEST_NODE0_MIB"))*1024*1024;
+    uint64_t passes=bench_number(passes_text),ms=bench_number(ms_text);
+    uint64_t hb=64ULL*1024*1024;
+    if(node0<4*1024*1024 || gpa<16*1024*1024 || !bytes || bytes>256ULL*1024*1024 ||
+       gpa%4096 || bytes%4096 || gpa>node0-2*1024*1024 || bytes>node0-2*1024*1024-gpa ||
+       (gpa<hb+2*1024*1024 && hb<gpa+bytes) || !ms || ms>3600000) {
+        fprintf(stderr,"Unsafe node0 benchmark reservation or duration\n");exit(1);
+    }
+    const char *dirty_text=getenv("LAB_HEARTBEAT_DIRTY_MIB");
+    if(dirty_text) {
+        uint64_t dirty=bench_number(dirty_text)*1024*1024;
+        const char *setting=getenv("LAB_HEARTBEAT_DIRTY_GPA");
+        uint64_t start=setting?bench_number(setting):128ULL*1024*1024;
+        if(dirty && gpa<start+dirty && start<gpa+bytes) {
+            fprintf(stderr,"node0 benchmark overlaps dirty payload\n");exit(1);
+        }
+    }
+    for(const char *p=label;*p;p++)
+        if(!((*p>='a' && *p<='z') || (*p>='0' && *p<='9') || *p=='_' || *p=='-'))exit(1);
+    int fd=open("/dev/mem",O_RDWR|O_CLOEXEC);
+    if(fd<0)die("node0 bench open");
+    volatile uint64_t *data=mmap(NULL,bytes,PROT_READ|PROT_WRITE,MAP_SHARED,fd,gpa);
+    if((void *)data==MAP_FAILED)die("node0 bench map");
+    close(fd);
+    signal(SIGTERM,stop_node0_bench);signal(SIGINT,stop_node0_bench);
+    uint64_t start=monotonic_ns(),count=0,total=0;
+    printf("{\"event\":\"trace_node0_bench\",\"label\":\"%s\",\"start_ns\":%"PRIu64"}\n",label,start);
+    fflush(stdout);
+    do {
+        uint64_t begin=monotonic_ns();
+        for(size_t i=0;i<bytes/8;i+=4096/8)data[i]=data[i]+1;
+        uint64_t ns=monotonic_ns()-begin;total+=ns;
+        printf("NODE0_BENCH_JSON {\"pass\":%"PRIu64",\"start_ns\":%"PRIu64",\"ns\":%"PRIu64",\"bytes\":%"PRIu64"}\n",
+               count++,begin,ns,bytes);
+        fflush(stdout);
+    } while(!node0_bench_stop && (!passes || count<passes) && monotonic_ns()-start<ms*1000000);
+    printf("NODE0_BENCH_JSON {\"summary\":true,\"passes\":%"PRIu64",\"start_ns\":%"PRIu64",\"end_ns\":%"PRIu64",\"ns\":%"PRIu64",\"bytes\":%"PRIu64"}\n",
+           count,start,monotonic_ns(),total,bytes);
+    munmap((void *)data,bytes);
+}
+
 static void guest_numa(int boot)
 {
     if(boot)printf("GUEST_NUMA_JSON ");
@@ -731,6 +788,7 @@ static void guest_numa(int boot)
 
 int main(int argc, char **argv)
 {
+    if(argc==5 && !strcmp(argv[1],"node0-bench")) {node0_bench(argv[2],argv[3],argv[4]);return 0;}
     if (argc==2 && (!strcmp(argv[1],"numa-info") || !strcmp(argv[1],"numa-meminfo"))) {guest_numa(!strcmp(argv[1],"numa-info"));return 0;}
     if (argc==3 && !strcmp(argv[1],"numa-seed")) {numa_payload(1,0,strtoull(argv[2],NULL,10));return 0;}
     if (argc==4 && !strcmp(argv[1],"numa-check")) {numa_payload(0,strtoull(argv[2],NULL,10),strtoull(argv[3],NULL,10));return 0;}

@@ -1,0 +1,38 @@
+{
+  "result": "passed",
+  "archives": [
+    {
+      "archive": "gin-gonic__gin-3741-initramfs.cpio",
+      "sha256": "97541c72b56e301d5ca231fc8f722b0d285d759f2823edf9656fd496b5194f02",
+      "matches": {
+        "lab/shared-probe": "e1bc84e735cec1f68a6957b75d9363226db49c65e0c50a9fbe991ac027484b60",
+        "init": "9f53b2c58d8537831c8a7a0f53ac838cd8ad5a9faaad1b06717e3d6b9b50f711",
+        "lab/swe-handoff-guest-run.sh": "e578f826e6a039cd1e3e0c817969022cca6b79847030b810ca2cb694c9f59b42"
+      }
+    },
+    {
+      "archive": "micropython__micropython-13039-initramfs.cpio",
+      "sha256": "109fa00e3e89e02ff4881f6605c91496bcb8ae9e50f1803c2bcdb251dded7bb2",
+      "matches": {
+        "lab/shared-probe": "e1bc84e735cec1f68a6957b75d9363226db49c65e0c50a9fbe991ac027484b60",
+        "init": "9f53b2c58d8537831c8a7a0f53ac838cd8ad5a9faaad1b06717e3d6b9b50f711",
+        "lab/swe-handoff-guest-run.sh": "e578f826e6a039cd1e3e0c817969022cca6b79847030b810ca2cb694c9f59b42"
+      }
+    },
+    {
+      "archive": "php-cs-fixer__php-cs-fixer-8331-initramfs.cpio",
+      "sha256": "61bd5bb7151d3cea079c63a616c3ba54a60a7704390d11b6c13d25d727d8805c",
+      "matches": {
+        "lab/shared-probe": "e1bc84e735cec1f68a6957b75d9363226db49c65e0c50a9fbe991ac027484b60",
+        "init": "9f53b2c58d8537831c8a7a0f53ac838cd8ad5a9faaad1b06717e3d6b9b50f711",
+        "lab/swe-handoff-guest-run.sh": "e578f826e6a039cd1e3e0c817969022cca6b79847030b810ca2cb694c9f59b42"
+      }
+    }
+  ],
+  "source_hashes_match": true,
+  "readonly_image_references": {
+    "php-cs-fixer__php-cs-fixer-8331.raw": "/home/ijkim/agent-sandbox-cxl-wt/30e/implementation/virtual_machine/.local/metal/20261124-numa/bundle/php-cs-fixer__php-cs-fixer-8331.raw",
+    "micropython__micropython-13039.raw": "/home/ijkim/agent-sandbox-cxl-wt/30e/implementation/virtual_machine/.local/metal/20261124-numa/bundle/micropython__micropython-13039.raw",
+    "gin-gonic__gin-3741.raw": "/home/ijkim/agent-sandbox-cxl-wt/30e/implementation/virtual_machine/.local/metal/20261124-numa/bundle/gin-gonic__gin-3741.raw"
+  }
+}

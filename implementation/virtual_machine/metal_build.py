@@ -30,6 +30,7 @@ def main():
     p.add_argument('--host-build', type=Path, default=Path('/Serverless/Niagara-serverless/.work/kernel-l-page-build'))
     p.add_argument('--package', action='store_true')
     p.add_argument('--guest-build', type=Path)
+    p.add_argument('--reference-images', action='store_true', help='package with symlinks to read-only base-assets raw images')
     p.add_argument('--fc-source', type=Path)
     p.add_argument('--modules', type=Path)
     p.add_argument('--kvm-header', type=Path, help='kvm_dax.h for the guest probe (default: modules sibling source tree)')
@@ -127,9 +128,10 @@ def package(a):
     shutil.copy2(HERE.parents[1]/'docs/results/trajectory-faults-20261116/heavy.json',out/'heavy.json')
     (out/'traces').mkdir()
     for name,trace in manifest['traces'].items():
-        image=Path(trace['source_image'])
+        image=(a.base_assets/(name+'.raw')).resolve() if a.reference_images else Path(trace['source_image'])
         assert sha(image)==trace['image_sha256'],name
-        run('cp','--sparse=always','--reflink=auto',image,out/(name+'.raw'))
+        if a.reference_images:(out/(name+'.raw')).symlink_to(image)
+        else:run('cp','--sparse=always','--reflink=auto',image,out/(name+'.raw'))
         trace_path=a.base_assets/'traces'/(name+'.traj.json')
         assert sha(trace_path)==trace['trace_sha256']
         shutil.copy2(trace_path,out/'traces'/trace_path.name)
@@ -151,7 +153,8 @@ def package(a):
     manifest['inputs']={name:{'path':str((out/name).resolve()),'sha256':sha(out/name)} for name in ['firecracker','l2-vmlinux','guest.config']}
     manifest['source_hashes']={name:sha(HERE/name) for name in ['firecracker.patch','kvm-dax-state.patch','shared_probe.c','swe-handoff-l2-init.sh','swe-handoff-guest-run.sh','metal.py','metal_build.py','metal_probe.c']}
     manifest.update(schema='metal-assets-v2',ram_backend='Firecracker linear devdax mmap; no mapper module; packet v2',source_manifest_sha256=sha(a.base_assets/'manifest.json'),
-                    guest_numa='GUEST_NUMA_JSON boot record; two reserved 2MiB payloads; command node meminfo',
+                    guest_numa='GUEST_NUMA_JSON boot record; two reserved 2MiB payloads; command node meminfo; NODE0_BENCH_JSON reserved pass workload',
+                    reference_images=a.reference_images,
                     storage='same local readonly virtio-blk image on both physical hosts; no NFS')
     manifest['artifacts']={str(path.relative_to(out)):sha(path) for path in sorted(out.rglob('*')) if path.is_file()}
     (out/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')

@@ -240,6 +240,47 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(records,[(None,'EPT_TIER_JSON',dict(homes=128))])
             self.assertEqual(faults,['METAL_HOMES_REJECT guest_stopped=true'])
 
+    def test_background_metrics_and_guest_clock_brackets_call_actual_functions(self):
+        bg=dict(chunks=128,promoted=128,batches=3,cancelled=False,copy_ns=800,recopy_pages=19,
+                total_ns=1000,start_mono_ns=10000,end_mono_ns=11000,pause_ns=[10,20,90],pause_max_ns=90)
+        bench=dict(ready=dict(start_ns=500),host_before_ns=10000,host_after_ns=10020,
+                   rows=[dict(pass_=0,start_ns=600,ns=100,bytes=4096),
+                         dict(pass_=1,start_ns=1490,ns=30,bytes=4096),
+                         dict(pass_=2,start_ns=1600,ns=100,bytes=4096)])
+        for row in bench['rows']:row['pass']=row.pop('pass_')
+        hop=dict(bg_promotion=bg,receiver=dict(node0_bench=bench),stop_ns=200,
+                 demotion=dict(receipt=dict(total_ns=512,node0_demoted=128)))
+        metrics=metal_report.timing_metrics(hop,{}, {},None,None)
+        self.assertEqual(metrics['bg_pause_median_ns'],20);self.assertEqual(metrics['bg_pause_max_ns'],90)
+        self.assertEqual(metrics['bg_recopy_pages'],19);self.assertEqual(metrics['demotion_per_chunk_ns'],4)
+        self.assertEqual([r['phase'] for r in metal_report.bench_samples(hop)],['during','boundary','after'])
+        hop['bg_promotion']=dict(bg,cancelled=True)
+        self.assertEqual(metal_report.bench_samples(hop)[-1]['phase'],'after_cancel')
+        del hop['bg_promotion'];hop['promotion']=dict(started_ns=10500,resumed_ns=11000)
+        self.assertEqual([r['phase'] for r in metal_report.bench_samples(hop)],['all_cxl','boundary','after'])
+        del hop['promotion'];self.assertTrue(all(r['phase']=='all_cxl' for r in metal_report.bench_samples(hop)))
+
+    def test_bg_report_pools_batch_pauses_and_keeps_bench_phases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);folder=root/'lane0'/'numa-bg-time-n256-background-1';folder.mkdir(parents=True)
+            def hop(pauses):
+                return dict(source='A',stop_ns=200,demotion=dict(receipt=dict(total_ns=512,node0_demoted=128)),
+                    bg_promotion=dict(chunks=128,promoted=128,batches=len(pauses),cancelled=False,copy_ns=800,recopy_pages=19,
+                        total_ns=1000,start_mono_ns=10000,end_mono_ns=11000,pause_ns=pauses,pause_max_ns=max(pauses)),
+                    receiver=dict(node0_bench=dict(ready=dict(start_ns=500),host_before_ns=10000,host_after_ns=10020,
+                        rows=[{'pass':0,'start_ns':600,'ns':100,'bytes':4096},{'pass':1,'start_ns':1600,'ns':50,'bytes':4096}])))
+            report=dict(arguments=dict(measure=True,node0_mib=256,bg_promote=True),transitions=[hop([10,100]),hop([20])])
+            (folder/'report.json').write_text(json.dumps(report))
+            (root/'suite.json').write_text(json.dumps(dict(result='passed',cases=[dict(name=folder.name,lane=0,result='passed')])))
+            result=metal_report.compare([root]);row=result['background_promotion'][0]
+            self.assertEqual(row['pause_median_ns'],20);self.assertEqual(row['pause_max_ns'],100)
+            self.assertEqual(row['recopy_pages'],38);self.assertEqual(row['demotion_per_chunk_ns'],4)
+            self.assertEqual({r['phase'] for r in result['node0_bench']},{'during','after'})
+            self.assertEqual({r['n'] for r in result['node0_bench']},{2})
+            md=metal_report.markdown(result)
+            for label in ['Background promotion','node0_bench','Recopy pages total','Batch pause maximum ms']:
+                self.assertIn(label,md)
+
     def test_parser_truncated_line_missing_measurements_and_multiple_suites(self):
         with tempfile.TemporaryDirectory() as tmp:
             second=Path(tmp)/'suite';shutil.copytree(self.root,second)
