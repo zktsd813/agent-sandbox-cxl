@@ -27,3 +27,8 @@
   bud04는58.6GiB. 검사 완화·cache drop·다른 세션 종료는 하지 않음.
 - 실제 CXL/KVM 병렬 correctness와 timing은 미실행. root/DAX/VM 금지 범위 유지.
 - 기준 표 .codex-runs/27c-baseline-table.md 작성. 코드 로컬 commit과 최종 보고서 작성 중.
+
+- 코드·기준 표 로컬 commit d99a65b 완료. source_reference가 해당 commit blob과 일치함.
+- 최종 report를 이 worktree와 요청한 latest/.codex-runs/27c.report.md에 작성.
+- 준비 범위 완료. 현재 실제 실행 admission은 node0 memory 때문에 거절되며,
+  실제 CXL/KVM/VM 실행은 하지 않았다. push 없음.
