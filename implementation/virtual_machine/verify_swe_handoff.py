@@ -497,7 +497,9 @@ def verify_metal_trace(path):
     for i,row in enumerate(hops):
         need((row['source'],row['destination'])==(('A','B') if i%2==0 else ('B','A')),'Wrong physical hop direction')
         wire=evidence.json(row['file'])
-        need(wire['packet_bytes']==row['packet_bytes'] and wire['receiver']==row['receiver'],'Altered TCP receipt')
+        # node0_bench is attached to the receiver row after the TCP receipt file is written.
+        strip=lambda d:{k:v for k,v in d.items() if k!='node0_bench'}
+        need(wire['packet_bytes']==row['packet_bytes'] and strip(wire['receiver'])==strip(row['receiver']),'Altered TCP receipt')
         need(0<row['packet_bytes']<65536 and row['receiver']['ok'] and row['receiver']['wire_bytes']==row['wire_bytes'],'TCP packet/ACK bounds')
         if row.get('proof_file'):
             proof=evidence.json(row['proof_file'])

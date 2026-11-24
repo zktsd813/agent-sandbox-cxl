@@ -137,7 +137,9 @@ def pin_threads(directory,vcpus,lane=0):
     require(vcpu_count==vcpus,'Missing vCPU threads');return seen
 
 def guest_debug_options():
-    return (' loglevel=7 ignore_loglevel softlockup_panic=1 sysctl.kernel.watchdog=1 watchdog_thresh=10'
+    # Keep the default console level: verbose printk interleaves with one-line JSON records on ttyS0.
+    # Panic, hung-task, soft-lockup and RCU-stall reports are KERN_ERR or above and still print.
+    return (' softlockup_panic=1 sysctl.kernel.watchdog=1 watchdog_thresh=10'
             ' sysctl.kernel.hung_task_timeout_secs=20 hung_task_panic=1'
             ' sysctl.kernel.hung_task_all_cpu_backtrace=1 softlockup_all_cpu_backtrace=1'
             ' rcupdate.rcu_cpu_stall_timeout=10 rcupdate.rcu_cpu_stall_suppress=0'
