@@ -522,9 +522,9 @@ diff --git a/src/vmm/src/cxl_ram.rs b/src/vmm/src/cxl_ram.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/vmm/src/cxl_ram.rs
-@@ -0,0 +1,304 @@
+@@ -0,0 +1,574 @@
 +// SPDX-License-Identifier: Apache-2.0
-+//! Direct linear CXL RAM. Ownership is a cooperative stopped-worker protocol.
++//! Linear node1 RAM and process-local node0 CXL homes. Ownership is a cooperative stopped-worker protocol.
 +use std::fs::{File, OpenOptions};
 +use std::io;
 +use std::os::fd::AsRawFd;
@@ -550,12 +550,13 @@ new file mode 100644
 +    version: u32, vm_id: String, pool_path: String, phys_base: u64, device_bytes: u64,
 +    ram_offset: u64, ram_bytes: u64, metadata: u64, allocation_generation: u64,
 +    owner: u64, generation: u64, state: u64,
++    #[serde(default)] pub(crate) node0_bytes:u64, #[serde(default)] pub(crate) homes:Vec<u64>,
 +}
 +impl Manifest {
 +    pub(crate) fn noncoherent_identity(&self) -> io::Result<crate::noncoherent::Identity> {
 +        self.validate()?;
 +        Ok(crate::noncoherent::Identity {cookie:[self.allocation_generation,0],metadata:self.metadata,
-+            phys_base:self.phys_base,device_bytes:self.device_bytes,pages:(self.ram_bytes/PAGE) as usize,ram_offset:self.ram_offset})
++            phys_base:self.phys_base,device_bytes:self.device_bytes,pages:(self.ram_bytes/PAGE) as usize,ram_offset:self.ram_offset,node0_bytes:self.node0_bytes,homes:self.homes.clone()})
 +    }
 +    fn validate(&self) -> io::Result<()> {
 +        let end=self.ram_offset.checked_add(self.ram_bytes).ok_or_else(||invalid("RAM overflow"))?;
@@ -566,9 +567,101 @@ new file mode 100644
 +            || self.owner==0 || self.generation==0 || !matches!(self.state,1|2) {
 +            return Err(invalid("CXL manifest geometry/owner"));
 +        }
++        validate_node0(self.node0_bytes,self.ram_bytes)?;
++        if self.homes.len()!=self.node0_bytes as usize/CHUNK {return Err(invalid("homes length"))}
++        let mut seen=BTreeSet::new();
++        for &offset in &self.homes {
++            if offset==u64::MAX {continue}
++            let span=self.ram_offset.checked_add(offset).ok_or_else(||invalid("home overflow"))?;
++            if offset%CHUNK as u64!=0 || span.checked_add(CHUNK as u64).is_none_or(|e|
++                e>self.device_bytes || (span<end && e>self.ram_offset+self.node0_bytes)
++                || (span<meta_end && e>self.metadata)) || !seen.insert(offset) {
++                return Err(invalid("homes geometry/overlap"))
++            }
++        }
++        if self.state==2 {self.release_ready()?;}
 +        Ok(())
 +    }
++    fn release_ready(&self)->io::Result<()> {
++        if self.homes.contains(&u64::MAX) {return Err(invalid("node0 still in DRAM"))} Ok(())
++    }
 +}
++fn validate_node0(n:u64,ram:u64)->io::Result<()> {
++    if n!=0 && (n<4<<20 || n%CHUNK as u64!=0 || n>=ram || ram>3<<30) {
++        return Err(invalid("node0 geometry"))
++    } Ok(())
++}
++fn node0_bytes(ram:u64)->io::Result<u64> {
++    let n=std::env::var("FC_GUEST_NODE0_BYTES").unwrap_or_else(|_|"0".into()).parse().map_err(invalid)?;
++    validate_node0(n,ram)?;Ok(n)
++}
++pub(crate) fn homes_hash(homes:&[u64])->u64 {
++    if homes.is_empty() {return 0}
++    homes.iter().flat_map(|v|v.to_le_bytes()).fold(0xcbf29ce484222325,|h,b|(h^u64::from(b)).wrapping_mul(0x100000001b3))
++}
++// Translate data-base-relative homes into offsets in the device span.
++// Missing homes are DRAM and have no CXL alias.
++pub(crate) fn page_offset(ram_offset:u64,homes:&[u64],page:usize)->Option<u64> {
++    let chunk=page/512;
++    if chunk<homes.len() {let home=homes[chunk];(home!=u64::MAX).then(||ram_offset+home+(page%512) as u64*PAGE)}
++    else {Some(ram_offset+page as u64*PAGE)}
++}
++#[derive(Default)]
++struct Pool {free:BTreeSet<u64>}
++impl Pool {
++    fn parse(spec:&str,m:&Manifest,window:u64)->io::Result<Self> {
++        let mut pool=Self::default();
++        if spec.is_empty() {return Ok(pool)}
++        for extent in spec.split(',') {
++            let (offset,bytes)=extent.split_once(':').ok_or_else(||invalid("pool extent"))?;
++            let offset=offset.parse::<u64>().map_err(invalid)?;let bytes=bytes.parse::<u64>().map_err(invalid)?;
++            let end=offset.checked_add(bytes).ok_or_else(||invalid("pool overflow"))?;
++            let span_end=m.ram_offset.checked_add(end).ok_or_else(||invalid("pool span overflow"))?;
++            let span=m.ram_offset.checked_add(offset).ok_or_else(||invalid("pool span overflow"))?;
++            if bytes==0 || offset%CHUNK as u64!=0 || bytes%CHUNK as u64!=0
++                || end>window || span_end>m.device_bytes
++                || (span<m.metadata+(64<<20) && span_end>m.metadata) {return Err(invalid("pool geometry"))}
++            for off in (offset..end).step_by(CHUNK) {
++                if off<m.ram_bytes && off+CHUNK as u64>m.node0_bytes
++                    || !pool.free.insert(off) {return Err(invalid("pool overlap"))}
++            }
++        } Ok(pool)
++    }
++    fn check(&self,count:usize)->io::Result<()> {
++        if count>self.free.len() {return Err(invalid("insufficient node0 pool"))} Ok(())
++    }
++    fn allocate(&mut self,count:usize)->io::Result<Vec<u64>> {
++        self.check(count)?;
++        Ok((0..count).map(|_|self.free.pop_first().unwrap()).collect())
++    }
++    fn put(&mut self,offset:u64)->io::Result<()> {
++        if !self.free.insert(offset) {return Err(invalid("pool double free"))} Ok(())
++    }
++}
++fn pool()-> &'static Mutex<Option<Pool>> {static P:OnceLock<Mutex<Option<Pool>>>=OnceLock::new();P.get_or_init(||Mutex::new(None))}
++fn init_pool(m:&Manifest)->io::Result<()> {
++    let mut p=pool().lock().unwrap();
++    if p.is_none() {*p=Some(if m.node0_bytes==0 {Pool::default()} else {
++        Pool::parse(&std::env::var("FC_POOL_FREE").unwrap_or_default(),m,crate::ept_adopt::window_bytes()?)?
++    });} Ok(())
++}
++pub(crate) fn pool_counts()->(usize,usize) {
++    let homes=manifest_for_profile().map_or(0,|m|m.homes.iter().filter(|h|**h!=u64::MAX).count());
++    let free=pool().lock().unwrap().as_ref().map_or(0,|p|p.free.len());(homes,free)
++}
++pub(crate) fn pool_state()->io::Result<()> {
++    if let Ok(path)=std::env::var("FC_POOL_STATE") {
++        let homes=manifest_for_profile().map_or_else(Vec::new,|m|m.homes);
++        let free=pool().lock().unwrap().as_ref().map_or_else(Vec::new,|p|p.free.iter().copied().collect::<Vec<_>>());
++        std::fs::write(path,serde_json::to_vec(&serde_json::json!({"free":free,"homes":homes})).map_err(invalid)?)?;
++    } Ok(())
++}
++pub(crate) fn preflight_demote(chunks:&BTreeSet<u64>)->io::Result<()> {
++    let guard=state().lock().unwrap();let a=guard.as_ref().ok_or_else(||invalid("CXL absent"))?;
++    let need=a.local.difference(chunks).filter(|c|**c<a.manifest.homes.len() as u64).count();
++    pool().lock().unwrap().as_ref().ok_or_else(||invalid("pool absent"))?.check(need)
++}
++pub(crate) fn node0_chunks()->usize {manifest_for_profile().map_or(0,|m|m.homes.len())}
 +pub(crate) struct View {pub ptr: *mut libc::c_void, pub bytes: usize}
 +unsafe impl Sync for View {} // Shared aliases used for disjoint cache operations, not Rust references.
 +unsafe impl Send for View {} // Access serialized by STATE or noncoherent's mutex.
@@ -619,7 +712,7 @@ new file mode 100644
 +    let file=OpenOptions::new().read(true).write(true).open(env("FC_METADATA_DEVICE")?)?;
 +    Ok(View{ptr:map(&file,crate::metal::metadata_offset(m.metadata)?,4096,None,libc::MAP_SHARED)?,bytes:4096})
 +}
-+fn owner_words(m:&Manifest)->[u64;8] {[OWNER_MAGIC,m.allocation_generation,m.owner,m.generation,m.state,m.ram_offset,m.ram_bytes,0]}
++fn owner_words(m:&Manifest)->[u64;8] {[OWNER_MAGIC,m.allocation_generation,m.owner,m.generation,m.state,m.ram_offset,m.ram_bytes,homes_hash(&m.homes)]}
 +fn read_owner(v:&View)->[u64;8] {
 +    cache(v.ptr as usize,64,true);
 +    std::array::from_fn(|i|unsafe {v.ptr.cast::<u64>().add(i).read_volatile()})
@@ -629,6 +722,10 @@ new file mode 100644
 +    cache(v.ptr as usize,64,false);
 +}
 +fn released(words:[u64;8],m:&Manifest,local:u64)->io::Result<u64> {
++    if words[7]!=homes_hash(&m.homes) {
++        crate::logger::error_unrestricted!("METAL_HOMES_REJECT guest_stopped=true");
++        return Err(invalid("homes owner marker mismatch"))
++    }
 +    if m.state!=2 || m.owner==local || words!=owner_words(m) {return Err(invalid("released owner marker/packet mismatch"))}
 +    m.generation.checked_add(1).ok_or_else(||invalid("owner generation overflow"))
 +}
@@ -638,19 +735,28 @@ new file mode 100644
 +    if mem.num_regions()!=1 || r.start_addr()!=GuestAddress(0) || r.len()!=m.ram_bytes || r.as_ptr() as usize!=HVA
 +        || m.vm_id!=env("FC_POOL_VM_ID")? || m.metadata!=number("FC_POOL_MEMORY_METADATA_OFFSET")?
 +        || m.phys_base.checked_add(m.ram_offset)!=Some(number("FC_EPT_DATA_BASE")?)
++        || m.node0_bytes!=node0_bytes(m.ram_bytes)?
 +        || m.ram_bytes!=number("FC_EPT_DATA_BYTES")? || dax_geometry(&m.pool_path)?!=(m.phys_base,m.device_bytes) {
 +        return Err(invalid("local CXL geometry differs"));
++    }
++    let window=crate::ept_adopt::window_bytes()?;
++    if m.homes.iter().any(|h|*h!=u64::MAX && h.checked_add(CHUNK as u64).is_none_or(|e|e>window)) {
++        return Err(invalid("homes outside CXL window"))
 +    }
 +    Ok(())
 +}
 +// Replaces only reserved guest VMAs. Device boundaries do not create memslots.
-+fn map_ram(m:&Manifest,start:usize,bytes:usize)->io::Result<()> {
++fn map_ram(m:&Manifest,start:usize,bytes:usize)->io::Result<usize> {
++    map_span(m.ram_offset+start as u64,start,bytes)
++}
++fn map_span(offset:u64,start:usize,bytes:usize)->io::Result<usize> {
 +    let ds=crate::metal::devices().ok_or_else(||invalid("explicit DAX devices required"))?;
 +    let segments=ds.iter().map(|d|Ok((OpenOptions::new().read(true).write(true).open(d)?,dax_device_geometry(d)?.1)))
 +        .collect::<io::Result<Vec<_>>>()?;
-+    map_segments(&segments,m.ram_offset+start as u64,HVA+start,bytes)
++    map_segments(&segments,offset,HVA+start,bytes)
 +}
-+fn map_segments(segments:&[(File,u64)],mut offset:u64,mut dest:usize,mut left:usize)->io::Result<()> {
++fn map_segments(segments:&[(File,u64)],mut offset:u64,mut dest:usize,mut left:usize)->io::Result<usize> {
++    let mut calls=0;
 +    let total=segments.iter().try_fold(0u64,|n,(_,bytes)|n.checked_add(*bytes)).ok_or_else(||invalid("span overflow"))?;
 +    if left==0 || offset%PAGE!=0 || left%PAGE as usize!=0 || dest%PAGE as usize!=0
 +        || offset.checked_add(left as u64).is_none_or(|end|end>total) {return Err(invalid("RAM span exceeds devices"))}
@@ -658,11 +764,38 @@ new file mode 100644
 +    for (f,n) in segments {
 +        if offset>=cursor+n {cursor+=n;continue}
 +        let off=offset-cursor;let count=left.min((n-off) as usize);
-+        map(f,off,count,Some(dest),libc::MAP_SHARED)?;
++        map(f,off,count,Some(dest),libc::MAP_SHARED)?;calls+=1;
 +        left-=count;dest+=count;offset+=count as u64;cursor+=n;
-+        if left==0 {return Ok(())}
++        if left==0 {return Ok(calls)}
 +    }
 +    Err(invalid("RAM span exceeds devices"))
++}
++// Adjacent guest chunks coalesce only when their device offsets also continue.
++fn mapping_runs(m:&Manifest,previous:Option<&Manifest>)->Vec<(usize,u64,usize)> {
++    let mut runs:Vec<(usize,u64,usize)>=Vec::new();
++    for c in 0..m.ram_bytes as usize/CHUNK {
++        let Some(off)=page_offset(m.ram_offset,&m.homes,c*512) else {continue};
++        if previous.is_some_and(|p|p.ram_bytes==m.ram_bytes && page_offset(p.ram_offset,&p.homes,c*512)==Some(off)) {continue}
++        let start=c*CHUNK;
++        if let Some((s,o,n))=runs.last_mut() {if *s+*n==start && *o+*n as u64==off {*n+=CHUNK;continue}}
++        runs.push((start,off,CHUNK));
++    } runs
++}
++fn premapped()-> &'static Mutex<Option<Manifest>> {static P:OnceLock<Mutex<Option<Manifest>>>=OnceLock::new();P.get_or_init(||Mutex::new(None))}
++pub(crate) fn premap(mem:&GuestMemoryMmap,m:&Manifest)->io::Result<(usize,usize)> {
++    validate_local(m,mem)?;init_pool(m)?;
++    if m.homes.iter().any(|off|pool().lock().unwrap().as_ref().unwrap().free.contains(off)) {
++        return Err(invalid("incoming homes overlap local free pool"))
++    }
++    let mut previous=premapped().lock().unwrap();
++    let runs=mapping_runs(m,previous.as_ref());let mut calls=0;let mut chunks=0;
++    FAILED.store(true,std::sync::atomic::Ordering::Release);
++    for (start,offset,bytes) in runs {calls+=map_span(offset,start,bytes)?;chunks+=bytes/CHUNK;}
++    *previous=Some(m.clone());FAILED.store(false,std::sync::atomic::Ordering::Release);
++    Ok((chunks,calls))
++}
++pub(crate) fn verify_released(m:&Manifest)->io::Result<()> {
++    let metadata=metadata(m)?;released(read_owner(&metadata),m,host()?)?;m.validate()
 +}
 +pub(crate) fn check_execution_owner()->io::Result<()> {
 +    if let Some(a)=state().lock().unwrap().as_ref() {
@@ -674,11 +807,12 @@ new file mode 100644
 +}
 +pub(crate) fn seal_for_handoff_memory(mem:&GuestMemoryMmap)->io::Result<Manifest> {
 +    let mut guard=state().lock().unwrap();let a=guard.as_mut().ok_or_else(||invalid("CXL absent"))?;
-+    validate_local(&a.manifest,mem)?;
++    validate_local(&a.manifest,mem)?;a.manifest.release_ready()?;
 +    if a.manifest.state!=1 || !a.local.is_empty() || read_owner(&a.metadata)!=owner_words(&a.manifest) {return Err(invalid("release owner/tier mismatch"))}
 +    a.manifest.state=2;write_owner(&a.metadata,&a.manifest);Ok(a.manifest.clone())
 +}
 +pub(crate) fn release_mapping(mem:&GuestMemoryMmap)->io::Result<()> {
++    *premapped().lock().unwrap()=None;
 +    let r=mem.iter().next().ok_or_else(||invalid("RAM absent"))?;
 +    let p=unsafe {libc::mmap(r.as_ptr().cast(),r.len() as usize,libc::PROT_NONE,libc::MAP_PRIVATE|libc::MAP_ANONYMOUS|libc::MAP_FIXED,-1,0)};
 +    if p==libc::MAP_FAILED {return Err(io::Error::last_os_error())} Ok(())
@@ -692,11 +826,11 @@ new file mode 100644
 +    let metadata=metadata(&m)?;let generation=released(read_owner(&metadata),&m,host()?)?;
 +    let home=home_view()?;
 +    FAILED.store(true,std::sync::atomic::Ordering::Release);
-+    map_ram(&m,0,m.ram_bytes as usize)?;
++    // premap was performed before cache maintenance; preserve its mappings.
 +    m.owner=host()?;m.generation=generation;m.state=1;
 +    write_owner(&metadata,&m);
 +    *guard=Some(Active{manifest:m,home,metadata,local:BTreeSet::new()});
-+    FAILED.store(false,std::sync::atomic::Ordering::Release);Ok(())
++    FAILED.store(false,std::sync::atomic::Ordering::Release);drop(guard);pool_state()?;Ok(())
 +}
 +pub(crate) fn checkpoint_ready(_mem:&GuestMemoryMmap)->io::Result<()> {
 +    check_execution_owner()?;
@@ -716,15 +850,18 @@ new file mode 100644
 +            let (phys_base,device_bytes)=dax_geometry(&p.pool_path)?;
 +            let m=Manifest{version:1,vm_id:p.vm_id,pool_path:p.pool_path,phys_base,device_bytes,ram_offset:p.ram_offset,
 +                ram_bytes:number("FC_EPT_DATA_BYTES")?,metadata:number("FC_POOL_MEMORY_METADATA_OFFSET")?,
-+                allocation_generation:p.allocation_generation,owner:host()?,generation:1,state:1};
++                allocation_generation:p.allocation_generation,owner:host()?,generation:1,state:1,
++                node0_bytes:node0_bytes(number("FC_EPT_DATA_BYTES")?)?,homes:vec![u64::MAX;node0_bytes(number("FC_EPT_DATA_BYTES")?)? as usize/CHUNK]};
 +            validate_local(&m,mem)?;
-+            let metadata=metadata(&m)?;
++            init_pool(&m)?;let metadata=metadata(&m)?;
 +            if read_owner(&metadata)!=[0;8] {return Err(invalid("CXL metadata not reset"))}
 +            let home=home_view()?;let src=mem.get_host_address(GuestAddress(0)).map_err(invalid)?;
-+            unsafe {crate::noncoherent::copy_non_temporal(src,home.ptr.cast::<u8>().add(m.ram_offset as usize),m.ram_bytes as usize);}
++            let n0=m.node0_bytes as usize;
++            unsafe {crate::noncoherent::copy_non_temporal(src.add(n0),home.ptr.cast::<u8>().add(m.ram_offset as usize+n0),m.ram_bytes as usize-n0);}
++            for start in (0..n0).step_by(CHUNK) {local_overlay(HVA+start,unsafe {src.add(start)})?;}
 +            FAILED.store(true,std::sync::atomic::Ordering::Release);
-+            map_ram(&m,0,m.ram_bytes as usize)?;write_owner(&metadata,&m);
-+            *state().lock().unwrap()=Some(Active{manifest:m,home,metadata,local:BTreeSet::new()});
++            map_ram(&m,n0,m.ram_bytes as usize-n0)?;write_owner(&metadata,&m);
++            *state().lock().unwrap()=Some(Active{manifest:m,home,metadata,local:(0..n0 as u64/CHUNK as u64).collect()});
 +            FAILED.store(false,std::sync::atomic::Ordering::Release);
 +            for r in mem.iter() {r.bitmap().mark_dirty(0,r.len() as usize);}
 +            checkpoint_ready(mem)?;
@@ -733,38 +870,65 @@ new file mode 100644
 +        "export"=>checkpoint_ready(mem)?,
 +        _=>return Err(invalid("CXL operation")),
 +    }
-+    std::fs::write(env("FC_POOL_MEMORY_REPORT")?,br#"{"result":"passed","ram_snapshot_bytes":0}"#)?;Ok(())
++    std::fs::write(env("FC_POOL_MEMORY_REPORT")?,br#"{"result":"passed","ram_snapshot_bytes":0}"#)?;pool_state()?;Ok(())
 +}
 +// A staged memfd gives fallible populate/mlock a rollback point before MAP_FIXED.
-+fn local_overlay(address:usize,source:*const u8)->io::Result<()> {
++fn local_overlay(address:usize,source:*const u8)->io::Result<(u64,u64)> {
++    let start=std::time::Instant::now();
 +    let fd=unsafe {libc::memfd_create(c"cxl-tier".as_ptr(),libc::MFD_CLOEXEC)};
 +    if fd<0 {return Err(io::Error::last_os_error())}
 +    use std::os::fd::FromRawFd;
 +    let f=unsafe {File::from_raw_fd(fd)};f.set_len(CHUNK as u64)?;
 +    let view=View{ptr:map(&f,0,CHUNK,None,libc::MAP_SHARED|libc::MAP_POPULATE)?,bytes:CHUNK};
 +    if unsafe {libc::mlock(view.ptr,CHUNK)}<0 {return Err(io::Error::last_os_error())}
++    let copy_start=std::time::Instant::now();
 +    unsafe {std::ptr::copy_nonoverlapping(source,view.ptr.cast(),CHUNK);}
++    let copy_ns=copy_start.elapsed().as_nanos() as u64;
 +    let p=map(&f,0,CHUNK,Some(address),libc::MAP_SHARED|libc::MAP_POPULATE)?;
 +    // Keep the final VMA locked as well; failure fences the stopped worker.
 +    if unsafe {libc::mlock(p,CHUNK)}<0 {FAILED.store(true,std::sync::atomic::Ordering::Release);return Err(io::Error::last_os_error())}
-+    Ok(())
++    Ok((copy_ns,start.elapsed().as_nanos() as u64-copy_ns))
 +}
 +pub(crate) fn tier_chunk(chunk:u64,dram:bool,dirty:&mut [u64;8])->io::Result<[u64;6]> {
-+    let start=std::time::Instant::now();let mut guard=state().lock().unwrap();let a=guard.as_mut().ok_or_else(||invalid("CXL absent"))?;
++    let guard=state().lock().unwrap();let a=guard.as_ref().ok_or_else(||invalid("CXL absent"))?;
 +    if chunk>=a.manifest.ram_bytes/CHUNK as u64 || a.manifest.state!=1 || read_owner(&a.metadata)!=owner_words(&a.manifest) {return Err(invalid("tier range/owner"))}
-+    let address=HVA+chunk as usize*CHUNK;let mut copied=512;
++    let address=HVA+chunk as usize*CHUNK;
++    let node0=chunk<a.manifest.homes.len() as u64;
++    let mut offset=if node0 {a.manifest.homes[chunk as usize]} else {a.manifest.ram_offset+chunk*CHUNK as u64};
++    let start=std::time::Instant::now();
 +    if dram {
 +        if a.local.contains(&chunk) {return Err(invalid("already local"))}
-+        local_overlay(address,address as *const u8)?;a.local.insert(chunk);
++        let (copy_ns,map_ns)=local_overlay(address,address as *const u8)?;
++        return Ok([chunk,1,offset,512,copy_ns,map_ns]);
 +    } else {
 +        if !a.local.contains(&chunk) {return Err(invalid("not local"))}
-+        let target=unsafe {a.home.ptr.cast::<u8>().add(a.manifest.ram_offset as usize+chunk as usize*CHUNK)};
-+        copied=copy_dirty(address,target,dirty);
++        if node0 {offset=pool().lock().unwrap().as_mut().unwrap().allocate(1)?[0];}
++        let span=offset+if node0 {a.manifest.ram_offset} else {0};
++        let target=unsafe {a.home.ptr.cast::<u8>().add(span as usize)};
++        let copied=copy_to_home(address,target,dirty,node0);
++        let copy_ns=start.elapsed().as_nanos() as u64;
 +        FAILED.store(true,std::sync::atomic::Ordering::Release);
-+        map_ram(&a.manifest,chunk as usize*CHUNK,CHUNK)?;a.local.remove(&chunk);
-+        FAILED.store(false,std::sync::atomic::Ordering::Release);
++        let map_start=std::time::Instant::now();map_span(span,chunk as usize*CHUNK,CHUNK)?;
++        let map_ns=map_start.elapsed().as_nanos() as u64;
++        return Ok([chunk,0,offset,copied,copy_ns,map_ns]);
 +    }
-+    Ok([chunk,u64::from(dram),0,copied,start.elapsed().as_nanos() as u64,0])
++}
++// Commit only after KVM accepts the new tier. Errors fence the stopped owner.
++pub(crate) fn tier_committed(chunk:u64,dram:bool,offset:u64)->io::Result<()> {
++    let mut guard=state().lock().unwrap();let a=guard.as_mut().unwrap();
++    if dram {a.local.insert(chunk);} else {a.local.remove(&chunk);}
++    if chunk<a.manifest.homes.len() as u64 {
++        if dram {pool().lock().unwrap().as_mut().unwrap().put(offset)?;a.manifest.homes[chunk as usize]=u64::MAX;}
++        else {a.manifest.homes[chunk as usize]=offset;}
++        write_owner(&a.metadata,&a.manifest);
++    }
++    FAILED.store(false,std::sync::atomic::Ordering::Release);Ok(())
++}
++fn copy_to_home(address:usize,home:*mut u8,dirty:&mut [u64;8],node0:bool)->u64 {
++    if node0 {
++        unsafe {crate::noncoherent::copy_non_temporal(address as *const u8,home,CHUNK);}
++        dirty.fill(u64::MAX);512
++    } else {copy_dirty(address,home,dirty)}
 +}
 +fn copy_dirty(address:usize,home:*mut u8,dirty:&[u64;8])->u64 {
 +    let mut copied=0;
@@ -780,10 +944,116 @@ new file mode 100644
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++    fn pooled_manifest()->Manifest {
++        Manifest{version:1,vm_id:"pool-test".into(),pool_path:"unused".into(),phys_base:0,device_bytes:256<<20,
++            ram_offset:0,ram_bytes:16<<20,metadata:128<<20,allocation_generation:9,owner:1,generation:3,state:1,
++            node0_bytes:8<<20,homes:vec![u64::MAX;4]}
++    }
++    #[test]
++    fn pool_lowest_contiguous_atomic_shortage_and_conservation() {
++        let mut m=pooled_manifest();
++        let mut p=Pool::parse("33554432:8388608,0:8388608",&m,64<<20).unwrap();
++        let original=p.free.clone();
++        assert!(p.allocate(9).is_err());assert_eq!(p.free,original);
++        assert!(p.check(9).is_err());assert_eq!(p.free,original);
++        m.homes=p.allocate(4).unwrap();assert_eq!(m.homes,vec![0,2<<20,4<<20,6<<20]);
++        for _ in 0..16 {
++            let held=m.homes.iter().copied().collect::<BTreeSet<_>>();
++            assert!(held.is_disjoint(&p.free));assert_eq!(held.union(&p.free).copied().collect::<BTreeSet<_>>(),original);
++            let old=std::mem::replace(&mut m.homes[1],u64::MAX);p.put(old).unwrap();
++            assert!(p.put(old).is_err());m.homes[1]=p.allocate(1).unwrap()[0];
++        }
++        for h in m.homes {p.put(h).unwrap();}assert_eq!(p.free,original);
++        for spec in ["1:2097152","0:1","0:4194304,0:2097152","8388608:2097152","67108864:2097152","18446744073707454464:4194304"] {
++            assert!(Pool::parse(spec,&pooled_manifest(),64<<20).is_err(),"{spec}");
++        }
++    }
++    #[test]
++    fn homes_travel_between_host_pools_without_duplication() {
++        let m=pooled_manifest();
++        let mut pools=[Pool::parse("0:8388608",&m,64<<20).unwrap(),Pool::parse("33554432:8388608",&m,64<<20).unwrap()];
++        let all=pools[0].free.union(&pools[1].free).copied().collect::<BTreeSet<_>>();
++        let mut homes=pools[0].allocate(4).unwrap();
++        for hop in 0..12 {
++            let receiver=(hop+1)%2;
++            for home in homes.drain(..) {pools[receiver].put(home).unwrap();}
++            homes=pools[receiver].allocate(4).unwrap();
++            let held=homes.iter().copied().collect::<BTreeSet<_>>();
++            assert!(pools[0].free.is_disjoint(&pools[1].free));
++            assert!(held.is_disjoint(&pools[0].free));assert!(held.is_disjoint(&pools[1].free));
++            let mut union=pools[0].free.union(&pools[1].free).copied().collect::<BTreeSet<_>>();union.extend(&held);
++            assert_eq!(union,all);
++        }
++    }
++    #[test]
++    fn node0_copies_every_page_and_records_all_512_even_when_clean() {
++        let bytes=2*CHUNK;
++        let ptr=unsafe {libc::mmap(std::ptr::null_mut(),bytes,libc::PROT_READ|libc::PROT_WRITE,
++            libc::MAP_PRIVATE|libc::MAP_ANONYMOUS|libc::MAP_POPULATE,-1,0)};
++        assert_ne!(ptr,libc::MAP_FAILED);let data=View{ptr,bytes};
++        let source=data.ptr.cast::<u8>();let target=unsafe {source.add(CHUNK)};
++        unsafe {std::ptr::write_bytes(source,0x5a,CHUNK);}
++        let mut dirty=[0;8];assert_eq!(copy_to_home(source as usize,target,&mut dirty,true),512);
++        assert_eq!(dirty,[u64::MAX;8]);
++        assert!(unsafe {std::slice::from_raw_parts(target,CHUNK)}.iter().all(|b|*b==0x5a));
++        unsafe {source.write(0x19);source.add(PAGE as usize).write(0x88);}
++        let mut sparse=[1,0,0,0,0,0,0,0];assert_eq!(copy_to_home(source as usize,target,&mut sparse,false),1);
++        unsafe {assert_eq!(target.read(),0x19);assert_eq!(target.add(PAGE as usize).read(),0x5a);}
++    }
++    #[test]
++    fn fnv_little_endian_manifest_roundtrip_release_and_tamper() {
++        assert_eq!(homes_hash(&[]),0);
++        assert_eq!(homes_hash(&[0]),0xa8c7f832281a39c5);
++        assert_eq!(homes_hash(&[0x0706050403020100]),0xa4dc49e2b28ecb7d);
++        let mut m=pooled_manifest();assert!(m.validate().is_ok());assert!(m.release_ready().is_err());
++        m.homes=vec![0,2<<20,32<<20,34<<20];m.state=2;m.validate().unwrap();m.release_ready().unwrap();
++        assert_eq!(serde_json::from_slice::<Manifest>(&serde_json::to_vec(&m).unwrap()).unwrap(),m);
++        assert_eq!(bitcode::deserialize::<Manifest>(&bitcode::serialize(&m).unwrap()).unwrap(),m);
++        let words=owner_words(&m);assert_eq!(released(words,&m,2).unwrap(),4);
++        m.homes[0]=36<<20;assert!(released(words,&m,2).is_err()); // actual receiver checker
++        m.homes[0]=m.homes[1];assert!(m.validate().is_err());
++        m.homes[0]=u64::MAX;assert!(m.validate().is_err());
++        m.node0_bytes=0;m.homes.clear();assert_eq!(owner_words(&m)[7],0);m.validate().unwrap();
++    }
++    #[test]
++    fn translates_chunk_edges_and_skips_dram() {
++        let homes=[32<<20,u64::MAX,0,2<<20];
++        assert_eq!(page_offset(4<<20,&homes,0),Some(36<<20));
++        assert_eq!(page_offset(4<<20,&homes,511),Some((36<<20)+511*PAGE));
++        assert_eq!(page_offset(4<<20,&homes,512),None);
++        assert_eq!(page_offset(4<<20,&homes,1024),Some(4<<20));
++        assert_eq!(page_offset(4<<20,&homes,2048),Some(12<<20));
++        assert_eq!(page_offset(4<<20,&[],2048),Some(12<<20));
++    }
++    #[test]
++    fn home_runs_coalesce_premap_delta_and_real_file_mapping() {
++        let mut m=pooled_manifest();m.homes=vec![0,2<<20,32<<20,34<<20];
++        let runs=mapping_runs(&m,None);
++        assert_eq!(runs,vec![(0,0,2*CHUNK),(2*CHUNK,32<<20,2*CHUNK),(4*CHUNK,8<<20,4*CHUNK)]);
++        assert!(mapping_runs(&m,Some(&m)).is_empty());
++        let mut next=m.clone();next.homes[1]=40<<20;
++        assert_eq!(mapping_runs(&next,Some(&m)),vec![(CHUNK,40<<20,CHUNK)]);
++        next.homes[1]=u64::MAX;assert!(mapping_runs(&next,Some(&m)).is_empty());
++        let mut linear=m.clone();linear.node0_bytes=0;linear.homes.clear();
++        assert_eq!(mapping_runs(&linear,None),vec![(0,0,8*CHUNK)]);
++        use std::os::fd::FromRawFd;
++        let fd=unsafe {libc::memfd_create(c"homes-map-test".as_ptr(),libc::MFD_CLOEXEC)};assert!(fd>=0);
++        let file=unsafe {File::from_raw_fd(fd)};file.set_len(64<<20).unwrap();
++        let source=View{ptr:map(&file,0,64<<20,None,libc::MAP_SHARED).unwrap(),bytes:64<<20};
++        for c in 0..32 {unsafe {source.ptr.cast::<u8>().add(c*CHUNK).write(c as u8);}}
++        let ptr=unsafe {libc::mmap(std::ptr::null_mut(),8*CHUNK,libc::PROT_NONE,libc::MAP_PRIVATE|libc::MAP_ANONYMOUS,-1,0)};
++        assert_ne!(ptr,libc::MAP_FAILED);let dest=View{ptr,bytes:8*CHUNK};
++        let segments=vec![(file,64<<20)];let mut calls=0;
++        for (start,off,bytes) in runs {calls+=map_segments(&segments,off,dest.ptr as usize+start,bytes).unwrap();}
++        assert_eq!(calls,3);
++        for (c,value) in [0,1,16,17,4,5,6,7].into_iter().enumerate() {
++            assert_eq!(unsafe {dest.ptr.cast::<u8>().add(c*CHUNK).read()},value);
++        }
++    }
 +    #[test]
 +    fn owner_packet_must_match_released_generation_and_remote_host() {
 +        let m=Manifest{version:1,vm_id:"1".into(),pool_path:"unused".into(),phys_base:0,device_bytes:128<<20,
-+            ram_offset:0,ram_bytes:CHUNK as u64,metadata:16<<20,allocation_generation:9,owner:1,generation:3,state:2};
++            ram_offset:0,ram_bytes:CHUNK as u64,metadata:16<<20,allocation_generation:9,owner:1,generation:3,state:2,node0_bytes:0,homes:vec![]};
 +        use std::os::fd::FromRawFd;
 +        let fd=unsafe {libc::memfd_create(c"owner-test".as_ptr(),libc::MFD_CLOEXEC)};assert!(fd>=0);
 +        let file=unsafe {File::from_raw_fd(fd)};file.set_len(4096).unwrap();
@@ -1325,7 +1595,7 @@ diff --git a/src/vmm/src/ept_adopt.rs b/src/vmm/src/ept_adopt.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/vmm/src/ept_adopt.rs
-@@ -0,0 +1,328 @@
+@@ -0,0 +1,357 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! CXL RAM/EPT only. Semantic state enters an ordinary prepared KVM worker.
 +use std::fs::OpenOptions;
@@ -1342,12 +1612,12 @@ new file mode 100644
 +use crate::{EventManager, Vmm};
 +
 +const BYTES: u64 = 16 << 20;
-+const RELEASE: libc::c_ulong = 0xc048aefa;
-+const ADOPT: libc::c_ulong = 0xc048aefb;
++const RELEASE: libc::c_ulong = 0xc050aefa;
++const ADOPT: libc::c_ulong = 0xc050aefb;
 +#[repr(C)]
 +#[derive(Default, Clone, Debug, Serialize, Deserialize)]
 +struct Ept { base: u64, bump: u64, root: u64, data_base: u64, data_bytes: u64,
-+    pages: [u64;3], role: u32, flags: u32 }
++    pages: [u64;3], role: u32, flags: u32, window_bytes:u64 }
 +#[derive(Serialize, Deserialize)]
 +struct Packet { version: u32, ept: Ept, epoch: u64, state: MicrovmState,
 +    ram: crate::cxl_ram::Manifest }
@@ -1359,6 +1629,10 @@ new file mode 100644
 +fn baseline() -> bool { std::env::var("FC_EPT_BASELINE").as_deref()==Ok("1") }
 +fn invalid(s: impl ToString) -> io::Error { io::Error::other(s.to_string()) }
 +pub(crate) fn number(name: &str) -> io::Result<u64> { std::env::var(name).map_err(invalid)?.parse().map_err(invalid) }
++pub(crate) fn window_bytes()->io::Result<u64> {
++    let bytes=match std::env::var("FC_CXL_WINDOW_BYTES") {Ok(s)=>s.parse().map_err(invalid)?,Err(_)=>0};
++    if bytes==0 {number("FC_EPT_DATA_BYTES")} else {Ok(bytes)}
++}
 +fn packet_path() -> io::Result<String> { std::env::var("FC_EPT_PACKET").map_err(invalid) }
 +fn ioctl(vm: &crate::vstate::vm::KvmVm, cmd: libc::c_ulong, ept: &mut Ept) -> io::Result<()> {
 +    if unsafe { libc::ioctl(vm.fd().as_raw_fd(), cmd as _, ept) } < 0 { return Err(io::Error::last_os_error()); }
@@ -1396,7 +1670,7 @@ new file mode 100644
 +    cache_view()?;
 +    if baseline() { let mut r=RECEIPT.lock().unwrap();r[6]=1;r[7]=1;return Ok(()); }
 +    let mut q=Ept {base:number("FC_EPT_PHYS")?,data_base:number("FC_EPT_DATA_BASE")?,
-+        data_bytes:number("FC_EPT_DATA_BYTES")?,flags:1|if wait {2} else {0},..Default::default()};
++        data_bytes:number("FC_EPT_DATA_BYTES")?,window_bytes:window_bytes()?,flags:1|if wait {2} else {0},..Default::default()};
 +    ioctl(vm,ADOPT,&mut q)
 +}
 +
@@ -1465,7 +1739,7 @@ new file mode 100644
 +        if self.worker_prepared.is_some() {
 +            let bytes=std::fs::read(std::env::var("FC_POOL_MEMORY_MANIFEST").map_err(invalid)?)?;
 +            let manifest=serde_json::from_slice::<crate::cxl_ram::Manifest>(&bytes).map_err(invalid)?;
-+            return crate::noncoherent::preinvalidate_cold(&manifest);
++            return crate::noncoherent::preinvalidate_cold(self.vm.as_kvm().unwrap().guest_memory(),&manifest);
 +        }
 +        if self.instance_info.state!=VmState::Running {return Err(invalid("EPT owner is not running"));}
 +        let vm=self.vm.as_kvm().unwrap();
@@ -1527,7 +1801,7 @@ new file mode 100644
 +        let ledger=crate::noncoherent::require(crate::noncoherent::collect(vm));
 +        let epoch=crate::noncoherent::require(crate::noncoherent::send(vm.guest_memory(),&ledger));
 +        timing.mark("ram_writeback_publish");
-+        let mut ept=Ept::default();
++        let mut ept=Ept{window_bytes:window_bytes()?,..Default::default()};
 +        if !baseline() {
 +            ioctl(vm,RELEASE,&mut ept)?;
 +            crate::logger::info_unrestricted!("EPT_RELEASE_JSON {}",serde_json::json!({"waited":ept.flags==4,"skipped":ept.flags==8}));
@@ -1541,8 +1815,10 @@ new file mode 100644
 +            vcpu_states:vm.save_vcpu_states_without_kick().map_err(invalid)?,
 +            kvm_state:vm.kvm().save_state(),vm_state:vm.save_state().map_err(invalid)?};
 +        timing.mark("get_state");
-+        let ram=crate::cxl_ram::seal_for_handoff_memory(vm.guest_memory())?;
++        let mut ram=crate::cxl_ram::seal_for_handoff_memory(vm.guest_memory())?;
 +        timing.mark("release_owner");
++        crate::cxl_ram::pool_state()?;
++        if std::env::var("FC_EPT_FAIL").as_deref()==Ok("homes-tamper") && !ram.homes.is_empty() {ram.homes[0]^=2<<20;}
 +        let bytes=bitcode::serialize(&Packet{version:2,ept:ept.clone(),epoch,state,ram}).map_err(invalid)?;
 +        if bytes.len()>=65536 {return Err(invalid("EPT packet exceeds mailbox"));}
 +        timing.mark("serialize");
@@ -1595,7 +1871,16 @@ new file mode 100644
 +        if bytes.len()>=65536 {return Err(invalid("EPT packet too large"));}
 +        let mut p:Packet=bitcode::deserialize(&bytes).map_err(invalid)?;
 +        if p.version!=2 || (!baseline() && p.ept.base!=number("FC_EPT_PHYS")?) {return Err(invalid("foreign EPT packet"));}
++        if !baseline() && p.ept.window_bytes!=window_bytes()? {return Err(invalid("foreign CXL window"))}
 +        let vm=self.vm.as_kvm().unwrap();
++        crate::cxl_ram::verify_released(&p.ram)?;
++        timing.mark("validate");
++        // Wait for the old owner's release thread before replacing any mappings.
++        crate::noncoherent::wait_release_mapping()?;
++        timing.mark("release_wait");
++        let (_,map_calls)=crate::cxl_ram::premap(vm.guest_memory(),&p.ram)?;
++        timing.homes=p.ram.homes.len();timing.map_calls=map_calls;
++        timing.mark("map_homes");
 +        crate::noncoherent::require(crate::noncoherent::prepare(&p.ram,&bytes,p.epoch));
 +        if !baseline() {maintain(&p.ept,true)?;}
 +        // Kernel metadata is still absent. RAM and table invalidation precede ADOPT.
@@ -1654,13 +1939,27 @@ new file mode 100644
 +    *ACK_WATCH.lock().unwrap()=Some(watch);
 +    Ok(())
 +}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn appended_window_matches_kvm_abi() {
++        assert_eq!(std::mem::size_of::<Ept>(),80);
++        assert_eq!(std::mem::offset_of!(Ept,window_bytes),72);
++        assert_eq!(RELEASE,0xc050aefa);assert_eq!(ADOPT,0xc050aefb);
++        let q=Ept{window_bytes:4<<30,..Default::default()};
++        let r:Ept=bitcode::deserialize(&bitcode::serialize(&q).unwrap()).unwrap();
++        assert_eq!(r.window_bytes,q.window_bytes);
++    }
++}
 diff --git a/src/vmm/src/ept_tier.rs b/src/vmm/src/ept_tier.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/vmm/src/ept_tier.rs
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,160 @@
 +// SPDX-License-Identifier: Apache-2.0
-+//! Stopped-owner 2 MiB overlays. No tier or dirty state enters a handoff packet.
++//! Stopped-owner 2 MiB overlays with node0 homes carried by the RAM manifest.
 +use std::collections::{BTreeMap, BTreeSet};
 +use std::io;
 +use std::os::fd::AsRawFd;
@@ -1700,6 +1999,9 @@ new file mode 100644
 +fn kernel(vm: &KvmVm, chunk: u64, dram: u64, eager: bool) -> io::Result<[u64;6]> {
 +    let flags=u64::from(eager) | if fail("tier-flush") && dram!=2 {2} else {0};
 +    let mut q=[chunk,dram,flags,0,0,0];
++    // Baseline retains ordinary local KVM EPT: MAP_FIXED's MMU notifier
++    // retires its leaves, and later guest faults populate them normally.
++    if crate::ept_adopt::enabled() && !crate::ept_adopt::retained() {return Ok(q)}
 +    if unsafe {libc::ioctl(vm.fd().as_raw_fd(),0xc030aefcu32 as _,q.as_mut_ptr())}<0 {
 +        return Err(io::Error::last_os_error());
 +    }
@@ -1715,41 +2017,55 @@ new file mode 100644
 +    let mem=vm.guest_memory();
 +    let pages=mem.iter().next().ok_or_else(||invalid("RAM absent"))?.len()/4096;
 +    if target.iter().any(|c|*c>=pages/512) {return Err(invalid("tier chunk outside RAM"));}
++    crate::cxl_ram::preflight_demote(target)?;
++    let started=Instant::now();
++    let (mut copy_ns,mut map_ns,mut kvm_ns,mut eager_pages)=(0,0,0,0);
++    let (mut demoted,mut promoted,mut node0_demoted,mut node0_promoted)=(0,0,0,0);
++    let n0=crate::cxl_ram::node0_chunks() as u64;
 +    publish(vm)?; // Preserve CXL dirty pages harvested at the stopped boundary.
 +    let current: BTreeSet<_>=STATE.lock().unwrap().chunks.keys().copied().collect();
 +    for chunk in current.difference(target) {
-+        let start=Instant::now();
 +        let dirty=STATE.lock().unwrap().chunks[chunk];
-+        let pt=kernel(vm,*chunk,2,false)?;
++        let k=Instant::now();kernel(vm,*chunk,2,false)?;kvm_ns+=k.elapsed().as_nanos() as u64;
 +        crate::noncoherent::tier_boundary(mem,*chunk,7,&dirty)?;
 +        let mut copied=dirty;
 +        if fail("demote-copy") { if let Some(w)=copied.iter_mut().find(|w|**w!=0) {*w &= *w-1;} }
 +        let stats=crate::cxl_ram::tier_chunk(*chunk,false,&mut copied)?;
-+        kernel(vm,*chunk,0,false)?;
++        copy_ns+=stats[4];map_ns+=stats[5];
++        let k=Instant::now();let pt=kernel(vm,*chunk,0,*chunk<n0)?;kvm_ns+=k.elapsed().as_nanos() as u64;eager_pages+=pt[5];
++        crate::cxl_ram::tier_committed(*chunk,false,stats[2])?;
 +        crate::noncoherent::tier_boundary(mem,*chunk,8,&dirty)?;
-+        let mut s=STATE.lock().unwrap();
-+        let mut record=dirty;
++        let mut record=if *chunk<n0 {[u64::MAX;8]} else {dirty};
 +        if fail("demote-record") {if let Some(w)=record.iter_mut().find(|w|**w!=0) {*w &= *w-1;}}
-+        s.demoted(*chunk,&record,pages);
-+        crate::logger::info_unrestricted!("EPT_TIER_JSON {}",serde_json::json!({"chunk":chunk,"dram":false,
-+            "local_pt":pt[3],"cxl_pt":pt[4],"dirty_pages":dirty.iter().map(|w|w.count_ones()).sum::<u32>(),"copied_pages":stats[3],
-+            "copy_unmap_ns":stats[4],"ns":start.elapsed().as_nanos() as u64}));
++        STATE.lock().unwrap().demoted(*chunk,&record,pages);
++        demoted+=1;node0_demoted+=u64::from(*chunk<n0);
 +    }
 +    for chunk in target.difference(&current) {
-+        let start=Instant::now();let mut bits=[0;8];
++        let mut bits=[0;8];
 +        let stats=crate::cxl_ram::tier_chunk(*chunk,true,&mut bits)?;
-+        let pt=kernel(vm,*chunk,1,eager)?;
++        copy_ns+=stats[4];map_ns+=stats[5];
++        let k=Instant::now();let pt=kernel(vm,*chunk,1,eager)?;kvm_ns+=k.elapsed().as_nanos() as u64;eager_pages+=pt[5];
++        crate::cxl_ram::tier_committed(*chunk,true,stats[2])?;
 +        STATE.lock().unwrap().chunks.insert(*chunk,[0;8]);
 +        crate::noncoherent::tier_boundary(mem,*chunk,6,&bits)?;
-+        crate::logger::info_unrestricted!("EPT_TIER_JSON {}",serde_json::json!({"chunk":chunk,"dram":true,
-+            "eager_pages":pt[5],"eager":eager,"copied_pages":stats[3],"copy_unmap_ns":stats[4],"ns":start.elapsed().as_nanos() as u64}));
++        promoted+=1;node0_promoted+=u64::from(*chunk<n0);
 +    }
 +    publish(vm)?;
 +    // Eager faults mark new writable leaves dirty without changing RAM. All
 +    // writers are still stopped; establish the post-copy baseline after harvest.
 +    let mut s=STATE.lock().unwrap();
 +    for chunk in target.difference(&current) {*s.chunks.get_mut(chunk).unwrap()=[0;8];}
-+    Ok(())
++    drop(s);
++    let (homes,free)=crate::cxl_ram::pool_counts();
++    crate::logger::info_unrestricted!("EPT_TIER_JSON {}",serde_json::json!({"demoted":demoted,"promoted":promoted,
++        "node0_demoted":node0_demoted,"node0_promoted":node0_promoted,"homes":homes,"free":free,
++        "copy_ns":copy_ns,"map_ns":map_ns,"kvm_ns":kvm_ns,"eager_pages":eager_pages,"total_ns":started.elapsed().as_nanos() as u64}));
++    crate::cxl_ram::pool_state()?;Ok(())
++}
++pub(crate) fn initialize_node0(vm:&KvmVm)->io::Result<()> {
++    for chunk in 0..crate::cxl_ram::node0_chunks() as u64 {
++        kernel(vm,chunk,1,false)?;STATE.lock().unwrap().chunks.insert(chunk,[0;8]);
++    } Ok(())
 +}
 +pub(crate) fn demote_all(vm: &KvmVm) -> io::Result<()> {
 +    if STATE.lock().unwrap().chunks.is_empty() || fail("dram-release") {return Ok(());}
@@ -1757,7 +2073,7 @@ new file mode 100644
 +}
 +impl crate::Vmm {
 +    pub(crate) fn ept_tier_request(&mut self) -> io::Result<()> {
-+        if !crate::ept_adopt::retained() || self.worker_prepared.is_some() || self.worker_restore_failed
++        if !crate::ept_adopt::enabled() || self.worker_prepared.is_some() || self.worker_restore_failed
 +            || self.instance_info.state!=crate::vmm_config::instance_info::VmState::Paused {
 +            return Err(invalid("tier change requires a paused owning EPT VM"));
 +        }
@@ -1770,6 +2086,7 @@ new file mode 100644
 +        let vm=self.vm.as_kvm().unwrap();
 +        self.device_manager.mark_virtio_queue_memory_dirty(vm.guest_memory());
 +        // A failure after the first remap fences this worker until restart.
++        crate::cxl_ram::preflight_demote(&request.chunks)?;
 +        self.worker_restore_failed=true;
 +        change(vm,&request.chunks,request.eager)?;
 +        self.worker_restore_failed=false;
@@ -1780,6 +2097,15 @@ new file mode 100644
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++    #[test]
++    fn full_node0_demote_stays_pending_until_publish() {
++        let mut t=Tiers{chunks:BTreeMap::from([(1,[0;8])]),pending:vec![]};
++        t.demoted(1,&[u64::MAX;8],1536);
++        let mut next=vec![0;24];t.accumulate(&mut next);
++        assert_eq!(next[..8],[0;8]);assert_eq!(next[8..16],[u64::MAX;8]);assert_eq!(next[16..],[0;8]);
++        let mut again=vec![0;24];t.accumulate(&mut again);assert_eq!(again,next);
++        t.pending.fill(0);let mut after=vec![0;24];t.accumulate(&mut after);assert_eq!(after,vec![0;24]);
++    }
 +    #[test]
 +    fn intermediate_harvest_keeps_chunk_writes_and_demote_record() {
 +        let mut t=Tiers{chunks:BTreeMap::from([(0,[0;8])]),pending:vec![0;8]};
@@ -1830,7 +2156,7 @@ diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
  
      /// VM object.
      pub vm: Vm,
-@@ -459,8 +473,82 @@
+@@ -459,8 +473,83 @@
          }
      }
  
@@ -1859,7 +2185,7 @@ diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
 +        if self.instance_info.state != VmState::Paused {
 +            return Err(VmmError::MemoryTier(io::Error::other("MemoryTier requires a paused VM")));
 +        }
-+        if crate::ept_adopt::retained() && cxl_ram::active()
++        if crate::ept_adopt::enabled() && cxl_ram::active()
 +            && std::env::var("FC_EPT_TIER_REQUEST").is_ok_and(|p|std::path::Path::new(&p).is_file()) {
 +            return self.ept_tier_request().map_err(VmmError::MemoryTier);
 +        }
@@ -1888,6 +2214,7 @@ diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
 +        cxl_ram::apply(vm.guest_memory()).map_err(VmmError::MemoryTier)?;
 +        if !was_active && cxl_ram::active() {
 +            crate::ept_adopt::init(vm,false).map_err(VmmError::MemoryTier)?;
++            crate::ept_tier::initialize_node0(vm).map_err(VmmError::MemoryTier)?;
 +        }
 +        if crate::noncoherent::take_bulk_reset() {
 +            crate::noncoherent::require(vm.get_dirty_bitmap().map_err(|e|io::Error::other(e.to_string())));
@@ -1913,7 +2240,7 @@ diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
          let kvm_vm = self
              .vm
              .as_kvm()
-@@ -837,3 +925,5 @@
+@@ -837,3 +926,5 @@
          }
      }
  }
@@ -1923,7 +2250,7 @@ diff --git a/src/vmm/src/metal.rs b/src/vmm/src/metal.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/vmm/src/metal.rs
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,129 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Optional bare-metal device geometry and stopped-boundary proof. No lab gates.
 +use std::io;
@@ -2001,11 +2328,12 @@ new file mode 100644
 +    let region=mem.iter().next().ok_or_else(||invalid("RAM absent"))?;
 +    let home=crate::cxl_ram::home_view()?;
 +    let manifest=crate::cxl_ram::manifest_for_profile().ok_or_else(||invalid("hash RAM absent"))?;
-+    let offset=manifest.noncoherent_identity()?.ram_offset as usize;
++    let id=manifest.noncoherent_identity()?;
 +    let mut data=Vec::with_capacity(pages.len()*4096);
 +    for &page in pages {
 +        if page as u64>=region.len()/4096 {return Err(invalid("proof page outside RAM"));}
-+        let p=unsafe {home.ptr.cast::<u8>().add(offset+page*4096)};
++        let offset=crate::cxl_ram::page_offset(id.ram_offset,&id.homes,page).ok_or_else(||invalid("proof page still in DRAM"))?;
++        let p=unsafe {home.ptr.cast::<u8>().add(offset as usize)};
 +        data.extend_from_slice(unsafe {std::slice::from_raw_parts(p,4096)});
 +    }
 +    if data.is_empty() {Ok(Vec::new())} else {hashes(&data)}
@@ -2056,7 +2384,7 @@ diff --git a/src/vmm/src/noncoherent.rs b/src/vmm/src/noncoherent.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/vmm/src/noncoherent.rs
-@@ -0,0 +1,654 @@
+@@ -0,0 +1,675 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Opt-in dirty ledger and a stopped-boundary lab oracle. Never enabled by default.
 +use std::fs::{File, OpenOptions};
@@ -2117,9 +2445,9 @@ new file mode 100644
 +const MAIL_MAGIC: u64 = 0x4e434d424f583031;
 +const K: u64 = 8;
 +
-+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[derive(Clone, Debug, PartialEq, Eq)]
 +pub(crate) struct Identity {
-+    pub cookie: [u64; 2], pub metadata: u64, pub phys_base: u64, pub device_bytes: u64, pub pages: usize, pub ram_offset: u64,
++    pub cookie: [u64; 2], pub metadata: u64, pub phys_base: u64, pub device_bytes: u64, pub pages: usize, pub ram_offset: u64, pub node0_bytes:u64, pub homes:Vec<u64>,
 +}
 +struct Shared {
 +    address: usize, _file: File, home: std::sync::Arc<crate::cxl_ram::View>, id: Identity, consumed: u64, control_seen: bool,
@@ -2188,7 +2516,7 @@ new file mode 100644
 +            libc::MAP_SHARED,file.as_raw_fd(),crate::metal::metadata_offset(id.metadata)? as libc::off_t) };
 +        if p == libc::MAP_FAILED { return Err(io::Error::last_os_error()); }
 +        let home=crate::cxl_ram::home_view()?;
-+        let result = Self { address:p as usize,_file:file,home,id,consumed:0,control_seen:false,
++        let result = Self { address:p as usize,_file:file,home,id:id.clone(),consumed:0,control_seen:false,
 +            epoch:0,inv_from:0,inv_to:0,wb:vec![],inv_requested:vec![],inv:vec![],
 +            ram_wb_lines: std::cell::Cell::new(0),ram_inv_lines: std::cell::Cell::new(0),
 +            init_control_inv_lines: std::cell::Cell::new(0),
@@ -2294,7 +2622,7 @@ new file mode 100644
 +            if invalidate {self.ram_inv_lines.set(0);} else {self.ram_wb_lines.set(0);}
 +            return Ok(covered);
 +        }
-+        let count=parallel_maintain(self.home.ptr as usize+self.id.ram_offset as usize,self.id.pages,bitmap,invalidate)?;
++        let count=parallel_maintain(self.home.ptr as usize,&self.id,bitmap,invalidate)?;
 +        covered.copy_from_slice(bitmap);
 +        if invalidate {self.ram_inv_lines.set(count);} else {self.ram_wb_lines.set(count);}
 +        Ok(covered)
@@ -2304,7 +2632,10 @@ new file mode 100644
 +fn with_shared<T>(id: Identity, f: impl FnOnce(&mut Shared)->io::Result<T>) -> io::Result<T> {
 +    static SHARED: OnceLock<Mutex<Option<Shared>>> = OnceLock::new();
 +    let mut guard=SHARED.get_or_init(||Mutex::new(None)).lock().unwrap();
-+    if guard.as_ref().is_none_or(|s|s.id!=id) { *guard=Some(Shared::new(id)?); }
++    if guard.as_ref().is_none_or(|s| {
++        let mut geometry=id.clone();geometry.homes=s.id.homes.clone();s.id!=geometry
++    }) { *guard=Some(Shared::new(id.clone())?); }
++    guard.as_mut().unwrap().id=id;
 +    f(guard.as_mut().unwrap())
 +}
 +fn identity() -> io::Result<Identity> {
@@ -2350,7 +2681,7 @@ new file mode 100644
 +pub(crate) fn receive_manifest(manifest:&crate::cxl_ram::Manifest,epoch: u64) -> io::Result<()> {
 +    if !active() { return Ok(()); }
 +    let stats=crate::ept_adopt::receipt();
-+    let release_clean=take_release_clean()?;
++    let release_clean=take_release_clean()? && manifest.homes.is_empty();
 +    with_shared(manifest.noncoherent_identity()?,|s| {
 +        s.kernel=stats;
 +        s.inv_from=s.consumed; s.inv_to=epoch; s.epoch=epoch;
@@ -2382,9 +2713,9 @@ new file mode 100644
 +    })?;
 +    boundary(mem,4,0,Some(ledger))
 +}
-+fn preinvalidate_identity(id: Identity, hva: u64) -> io::Result<()> {
-+    let release_clean=release_clean_ready()?;
-+    with_shared(id,|s| {
++fn preinvalidate_identity(id: Identity, hva: u64, premapped:usize) -> io::Result<()> {
++    let release_clean=release_clean_ready()? && id.homes.is_empty();
++    with_shared(id.clone(),|s| {
 +        let header_lines=s.cache_metadata(LOG,64,true); fence(true);
 +        let epoch=s.header()?-1;
 +        s.inv_from=s.consumed; s.inv_to=epoch; s.epoch=epoch;
@@ -2397,15 +2728,17 @@ new file mode 100644
 +        s.read_lines+=header_lines;
 +        s.consume(epoch)?;
 +        crate::logger::info_unrestricted!("NONCOHERENT_JSON {}",serde_json::json!({
-+            "event":"preinvalidate","epoch":epoch,"from":s.inv_from,"release_clean":release_clean,"lines":s.ram_inv_lines.get(),"log_read_ns":s.read_ns,"invalidate_ns":s.inv_ns,
++            "event":"preinvalidate","premapped":premapped,"epoch":epoch,"from":s.inv_from,"release_clean":release_clean,"lines":s.ram_inv_lines.get(),"log_read_ns":s.read_ns,"invalidate_ns":s.inv_ns,
 +            "pages":s.inv.iter().map(|b|b.count_ones() as u64).sum::<u64>()}));
 +        Ok(())
 +    })?;
-+    boundary_identity(id,id.pages,hva,5,0,None)
++    let pages=id.pages;boundary_identity(id,pages,hva,5,0,None)
 +}
 +
-+pub(crate) fn preinvalidate_cold(manifest: &crate::cxl_ram::Manifest) -> io::Result<()> {
-+    preinvalidate_identity(manifest.noncoherent_identity()?,0)
++pub(crate) fn preinvalidate_cold(mem:&GuestMemoryMmap,manifest: &crate::cxl_ram::Manifest) -> io::Result<()> {
++    wait_release()?;
++    let (premapped,_)=crate::cxl_ram::premap(mem,manifest)?;
++    preinvalidate_identity(manifest.noncoherent_identity()?,0,premapped)
 +}
 +pub(crate) fn complete(mem: &GuestMemoryMmap, bytes: &[u8], epoch: u64, arena: u64, ledger: &Ledger) -> io::Result<()> {
 +    if active() {
@@ -2604,7 +2937,7 @@ new file mode 100644
 +fn word_ranges(words:usize,n:usize)->Vec<std::ops::Range<usize>> {
 +    (0..n).map(|i|words*i/n..words*(i+1)/n).collect()
 +}
-+fn maintain_words(base:usize,pages:usize,bitmap:&[u64],first:usize,invalidate:bool)->io::Result<u64> {
++fn maintain_words(base:usize,pages:usize,bitmap:&[u64],first:usize,invalidate:bool,ram_offset:u64,homes:&[u64])->io::Result<u64> {
 +    let mut count=0;
 +    for (index,&bits) in bitmap.iter().enumerate() {
 +        let mut bits=bits;
@@ -2612,22 +2945,22 @@ new file mode 100644
 +            let bit=bits.trailing_zeros() as usize;bits&=bits-1;
 +            let page=(first+index)*64+bit;
 +            if page>=pages {return Err(invalid("cache page outside RAM"))}
-+            count+=lines(base+page*4096,4096,invalidate);
++            if let Some(offset)=crate::cxl_ram::page_offset(ram_offset,homes,page) {count+=lines(base+offset as usize,4096,invalidate);}
 +        }
 +    }
 +    fence(invalidate);Ok(count)
 +}
-+fn parallel_maintain(base:usize,pages:usize,bitmap:&[u64],invalidate:bool)->io::Result<u64> {
++fn parallel_maintain(base:usize,id:&Identity,bitmap:&[u64],invalidate:bool)->io::Result<u64> {
 +    static CPUS:OnceLock<Result<Vec<usize>,String>>=OnceLock::new();
 +    let cpus=CPUS.get_or_init(||cpu_list(&std::env::var("FC_FLUSH_CPUS").unwrap_or_default()).map_err(|e|e.to_string())).as_ref().map_err(invalid)?;
-+    maintain_on_cpus(base,pages,bitmap,invalidate,cpus)
++    maintain_on_cpus(base,id.pages,bitmap,invalidate,cpus,id.ram_offset,&id.homes)
 +}
-+fn maintain_on_cpus(base:usize,pages:usize,bitmap:&[u64],invalidate:bool,cpus:&[usize])->io::Result<u64> {
-+    if cpus.is_empty() {return maintain_words(base,pages,bitmap,0,invalidate)}
++fn maintain_on_cpus(base:usize,pages:usize,bitmap:&[u64],invalidate:bool,cpus:&[usize],ram_offset:u64,homes:&[u64])->io::Result<u64> {
++    if cpus.is_empty() {return maintain_words(base,pages,bitmap,0,invalidate,ram_offset,homes)}
 +    std::thread::scope(|scope| {
 +        let handles=word_ranges(bitmap.len(),cpus.len()).into_iter().zip(cpus.iter().copied()).map(|(range,cpu)| {
 +            let words=&bitmap[range.clone()];
-+            scope.spawn(move || {pin_cpu(cpu)?;maintain_words(base,pages,words,range.start,invalidate)})
++            scope.spawn(move || {pin_cpu(cpu)?;maintain_words(base,pages,words,range.start,invalidate,ram_offset,homes)})
 +        }).collect::<Vec<_>>();
 +        let mut total=0;
 +        for handle in handles {total+=handle.join().map_err(|_|invalid("flush worker panic"))??;}
@@ -2639,6 +2972,7 @@ new file mode 100644
 +#[derive(Default)]
 +struct ReleaseClean { worker:Option<std::thread::JoinHandle<io::Result<()>>>, clean:bool }
 +static RELEASE_CLEAN:Mutex<ReleaseClean>=Mutex::new(ReleaseClean{worker:None,clean:false});
++pub(crate) fn wait_release_mapping()->io::Result<()> {wait_release()}
 +fn wait_release()->io::Result<()> {
 +    let mut state=RELEASE_CLEAN.lock().unwrap();
 +    if let Some(worker)=state.worker.take() {worker.join().map_err(|_|invalid("release flush panic"))??;state.clean=true;}
@@ -2661,7 +2995,7 @@ new file mode 100644
 +    state.worker=Some(std::thread::Builder::new().name("release_flush".into()).spawn(move || {
 +        let started=crate::persist::monotonic_ns();
 +        let skipped=std::env::var("FC_EPT_FAIL").as_deref()==Ok("release-invalidate");
-+        let count=if skipped {0} else {parallel_maintain(home.ptr as usize+id.ram_offset as usize,id.pages,&full(id.pages),true)?};
++        let count=if skipped {0} else {parallel_maintain(home.ptr as usize,&id,&full(id.pages),true)?};
 +        crate::logger::info_unrestricted!("RELEASE_INVALIDATE_JSON {}",serde_json::json!({"start_ns":started,"end_ns":crate::persist::monotonic_ns(),"lines":count,"injected_skip":skipped}));
 +        Ok(())
 +    })?);
@@ -2689,16 +3023,31 @@ new file mode 100644
 +    #[test]
 +    fn cache_workers_cover_sparse_pages_and_reject_padding() {
 +        let data=aligned_ram();let base=data.ptr as usize;
-+        assert_eq!(maintain_words(base,130,&[1,1,2],0,false).unwrap(),192);
-+        assert_eq!(maintain_words(base,130,&[1,1,2],0,true).unwrap(),192);
-+        assert!(maintain_words(base,130,&[0,0,4],0,true).is_err());
++        assert_eq!(maintain_words(base,130,&[1,1,2],0,false,0,&[]).unwrap(),192);
++        assert_eq!(maintain_words(base,130,&[1,1,2],0,true,0,&[]).unwrap(),192);
++        assert!(maintain_words(base,130,&[0,0,4],0,true,0,&[]).is_err());
++    }
++    #[test]
++    fn cache_maintenance_uses_homes_and_ignores_local_node0() {
++        let bytes=10<<20;
++        let ptr=unsafe {libc::mmap(std::ptr::null_mut(),bytes,libc::PROT_READ|libc::PROT_WRITE,
++            libc::MAP_PRIVATE|libc::MAP_ANONYMOUS|libc::MAP_POPULATE,-1,0)};
++        assert_ne!(ptr,libc::MAP_FAILED);let data=crate::cxl_ram::View{ptr,bytes};
++        let homes=[8<<20,u64::MAX];
++        let mut bits=vec![0;1536/64];bits[0]=1;bits[8]=1;bits[16]=1;
++        for invalidate in [false,true] {
++            assert_eq!(maintain_words(data.ptr as usize,1536,&bits,0,invalidate,0,&homes).unwrap(),128);
++            // A translated-only mapping: the linear alias is intentionally unmapped.
++            assert_eq!(unsafe {libc::mprotect(data.ptr,2<<20,libc::PROT_NONE)},0);
++            assert_eq!(maintain_words(data.ptr as usize,1536,&bits,0,invalidate,0,&homes).unwrap(),128);
++        }
 +    }
 +    #[test]
 +    fn actual_parallel_cache_workers_match_single_thread() {
 +        let cpus=cpu_list("4-11").unwrap();
 +        let data=aligned_ram();let base=data.ptr as usize;
 +        for invalidate in [false,true] {
-+            for n in [1,2,8] {assert_eq!(maintain_on_cpus(base,130,&[1,1,2],invalidate,&cpus[..n]).unwrap(),192);}
++            for n in [1,2,8] {assert_eq!(maintain_on_cpus(base,130,&[1,1,2],invalidate,&cpus[..n],0,&[]).unwrap(),192);}
 +        }
 +    }
 +    #[test]
@@ -2714,13 +3063,14 @@ new file mode 100644
 diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
 --- a/src/vmm/src/persist.rs
 +++ b/src/vmm/src/persist.rs
-@@ -852,3 +852,63 @@
+@@ -852,3 +852,64 @@
          assert_eq!(uffd_regions, deserialized);
      }
  }
 +
 +pub(crate) struct RestoreTiming {
 +    scope: &'static str,
++    pub(crate) homes:usize, pub(crate) map_calls:usize,
 +    start: Option<Instant>,
 +    last: Option<Instant>,
 +    pub(crate) start_ns: u64,
@@ -2731,7 +3081,7 @@ diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
 +    pub(crate) fn new(scope: &'static str) -> Self {
 +        let start = (std::env::var("FC_RESTORE_TIMING").as_deref() == Ok("1")).then(Instant::now);
 +        Self {
-+            scope,
++            scope,homes:0,map_calls:0,
 +            start_ns: monotonic_ns(),
 +            stamps_ns: Vec::new(),
 +            start,
@@ -2761,7 +3111,7 @@ diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
 +            crate::logger::info_unrestricted!(
 +                "RESTORE_TIMING {}",
 +                serde_json::json!({
-+                    "scope": self.scope, "total_us": total_us, "stages_us": stages_us,
++                    "scope": self.scope,"homes":self.homes,"map_calls":self.map_calls, "total_us": total_us, "stages_us": stages_us,
 +                    "start_ns":self.start_ns,"end_ns":monotonic_ns(),
 +                    "stamps_ns":self.stamps_ns.into_iter().collect::<std::collections::BTreeMap<_,_>>(),
 +                })
