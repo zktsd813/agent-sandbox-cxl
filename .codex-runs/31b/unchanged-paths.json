@@ -1,0 +1,11 @@
+{
+  "static int ept_tier_check(": "335c6a1d623df0c4d9fc916d86bf823bf4719d53d4dd3368b55190f469f27b42",
+  "static int ept_adopt_init(": "f4231b70c534d7a08735d16d629e8cf572de7130286131b5f6cea1c6f59bda72",
+  "static int ept_adopt_release(": "3f6058e6e542d6ce3a80d205c4e55767837b676b2619f39b7d8550289401be0c",
+  "static int ept_adopt_import(": "22e1a908e288fa5684c40932865eee483d3fa7004e254fd8a9cfaa22b311cc17",
+  "int kvm_tdp_mmu_map(": "f147a98b7a463d3ed934b32a85ef5b775b92832148b8cc43fb97103f105957a6",
+  "static struct kvm_mmu_page *tdp_mmu_alloc_sp(": "2fa4e379962d7480ff9d780190c15f124966bc4a30d74aa8af925ab29c8def7e",
+  "static void *ept_adopt_alloc(": "74d0b8c1929f82d80f4963032b5feea0badf0f4a3ab7baa58dfe723b0f2112af",
+  "static bool ept_adopt_free(": "ec7def905361d1afc5013d7e43dde60ec2a9bbc2d25947c544b2cade9bbc317d",
+  "flags=1 eager body": "bb4691e75bbbc49479d0698673b9e5f1e25e47ef3f6549d3c3d4721163fd36b3"
+}

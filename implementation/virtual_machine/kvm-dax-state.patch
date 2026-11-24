@@ -266,7 +266,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 @@ -1370,1 +1547,1 @@
 -	sp = __tdp_mmu_alloc_sp_for_split(GFP_KERNEL_ACCOUNT);
 +	sp = __tdp_mmu_alloc_sp_for_split(kvm, GFP_KERNEL_ACCOUNT);
-@@ -1817,0 +1995,408 @@
+@@ -1817,0 +1995,556 @@
 +
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +/* Walk only non-leaf tables. Leaf contents never participate in adoption. */
@@ -513,6 +513,144 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    return ret;
 +}
 +
++static int ept_tier_fill_pt(struct kvm_vcpu *vcpu,
++                            struct kvm_memory_slot *slot,
++                            struct kvm_mmu_page *sp,
++                            gfn_t gfn, kvm_pfn_t first)
++{
++    int i;
++
++    for (i = 0; i < 512; i++) {
++        u64 leaf;
++        /* Same arguments as the eager write/prefetch fault. In particular,
++         * retain its bitmap marks so GET_DIRTY_LOG rearms D=1 for PML. */
++        if (make_spte(vcpu, sp, slot, ACC_ALL, gfn + i, first + i,
++                      0, true, true, true, &leaf) || !is_writable_pte(leaf))
++            return -EINVAL;
++        WRITE_ONCE(sp->spt[i], leaf);
++    }
++    return 0;
++}
++
++/* Called with all vCPUs and slots locked; only notifier writers can race.
++ * Build the unlinked PT completely before publishing its PMD. */
++static int ept_tier_link_direct(struct kvm_vcpu *vcpu,
++                                struct kvm_memory_slot *slot,
++                                gfn_t gfn, kvm_pfn_t first)
++{
++    struct kvm *kvm = vcpu->kvm;
++    struct kvm_mmu_page *sp;
++    struct tdp_iter iter;
++    int i;
++
++    lockdep_assert_held_write(&kvm->mmu_lock);
++    if (root_to_sp(vcpu->arch.mmu->root.hpa)->role.invalid)
++        return -EAGAIN;
++
++    tdp_mmu_for_each_pte(iter, vcpu->arch.mmu, gfn, gfn + 1) {
++        if (is_removed_spte(iter.old_spte))
++            return -EAGAIN;
++        if (iter.level > PG_LEVEL_2M &&
++            is_shadow_present_pte(iter.old_spte) &&
++            !is_large_pte(iter.old_spte))
++            continue;
++        /* The old chunk PT was zapped before resolving the new PFNs. */
++        if (iter.level < PG_LEVEL_2M ||
++            is_shadow_present_pte(iter.old_spte))
++            return -EINVAL;
++        sp = tdp_mmu_alloc_sp(vcpu, iter.level - 1, gfn);
++        if (!sp)
++            return -ENOMEM;
++        tdp_mmu_init_child_sp(sp, &iter);
++        if (iter.level == PG_LEVEL_2M) {
++            if (ept_tier_fill_pt(vcpu, slot, sp, gfn, first)) {
++                tdp_mmu_free_sp(sp);
++                return -EINVAL;
++            }
++            for (i = 0; i < 512; i++)
++                handle_changed_spte(kvm, iter.as_id, gfn + i, 0,
++                                    sp->spt[i], PG_LEVEL_4K, false);
++        }
++        /* Publish initialized children, using the normal TDP accounting. */
++        smp_wmb();
++        tdp_mmu_link_sp(kvm, &iter, sp, false);
++        if (iter.level == PG_LEVEL_2M)
++            return 0;
++    }
++    return -EAGAIN;
++}
++
++static int ept_tier_direct(struct kvm_vcpu *vcpu, u64 chunk)
++{
++    struct kvm *kvm = vcpu->kvm;
++    struct kvm_ept_adopt_state *s = kvm->arch.ept_adopt;
++    gfn_t gfn = chunk * 512;
++    struct kvm_memory_slot *slot = gfn_to_memslot(kvm, gfn);
++    kvm_pfn_t first, last;
++    unsigned long seq;
++    hva_t hva;
++    struct vm_area_struct *vma;
++    bool linear, first_writable, last_writable;
++    u64 base = s->data_base >> PAGE_SHIFT;
++    u64 window = s->window_bytes >> PAGE_SHIFT;
++    int ret, tries;
++
++    if (!slot || !kvm_slot_dirty_track_enabled(slot))
++        return -EINVAL;
++    for (tries = 0; tries < 16; tries++) {
++        ret = kvm_mmu_reload(vcpu);
++        if (ret)
++            return ret;
++        /* The existing allocator consumes these reserves under mmu_lock. */
++        ret = kvm_mmu_topup_memory_cache(&vcpu->arch.mmu_shadow_page_cache,
++                                         PT64_ROOT_MAX_LEVEL);
++        if (ret)
++            return ret;
++        ret = kvm_mmu_topup_memory_cache(&vcpu->arch.mmu_page_header_cache,
++                                         PT64_ROOT_MAX_LEVEL);
++        if (ret)
++            return ret;
++        seq = READ_ONCE(kvm->mmu_invalidate_seq);
++        smp_rmb();
++        /* Same synchronous write-fault HVA->PFN path and clean puts as
++         * kvm_faultin_pfn(). No PFNs survive this attempt. */
++        first = __gfn_to_pfn_memslot(slot, gfn, false, true, NULL,
++                                     true, &first_writable, &hva);
++        last = __gfn_to_pfn_memslot(slot, gfn + 511, false, true, NULL,
++                                    true, &last_writable, NULL);
++        /* Endpoint arithmetic is only valid for one linear DAX mapping,
++         * not for a chunk with an unrelated VMA spliced into its middle.
++         * Take mmap_lock outside mmu_lock; seq covers changes after unlock. */
++        mmap_read_lock(kvm->mm);
++        vma = vma_lookup(kvm->mm, hva);
++        linear = vma && vma_is_dax(vma) && vma->vm_end - hva >= SZ_2M;
++        mmap_read_unlock(kvm->mm);
++        write_lock(&kvm->mmu_lock);
++        /* Checking only the endpoint HVAs would miss a middle invalidate.
++         * This conservative sequence check protects the whole chunk. */
++        if (mmu_invalidate_retry(kvm, seq)) {
++            ret = -EAGAIN;
++        } else if (!linear || is_error_noslot_pfn(first) || is_error_noslot_pfn(last) ||
++                   !first_writable || !last_writable ||
++                   first < base || first - base >= window ||
++                   last < base || last - base >= window ||
++                   last - first != 511) {
++            ret = -EINVAL;
++        } else {
++            rcu_read_lock();
++            ret = ept_tier_link_direct(vcpu, slot, gfn, first);
++            rcu_read_unlock();
++        }
++        write_unlock(&kvm->mmu_lock);
++        kvm_release_pfn_clean(last);
++        kvm_release_pfn_clean(first);
++        if (ret != -EAGAIN)
++            return ret;
++        cond_resched();
++    }
++    return -EAGAIN;
++}
++
 +int kvm_ept_tier_ioctl(struct kvm *kvm, unsigned long arg)
 +{
 +    struct kvm_ept_tier q;
@@ -525,7 +663,8 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    mutex_lock(&kvm->slots_lock);
 +    nr = atomic_read(&kvm->online_vcpus);
 +    if (!s || s->failed || s->released || q.chunk >= s->data_bytes >> 21 ||
-+        q.dram > 2 || q.flags & ~3ULL || nr < 1 || nr > KVM_EPT_MAX_VCPUS) goto out;
++        q.dram > 2 || q.flags & ~7ULL || ((q.flags & 4) && q.dram) ||
++        nr < 1 || nr > KVM_EPT_MAX_VCPUS) goto out;
 +    for (i = 0; i < nr; i++) {
 +        vcpus[i] = kvm_get_vcpu(kvm, i);
 +        if (!mutex_trylock(&vcpus[i]->mutex)) { ret = -EBUSY; goto out; }
@@ -559,7 +698,16 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    /* Existing unlink callbacks free pages after RCU. Allocation sees a table
 +     * as reusable only in that callback. Release drains all callbacks. */
 +    ret = 0;
-+    if (q.flags & 1) {
++    if (q.flags & 4) {
++        struct kvm_vcpu *vcpu = vcpus[0];
++        vcpu_load(vcpu);
++        ret = ept_tier_direct(vcpu, q.chunk);
++        vcpu_put(vcpu);
++        if (!ret) q.eager_pages = 512;
++        /* Unsupported layout is recoverable via flags=1 after the zap.
++         * A notifier retry exhaustion is also safe to retry later. */
++        if (ret == -EINVAL || ret == -EAGAIN) goto out;
++    } else if (q.flags & 1) {
 +        struct kvm_vcpu *vcpu = vcpus[0];
 +        vcpu_load(vcpu);
 +        ret = kvm_mmu_reload(vcpu);

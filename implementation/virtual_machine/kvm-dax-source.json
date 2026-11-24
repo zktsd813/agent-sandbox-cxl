@@ -20,7 +20,7 @@
       "base_sha256": "89ef9181bab9d9fc7acfbb67c4bbfbd967dd33da7d823de2f07bd9c3b8db621b"
     },
     "arch/x86/kvm/mmu/tdp_mmu.c": {
-      "patched_sha256": "4e2ddf985627dfed6781ab1583dc2cbfff4dad2a3f15ee6332dc248b9977da0f",
+      "patched_sha256": "5aa88973138ca80809d1f80f26bde26bcc542be69ea2737c105e61fe147d3549",
       "base_sha256": "416eb7932f2e3e12a039293eba4a958e173046ec62d786aa69f8b96217fb293a"
     },
     "arch/x86/kvm/x86.c": {
