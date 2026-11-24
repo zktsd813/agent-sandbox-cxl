@@ -174,6 +174,7 @@ test_sources() {
     rm -f "$probe_test"
     # Filter to the modified pure contracts and the actions API parser.
     fc_cargo test -p vmm worker::tests
+    fc_cargo test -p vmm test_prepared_worker_
     fc_cargo test -p firecracker test_parse_put_actions
     fc_cargo test -p firecracker resident_control_reassembles_fragments_and_rejects_oversized_frames
     fc_cargo test -p vmm test_repeated_restore_retains_registered_buffer_event

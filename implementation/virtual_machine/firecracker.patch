@@ -2805,7 +2805,31 @@ diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
      /// Repopulate the MMDS contents.
      PutMMDS(Value),
      /// Configure the guest vCPU features.
-@@ -495,7 +512,10 @@
+@@ -155,6 +172,23 @@
+     HotUnplugDevice(VirtioDeviceId),
+ }
+
++// Keep the runtime admission check independent of KVM so every allowed request
++// can be tested without constructing a VM. Handler state checks still apply.
++#[cfg(target_arch = "x86_64")]
++fn check_prepared_worker_request(request: &VmmAction, prepared: bool) -> Result<(), VmmActionError> {
++    use VmmAction::*;
++    if prepared
++        && !matches!(request, EptAdoptImport | EptAdoptClean | EptAdoptRetire | FlushMetrics
++            | GetVmInstanceInfo | GetVmMachineConfig | GetFullVmConfig | GetVmmVersion)
++    {
++        return Err(VmmActionError::NotSupported(
++            "prepared EPT worker only accepts EPT import/clean/retire and read-only metadata".into(),
++        ));
++    }
++    // Retire is idempotent: a seed or already retired worker has no retire epoch.
++    Ok(())
++}
++
+ /// Wrapper for all errors associated with VMM actions.
+ #[derive(Debug, thiserror::Error, displaydoc::Display)]
+ pub enum VmmActionError {
+@@ -495,7 +529,10 @@
              SetBalloonDevice(config) => self.set_balloon_device(config),
              SetVsockDevice(config) => self.set_vsock_device(config),
              SetMmdsConfiguration(config) => self.set_mmds_config(config),
@@ -2816,7 +2840,7 @@ diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
              UpdateMachineConfiguration(config) => self.update_machine_config(config),
              SetEntropyDevice(config) => self.set_entropy_device(config),
              SetMemoryHotplugDevice(config) => self.set_memory_hotplug_device(config),
-@@ -503,6 +523,10 @@
+@@ -503,6 +540,10 @@
              CreateSnapshot(_)
              | FlushMetrics
              | Pause
@@ -2827,7 +2851,7 @@ diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
              | Resume
              | GetBalloonStats
              | GetMemoryHotplugStatus
-@@ -518,6 +542,8 @@
+@@ -518,6 +559,8 @@
              | HotUnplugDevice(_) => Err(VmmActionError::OperationNotSupportedPreBoot),
              #[cfg(target_arch = "x86_64")]
              SendCtrlAltDel => Err(VmmActionError::OperationNotSupportedPreBoot),
@@ -2835,24 +2859,21 @@ diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
 +            EptAdoptInit | EptAdoptExport | EptAdoptImport | EptAdoptClean | EptAdoptRetire => Err(VmmActionError::OperationNotSupportedPreBoot),
          }
      }
- 
-@@ -700,6 +726,15 @@
+
+@@ -700,6 +743,12 @@
          event_manager: &mut EventManager,
      ) -> Result<VmmData, VmmActionError> {
          use self::VmmAction::*;
 +
 +        #[cfg(target_arch = "x86_64")]
-+        if self.vmm.lock().expect("Poisoned lock").worker_prepared.is_some()
-+            && !matches!(&request, EptAdoptImport | EptAdoptClean | FlushMetrics
-+                | GetVmInstanceInfo | GetVmMachineConfig | GetFullVmConfig | GetVmmVersion)
-+        {
-+            return Err(VmmActionError::NotSupported(
-+                "prepared EPT worker only accepts EPT import/clean and read-only metadata".into()));
-+        }
++        check_prepared_worker_request(
++            &request,
++            self.vmm.lock().expect("Poisoned lock").worker_prepared.is_some(),
++        )?;
          match request {
              // Supported operations allowed post-boot.
              CreateSnapshot(snapshot_create_cfg) => self.create_snapshot(&snapshot_create_cfg),
-@@ -786,6 +821,50 @@
+@@ -786,6 +835,50 @@
                  .hot_unplug_device(device_id, event_manager)
                  .map(|()| VmmData::Empty),
              Pause => self.pause(),
@@ -2903,6 +2924,56 @@ diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
              PutMMDS(value) => mmds_put_data(
                  self.vmm
                      .lock()
+@@ -1041,6 +1134,49 @@
+         MemBackendConfig, MemBackendType, SnapshotLoadHugePageConfig,
+     };
+
++    #[cfg(target_arch = "x86_64")]
++    #[test]
++    fn test_prepared_worker_allowed_requests() {
++        use VmmAction::*;
++        for request in [EptAdoptImport, EptAdoptClean, EptAdoptRetire, FlushMetrics,
++            GetVmInstanceInfo, GetVmMachineConfig, GetFullVmConfig, GetVmmVersion]
++        {
++            assert!(check_prepared_worker_request(&request, true).is_ok(), "{request:?}");
++            assert!(check_prepared_worker_request(&request, false).is_ok(), "{request:?}");
++        }
++        // The first preclean sends Retire then Clean to the prepared seed.
++        // Later precleans use exactly the same admission path on retired workers.
++        for request in [EptAdoptRetire, EptAdoptClean, EptAdoptImport] {
++            check_prepared_worker_request(&request, true).unwrap();
++        }
++    }
++
++    #[cfg(target_arch = "x86_64")]
++    #[test]
++    fn test_prepared_worker_rejected_requests() {
++        use VmmAction::*;
++        for request in [EptAdoptInit, EptAdoptExport, Pause, Resume, MemoryTier,
++            StartMicroVm, SendCtrlAltDel, StopFreePageHinting,
++            GetBalloonConfig, GetBalloonStats, GetMemoryHotplugStatus,
++            GetFreePageHintingStatus, GetMMDS,
++            PutMMDS(serde_json::json!({})), PatchMMDS(serde_json::json!({})),
++            ConfigureBootSource(BootSourceConfig::default()),
++            UpdateMachineConfiguration(MachineConfigUpdate::default()),
++            UpdateBlockDevice(BlockDeviceUpdateConfig::default()),
++            CreateSnapshot(CreateSnapshotParams {
++                snapshot_type: SnapshotType::Full,
++                snapshot_path: PathBuf::new(), mem_file_path: PathBuf::new(),
++                sync_snapshot_files: true,
++            })]
++        {
++            assert!(matches!(check_prepared_worker_request(&request, true),
++                Err(VmmActionError::NotSupported(message))
++                    if message.contains("import/clean/retire")), "{request:?}");
++            // Admission remains unchanged for owners and sources pending retirement.
++            assert!(check_prepared_worker_request(&request, false).is_ok(), "{request:?}");
++        }
++    }
++
+     fn default_preboot<'a>(
+         vm_resources: &'a mut VmResources,
+         event_manager: &'a mut EventManager,
 diff --git a/src/vmm/src/vstate/memory.rs b/src/vmm/src/vstate/memory.rs
 --- a/src/vmm/src/vstate/memory.rs
 +++ b/src/vmm/src/vstate/memory.rs
