@@ -1,12 +1,12 @@
-# bud05 ↔ bud04: 빠른 실험 hand-off runbook (26)
+# bud05 ↔ bud04: metal hand-off runbook (30d)
 
-26번은 빌드·파일/memfd 시험·비root preflight·bundle 복사까지 준비한다.
+30d는 NUMA driver·guest payload·보고 수집을 준비한다. 실제 측정은 합친 30a/30b/30c binary로 운영자 root가 실행한다.
 아래 module 적재, root 검사, DAX mmap, 실제 suite는 Claude 검토 후 사용자 승인 범위에서 실행한다.
 Codex는 로컬·원격 모두 sudo, module/sysfs 변경, DAX open을 하지 않는다.
 
 두 host에서 같은 CXL byte의 HPA가 같아야 한다. 주소 보정은 없다.
 Region0, dax32, 다른 세션의 VM·프로세스·파일을 건드리지 않는다. NFS와 중첩 lab은 쓰지 않는다.
-모든 명령은 NUMA0에서 실행한다. 빌드는 nice19·공유 quiet.lock·최대16 jobs다.
+모든 명령은 NUMA0에서 실행한다. 빌드는 nice19·공유 quiet.lock·8 jobs다.
 
 ## 산출물과 배치
 
@@ -19,12 +19,12 @@ Region0, dax32, 다른 세션의 VM·프로세스·파일을 건드리지 않는
 | 내용 | 장치 | 장치 안 offset | 크기 | HPA |
 |---|---|---:|---:|---:|
 | guest RAM | dax62.0 | 0 | 2 GiB | `0x4780000000` |
-| EPT 표 | dax63.0 | 0 | 16 MiB | `0x4800000000` |
-| metadata (owner/log/mailbox) | dax63.0 | 16 MiB | 64 MiB | `0x4801000000` |
+| EPT 표 | dax63.0 | 1968 MiB | 16 MiB | `0x487b000000` |
+| metadata (owner/log/mailbox) | dax63.0 | 1984 MiB | 64 MiB | `0x487c000000` |
 
 RAM은 고정 HVA `0x400000000000`에서 직접 MAP_SHARED한다.
 RAM이 두 장치에 걸치면 예약한 HVA에 MAP_FIXED로 이어 붙인다. memslot은 하나다.
-GPA page i의 집은 RAM 시작 offset + i×4096이며 위치 표가 없다.
+node0=0이면 GPA page i의 집은 RAM 시작 offset + i×4096이다. NUMA 모드는 아래 30d 절의 homes를 쓴다.
 EPT와 metadata는 각각 한 장치 안에 있어야 한다. EPT HPA는16 MiB 정렬,
 장치는 device_dax·align4096·단일 dev_pagemap·vmemmap_shift0이어야 한다.
 
@@ -37,8 +37,8 @@ M=$V/.local/metal/20261124-fast
 R=/home/ijkim/agent-sandbox-cxl-metal/fast-20261124
 N=(numactl --cpunodebind=0 --membind=0)
 P=(--devices dax62.0 dax63.0 --ram-device dax62.0 --ram-offset 0
-   --memory-mib 2048 --ept-device dax63.0 --ept-offset 0
-   --metadata-device dax63.0 --metadata-offset 16777216)
+   --memory-mib 2048 --ept-device dax63.0 --ept-offset 2063597568
+   --metadata-device dax63.0 --metadata-offset 2080374784)
 # 기존 ijkim SSH key로 연결하고 원격 실행만 운영자의 승인된 root 권한 사용.
 H=(--peer bud04 --ssh-command 'runuser -u ijkim -- ssh' --remote-exec-prefix 'sudo -n'
    --remote-root "$R")
@@ -236,7 +236,7 @@ runner는 자기 agent를 종료하고 기존 PID+starttime 검사로 양쪽 자
 | 1 | dax60.0 | dax61.0 | 19125 | 8–9 | 10–11 | 15 | 12 |
 | 2 | dax58.0 | dax59.0 | 19126 | 16–17 | 18–19 | 23 | 20 |
 
-EPT는 장치 offset0의16MiB, metadata는 offset16777216의64MiB다.
+모든 lane에서 EPT는 두 번째 장치 offset1968MiB의16MiB, metadata는 offset1984MiB의64MiB다. CXL 창은 span [0,4016MiB)다.
 각 lane은 CPU8N..8N+7만 사용한다. NUMA1 및 SMT sibling64–95를 사용하지 않는다.
 `flush8` 팔은 guest가 멈춰 있는 동안 자기 lane의8개 CPU를 모두 사용한다.
 lane0 시간 팔의 flush8 배치는0–7이다(26번의4–11에서 변경). 기본1-worker와 observer는 분리한다.
@@ -379,3 +379,95 @@ H=(--peer bud04 --ssh-command 'runuser -u ijkim -- ssh' --remote-exec-prefix 'su
 예상 시간은 `.codex-runs/27d.report.md`의 계산을 참조한다. hashes fault가 검출되지 않거나
 warm combo import RAM line 수가0이 아니면 중단한다. source의 preclean 이후 잔여 dirty는
 실제 line 수로 보고하며, idle도 kernel/heartbeat 때문에 전체 RAM 정리가0임을 뜻하지 않는다.
+
+
+## 30d guest NUMA driver
+
+`GUEST_NUMA_PLAN.md`의 고정 인터페이스를 따른다. `--node0-mib 0`(기본)은
+SRAT/SLIT/pool env를 넘기지 않으며 기존 고정 RAM 집을 유지한다. lane EPT/metadata 위치와
+`FC_CXL_WINDOW_BYTES=4211081216`은 모든 실행에 적용한다. `plan --lane N --node0-mib 1024`로
+DAX를 열지 않고 배치와 host별 env를 볼 수 있다. 예전 offset0/16MiB 배치는 preflight 전에 거절한다.
+
+`--node0-mib N`은 2MiB 배수, 4MiB 이상, RAM 미만이며 RAM은3GiB 이하다.
+`FC_GUEST_NODE0_BYTES=N*MiB`, `FC_GUEST_SLIT_REMOTE=14`(`--slit-remote`로 변경),
+`FC_POOL_FREE=offset:bytes,...`를 넘긴다. pool [0,N0) ∪ [RAM,4016MiB)를 2MiB로
+나눈 정렬 목록에서 A가 아래 절반, B가 위 절반을 갖는다. N0=1024이면1496개를748개씩 갖는다.
+`FC_POOL_STATE`는 hashes on, measure off인 정확성 실행에만 넘긴다.
+
+NUMA hop에는 `--demote-before-hop`을 함께 준다. 대기 중 `chunks=[],eager=true` tier 요청으로
+node0을 내린 뒤 resume → preclean(선택) → export/import → guest 확인 → pool 보존 확인 →
+`--promote-node0`이면 도착 VM의 `[0,N0/2MiB)`를 eager promote한다. tier마다 필요한 pause/resume은
+agent가 수행하고 `demotion/promotion.{receipt,control_ns,paused_ns}`에 따로 남긴다.
+`paused_ns`는 pause API 응답부터 resume API 응답까지, `receipt.total_ns`는 VMM tier 처리 시간이다.
+hop `stop_ns`는 source pause부터 receiver ACK까지이고 tier 시간은 포함하지 않는다.
+
+부팅 guest init은 `GUEST_NUMA_JSON {"nodes":[{"node":0,"cpulist":"0-1",
+"mem_total_kib":...,"mem_free_kib":...,"distance":[10,14]},...]}`를 serial에 한 번 쓴다.
+driver는 node0 CPU와 CPU 없는 node1, 양쪽 MemTotal>0, SLIT을 확인한다. `metal_build.py --package`는
+NUMA/ACPI_NUMA/X86_64_ACPI_NUMA가 켜진 guest kernel을 요구하고 새 probe/init/controller를 cpio에 넣는다.
+`--kvm-header PATH`로 합친 KVM ABI의 kvm_dax.h를 명시할 수 있다. 이전 cpio를 그대로 쓰면 안 된다.
+
+정확성에서 [N0−2MiB,N0), [N0+2MiB,N0+4MiB)를 memmap 예약한다. seed한 뒤 매 hop마다
+실제 C probe가 두2MiB 영역 전체를 검사하고 다음 epoch pattern으로 쓴다. 결과는 `numa_guest`에 남는다.
+시간 실행은 두 영역을 예약하거나 검사하지 않는다. `--dirty-node 0|1`(기본1)로 dirty 영역을 고른다.
+node0 dirty는128MiB, node1 dirty는N0+128MiB에서 시작한다(legacy는128MiB).
+크기가 선택 node를 벗어나거나 예약 영역과 겹치면 boot 전에 거절한다. NUMA suite는64MiB를 쓴다.
+
+매 정상 정확성 hop 뒤 양쪽 pool-state를 읽어 freeA/freeB/active VM homes 각각 중복이 없고
+서로 겹치지 않으며 합집합이 원래 pool과 같은지 검사한다. inactive source의 homes 사본을
+두 번째 owner로 세지 않는다. counts와 raw snapshot 파일 참조는 `pool_conservation`에 보존하고 promote 뒤에도 `pool_after_promotion`으로 전량 반환을 검사한다.
+`homes-tamper`는 실행 실패와 `METAL_HOMES_REJECT guest_stopped=true`가 모두 있어야
+`detected-stopped`다. hash reject, API 오류, timeout만으로는 성공 처리하지 않는다.
+
+NUMA 실행과 시간 실행의 root agent는 자신의 fc.pid에 해당하는
+`/sys/kernel/debug/kvm/<pid>-<fd>/pf_fixed` 한 개를 읽는다. import API 내부에서 resume하므로
+receiver retire/prepared 상태에서 import 직전에 읽고, guest heartbeat_check 뒤에 다시 읽는다.
+그 사이 stopped import 준비에서는 vCPU가 실행되지 않는다. path/raw counter/host-local ns/delta를 기록한다.
+이 구간에는 import 내부 작업과 guest 확인 명령의 EPT fault도 포함된다. 정확한 resume 직전 hook이
+필요하면 FC 범위에서 별도 논의해야 한다. 읽기 실패나 counter identity 변경은 실패 처리한다.
+`stop_ns`에는 receiver debugfs 관측 overhead도 들어간다. debugfs 준비는 운영자가 맡는다.
+
+`EPT_TIER_JSON`, import `stages_us.map_homes`/`homes`/`map_calls`, preinvalidate `premapped`를 수집한다.
+import homes는 새 mapping 수일 수 있다(미리 mapping한 경우0). VM 소유 homes는 성공한 내리기 영수증과
+정확성 pool-state로 구분한다. CXL 시간선은 controller monotonic clock에서 boot/demote/import/promote 뒤
+관측하며 `(RAM−N0)+VM homes×2MiB`다. 두 host의 free pool/EPT/metadata는 VM 사용량에 더하지 않는다.
+
+### 선택할 case와 실제 root 명령
+
+- `^numa-(correct|homes|regression)`4개: N0=1GiB에서 node0/node1 dirty 각각200왕복 hashes on combo,
+  homes-tamper2왕복(첫 거절에서 종료), N0=0 회귀200왕복. 기존 lane queue로 병렬 실행한다.
+- `^numa-time-`20개: N0=0/256/1024 × node0/node1 dirty(0은 한 종류) × combo × adopt/빈EPT ABAB.
+  모두200왕복, hashes off, lane0만 순차 실행하고 앞선 correctness cleanup 뒤 barrier를 둔다.
+- `^numa-swe-`2개: 선택 Gin SWE trace, N0=256/1024. 각 명령 직전/직후 node meminfo를 serial JSON과
+  guest archive의 `numa-*.meminfo`에 남긴다. 기본 `--only '.*'`에서는 이2개를 제외한다.
+
+병합 전 확인: base FC의 `retained()`/`memory_tier()` guard는 `FC_EPT_BASELINE=1` tier를 막는다.
+05:29 UTC에 읽기 전용으로 확인한30c 작업 patch에는 enabled guard와 baseline kernel tier 우회가
+추가되어 있다. 합친 binary에서 NUMA 시간 B arm도 확인한다. driver는 고정된 `FC_EPT_BASELINE`을
+그대로 쓰며30d는 FC/KVM patch를 수정하지 않는다.
+
+아래는 합친 FC/KVM과 새 cpio를 포함한 bundle을 **운영자가 준비한 뒤** 실행할 명령이다.
+경로는30d worktree 기준이며 bud04의 새 경로에 같은 code/bundle을 배포해야 한다.
+다른 session 디렉터리와 VM을 재사용하거나 정리하지 않는다. 이 명령은 Codex가 실행하지 않았다.
+
+```bash
+cd /home/ijkim/agent-sandbox-cxl-wt/30d
+V=$PWD/implementation/virtual_machine
+M=$V/.local/metal/20261124-numa
+R=/home/ijkim/agent-sandbox-cxl-metal/numa-20261124
+N=(numactl --cpunodebind=0 --membind=0)
+H=(--peer bud04 --ssh-command 'runuser -u ijkim -- ssh' --remote-exec-prefix 'sudo -n' --remote-root "$R")
+"${N[@]}" python3 "$V/metal.py" suite --lanes 0 1 2 "${H[@]}" --bundle "$M/bundle" \
+  --only '^numa-(correct|homes|regression)' --output "$M/numa-correct-01"
+"${N[@]}" python3 "$V/metal.py" suite --lanes 0 "${H[@]}" --bundle "$M/bundle" \
+  --only '^numa-time-' --output "$M/numa-time-01"
+# 선택 placement trace:
+"${N[@]}" python3 "$V/metal.py" suite --lanes 0 "${H[@]}" --bundle "$M/bundle" \
+  --only '^numa-swe-' --output "$M/numa-swe-01"
+"${N[@]}" python3 "$V/metal_report.py" "$M/numa-correct-01" "$M/numa-time-01" \
+  --json "$M/numa-comparison.json" --markdown "$M/numa-comparison.md"
+```
+
+보고서는 기존 first/steady median/p90 표를 유지하고 N0별 VM stop, 내리기 ms/chunk, import mapping,
+올리기, pf_fixed, CXL 사용량을 별도 NUMA 표로 낸다. 전체 관측 시간선도 JSON/Markdown에 남는다.
+미측정 값은 공란이며 mock/파일 시험을 실제 VM 수치로 넣지 않는다.

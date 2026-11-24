@@ -197,6 +197,49 @@ class ReportTests(unittest.TestCase):
             self.assertIn('| 0 MiB | 4 MiB | 256 MiB |',text)
             self.assertIn('Dirty MiB',text)
 
+    def test_numa_receipts_mapping_tiers_pf_fixed_and_capacity_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);folder=root/'lane0'/'numa-time-n256-combo-A1';folder.mkdir(parents=True)
+            tier=dict(demoted=128,promoted=0,node0_demoted=128,node0_promoted=0,homes=128,free=428,
+                      copy_ns=1000000,map_ns=2000000,kvm_ns=3000000,eager_pages=65536,total_ns=6400000)
+            hop=dict(source='A',destination='B',epoch=2,stop_ns=12000000,
+                     demotion=dict(receipt=tier,control_ns=8000000,paused_ns=7000000),
+                     promotion=dict(receipt=dict(tier,homes=0,node0_demoted=0,node0_promoted=128,total_ns=12800000)),
+                     receiver=dict(import_timing=dict(total_us=100,stages_us=dict(map_homes=20),homes=0,map_calls=1)),
+                     preclean=dict(peer=dict(premapped=128)),pf_fixed=dict(delta=0),
+                     cxl_import=dict(homes=128,cxl_bytes=2048*metal.MIB),cxl_promote=dict(cxl_bytes=1792*metal.MIB))
+            timeline=[dict(monotonic_ns=100,event='boot',role='A',epoch=1,homes=0,cxl_bytes=1792*metal.MIB),
+                      dict(monotonic_ns=200,event='demote',role='A',epoch=1,homes=128,cxl_bytes=2048*metal.MIB)]
+            report=dict(arguments=dict(node0_mib=256,dirty_mib=64,dirty_node=0,measure=True),transitions=[hop],cxl_timeline=timeline)
+            (folder/'report.json').write_text(json.dumps(report))
+            (root/'suite.json').write_text(json.dumps(dict(cases=[dict(name=folder.name,lane=0,result='passed')],result='passed')))
+            result=metal_report.compare([root]);metrics={r['metric']:r['median'] for r in result['timing']}
+            self.assertEqual(metrics['demotion_per_chunk_ns'],50000)
+            self.assertEqual(metrics['import.map_homes_ns'],20000)
+            self.assertEqual(metrics['import_map_calls'],1)
+            self.assertEqual(metrics['import_homes'],0)
+            self.assertEqual(metrics['vm_homes'],128)
+            self.assertEqual(metrics['preinvalidate_premapped'],128)
+            self.assertEqual(metrics['promotion_per_chunk_ns'],100000)
+            self.assertEqual(metrics['pf_fixed'],0)
+            self.assertEqual(len(result['cxl_timeline']),2)
+            text=metal_report.markdown(result)
+            self.assertIn('N0 MiB',text);self.assertIn('Demote ms/chunk',text)
+            self.assertIn('Mapping ms',text);self.assertIn('CXL usage timeline',text)
+            self.assertIn('1792.000',text)
+
+    def test_homes_fault_requires_its_own_stopped_marker(self):
+        self.assertFalse(metal.fault_detected('homes-tamper','METAL_HASH_REJECT guest_stopped=true'))
+        self.assertFalse(metal.fault_detected('homes-tamper','METAL_HOMES_REJECT guest_stopped=false'))
+        self.assertFalse(metal.fault_detected('homes-tamper','METAL_HOMES_REJECT guest_stopped=true-ish'))
+        self.assertTrue(metal.fault_detected('homes-tamper','prefix METAL_HOMES_REJECT guest_stopped=true\n'))
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'0002-final-vmm-log.bin'
+            path.write_text('EPT_TIER_JSON {"homes":128}\nMETAL_HOMES_REJECT guest_stopped=true\n')
+            records,faults=metal_report.log_records(Path(tmp),{})
+            self.assertEqual(records,[(None,'EPT_TIER_JSON',dict(homes=128))])
+            self.assertEqual(faults,['METAL_HOMES_REJECT guest_stopped=true'])
+
     def test_parser_truncated_line_missing_measurements_and_multiple_suites(self):
         with tempfile.TemporaryDirectory() as tmp:
             second=Path(tmp)/'suite';shutil.copytree(self.root,second)

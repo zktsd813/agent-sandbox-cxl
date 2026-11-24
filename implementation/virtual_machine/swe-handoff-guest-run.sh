@@ -84,6 +84,23 @@ while read -r OP ARG TOKEN EXTRA; do
             fi
             printf '{"event":"trace_heartbeat","label":"%s","pid":%s}\n' "$TOKEN" "$HEARTBEAT_PID"
             ;;
+        numa_seed)
+            STATUS=$(/lab/shared-probe numa-seed "$EXTRA")
+            printf '{"event":"trace_numa_seed","label":"%s","status":%s}\n' "$TOKEN" "$STATUS"
+            ;;
+        numa_check)
+            STATUS=$(/lab/shared-probe numa-check "${EXTRA%:*}" "${EXTRA#*:}")
+            printf '{"event":"trace_numa_check","label":"%s","status":%s}\n' "$TOKEN" "$STATUS"
+            ;;
+        numa_meminfo)
+            STATUS=$(/lab/shared-probe numa-meminfo)
+            MEM_INDEX=$NEXT
+            [ "$EXTRA" != after ] || MEM_INDEX=$((NEXT - 1))
+            for node in /sys/devices/system/node/node[0-9]*; do
+                cat "$node/meminfo" > "$R/numa-${MEM_INDEX}-${EXTRA}-${node##*/}.meminfo"
+            done
+            printf '{"event":"trace_numa_meminfo","label":"%s","position":"%s","index":%s,"status":%s}\n' "$TOKEN" "$EXTRA" "$MEM_INDEX" "$STATUS"
+            ;;
         heartbeat_check)
             /lab/shared-probe heartbeat-status "${EXTRA%:*}" "${EXTRA#*:}" > /ram/heartbeat-status
             STATUS=$(cat /ram/heartbeat-status)

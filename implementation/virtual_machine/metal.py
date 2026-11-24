@@ -32,6 +32,9 @@ BASE = 0x2880000000
 DAX_BYTES = 2*1024**3
 EPT_BYTES = 16*MIB
 META_BYTES = 64*MIB
+CHUNK = 2*MIB
+WINDOW_BYTES = 2*DAX_BYTES-EPT_BYTES-META_BYTES
+NO_HOME = (1<<64)-1
 MAX_FRAME = 32*MIB
 
 def sha(data): return hashlib.sha256(data).hexdigest()
@@ -72,7 +75,15 @@ def layout(devices, ram_device, ram_offset, ram_bytes, ept_device, ept_offset, m
                 ram=ram,ept=ept,metadata=metadata)
 
 def get_layout(a):
-    return layout(a.devices,a.ram_device,a.ram_offset,a.memory_mib*MIB,a.ept_device,a.ept_offset,a.metadata_device,a.metadata_offset)
+    result=layout(a.devices,a.ram_device,a.ram_offset,a.memory_mib*MIB,a.ept_device,a.ept_offset,a.metadata_device,a.metadata_offset)
+    window_end=result['ram']['phys']+WINDOW_BYTES
+    require(window_end<=result['ept']['phys'] and window_end<=result['metadata']['phys'], 'CXL window overlaps EPT/metadata')
+    require(window_end<=result['phys_base']+result['device_bytes'],'CXL window exceeds device span')
+    validate_node0(getattr(a,'node0_mib',0),a.memory_mib)
+    if getattr(a,'node0_mib',0):require(result['ram']['pool_offset']==0,'NUMA RAM must begin at device span offset 0')
+    require(10<=getattr(a,'slit_remote',14)<=255,'SLIT remote distance must be 10..255')
+    result['window_bytes']=WINDOW_BYTES
+    return result
 
 # Keep all lane placement, CPU roles and naming here. Default flush uses CPU4
 # within each eight-core lane; flush8 reuses all eight CPUs while the guest is paused.
@@ -81,7 +92,7 @@ def lane_resources(number):
     base=8*number;ram=62-2*number;ept=ram+1
     return dict(lane=number,devices=[f'dax{ram}.0',f'dax{ept}.0'],
         ram_device=f'dax{ram}.0',ram_offset=0,memory_mib=2048,
-        ept_device=f'dax{ept}.0',ept_offset=0,metadata_device=f'dax{ept}.0',metadata_offset=EPT_BYTES,
+        ept_device=f'dax{ept}.0',ept_offset=1968*MIB,metadata_device=f'dax{ept}.0',metadata_offset=1984*MIB,
         port=19124+number,cpus=list(range(base,base+8)),main_cpus=[base,base+1],
         vcpu_cpus=[base+2,base+3],observer_cpu=base+7,flush_cpu=base+4,flush_cpus=list(range(base,base+8)))
 
@@ -168,7 +179,7 @@ class LogTail:
         lines=(self.pending+data).split('\n');self.pending=lines.pop()
         for line in lines:
             require('Kernel panic' not in line and 'TRACE_FATAL' not in line,'Guest failed: '+line)
-            for marker in ['RESTORE_TIMING ', 'GUEST_ACK_JSON ', 'EPT_RELEASE_JSON ', 'NONCOHERENT_JSON ']:
+            for marker in ['RESTORE_TIMING ', 'GUEST_ACK_JSON ', 'EPT_RELEASE_JSON ', 'NONCOHERENT_JSON ', 'EPT_TIER_JSON ', 'GUEST_NUMA_JSON ']:
                 if marker in line:
                     self.rows.append((marker.strip(),json.loads(line.split(marker,1)[1])));break
             else:
@@ -188,9 +199,10 @@ class LogTail:
 
 class Agent:
     """One run-scoped process per host; one full-duplex TCP connection."""
-    def __init__(self, directory, token, hashes=False, heartbeat=False):
+    def __init__(self, directory, token, hashes=False, heartbeat=False, pf_fixed=False):
         self.directory=Path(directory);self.token=token;self.hashes=hashes;self.heartbeat=heartbeat
         self.guest=LogTail(self.directory/'fc.log');self.vmm=LogTail(self.directory/'vmm.log')
+        self.pf_fixed=pf_fixed
         self.peer=None;self.ready=threading.Event();self.replies=queue.Queue();self.send_lock=threading.Lock()
     def attach(self, connection):
         self.peer=connection;connection.settimeout(None);connection.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
@@ -222,6 +234,10 @@ class Agent:
                         require(0<len(packet)<65536,'State packet bounds')
                         (self.directory/'ept.packet').write_bytes(packet)
                         if message['proof'] is not None:(self.directory/'proof.json').write_text(message['proof'])
+                        before=None
+                        if self.pf_fixed:
+                            self.action('EptAdoptRetire')
+                            before=read_pf_fixed(self.directory)
                         self.action('EptAdoptImport')
                         timing=self.vmm.wait('RESTORE_TIMING',lambda r:r['scope']=='ept_import',5)
                         ack=None
@@ -229,13 +245,23 @@ class Agent:
                             ack=self.vmm.wait('GUEST_ACK_JSON',lambda r:r['import_start']==timing['start_ns'],6)
                             require(ack.get('ack') is not None,'Guest ACK timeout')
                         ram_import=self.vmm.wait('NONCOHERENT_JSON',lambda r:r['event']=='import',5)
-                        result=dict(ram_import=ram_import,ok=True,wire_bytes=len(raw)+4,packet_sha256=sha(packet),packet_received_ns=received,import_timing=timing,guest_ack=ack)
+                        result=dict(pf_fixed_before_resume=before,ram_import=ram_import,ok=True,wire_bytes=len(raw)+4,packet_sha256=sha(packet),packet_received_ns=received,import_timing=timing,guest_ack=ack)
                     else:raise RuntimeError('Unknown peer operation')
                     self.send(dict(ok=True,result=result))
                 except Exception as e:self.send(dict(ok=False,error=str(e)))
         except Exception as e:self.replies.put(e)
     def command(self, message):
         op=message['op']
+        if op=='pf_fixed':return read_pf_fixed(self.directory)
+        if op=='tier':
+            (self.directory/'tier.json').write_text(json.dumps(dict(chunks=message['chunks'],eager=message['eager'])))
+            started=time.monotonic_ns()
+            api(self.directory,'/vm','PATCH',dict(state='Paused'))
+            paused=time.monotonic_ns()
+            self.action('MemoryTier')
+            receipt=self.vmm.wait('EPT_TIER_JSON',lambda r:True,180)
+            api(self.directory,'/vm','PATCH',dict(state='Resumed'))
+            return dict(receipt=receipt,control_ns=time.monotonic_ns()-started,paused_ns=time.monotonic_ns()-paused)
         if op=='api':return api(self.directory,message['path'],message['method'],message['body'])
         if op=='write':
             (self.directory/message['name']).write_bytes(base64.b64decode(message['data'],validate=True));return {}
@@ -274,7 +300,7 @@ class Agent:
         raise RuntimeError('Unknown agent command: '+op)
 
 def agent_main(a):
-    agent=Agent(a.directory,a.token,a.hashes,a.heartbeat)
+    agent=Agent(a.directory,a.token,a.hashes,a.heartbeat,a.pf_fixed)
     if a.bind:
         listener=socket.socket();listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
         listener.bind((a.bind,a.port));listener.listen(1);listener.settimeout(60)
@@ -462,11 +488,12 @@ class Metal(HandoffController):
             FC_METAL_EPOCH_DIR=s.directory,FC_RESTORE_TIMING='1',FC_DIRTY_LEDGER='1',FC_NONCOHERENT='1',FC_NONCOHERENT_NODE='1' if role=='A' else '2',
             FC_EPT_ADOPT='1',FC_EPT_BASELINE=str(int(a.baseline)),FC_EPT_PACKET=s.directory+'/ept.packet',
             FC_EPT_DEVICE=l['ept']['device'],FC_EPT_OFFSET=str(l['ept']['offset']),FC_EPT_PHYS=str(l['ept']['phys']),
-            FC_EPT_DATA_BASE=str(l['ram']['phys']),FC_EPT_DATA_BYTES=str(l['ram']['bytes']),
+            FC_EPT_DATA_BASE=str(l['ram']['phys']),FC_EPT_DATA_BYTES=str(l['ram']['bytes']),FC_CXL_WINDOW_BYTES=str(l['window_bytes']),
             FC_METADATA_DEVICE=l['metadata']['device'],FC_METAL_DAX_DEVICES=','.join(l['devices']),
             FC_VCPU_CPU=str(selected_lane(a)['vcpu_cpus'][0]),FC_ACK_CPU=str(selected_lane(a)['observer_cpu']),
             FC_FLUSH_CPUS=a.flush_cpus,FC_RELEASE_INVALIDATE=str(int(a.release_invalidate)),
             FC_EPT_TIER_REQUEST=s.directory+'/tier.json',FC_EPT_FAIL=a.fail or '',FC_METAL_WORKLOAD=a.workload or 'swe')
+        env.update(numa_environment(a,role,s.directory))
         if a.hashes:env.update(FC_METAL_PROOF=s.directory+'/proof.json',FC_METAL_PAGE_HASH=str(b/'page-hash'))
         if a.workload:env.update(FC_BENCH_EPOCH_GPA=str(64*MIB),FC_BENCH_INITIAL_EPOCH='1')
         image_path=b/(a.name+'.raw')
@@ -474,14 +501,15 @@ class Metal(HandoffController):
         s.api_sock=lane_socket(s.directory,getattr(a,'lane',None) or 0)
         self.shell(role,f'test ! -e {shlex.quote(s.directory)}\nmkdir -p {shlex.quote(s.directory)}\nmkfifo {s.directory}/input\nln -s {shlex.quote(str(image_path))} {s.directory}/data.raw\nrm -f {s.api_sock}\nln -s {s.api_sock} {s.directory}/api.sock','worker-directory')
         self.write_bytes(role,s.directory+'/environment.json',json.dumps(env).encode())
-        launch='unset FC_DIRTY_ORACLE FC_DIRTY_OUTPUT FC_METAL_PROOF FC_METAL_PAGE_HASH FC_BENCH_EPOCH_GPA\n'
+        launch='unset FC_DIRTY_ORACLE FC_DIRTY_OUTPUT FC_METAL_PROOF FC_METAL_PAGE_HASH FC_BENCH_EPOCH_GPA FC_GUEST_NODE0_BYTES FC_GUEST_SLIT_REMOTE FC_POOL_FREE FC_POOL_STATE\n'
         launch+='\n'.join('export '+shlex.quote(k+'='+v) for k,v in env.items())
         launch+='\ncd '+shlex.quote(s.directory)+'\nexec '+quoted([b/'firecracker','--no-seccomp','--api-sock',s.api_sock,'--log-path',s.directory+'/vmm.log'])+'\n'
         self.write_bytes(role,s.directory+'/launch.sh',launch.encode())
         self.shell(role,f'nohup bash -c {shlex.quote("exec 3<>"+s.directory+"/input; exec bash "+s.directory+"/launch.sh <&3")} > {s.directory}/fc.log 2> {s.directory}/stderr.log &\np=$!\npython3 - "$p" {s.directory}/fc.pid <<\'PID\'\nimport pathlib,sys\np=sys.argv[1];text=pathlib.Path("/proc/"+p+"/stat").read_text();start=text[text.rfind(")")+2:].split()[19];pathlib.Path(sys.argv[2]).write_text(p+" "+start+"\\n")\nPID\nfor i in $(seq 1 1000); do test ! -S {s.directory}/api.sock || exit 0; kill -0 "$p"; sleep .02; done\nexit 1','launch')
         self.active.append((role,s.directory));self.launches.append(dict(role=role,epoch=1,directory=s.directory))
         bootargs='console=ttyS0 loglevel=4 reboot=k panic=1 pci=off rdinit=/init'
-        if a.workload:bootargs+=guest_reservations(a.workload,a.dirty_mib,a.memory_mib)+' nmi_watchdog=0'
+        bootargs+=guest_reservations(a.workload,a.dirty_mib,a.memory_mib,a.node0_mib,a.dirty_node,a.hashes and not a.measure)
+        bootargs+=f' lab_node0_mib={a.node0_mib} lab_dirty_gpa={dirty_gpa(a.node0_mib,a.dirty_node)} nmi_watchdog=0'
         for path,body in [('/machine-config',dict(vcpu_count=a.vcpus,mem_size_mib=a.memory_mib,track_dirty_pages=True)),
             ('/boot-source',dict(kernel_image_path=str(b/'l2-vmlinux'),initrd_path=str(b/(a.name+'-initramfs.cpio')),boot_args=bootargs)),
             ('/drives/data',dict(drive_id='data',path_on_host='data.raw',is_root_device=False,is_read_only=True,cache_type='Writeback',io_engine='Async'))]:
@@ -491,6 +519,11 @@ class Metal(HandoffController):
         script='import sys;sys.path.insert(0,sys.argv[1]);import metal,json;print(json.dumps(metal.pin_threads(sys.argv[2],int(sys.argv[3]),int(sys.argv[4]))))'
         self.shell(role,quoted(['python3','-c',script,code,s.directory,str(a.vcpus),str(getattr(a,'lane',None) or 0)]),'pin-threads')
         ready=self.event(s,'trace_ready')
+        raw=self.fetch_bytes(role,s.directory+'/fc.log','boot-numa').decode(errors='replace')
+        numa=[json.loads(line.split('GUEST_NUMA_JSON ',1)[1]) for line in raw.splitlines() if 'GUEST_NUMA_JSON ' in line]
+        require(len(numa)==1,'Expected one GUEST_NUMA_JSON boot record')
+        validate_guest_numa(numa[0],a.node0_mib,a.slit_remote)
+        ready['numa']=numa[0]
         return ready
     def promote_metal(self,s):
         self.pause(s);l=self.layout
@@ -510,6 +543,7 @@ class Metal(HandoffController):
             argv+=['--bind',self.args.b_ip] if role=='B' else ['--peer-ip',self.args.b_ip]
             if self.args.hashes:argv+=['--hashes']
             if self.args.workload:argv+=['--heartbeat']
+            if self.args.measure or self.args.node0_mib:argv+=['--pf-fixed']
             log=(self.out/('agent-'+role+'.stderr')).open('w');self.agent_logs.append(log)
             self.agents[role]=AgentClient(self.host_command(role,argv),log)
             ready=self.agents[role].read(60);require(('listening' in ready) if role=='B' else ready.get('ready'),'Agent startup failed')
@@ -529,7 +563,9 @@ class Metal(HandoffController):
         received=time.monotonic_ns();require(receipt.get('ok',True),'Guest event failed')
         row=dict(file=self.raw('guest',json.dumps(receipt)+'\n'),receipt=receipt,vm=s.vm,role=s.role,tier=s.tier,epoch=s.epoch,
                  operation=operation,arguments=list(args),host_send_ns=sent,host_receive_ns=received)
-        self.commands.append(row);return row
+        self.commands.append(row)
+        require(receipt.get('status',{}).get('ok',True),'Guest payload verification failed')
+        return row
     def hop(self,s):
         source=s.role;dest='B' if source=='A' else 'A';target=self.workers[dest]
         pause_request_ns=time.monotonic_ns()
@@ -622,14 +658,150 @@ def dirty_mib(value):
     if not 0<=n<=1024:raise argparse.ArgumentTypeError('dirty MiB must be 0..1024')
     return n
 
-def guest_reservations(workload,dirty,memory_mib):
+def validate_node0(node0,memory):
+    require(node0==0 or (4<=node0<memory<=3072 and node0%2==0), 'node0 MiB must be 0 or even, >=4, < RAM <=3072')
+
+
+def pool_chunks(node0,memory=2048):
+    validate_node0(node0,memory)
+    require(memory*MIB<=WINDOW_BYTES,'RAM exceeds CXL window')
+    return list(range(0,node0*MIB,CHUNK))+list(range(memory*MIB,WINDOW_BYTES,CHUNK))
+
+
+def pool_spec(chunks):
+    ranges=[]
+    for offset in chunks:
+        if ranges and ranges[-1][0]+ranges[-1][1]==offset:ranges[-1][1]+=CHUNK
+        else:ranges.append([offset,CHUNK])
+    return ','.join(f'{offset}:{size}' for offset,size in ranges)
+
+
+def numa_environment(a,role,directory):
+    if not a.node0_mib:return {}
+    chunks=pool_chunks(a.node0_mib,a.memory_mib);half=len(chunks)//2
+    env=dict(FC_GUEST_NODE0_BYTES=str(a.node0_mib*MIB),FC_GUEST_SLIT_REMOTE=str(a.slit_remote),
+             FC_POOL_FREE=pool_spec(chunks[:half] if role=='A' else chunks[half:]))
+    if getattr(a,'hashes',False) and not getattr(a,'measure',False):env['FC_POOL_STATE']=str(Path(directory)/'pool-state.json')
+    return env
+
+
+def validate_guest_numa(row,node0,remote):
+    nodes=row['nodes']
+    require([n['node'] for n in nodes]==([0,1] if node0 else [0]),'Guest NUMA nodes differ from requested topology')
+    require(bool(nodes[0]['cpulist']),'Guest node 0 has no CPUs')
+    if node0:
+        require(not nodes[1]['cpulist'],'Guest node 1 must be CPU-less')
+        require([n['distance'] for n in nodes]==[[10,remote],[remote,10]],'Guest SLIT mismatch')
+        require(all(n['mem_total_kib']>0 for n in nodes),'Guest NUMA memory missing')
+
+
+def check_conservation(states,node0,memory,owner,assigned=None):
+    expected=set(pool_chunks(node0,memory));sets=[]
+    for role in ['A','B']:
+        values=states[role]['free']
+        require(len(values)==len(set(values)),role+' duplicate free chunks')
+        sets.append(set(values))
+    entries=states[owner]['homes'];homes=[home for home in entries if home!=NO_HOME]
+    expected_homes=node0//2 if assigned is None else assigned
+    require(len(entries)==node0//2 and len(homes)==expected_homes,'Unexpected assigned VM homes')
+    require(len(homes)==len(set(homes)),'Duplicate VM homes')
+    sets.append(set(homes))
+    require(all(not left & right for i,left in enumerate(sets) for right in sets[:i]),'Pool ownership overlaps')
+    require(set.union(*sets)==expected,'Pool chunks lost or foreign')
+    return dict(ok=True,pool=len(expected),free_A=len(sets[0]),free_B=len(sets[1]),homes=len(homes),owner=owner)
+
+
+def read_pf_fixed(directory,debugfs=Path('/sys/kernel/debug/kvm')):
+    # The VM is prepared/retired and stopped before import; no vCPU runs between
+    # this sample and import's internal resume. Never subtract clocks across hosts.
+    pid=int((Path(directory)/'fc.pid').read_text().split()[0])
+    paths=list(debugfs.glob(f'{pid}-*/pf_fixed'))
+    require(len(paths)==1,'Expected one readable KVM pf_fixed for owned PID '+str(pid))
+    return dict(path=str(paths[0]),value=int(paths[0].read_text().strip()),monotonic_ns=time.monotonic_ns())
+
+
+def dirty_gpa(node0,node):
+    return (128+(node0 if node==1 else 0))*MIB
+
+
+def guest_reservations(workload,dirty,memory_mib,node0=0,dirty_node=1,verify=False):
+    validate_node0(node0,memory_mib)
     require(0<=dirty<=1024,'dirty MiB must be 0..1024')
     spans=[(64,2,'heartbeat')] if workload else []
-    if workload=='dirty' and dirty:spans.append((128,dirty,'payload'))
+    if node0 and verify:spans.extend([(node0-2,2,'node0 check'),(node0+2,2,'node1 check')])
+    if workload=='dirty' and dirty:
+        start=dirty_gpa(node0,dirty_node)//MIB
+        if node0:require((start+dirty<=node0 if dirty_node==0 else start>=node0),'dirty reservation outside selected node')
+        spans.append((start,dirty,'payload'))
     for i,(start,size,label) in enumerate(spans):
         require(start+size<=memory_mib,label+' reservation outside guest RAM')
         require(all(start+size<=other or other+count<=start for other,count,_ in spans[:i]),'guest reservations overlap')
     return ''.join(f' memmap={size}M${start}M' for start,size,_ in spans)
+
+
+def numa_cases():
+    combo=dict(preclean=True,release_invalidate=True,vcpus=2,flush_cpus='4',iterations=200,
+               demote_before_hop=True,promote_node0=True,node0_mib=1024,dirty_mib=64)
+    cases=[('numa-correct-node0',dict(combo,workload='dirty',dirty_node=0,hashes=True)),
+           ('numa-correct-node1',dict(combo,workload='dirty',dirty_node=1,hashes=True)),
+           ('numa-homes-tamper',dict(combo,workload='dirty',hashes=True,fail='homes-tamper',iterations=2)),
+           ('numa-regression-node0-zero',dict(workload='dirty',node0_mib=0,hashes=True,iterations=200,preclean=True,release_invalidate=True))]
+    for node0 in [0,256,1024]:
+        for dirty_node in ([1] if node0==0 else [0,1]):
+            for arm in ['A1','B1','A2','B2']:
+                cases.append((f'numa-time-n{node0}-dirty-node{dirty_node}-combo-{arm}',dict(combo,workload='dirty',
+                    node0_mib=node0,dirty_node=dirty_node,measure=True,hashes=False,baseline=arm.startswith('B'),
+                    promote_node0=bool(node0),demote_before_hop=bool(node0))))
+    # Optional placement traces are explicit --only opt-in; see select_suite_cases.
+    for node0 in [256,1024]:
+        cases.append((f'numa-swe-n{node0}',dict(combo,workload=None,node0_mib=node0,hashes=True,guest_meminfo=True)))
+    return cases
+
+
+def capacity_sample(report,a,homes,event,s):
+    used=(a.memory_mib-a.node0_mib)*MIB+homes*CHUNK
+    sample=dict(monotonic_ns=time.monotonic_ns(),event=event,role=s.role,epoch=s.epoch,homes=homes,cxl_bytes=used)
+    report['cxl_timeline'].append(sample)
+    return sample
+
+
+def numa_demote(c,s,report):
+    if not c.args.node0_mib or not c.args.demote_before_hop:return None
+    row=c.agents[s.role].call('tier',chunks=[],eager=True)
+    require(row['receipt']['homes']==c.args.node0_mib//2,'Demotion did not assign all homes')
+    capacity_sample(report,c.args,row['receipt']['homes'],'demote',s)
+    return row
+
+
+def pool_snapshot(c,s,assigned):
+    states={};files={}
+    for role,worker in c.workers.items():
+        states[role]=json.loads(c.fetch_bytes(role,worker.directory+'/pool-state.json','pool-state'))
+        files[role]=c.receipts[-1]['file']
+    return dict(check_conservation(states,c.args.node0_mib,c.memory_mib,s.role,assigned),state_files=files)
+
+
+def finish_numa_hop(c,s,row,report):
+    a=c.args
+    if a.measure or a.node0_mib:
+        before=row['receiver']['pf_fixed_before_resume'];after=c.agents[s.role].call('pf_fixed')
+        require(before['path']==after['path'] and after['value']>=before['value'],'KVM pf_fixed counter changed identity/reset')
+        row['pf_fixed']=dict(before_resume=before,after_guest=after,delta=after['value']-before['value'])
+    imported=row['receiver']['import_timing']
+    if a.node0_mib:
+        require(0<=imported['homes']<=a.node0_mib//2,'Import mapped homes outside node 0')
+        # Import may map zero new homes when preinvalidate premapped all of them.
+        # The successfully transferred VM still owns every assigned node-0 home.
+        row['cxl_import']=capacity_sample(report,a,row['demotion']['receipt']['homes'],'import',s)
+        if a.hashes:
+            row['pool_conservation']=pool_snapshot(c,s,a.node0_mib//2)
+        if a.promote_node0:
+            row['promotion']=c.agents[s.role].call('tier',chunks=list(range(a.node0_mib//2)),eager=True)
+            require(row['promotion']['receipt']['homes']==0,'Promotion did not return homes')
+            row['cxl_promote']=capacity_sample(report,a,0,'promote',s)
+            if a.hashes:row['pool_after_promotion']=pool_snapshot(c,s,0)
+    else:row['cxl_import']=capacity_sample(report,a,0,'import',s)
+
 
 def v2_cases():
     combo=dict(preclean=True,release_invalidate=True,vcpus=2,flush_cpus='4',dirty_mib=256,iterations=200)
@@ -649,7 +821,7 @@ def v2_cases():
 def select_suite_cases(pattern):
     try:match=re.compile(pattern)
     except re.error as e:raise RuntimeError('Invalid --only regex: '+str(e)) from e
-    cases=[(name,row) for name,row in suite_cases() if match.search(name)]
+    cases=[(name,row) for name,row in suite_cases() if match.search(name) and (pattern!='.*' or not name.startswith('numa-swe-'))]
     require(cases,'--only matched no suite cases: '+pattern)
     return cases
 
@@ -679,12 +851,13 @@ def suite_cases():
         for arm in ['A1','B1','A2','B2']:
             cases.append(('time-'+mode+'-'+arm,dict(workload='dirty',measure=True,baseline=arm.startswith('B'),
                 flush_cpus=cpus,preclean=preclean,release_invalidate=release,heartbeat_poll_us=50)))
-    return cases+v2_cases()
+    return cases+v2_cases()+numa_cases()
 
 def suite_trial(a,root,name,changes,lane):
     trial=configure_lane(copy.copy(a),lane);trial.command='run';trial.output=root/f'lane{lane}'/name
     trial.output.parent.mkdir(exist_ok=True)
     trial.workload=None;trial.hashes=False;trial.measure=False;trial.baseline=False;trial.fail=None
+    trial.node0_mib=0;trial.promote_node0=False;trial.demote_before_hop=False;trial.dirty_node=1;trial.guest_meminfo=False
     trial.dirty_mib=256;trial.tier_chunks='0';trial.tier_pre_demote=False;trial.vcpus=2;trial.preclean=False;trial.release_invalidate=False
     for key,value in changes.items():
         if key=='flush_cpus':
@@ -706,6 +879,11 @@ def suite_root_evidence(trial):
         evidence[role]=json.loads(raw)
     trial.root_evidence=trial.output.parent/(trial.output.name+'-root.json');save(trial.root_evidence,evidence)
 
+def fault_detected(fault,logs):
+    marker='METAL_HOMES_REJECT' if fault=='homes-tamper' else 'METAL_HASH_REJECT'
+    return re.search(re.escape(marker)+r' guest_stopped=true(?:\s|$)',logs) is not None
+
+
 def suite_case(trial):
     """One case owns its lane through cleanup; failures become queue results."""
     import fcntl
@@ -722,9 +900,9 @@ def suite_case(trial):
     outcome='failed'
     if trial.fail:
         logs=''.join(p.read_text(errors='replace') for p in trial.output.glob('*final-vmm-log*'))
-        if error and 'METAL_HASH_REJECT guest_stopped=true' in logs and not row.get('cleanup_error'):
+        if error and fault_detected(trial.fail,logs) and not row.get('cleanup_error'):
             outcome='detected-stopped'
-        else:error='Fault was not detected at the stopped hash boundary: '+str(error)
+        else:error='Fault was not detected at the required stopped boundary: '+str(error)
     elif error is None and row.get('result')=='passed':outcome='passed'
     else:error=error or row.get('error') or 'Missing passed report'
     result=dict(result=outcome,report=str(path))
@@ -803,7 +981,10 @@ def run_trial(a):
     require(not a.fail or a.workload in ['dirty','race'],'Fault injection only for synthetic workloads')
     require(not a.fail or a.hashes,'Fault runs require hashes')
     require(a.tier_chunks=='0' or not a.baseline,'Tier split needs retained EPT')
-    guest_reservations(a.workload,a.dirty_mib,a.memory_mib)
+    guest_reservations(a.workload,a.dirty_mib,a.memory_mib,a.node0_mib,a.dirty_node,a.hashes and not a.measure)
+    require(not a.node0_mib or a.demote_before_hop,'NUMA handoff needs --demote-before-hop')
+    require(not a.promote_node0 or a.node0_mib,'--promote-node0 needs --node0-mib')
+    require(a.fail!='homes-tamper' or a.node0_mib,'homes-tamper needs node 0')
     require(a.iterations>0,'iterations must be positive')
     require(0<a.heartbeat_poll_us<=100,'heartbeat poll must be 1..100us')
     require(a.fail!='release-invalidate' or a.release_invalidate,'release-invalidate fault needs its mode')
@@ -821,9 +1002,9 @@ def run_trial(a):
         baseline=a.baseline,arguments={k:str(v) if isinstance(v,Path) else v for k,v in vars(a).items()},
         timing='CLOCK_MONOTONIC: local source pause-to-send + run-start agent RTT median/2 estimate + local receive-to-guest-ACK; no subtraction across host clocks',
         transitions=c.transitions,receipts=c.receipts,launches=c.launches,control_commands=c.commands,
-        commands=c.trace_commands,trace=c.trace,scope='physical hosts; explicit shared HPA; no nested or L0 oracle')
+        commands=c.trace_commands,trace=c.trace,cxl_timeline=[],scope='physical hosts; explicit shared HPA; no nested or L0 oracle')
     from experiment_sources import record_sources
-    report['source_hashes'],report['source_reference']=record_sources(HERE,['metal.py','metal_probe.c','firecracker.patch','kvm-dax-state.patch','shared_probe.c','swe-handoff-guest-run.sh','verify_swe_handoff.py'])
+    report['source_hashes'],report['source_reference']=record_sources(HERE,['metal.py','metal_probe.c','firecracker.patch','kvm-dax-state.patch','shared_probe.c','swe-handoff-l2-init.sh','swe-handoff-guest-run.sh','verify_swe_handoff.py'])
     try:
         save(c.out/'report.json',report)
         initialize_run(a,l,report['initialization'])
@@ -838,16 +1019,23 @@ def run_trial(a):
             mode+='@'+str(a.heartbeat_poll_us)
             report['heartbeat']=c.trace_command(s,'heartbeat',mode,event='trace_heartbeat')
         c.promote_metal(s)
+        capacity_sample(report,a,0,'boot',s)
+        if a.node0_mib and a.hashes:
+            report['numa_seed']=c.trace_command(s,'numa_seed','1',event='trace_numa_seed')
         if a.workload:
             for _ in range(a.iterations*2):
                 if a.tier_chunks!='0': set_tier(c,s,selected_tiers(c),a.tier_start,a.tier_refault=='eager')
                 if a.tier_pre_demote:set_tier(c,s,0,0,False)
+                demotion=numa_demote(c,s,report)
                 preclean=clean_metal(c,s) if a.preclean else None
                 row=c.hop(s)
-                row['preclean']=preclean
+                row.update(preclean=preclean,demotion=demotion)
                 row['ram_maintenance']=ram_receipt(row,a.preclean,a.release_invalidate,len(c.transitions)>1)
                 row['guest']=c.trace_command(s,'heartbeat_check',f'{s.epoch}:{int(a.workload=="dirty")}',event='trace_heartbeat_check')
+                if a.node0_mib and a.hashes:
+                    row['numa_guest']=c.trace_command(s,'numa_check',f'{s.epoch-1}:{s.epoch}',event='trace_numa_check')
                 row['controller_pause_to_verified_ns']=row['guest']['host_receive_ns']-row['pause_request_ns']
+                finish_numa_hop(c,s,row,report)
                 save(c.out/'report.json',report)
         else:
             source=c.bundle/'traces'/(a.name+'.traj.json')
@@ -856,9 +1044,16 @@ def run_trial(a):
             heavy=read_json(c.bundle/'heavy.json')['indices'][a.name];report['boundaries']=heavy
             for command in c.trace['commands']:
                 if command['index'] in heavy:
-                    c.hop(s)['before_command']=command['index']
+                    demotion=numa_demote(c,s,report)
+                    preclean=clean_metal(c,s) if a.preclean else None
+                    hop=c.hop(s);hop.update(before_command=command['index'],demotion=demotion,preclean=preclean)
+                    if a.node0_mib and a.hashes:
+                        hop['numa_guest']=c.trace_command(s,'numa_check',f'{s.epoch-1}:{s.epoch}',event='trace_numa_check')
+                    finish_numa_hop(c,s,hop,report)
                     if a.tier_chunks!='0':set_tier(c,s,selected_tiers(c,command['index']),a.tier_start,a.tier_refault=='eager')
+                if a.guest_meminfo:c.trace_command(s,'numa_meminfo','before',event='trace_numa_meminfo')
                 row=c.trace_command(s,'run',command['index'],event='trace_end',timeout=int(c.trace['environment']['timeout'])+30)
+                if a.guest_meminfo:c.trace_command(s,'numa_meminfo','after',event='trace_numa_meminfo')
                 end=row['receipt'];require(end['rc']==(command['expected_returncode'] or 0) and not end['timed_out'],'SWE command failed')
                 row['guest_duration_s']=end['end_s']-end['start_s'];c.trace_commands.append(row)
                 if command['index'] in heavy and a.tier_chunks!='0':set_tier(c,s,0,0,False)
@@ -1118,6 +1313,8 @@ def arguments():
         q.add_argument('--devices',nargs='+')
         q.add_argument('--lane',type=int,choices=[0,1,2]);q.add_argument('--ram-device');q.add_argument('--ram-offset',type=lambda s:int(s,0))
         q.add_argument('--memory-mib',type=int)
+        q.add_argument('--node0-mib',type=int,default=0)
+        q.add_argument('--slit-remote',type=int,default=14)
         q.add_argument('--ept-device');q.add_argument('--ept-offset',type=lambda s:int(s,0))
         q.add_argument('--metadata-device');q.add_argument('--metadata-offset',type=lambda s:int(s,0))
     def hosts(q):
@@ -1142,14 +1339,18 @@ def arguments():
             q.add_argument('--flush-cpus');q.add_argument('--release-invalidate',action='store_true')
             q.add_argument('--heartbeat-poll-us',type=int,default=50)
             q.add_argument('--dirty-mib',type=dirty_mib,default=256)
-            q.add_argument('--fail',choices=['ram-invalidate','ram-writeback','ept-invalidate','ept-writeback','release-invalidate'])
+            q.add_argument('--dirty-node',type=int,choices=[0,1],default=1)
+            q.add_argument('--demote-before-hop',action='store_true')
+            q.add_argument('--promote-node0',action='store_true')
+            q.add_argument('--guest-meminfo',action='store_true')
+            q.add_argument('--fail',choices=['ram-invalidate','ram-writeback','ept-invalidate','ept-writeback','release-invalidate','homes-tamper'])
         if name=='suite':q.add_argument('--only',default='.*',help='Run case names matching this regex (search); no matches is an error')
         if name=='initialize':q.add_argument('--role',choices=['B'],required=True)
     q=sub.add_parser('idle');q.add_argument('--devices',nargs='+',required=True)
     q=sub.add_parser('inspect');q.add_argument('--lane',type=int,choices=[0,1,2]);q.add_argument('--devices',nargs='+');q.add_argument('--flush-cpus');hosts(q)
     q=sub.add_parser('agent');q.add_argument('--directory',type=Path,required=True);q.add_argument('--token',required=True)
     q.add_argument('--port',type=int,required=True);q.add_argument('--bind');q.add_argument('--peer-ip')
-    q.add_argument('--hashes',action='store_true');q.add_argument('--heartbeat',action='store_true')
+    q.add_argument('--hashes',action='store_true');q.add_argument('--heartbeat',action='store_true');q.add_argument('--pf-fixed',action='store_true')
     q=sub.add_parser('probe');hosts(q);q.add_argument('--probe-device',required=True);q.add_argument('--probe-offset',type=lambda s:int(s,0),required=True)
     q.add_argument('--probe-bytes',type=lambda s:int(s,0),required=True);q.add_argument('--output',type=Path,required=True)
     a=p.parse_args()
@@ -1179,7 +1380,8 @@ def arguments():
 
 def main():
     a=arguments()
-    if a.command=='plan':print(json.dumps(dict(layout=get_layout(a),resources=selected_lane(a)),indent=2))
+    if a.command=='plan':print(json.dumps(dict(layout=get_layout(a),resources=selected_lane(a),
+        numa_environment={role:numa_environment(a,role,Path('/run')/role) for role in ['A','B']}),indent=2))
     elif a.command=='inspect':print(json.dumps(inspect_host(a.devices,a.bundle,a.budget_gib,a.flush_cpus,a.lane or 0)))
     elif a.command=='preflight':
         result=preflight(a);print(json.dumps(result,indent=2));return bool(result['failures'])
