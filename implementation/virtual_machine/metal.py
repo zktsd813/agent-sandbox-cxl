@@ -136,8 +136,15 @@ def pin_threads(directory,vcpus,lane=0):
         if name.startswith('fc_vcpu '):vcpu_count+=1
     require(vcpu_count==vcpus,'Missing vCPU threads');return seen
 
-def api(directory, path, method, body):
-    payload=json.dumps(body).encode();s=socket.socket(socket.AF_UNIX);s.settimeout(180)
+def guest_debug_options():
+    return (' loglevel=7 ignore_loglevel softlockup_panic=1 sysctl.kernel.watchdog=1 watchdog_thresh=10'
+            ' sysctl.kernel.hung_task_timeout_secs=20 hung_task_panic=1'
+            ' sysctl.kernel.hung_task_all_cpu_backtrace=1 softlockup_all_cpu_backtrace=1'
+            ' rcupdate.rcu_cpu_stall_timeout=10 rcupdate.rcu_cpu_stall_suppress=0'
+            ' panic_on_warn=1 sysrq_always_enabled=1')
+
+def api(directory, path, method, body, timeout=180):
+    payload=json.dumps(body).encode();s=socket.socket(socket.AF_UNIX);s.settimeout(timeout)
     try:
         s.connect(os.path.realpath(Path(directory)/'api.sock'))
         s.sendall(f'{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len(payload)}\r\nConnection: close\r\n\r\n'.encode()+payload)
@@ -204,6 +211,7 @@ class Agent:
         self.directory=Path(directory);self.token=token;self.hashes=hashes;self.heartbeat=heartbeat
         self.guest=LogTail(self.directory/'fc.log');self.vmm=LogTail(self.directory/'vmm.log')
         self.pf_fixed=pf_fixed;self.pf_before=None
+        self.diagnostic_lock=threading.Lock();self.diagnosed=False
         self.peer=None;self.ready=threading.Event();self.replies=queue.Queue();self.send_lock=threading.Lock()
     def attach(self, connection):
         self.peer=connection;connection.settimeout(None);connection.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
@@ -218,6 +226,27 @@ class Agent:
         if isinstance(reply,Exception):raise reply
         require(reply.get('ok'),str(reply));return reply['result']
     def action(self, name):return api(self.directory,'/actions','PUT',dict(action_type=name))
+    def diagnose_timeout(self, error):
+        with self.diagnostic_lock:
+            if self.diagnosed:return
+            self.diagnosed=True
+            result=dict(error=str(error),monotonic_ns=time.monotonic_ns(),threads=[])
+            try:
+                pid,start=(self.directory/'fc.pid').read_text().split()
+                proc=Path('/proc')/pid;text=(proc/'stat').read_text()
+                require(text[text.rfind(')')+2:].split()[19]==start,'diagnostic PID identity mismatch')
+                for task in sorted((proc/'task').iterdir()):
+                    row=dict(tid=int(task.name))
+                    for name in ['comm','stat','status','wchan','syscall','stack']:
+                        try:row[name]=(task/name).read_text()
+                        except OSError as e:row[name]=str(e)
+                    result['threads'].append(row)
+            except Exception as e:result['proc_error']=str(e)
+            # Persist /proc evidence before a possibly unresponsive VMM API call.
+            save(self.directory/'timeout-diagnostics.json',result)
+            try:result['api']=api(self.directory,'/actions','PUT',dict(action_type='VcpuDiagnostics'),timeout=10)
+            except Exception as e:result['api_error']=str(e)
+            save(self.directory/'timeout-diagnostics.json',result)
     def peer_loop(self):
         try:
             while True:
@@ -257,8 +286,8 @@ class Agent:
                 except Exception as e:self.send(dict(ok=False,error=str(e)))
         except Exception as e:self.replies.put(e)
     def start_bench(self):
-        passes,ms=self.node0_bench;token=secrets.token_hex(8);before=time.monotonic_ns()
-        ready=self.command(dict(op='guest',command=f'node0_bench {token} {passes}:{ms}',
+        passes,ms,window,stride=self.node0_bench;token=secrets.token_hex(8);before=time.monotonic_ns()
+        ready=self.command(dict(op='guest',command=f'node0_bench {token} {passes}:{ms}:{window}:{stride}',
             event='trace_node0_bench',label=token,timeout=30))
         return dict(ready=ready,host_before_ns=before,host_after_ns=time.monotonic_ns())
     def bg_wait(self,timeout):
@@ -300,7 +329,11 @@ class Agent:
         if op=='write':
             (self.directory/message['name']).write_bytes(base64.b64decode(message['data'],validate=True));return {}
         if op=='read':return dict(data=base64.b64encode((self.directory/message['name']).read_bytes()).decode())
-        if op=='event':return self.guest.wait('guest',lambda r:r.get('event')==message['event'] and (message.get('label') is None or r.get('label')==message['label']),message.get('timeout',180))
+        if op=='event':
+            try:return self.guest.wait('guest',lambda r:r.get('event')==message['event'] and (message.get('label') is None or r.get('label')==message['label']),message.get('timeout',180))
+            except RuntimeError as e:
+                if str(e)=='Log event timeout: guest':self.diagnose_timeout(e)
+                raise
         if op=='guest':
             fd=os.open(self.directory/'input',os.O_WRONLY|os.O_NONBLOCK)
             try:os.write(fd,(message['command']+'\n').encode())
@@ -336,7 +369,7 @@ class Agent:
 
 def agent_main(a):
     agent=Agent(a.directory,a.token,a.hashes,a.heartbeat,a.pf_fixed,
-        (a.node0_bench_passes,a.node0_bench_ms) if a.node0_bench else None)
+        (a.node0_bench_passes,a.node0_bench_ms,a.node0_bench_window_ms,a.node0_bench_stride) if a.node0_bench else None)
     if a.bind:
         listener=socket.socket();listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
         listener.bind((a.bind,a.port));listener.listen(1);listener.settimeout(60)
@@ -364,7 +397,7 @@ class AgentClient:
         line=self.process.stdout.readline();require(line,'Agent exited');return json.loads(line)
     def call(self, op, **body):
         self.process.stdin.write(json.dumps(dict(op=op,**body))+'\n');self.process.stdin.flush()
-        reply=self.read(body.get('timeout',180)+10);require(reply.get('ok'),str(reply));return reply['result']
+        reply=self.read(body.get('timeout',180)+25);require(reply.get('ok'),str(reply));return reply['result']
     def close(self):
         try:
             if self.process.poll() is None:self.call('quit')
@@ -564,6 +597,7 @@ class Metal(HandoffController):
         self.shell(role,f'nohup bash -c {shlex.quote("exec 3<>"+s.directory+"/input; exec bash "+s.directory+"/launch.sh <&3")} > {s.directory}/fc.log 2> {s.directory}/stderr.log &\np=$!\npython3 - "$p" {s.directory}/fc.pid <<\'PID\'\nimport pathlib,sys\np=sys.argv[1];text=pathlib.Path("/proc/"+p+"/stat").read_text();start=text[text.rfind(")")+2:].split()[19];pathlib.Path(sys.argv[2]).write_text(p+" "+start+"\\n")\nPID\nfor i in $(seq 1 1000); do test ! -S {s.directory}/api.sock || exit 0; kill -0 "$p"; sleep .02; done\nexit 1','launch')
         self.active.append((role,s.directory));self.launches.append(dict(role=role,epoch=1,directory=s.directory))
         bootargs='console=ttyS0 loglevel=4 reboot=k panic=1 pci=off rdinit=/init'
+        if a.guest_debug:bootargs+=guest_debug_options()
         bootargs+=guest_reservations(a.workload,a.dirty_mib,a.memory_mib,a.node0_mib,a.dirty_node,a.hashes and not a.measure,bench_enabled(a))
         if bench_enabled(a):
             start,size=node0_bench_region(a.workload,a.dirty_mib,a.node0_mib,a.dirty_node)
@@ -602,7 +636,7 @@ class Metal(HandoffController):
             argv+=['--bind',self.args.b_ip] if role=='B' else ['--peer-ip',self.args.b_ip]
             if self.args.hashes:argv+=['--hashes']
             if self.args.workload:argv+=['--heartbeat']
-            if bench_enabled(self.args):argv+=['--node0-bench','--node0-bench-passes',str(self.args.node0_bench_passes),'--node0-bench-ms',str(self.args.node0_bench_ms)]
+            if bench_enabled(self.args):argv+=['--node0-bench','--node0-bench-passes',str(self.args.node0_bench_passes),'--node0-bench-ms',str(self.args.node0_bench_ms),'--node0-bench-window-ms',str(self.args.node0_bench_window_ms),'--node0-bench-stride',str(self.args.node0_bench_stride)]
             if self.args.measure or self.args.node0_mib:argv+=['--pf-fixed']
             log=(self.out/('agent-'+role+'.stderr')).open('w');self.agent_logs.append(log)
             self.agents[role]=AgentClient(self.host_command(role,argv),log)
@@ -642,6 +676,10 @@ class Metal(HandoffController):
         return row
     def close(self):
         cleanup=[];failures=[];self.cleanup_rows=cleanup
+        for role,directory in self.active:
+            try:
+                self.fetch_bytes(role,directory+'/timeout-diagnostics.json','timeout-diagnostics')
+            except Exception:pass # Normal successful runs have no timeout evidence.
         for role,agent in getattr(self,'agents',{}).items():
             try:agent.close()
             except Exception as e:failures.append(role+' agent: '+str(e))
@@ -859,7 +897,7 @@ def numa_cases():
 def bg_cases():
     common=dict(preclean=True,release_invalidate=True,vcpus=2,demote_before_hop=True,iterations=25,
                 workload='dirty',dirty_mib=64,node0_mib=1024,node0_bench=True)
-    cases=[('numa-bg-correct-'+mode,dict(common,bg_promote=True,bg_promote_wait=wait,dirty_node=0,hashes=True))
+    cases=[('numa-bg-correct-'+mode,dict(common,iterations=50 if mode=='complete' else 25,bg_promote=True,bg_promote_wait=wait,dirty_node=0,hashes=True))
            for mode,wait in [('complete','complete'),('cancel','200')]]
     for node0 in [256,1024]:
         for repeat in [1,2]:
@@ -871,7 +909,7 @@ def bg_cases():
         for mode in ['background','stopped']:
             cases.append((f'numa-bg-time-n1024-dsa-{mode}-{repeat}',dict(common,dirty_node=1,copy_engine='dsa',
                 bg_promote=mode=='background',promote_node0=mode=='stopped',measure=True,hashes=False,baseline=False)))
-    cases.append(('numa-bg-correct-complete-dsa',dict(common,copy_engine='dsa',bg_promote=True,bg_promote_wait='complete',dirty_node=0,hashes=True)))
+    cases.append(('numa-bg-correct-complete-dsa',dict(common,iterations=50,copy_engine='dsa',bg_promote=True,bg_promote_wait='complete',dirty_node=0,hashes=True)))
     cases.append(('numa-bg-swe-n1024-dsa',dict(common,copy_engine='dsa',workload=None,bg_promote=True,hashes=True,guest_meminfo=True)))
     return cases
 
@@ -944,9 +982,9 @@ def finish_numa_hop(c,s,row,report):
         if not row.get('bg_promotion',{}).get('cancelled'):time.sleep(.1)
         bench=row['receiver']['node0_bench']
         bench.update(c.agents[s.role].call('bench-collect',label=bench['ready']['label']))
-        require(any('pass' in r for r in bench['rows']),'node0 benchmark produced no passes')
+        require(any('window' in r for r in bench['rows']),'node0 benchmark produced no passes')
         summary=[r for r in bench['rows'] if r.get('summary')]
-        require(len(summary)==1 and summary[0]['passes']==sum('pass' in r for r in bench['rows']),'node0 benchmark passes missing')
+        require(len(summary)==1 and summary[0]['passes']==sum(r['passes'] for r in bench['rows'] if 'window' in r),'node0 benchmark passes missing')
 
 
 def validate_bg_receipt(row,node0):
@@ -1147,7 +1185,7 @@ def run_trial(a):
     require(a.tier_chunks=='0' or not a.baseline,'Tier split needs retained EPT')
     guest_reservations(a.workload,a.dirty_mib,a.memory_mib,a.node0_mib,a.dirty_node,a.hashes and not a.measure,bench_enabled(a))
     require(not a.bg_promote or a.node0_mib,'--bg-promote needs --node0-mib')
-    require(a.node0_bench_passes>=0 and a.node0_bench_ms>0,'Invalid node0 benchmark limits')
+    require(a.node0_bench_passes>=0 and a.node0_bench_ms>0 and a.node0_bench_window_ms>0,'Invalid node0 benchmark limits')
     require(not a.node0_mib or a.demote_before_hop,'NUMA handoff needs --demote-before-hop')
     require(not a.promote_node0 or a.node0_mib,'--promote-node0 needs --node0-mib')
     require(a.fail!='homes-tamper' or a.node0_mib,'homes-tamper needs node 0')
@@ -1160,6 +1198,10 @@ def run_trial(a):
     require(os.geteuid()==0,'run requires the operator root shell after module/device setup')
     require(not a.fail or a.workload in ['dirty','race'],'Fault injection is synthetic-only')
     require(a.workload!='race' or a.vcpus==2,'race requires two vCPUs')
+    if a.guest_debug:
+        config=(a.bundle/'guest.config').read_text().splitlines()
+        for symbol in ['CONFIG_SOFTLOCKUP_DETECTOR=y','CONFIG_DETECT_HUNG_TASK=y','CONFIG_RCU_STALL_COMMON=y']:
+            require(symbol in config,'--guest-debug needs a rebuilt guest kernel: '+symbol)
     l=get_layout(a);checks=preflight(a,ready=True)
     require(not checks['failures'],'Preflight refused: '+str(checks['failures']))
     require(not a.output.exists(),'A run directory already exists')
@@ -1518,7 +1560,10 @@ def arguments():
             q.add_argument('--node0-bench',action='store_true')
             q.add_argument('--node0-bench-passes',type=int,default=0)
             q.add_argument('--node0-bench-ms',type=positive_int,default=10000)
+            q.add_argument('--node0-bench-window-ms',type=positive_int,default=100)
+            q.add_argument('--node0-bench-stride',type=int,choices=[64,4096],default=4096)
             q.add_argument('--guest-meminfo',action='store_true')
+            q.add_argument('--guest-debug',action='store_true',help='enable guest lockup/hung-task panic and RCU stall diagnostics')
             q.add_argument('--fail',choices=['ram-invalidate','ram-writeback','ept-invalidate','ept-writeback','release-invalidate','homes-tamper'])
         if name=='suite':q.add_argument('--only',default='.*',help='Run case names matching this regex (search); no matches is an error')
         if name=='initialize':q.add_argument('--role',choices=['B'],required=True)
@@ -1528,6 +1573,8 @@ def arguments():
     q.add_argument('--port',type=int,required=True);q.add_argument('--bind');q.add_argument('--peer-ip')
     q.add_argument('--hashes',action='store_true');q.add_argument('--heartbeat',action='store_true');q.add_argument('--pf-fixed',action='store_true')
     q.add_argument('--node0-bench',action='store_true');q.add_argument('--node0-bench-passes',type=int,default=0);q.add_argument('--node0-bench-ms',type=int,default=10000)
+    q.add_argument('--node0-bench-window-ms',type=positive_int,default=100)
+    q.add_argument('--node0-bench-stride',type=int,choices=[64,4096],default=4096)
     q=sub.add_parser('probe');hosts(q);q.add_argument('--probe-device',required=True);q.add_argument('--probe-offset',type=lambda s:int(s,0),required=True)
     q.add_argument('--probe-bytes',type=lambda s:int(s,0),required=True);q.add_argument('--output',type=Path,required=True)
     a=p.parse_args()

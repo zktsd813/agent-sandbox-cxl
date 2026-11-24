@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import statistics
 
-MARKERS = ['RESTORE_TIMING', 'NONCOHERENT_JSON', 'METAL_HASH_JSON', 'GUEST_ACK_JSON', 'EPT_TIER_JSON', 'EPT_BGPROMOTE_JSON', 'NODE0_BENCH_JSON', 'GUEST_NUMA_JSON']
+MARKERS = ['RESTORE_TIMING', 'NONCOHERENT_JSON', 'METAL_HASH_JSON', 'GUEST_ACK_JSON', 'EPT_TIER_JSON', 'EPT_BGPROMOTE_JSON', 'EPT_BGPROMOTE_BATCH_JSON', 'METAL_BGPROMOTE_VERIFY_JSON', 'NODE0_BENCH_JSON', 'GUEST_NUMA_JSON']
 OPTIONAL_METRICS = ['stop_ns','source_pause_to_sent_ns','transport_estimate_ns','receiver_packet_to_ack_ns',
                     'guest_ack_monotonic_ns','resume_to_guest_ack_ns']
 
@@ -152,7 +152,7 @@ def quantile(values,p):
 def bench_samples(hop):
     """Conservative clock alignment from a guest-ready round trip on ONE host.
 
-    A pass crossing the uncertain boundary is retained as boundary, never silently
+    A window crossing the uncertain boundary is retained as boundary, never silently
     assigned to the faster phase. Host and guest clocks are not subtracted raw.
     """
     bench=hop.get('receiver',{}).get('node0_bench')
@@ -160,7 +160,7 @@ def bench_samples(hop):
     ready=bench['ready']['start_ns'];result=[]
     bg=hop.get('bg_promotion');tier=hop.get('promotion')
     for row in bench['rows']:
-        if 'pass' not in row:continue
+        if 'window' not in row and 'pass' not in row:continue
         lo=row['start_ns']-ready+bench['host_before_ns']
         hi=row['start_ns']-ready+bench['host_after_ns']+row['ns']
         phase='boundary'
@@ -171,7 +171,7 @@ def bench_samples(hop):
             if hi<=tier['started_ns']:phase='all_cxl'
             elif lo>=tier['resumed_ns']:phase='after'
         elif not tier:phase='all_cxl'
-        result.append(dict(row,phase=phase,alignment_bound_ns=bench['host_after_ns']-bench['host_before_ns']))
+        result.append(dict(row,gib_s=row['bytes']/(1024**3)/(row['ns']/1e9) if row['ns'] else None,phase=phase,alignment_bound_ns=bench['host_after_ns']-bench['host_before_ns']))
     return result
 
 
@@ -205,7 +205,7 @@ def compare(directories):
             for hop in report.get('transitions',[]):
                 for point in bench_samples(hop):
                     mode='background' if args.get('bg_promote') else 'stopped' if args.get('promote_node0') else 'all_cxl'
-                    key=label,case['name'],args.get('copy_engine','cpu'),args.get('node0_mib'),mode,point['phase'],point['bytes']
+                    key=label,case['name'],args.get('copy_engine','cpu'),args.get('node0_mib'),mode,point['phase'],point.get('stride',4096)
                     benches[key].append(point)
             if not args.get('measure',case['name'].startswith(('time-','v2-time-','numa-time-','numa-bg-time-'))):
                 correct.append(dict(suite=label,engine=args.get('copy_engine','cpu'),**correctness(case['name'],case,report,folder,records,faults)));continue
@@ -227,10 +227,12 @@ def compare(directories):
         engine=re.search(r'(?:^|, )engine=(cpu|dsa)(?:,|$)',options)
         timing.append(dict(engine=engine[1] if engine else 'cpu',**({'node0_mib':int(node0[1])} if node0 else {}),**({'dirty_mib':int(dirty[1])} if dirty else {}),suite=suite,arm=arm,options=options,direction=direction,cohort=cohort,
             metric=metric,n=len(values),median=statistics.median(values) if values else None,p90=quantile(values,.9) if values else None))
-    bench_table=[dict(suite=suite,case=case,engine=engine,node0_mib=node0,mode=mode,phase=phase,bytes=size,n=len(points),
+    bench_table=[dict(suite=suite,case=case,engine=engine,node0_mib=node0,mode=mode,phase=phase,stride=stride,n=len(points),passes=sum(p.get('passes',1) for p in points),
+                      bytes=sum(p['bytes'] for p in points),
+                      gib_s=sum(p['bytes'] for p in points)/(1024**3)/(sum(p['ns'] for p in points)/1e9) if sum(p['ns'] for p in points) else None,
                       median_ns=statistics.median(p['ns'] for p in points),p90_ns=quantile([p['ns'] for p in points],.9),
                       alignment_max_ns=max(p['alignment_bound_ns'] for p in points))
-                 for (suite,case,engine,node0,mode,phase,size),points in sorted(benches.items())]
+                 for (suite,case,engine,node0,mode,phase,stride),points in sorted(benches.items())]
     return dict(**({'background_promotion':background} if background else {}),**({'node0_bench':bench_table} if bench_table else {}),**({'cxl_timeline':capacity} if capacity else {}),schema='metal-comparison-v1',suites=suites,correctness=correct,timing=timing,
         semantics='first = first hop of each trial; steady excludes those hops; p90 = linear interpolation; ns use host-local monotonic clocks; old tcp_ack_wait_ns is TCP ACK wait, not guest ACK or stop; absent metrics are blank')
 
@@ -308,9 +310,9 @@ def markdown(result):
                ('Batch pause median ms','pause_median_ns'),('Batch pause maximum ms','pause_max_ns'),
                ('Recopy pages total','recopy_pages'),('DSA fallbacks','dsa_fallbacks'),('Cancelled','cancelled')],rows)
     if result.get('node0_bench'):
-        table('node0_bench (whole passes; boundary includes clock uncertainty)',
+        table('node0_bench (whole windows; boundary includes clock uncertainty; GiB/s = covered span per second)',
               [('Suite','suite'),('Case','case'),('Engine','engine'),('N0 MiB','node0_mib'),('Mode','mode'),('Phase','phase'),
-               ('Span MiB','mib'),('Passes','n'),('Median ms','median_ms'),('p90 ms','p90_ms'),('Clock bound ms','bound_ms')],
+               ('Covered MiB','mib'),('Stride B','stride'),('Windows','n'),('Passes','passes'),('GiB/s','gib_s'),('Median ms','median_ms'),('p90 ms','p90_ms'),('Clock bound ms','bound_ms')],
               [dict(r,suite=labels[r['suite']],mib=r['bytes']/1024**2,median_ms=r['median_ns']/1e6,
                     p90_ms=r['p90_ns']/1e6,bound_ms=r['alignment_max_ns']/1e6) for r in result['node0_bench']])
     if result.get('cxl_timeline'):

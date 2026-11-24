@@ -1,0 +1,14 @@
+{
+  "cxl_ram.rs:    fn copy(source:*const u8)": {
+    "equal": true,
+    "sha256": "890042f54115adabe425cc0bf455a8209e83b0973b815a03d9721f5830bfb14a"
+  },
+  "cxl_ram.rs:pub(crate) fn stage_promotion": {
+    "equal": true,
+    "sha256": "83f01710ca981d5c46d4993e83da22ef60f18b8b20a6a874cad912c8f0c2cd19"
+  },
+  "ept_tier.rs:fn run_promoter": {
+    "equal": true,
+    "sha256": "a4a00f56281708efed97848f8e925d53e4bc31d71c5628b7a59c0a286219e299"
+  }
+}

@@ -1,0 +1,139 @@
+{
+  "trace_audit": {
+    "commands": 27,
+    "returncodes": [
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      127,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "submission": {
+      "sha256": "0e5003e771851819a41c7b1281f10fea23b077b0724221f1cb9859d1d80ac313",
+      "without_startup_warning_sha256": "a8e6329d6d9a7ad739cc2fb1272c3282935a7419383c710e34e20e0fd0b9c151",
+      "startup_warning_count": 1
+    },
+    "guest_cpu_flags_sha256": "d70e5fa4c8d92ff28c49f3c5e362bce78d373ba6dc6b5fb74d4784aeed0abfe5",
+    "tests": [
+      {
+        "index": 4,
+        "kind": "go",
+        "packages": [
+          [
+            "?",
+            "github.com/gin-gonic/gin/ginS"
+          ],
+          [
+            "?",
+            "github.com/gin-gonic/gin/internal/json"
+          ],
+          [
+            "ok",
+            "github.com/gin-gonic/gin"
+          ],
+          [
+            "ok",
+            "github.com/gin-gonic/gin/binding"
+          ],
+          [
+            "ok",
+            "github.com/gin-gonic/gin/internal/bytesconv"
+          ],
+          [
+            "ok",
+            "github.com/gin-gonic/gin/render"
+          ]
+        ]
+      },
+      {
+        "index": 12,
+        "kind": "go",
+        "packages": [
+          [
+            "?",
+            "github.com/gin-gonic/gin/ginS"
+          ],
+          [
+            "?",
+            "github.com/gin-gonic/gin/internal/json"
+          ],
+          [
+            "ok",
+            "github.com/gin-gonic/gin"
+          ],
+          [
+            "ok",
+            "github.com/gin-gonic/gin/binding"
+          ],
+          [
+            "ok",
+            "github.com/gin-gonic/gin/internal/bytesconv"
+          ],
+          [
+            "ok",
+            "github.com/gin-gonic/gin/render"
+          ]
+        ]
+      },
+      {
+        "index": 16,
+        "kind": "go",
+        "packages": [
+          [
+            "?",
+            "github.com/gin-gonic/gin/ginS"
+          ],
+          [
+            "?",
+            "github.com/gin-gonic/gin/internal/json"
+          ],
+          [
+            "ok",
+            "github.com/gin-gonic/gin"
+          ],
+          [
+            "ok",
+            "github.com/gin-gonic/gin/binding"
+          ],
+          [
+            "ok",
+            "github.com/gin-gonic/gin/internal/bytesconv"
+          ],
+          [
+            "ok",
+            "github.com/gin-gonic/gin/render"
+          ]
+        ]
+      }
+    ],
+    "guest_command_seconds": 6.06,
+    "block_read_ios": 12285,
+    "remote_nfs_reads": 0,
+    "boot_id": "c6948e48-1539-4345-bd6c-a6f05c97b1fd",
+    "identity_observations": 2
+  },
+  "archived_result": "failed",
+  "scope": "independent trace/archive/serial audit; archived result remains failed"
+}

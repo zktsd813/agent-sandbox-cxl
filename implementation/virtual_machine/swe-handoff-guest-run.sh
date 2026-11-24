@@ -90,7 +90,16 @@ while read -r OP ARG TOKEN EXTRA; do
             [ -z "${NODE0_BENCH_PID:-}" ] || exit 1
             BENCH_MASK=1
             [ "$(awk '/^cpu[0-9]+ / {n++} END {print n}' /proc/stat)" -le 1 ] || BENCH_MASK=2
-            taskset "$BENCH_MASK" /lab/shared-probe node0-bench "${EXTRA%:*}" "${EXTRA#*:}" "$TOKEN" > /ram/node0-bench.log 2>&1 &
+            # Backward-compatible defaults for manual passes:duration commands.
+            BENCH_ARGS=$EXTRA
+            BENCH_PASSES=${BENCH_ARGS%%:*}; BENCH_ARGS=${BENCH_ARGS#*:}
+            BENCH_MS=${BENCH_ARGS%%:*}
+            BENCH_WINDOW=100; BENCH_STRIDE=4096
+            if [ "$BENCH_ARGS" != "$BENCH_MS" ]; then
+                BENCH_ARGS=${BENCH_ARGS#*:}
+                BENCH_WINDOW=${BENCH_ARGS%%:*}; BENCH_STRIDE=${BENCH_ARGS#*:}
+            fi
+            taskset "$BENCH_MASK" /lab/shared-probe node0-bench "$BENCH_PASSES" "$BENCH_MS" "$TOKEN" "$BENCH_WINDOW" "$BENCH_STRIDE" > /ram/node0-bench.log 2>&1 &
             NODE0_BENCH_PID=$!
             attempt=0
             while ! grep -q '^{' /ram/node0-bench.log; do

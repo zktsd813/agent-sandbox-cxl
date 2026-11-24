@@ -1,0 +1,385 @@
+{
+  "source_artifact_manifest_equal": true,
+  "artifacts": {
+    "firecracker": "bad208f09a5b3fec6b97265680fb75c85394a8fcc53bc3e62ae2e46f11a6618a",
+    "l2-vmlinux": "654057b5ea2eeb63f27d215caf39bb5e844ac97adf3f3dd0c46028db341bf9c0",
+    "shared-probe": "7246f439948a621351d6ade2a7b416db2c87631190d01cb75accd326f279be3f",
+    "guest.config": "bd5741a1a2587d16bfced4e3de5c6cdbd6b96df644d4ad41a3658387563b31b1",
+    "manifest.json": "a3b9bffa90b30a36a05ddab2858f25bd579faee196fd769790465d352526e0e9"
+  },
+  "raw_hardlinks": {
+    "php-cs-fixer__php-cs-fixer-8331.raw": true,
+    "micropython__micropython-13039.raw": true,
+    "gin-gonic__gin-3741.raw": true
+  },
+  "modules_unchanged": {
+    "kvm-intel.ko": true,
+    "kvm.ko": true
+  },
+  "shared_build_inodes": 0,
+  "compared_build_inodes": 109348,
+  "preflight": {
+    "cpu": {
+      "0": {
+        "ready": true,
+        "failures": []
+      },
+      "1": {
+        "ready": true,
+        "failures": []
+      },
+      "2": {
+        "ready": true,
+        "failures": []
+      }
+    },
+    "dsa": {
+      "0": {
+        "ready": false,
+        "failures": [
+          "A: missing DSA WQ character device /dev/dsa/wq0.0",
+          "A: DSA wq0.0 requires mode=dedicated",
+          "A: DSA wq0.0 requires type=user",
+          "A: DSA wq0.0 requires state=enabled",
+          "A: DSA wq0.0 requires block_on_fault=1",
+          "A: DSA0 requires state=enabled",
+          "B: missing DSA WQ character device /dev/dsa/wq0.0",
+          "B: DSA wq0.0 requires mode=dedicated",
+          "B: DSA wq0.0 requires type=user",
+          "B: DSA wq0.0 requires state=enabled",
+          "B: DSA wq0.0 requires block_on_fault=1",
+          "B: DSA0 requires state=enabled"
+        ]
+      },
+      "1": {
+        "ready": false,
+        "failures": [
+          "A: missing DSA WQ character device /dev/dsa/wq0.1",
+          "A: DSA wq0.1 requires mode=dedicated",
+          "A: DSA wq0.1 requires type=user",
+          "A: DSA wq0.1 requires state=enabled",
+          "A: DSA wq0.1 requires block_on_fault=1",
+          "A: DSA0 requires state=enabled",
+          "B: missing DSA WQ character device /dev/dsa/wq0.1",
+          "B: DSA wq0.1 requires mode=dedicated",
+          "B: DSA wq0.1 requires type=user",
+          "B: DSA wq0.1 requires state=enabled",
+          "B: DSA wq0.1 requires block_on_fault=1",
+          "B: DSA0 requires state=enabled"
+        ]
+      },
+      "2": {
+        "ready": false,
+        "failures": [
+          "A: missing DSA WQ character device /dev/dsa/wq0.2",
+          "A: DSA wq0.2 requires mode=dedicated",
+          "A: DSA wq0.2 requires type=user",
+          "A: DSA wq0.2 requires state=enabled",
+          "A: DSA wq0.2 requires block_on_fault=1",
+          "A: DSA0 requires state=enabled",
+          "B: missing DSA WQ character device /dev/dsa/wq0.2",
+          "B: DSA wq0.2 requires mode=dedicated",
+          "B: DSA wq0.2 requires type=user",
+          "B: DSA wq0.2 requires state=enabled",
+          "B: DSA wq0.2 requires block_on_fault=1",
+          "B: DSA0 requires state=enabled"
+        ]
+      }
+    }
+  },
+  "stock-guest": {
+    "command": [
+      "nice",
+      "-n",
+      "19",
+      "numactl",
+      "--cpunodebind=0",
+      "--membind=0",
+      "taskset",
+      "-c",
+      "24-31",
+      "/home/ijkim/agent-sandbox-cxl-wt/33/implementation/virtual_machine/.local/metal/20261124-bg3/bundle/firecracker",
+      "--no-api",
+      "--no-seccomp",
+      "--config-file",
+      "/home/ijkim/agent-sandbox-cxl-wt/33/implementation/virtual_machine/.local/metal/20261124-bg3/stock-guest-final/config.json"
+    ],
+    "environment": {
+      "FC_GUEST_NODE0_BYTES": "1073741824",
+      "FC_GUEST_SLIT_REMOTE": "14"
+    },
+    "loaded_modules": {
+      "kvm": "7E528258FF03D6FE3AD9E5A",
+      "kvm_intel": "390AC658FAB3461BDC5A951"
+    },
+    "pid": 162748,
+    "threads": {
+      "162748": {
+        "name": "firecracker",
+        "cpus": "24-31"
+      },
+      "162752": {
+        "name": "fc_vcpu 0",
+        "cpus": "24-31"
+      },
+      "162753": {
+        "name": "fc_vcpu 1",
+        "cpus": "24-31"
+      }
+    },
+    "node0_bench": {
+      "windows": [
+        {
+          "window": 0,
+          "start_ns": 248508019,
+          "ns": 331417793,
+          "passes": 1,
+          "bytes": 268435456,
+          "stride": 64,
+          "partial": false,
+          "tsc_start": 735560232,
+          "tsc_cycles": 828544524,
+          "tsc_khz": 0
+        }
+      ],
+      "summary": {
+        "summary": true,
+        "passes": 1,
+        "start_ns": 248508019,
+        "end_ns": 579925812,
+        "ns": 331417793,
+        "bytes": 268435456,
+        "stride": 64
+      }
+    },
+    "result": "passed",
+    "guest": {
+      "nodes": [
+        {
+          "node": 0,
+          "cpulist": "0-1",
+          "mem_total_kib": 735808,
+          "mem_free_kib": 711968,
+          "distance": [
+            10,
+            14
+          ]
+        },
+        {
+          "node": 1,
+          "cpulist": "",
+          "mem_total_kib": 1032136,
+          "mem_free_kib": 1021220,
+          "distance": [
+            14,
+            10
+          ]
+        }
+      ]
+    },
+    "controller_meminfo": true,
+    "anonymous_memory_node0": true,
+    "returncode": -15,
+    "pid_reaped": true,
+    "pid_gone": true,
+    "elapsed_s": 0.7085086409933865
+  },
+  "debug-guest": {
+    "cycles": 10,
+    "worker_io_drain": false,
+    "dwell_ms": 0,
+    "scope": "ordinary local KVM, real FC pause/resume, no CXL/EPT adoption",
+    "started_utc": "2026-11-24 08:11:55 UTC",
+    "threads": {
+      "162765": {
+        "name": "firecracker",
+        "cpus": "24-31"
+      },
+      "162766": {
+        "name": "fc_api",
+        "cpus": "24-31"
+      },
+      "162769": {
+        "name": "fc_vcpu 0",
+        "cpus": "24-31"
+      },
+      "162770": {
+        "name": "fc_vcpu 1",
+        "cpus": "24-31"
+      }
+    },
+    "identity_before": {
+      "event": "trace_identity",
+      "label": "before",
+      "boot_id": "721e6f1a-e5d9-4147-859c-cb0f0ae0fa73",
+      "pid": 1,
+      "next_index": 0,
+      "sentinel_sha256": "195908ed71d1d0b3779d162089cb102b9d76fc4e39bc4d25c17e8d0520f5a264",
+      "fd_line": "FD-721e6f1a-e5d9-4147-859c-cb0f0ae0fa73-0",
+      "fd_ordinal": 0,
+      "fd_position": 42,
+      "fd_inode": 71,
+      "fd_deleted": true,
+      "mem_available_kib": 1885324,
+      "cached_kib": 7832,
+      "block_read_ios": 0
+    },
+    "identity_after": {
+      "event": "trace_identity",
+      "label": "after",
+      "boot_id": "721e6f1a-e5d9-4147-859c-cb0f0ae0fa73",
+      "pid": 1,
+      "next_index": 0,
+      "sentinel_sha256": "195908ed71d1d0b3779d162089cb102b9d76fc4e39bc4d25c17e8d0520f5a264",
+      "fd_line": "FD-721e6f1a-e5d9-4147-859c-cb0f0ae0fa73-1",
+      "fd_ordinal": 1,
+      "fd_position": 84,
+      "fd_inode": 71,
+      "fd_deleted": true,
+      "mem_available_kib": 1884820,
+      "cached_kib": 7832,
+      "block_read_ios": 0
+    },
+    "pause_resume_ns": [
+      1485351,
+      677289,
+      451430,
+      344489,
+      661422,
+      437673,
+      345116,
+      337672,
+      467529,
+      525586
+    ],
+    "diagnostics": [
+      {
+        "failed": false,
+        "phase": "requested",
+        "prepared": false,
+        "state": "Running"
+      },
+      {
+        "events": "Ok(kvm_vcpu_events { exception: kvm_vcpu_events__bindgen_ty_1 { injected: 0, nr: 13, has_error_code: 1, pending: 0, error_code: 0 }, interrupt: kvm_vcpu_events__bindgen_ty_2 { injected: 0, nr: 0, soft: 0, shadow: 0 }, nmi: kvm_vcpu_events__bindgen_ty_3 { injected: 0, pending: 0, masked: 0, pad: 0 }, sipi_vector: 0, flags: 13, smi: kvm_vcpu_events__bindgen_ty_4 { smm: 0, pending: 0, smm_inside_nmi: 0, latched_init: 0 }, triple_fault: kvm_vcpu_events__bindgen_ty_5 { pending: 0 }, reserved: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], exception_has_payload: 0, exception_payload: 0 })",
+        "exit_reason": 10,
+        "exit_reason_scope": "last KVM_RUN, including pause drain",
+        "immediate_exit": 0,
+        "lapic": {
+          "irr": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "isr": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "timer_current": 0,
+          "timer_divide": 0,
+          "timer_initial": 0,
+          "timer_lvt": 262380
+        },
+        "mp_state": "Ok(kvm_mp_state { mp_state: 3 })",
+        "phase": "stopped",
+        "regs": "Ok(kvm_regs { rax: 18446612683122966784, rbx: 0, rcx: 4611686018427387904, rdx: 1, rsi: 18446744071603026520, rdi: 12716, rsp: 18446744071606124168, rbp: 18446744071606159616, r8: 12716, r9: 1, r10: 0, r11: 1, r12: 0, r13: 0, r14: 18446744071606159616, r15: 28672, rip: 18446744071594490351, rflags: 534 })",
+        "rflags": 534,
+        "rip": 18446744071594490351,
+        "rsp": 18446744071606124168,
+        "sregs": "Ok(kvm_sregs { cs: kvm_segment { base: 0, limit: 4294967295, selector: 16, type_: 11, present: 1, dpl: 0, db: 0, s: 1, l: 1, g: 1, avl: 0, unusable: 0, padding: 0 }, ds: kvm_segment { base: 0, limit: 4294967295, selector: 0, type_: 0, present: 0, dpl: 0, db: 1, s: 0, l: 0, g: 1, avl: 0, unusable: 1, padding: 0 }, es: kvm_segment { base: 0, limit: 4294967295, selector: 0, type_: 0, present: 0, dpl: 0, db: 1, s: 0, l: 0, g: 1, avl: 0, unusable: 1, padding: 0 }, fs: kvm_segment { base: 0, limit: 4294967295, selector: 0, type_: 0, present: 0, dpl: 0, db: 1, s: 0, l: 0, g: 1, avl: 0, unusable: 1, padding: 0 }, gs: kvm_segment { base: 18446612683122802688, limit: 4294967295, selector: 0, type_: 0, present: 0, dpl: 0, db: 1, s: 0, l: 0, g: 1, avl: 0, unusable: 1, padding: 0 }, ss: kvm_segment { base: 0, limit: 4294967295, selector: 24, type_: 3, present: 1, dpl: 0, db: 1, s: 1, l: 0, g: 1, avl: 0, unusable: 0, padding: 0 }, tr: kvm_segment { base: 18446741874686308352, limit: 16519, selector: 64, type_: 11, present: 1, dpl: 0, db: 0, s: 0, l: 0, g: 0, avl: 0, unusable: 0, padding: 0 }, ldt: kvm_segment { base: 0, limit: 4294967295, selector: 0, type_: 0, present: 0, dpl: 0, db: 1, s: 0, l: 0, g: 1, avl: 0, unusable: 1, padding: 0 }, gdt: kvm_dtable { base: 18446741874686300160, limit: 127, padding: [0, 0, 0] }, idt: kvm_dtable { base: 18446741874686296064, limit: 4095, padding: [0, 0, 0] }, cr0: 2147811379, cr2: 17948672, cr3: 68567045, cr4: 7802608, cr8: 1, efer: 3329, apic_base: 4276095232, interrupt_bitmap: [0, 0, 0, 0] })",
+        "state": "Paused",
+        "tsc_deadline": 2939401060,
+        "vcpu": 0
+      },
+      {
+        "events": "Ok(kvm_vcpu_events { exception: kvm_vcpu_events__bindgen_ty_1 { injected: 0, nr: 13, has_error_code: 1, pending: 0, error_code: 0 }, interrupt: kvm_vcpu_events__bindgen_ty_2 { injected: 0, nr: 0, soft: 0, shadow: 0 }, nmi: kvm_vcpu_events__bindgen_ty_3 { injected: 0, pending: 0, masked: 0, pad: 0 }, sipi_vector: 0, flags: 13, smi: kvm_vcpu_events__bindgen_ty_4 { smm: 0, pending: 0, smm_inside_nmi: 0, latched_init: 0 }, triple_fault: kvm_vcpu_events__bindgen_ty_5 { pending: 0 }, reserved: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], exception_has_payload: 0, exception_payload: 0 })",
+        "exit_reason": 10,
+        "exit_reason_scope": "last KVM_RUN, including pause drain",
+        "immediate_exit": 0,
+        "lapic": {
+          "irr": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "isr": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "timer_current": 0,
+          "timer_divide": 0,
+          "timer_initial": 0,
+          "timer_lvt": 262380
+        },
+        "mp_state": "Ok(kvm_mp_state { mp_state: 3 })",
+        "phase": "stopped",
+        "regs": "Ok(kvm_regs { rax: 18446612683124015360, rbx: 1, rcx: 4611686018427387904, rdx: 1, rsi: 18446744071603026520, rdi: 8884, rsp: 18446683600573841128, rbp: 18446612682131871360, r8: 8884, r9: 1, r10: 0, r11: 1, r12: 0, r13: 0, r14: 18446612682131871360, r15: 0, rip: 18446744071594490351, rflags: 514 })",
+        "rflags": 514,
+        "rip": 18446744071594490351,
+        "rsp": 18446683600573841128,
+        "sregs": "Ok(kvm_sregs { cs: kvm_segment { base: 0, limit: 4294967295, selector: 16, type_: 11, present: 1, dpl: 0, db: 0, s: 1, l: 1, g: 1, avl: 0, unusable: 0, padding: 0 }, ds: kvm_segment { base: 0, limit: 4294967295, selector: 0, type_: 0, present: 0, dpl: 0, db: 1, s: 0, l: 0, g: 1, avl: 0, unusable: 1, padding: 0 }, es: kvm_segment { base: 0, limit: 4294967295, selector: 0, type_: 0, present: 0, dpl: 0, db: 1, s: 0, l: 0, g: 1, avl: 0, unusable: 1, padding: 0 }, fs: kvm_segment { base: 0, limit: 4294967295, selector: 0, type_: 0, present: 0, dpl: 0, db: 1, s: 0, l: 0, g: 1, avl: 0, unusable: 1, padding: 0 }, gs: kvm_segment { base: 18446612683123851264, limit: 4294967295, selector: 0, type_: 0, present: 0, dpl: 0, db: 1, s: 0, l: 0, g: 1, avl: 0, unusable: 1, padding: 0 }, ss: kvm_segment { base: 0, limit: 4294967295, selector: 24, type_: 3, present: 1, dpl: 0, db: 1, s: 1, l: 0, g: 1, avl: 0, unusable: 0, padding: 0 }, tr: kvm_segment { base: 18446741874686550016, limit: 16519, selector: 64, type_: 11, present: 1, dpl: 0, db: 0, s: 0, l: 0, g: 0, avl: 0, unusable: 0, padding: 0 }, ldt: kvm_segment { base: 0, limit: 4294967295, selector: 0, type_: 0, present: 0, dpl: 0, db: 1, s: 0, l: 0, g: 1, avl: 0, unusable: 1, padding: 0 }, gdt: kvm_dtable { base: 18446741874686541824, limit: 127, padding: [0, 0, 0] }, idt: kvm_dtable { base: 18446741874686296064, limit: 4095, padding: [0, 0, 0] }, cr0: 2147811379, cr2: 6317832, cr3: 44228609, cr4: 7802592, cr8: 1, efer: 3329, apic_base: 4276094976, interrupt_bitmap: [0, 0, 0, 0] })",
+        "state": "Paused",
+        "tsc_deadline": 1579401064,
+        "vcpu": 1
+      }
+    ],
+    "guest_debug_settings": {
+      "watchdog": 1,
+      "watchdog_thresh": 10,
+      "softlockup_panic": 1,
+      "softlockup_all_cpu_backtrace": 1,
+      "hung_task_timeout_secs": 20,
+      "hung_task_panic": 1,
+      "hung_task_all_cpu_backtrace": 1,
+      "rcu_cpu_stall_timeout": 10,
+      "rcu_cpu_stall_suppress": 0
+    },
+    "result": "passed",
+    "returncode": -15,
+    "pid_gone": true,
+    "elapsed_s": 0.3594880129676312
+  },
+  "kernel_patch_unchanged": true,
+  "no_new_privs": true,
+  "cpus": [
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31
+  ],
+  "nice": 19,
+  "tests": {
+    "python_tests": 93,
+    "rust_unique": 45,
+    "rust_executions": 46,
+    "failed": 0,
+    "ignored": 0,
+    "rust_test_threads": 1,
+    "full_exit": 0
+  }
+}

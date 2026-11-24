@@ -142,6 +142,26 @@ def identity_pair(e, before, after):
          and b["fd_position"] > a["fd_position"], "unlinked FD continuity missing")
     return a, b
 
+BENCH_EVENTS = {"trace_node0_bench", "trace_node0_bench_end"}
+
+def check_bench_pairs(rows):
+    """Bench tokens are independent of SWE sequence labels; require ordered pairs."""
+    active = None
+    seen = set()
+    for row in rows:
+        if row["event"] not in BENCH_EVENTS:
+            continue
+        label = row.get("label")
+        need(isinstance(label, str) and bool(label), "benchmark label missing")
+        if row["event"] == "trace_node0_bench":
+            need(active is None and label not in seen, "duplicate/overlapping benchmark start")
+            active = label
+            seen.add(label)
+        else:
+            need(active == label, "benchmark end without matching start")
+            active = None
+    need(active is None, "benchmark end missing")
+
 def serial_proof(e, report):
     """Bind extracted receipts to complete logs from each fenced VMM."""
     logs = {}
@@ -165,7 +185,11 @@ def serial_proof(e, report):
     text = "\n".join(execution_log(launch)
                      for launch in sorted(report["launches"], key=lambda row: row["epoch"]))
     need(not FATAL_KERNEL.search(text) and "TRACE_FATAL" not in text, "fatal guest error in full serial log")
+    for launch in report["launches"]:
+        check_bench_pairs([json.loads(line) for line in execution_log(launch).splitlines()
+                           if line.startswith('{"event":')])
     rows = [json.loads(line) for line in text.splitlines() if line.startswith('{"event":')]
+    rows = [row for row in rows if row["event"] not in BENCH_EVENTS]
     if report["mode"] == "ept-adopt":
         # Each worker serial file contains disjoint visits. Validate ordering inside
         # every file, then merge using the controller's unique command sequence labels.
@@ -176,6 +200,7 @@ def serial_proof(e, report):
             return (int(match[2]), 0 if row["event"] == "trace_start" else 1)
         for name in logs.values():
             local = [json.loads(line) for line in e.text(name).splitlines() if line.startswith('{"event":')]
+            local = [row for row in local if row["event"] not in BENCH_EVENTS]
             need([serial_order(r) for r in local] == sorted(serial_order(r) for r in local), "worker serial reordered locally")
         rows.sort(key=serial_order)
     need(not any(row["event"] in ("trace_error", "trace_protocol_error") for row in rows), "guest protocol error")

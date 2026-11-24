@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <cpuid.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -710,16 +711,25 @@ static uint64_t bench_number(const char *text)
     }
     return n;
 }
-static void node0_bench(const char *passes_text,const char *ms_text,const char *label)
+/* Use only the frequency exposed to this guest; zero means unavailable. */
+static uint64_t bench_tsc_khz(void)
+{
+    unsigned denom,numer,crystal,unused;
+    if(!__get_cpuid_count(0x15,0,&denom,&numer,&crystal,&unused) || !denom || !numer || !crystal)return 0;
+    return (uint64_t)crystal*numer/denom/1000;
+}
+static void node0_bench(const char *passes_text,const char *ms_text,const char *label,
+                        const char *window_text,const char *stride_text)
 {
     uint64_t gpa=bench_number(getenv("LAB_NODE0_BENCH_GPA"));
     uint64_t bytes=bench_number(getenv("LAB_NODE0_BENCH_BYTES"));
     uint64_t node0=bench_number(getenv("LAB_GUEST_NODE0_MIB"))*1024*1024;
     uint64_t passes=bench_number(passes_text),ms=bench_number(ms_text);
+    uint64_t window=bench_number(window_text),stride=bench_number(stride_text);
     uint64_t hb=64ULL*1024*1024;
     if(node0<4*1024*1024 || gpa<16*1024*1024 || !bytes || bytes>256ULL*1024*1024 ||
        gpa%4096 || bytes%4096 || gpa>node0-2*1024*1024 || bytes>node0-2*1024*1024-gpa ||
-       (gpa<hb+2*1024*1024 && hb<gpa+bytes) || !ms || ms>3600000) {
+       (gpa<hb+2*1024*1024 && hb<gpa+bytes) || !ms || ms>3600000 || !window || window>3600000 || (stride!=64 && stride!=4096)) {
         fprintf(stderr,"Unsafe node0 benchmark reservation or duration\n");exit(1);
     }
     const char *dirty_text=getenv("LAB_HEARTBEAT_DIRTY_MIB");
@@ -739,19 +749,24 @@ static void node0_bench(const char *passes_text,const char *ms_text,const char *
     if((void *)data==MAP_FAILED)die("node0 bench map");
     close(fd);
     signal(SIGTERM,stop_node0_bench);signal(SIGINT,stop_node0_bench);
-    uint64_t start=monotonic_ns(),count=0,total=0;
+    uint64_t start=monotonic_ns(),count=0,window_start=start,window_passes=0,index=0,end=start;
+    uint64_t tsc_start=sample_tsc(),window_tsc=tsc_start,end_tsc=tsc_start,tsc_khz=bench_tsc_khz();
     printf("{\"event\":\"trace_node0_bench\",\"label\":\"%s\",\"start_ns\":%"PRIu64"}\n",label,start);
     fflush(stdout);
     do {
-        uint64_t begin=monotonic_ns();
-        for(size_t i=0;i<bytes/8;i+=4096/8)data[i]=data[i]+1;
-        uint64_t ns=monotonic_ns()-begin;total+=ns;
-        printf("NODE0_BENCH_JSON {\"pass\":%"PRIu64",\"start_ns\":%"PRIu64",\"ns\":%"PRIu64",\"bytes\":%"PRIu64"}\n",
-               count++,begin,ns,bytes);
-        fflush(stdout);
-    } while(!node0_bench_stop && (!passes || count<passes) && monotonic_ns()-start<ms*1000000);
-    printf("NODE0_BENCH_JSON {\"summary\":true,\"passes\":%"PRIu64",\"start_ns\":%"PRIu64",\"end_ns\":%"PRIu64",\"ns\":%"PRIu64",\"bytes\":%"PRIu64"}\n",
-           count,start,monotonic_ns(),total,bytes);
+        for(size_t i=0;i<bytes/8;i+=stride/8)data[i]=data[i]+1;
+        count++;window_passes++;end=monotonic_ns();end_tsc=sample_tsc();
+        int done=node0_bench_stop || (passes && count>=passes) || end-start>=ms*1000000;
+        if(end-window_start>=window*1000000 || done) {
+            printf("NODE0_BENCH_JSON {\"window\":%"PRIu64",\"start_ns\":%"PRIu64",\"ns\":%"PRIu64",\"passes\":%"PRIu64",\"bytes\":%"PRIu64",\"stride\":%"PRIu64",\"partial\":%s,\"tsc_start\":%"PRIu64",\"tsc_cycles\":%"PRIu64",\"tsc_khz\":%"PRIu64"}\n",
+                   index++,window_start,end-window_start,window_passes,window_passes*bytes,stride,
+                   end-window_start<window*1000000?"true":"false",window_tsc,end_tsc-window_tsc,tsc_khz);
+            fflush(stdout);window_start=end;window_tsc=end_tsc;window_passes=0;
+        }
+        if(done)break;
+    } while(1);
+    printf("NODE0_BENCH_JSON {\"summary\":true,\"passes\":%"PRIu64",\"start_ns\":%"PRIu64",\"end_ns\":%"PRIu64",\"ns\":%"PRIu64",\"bytes\":%"PRIu64",\"stride\":%"PRIu64"}\n",
+           count,start,end,end-start,count*bytes,stride);
     munmap((void *)data,bytes);
 }
 
@@ -788,7 +803,8 @@ static void guest_numa(int boot)
 
 int main(int argc, char **argv)
 {
-    if(argc==5 && !strcmp(argv[1],"node0-bench")) {node0_bench(argv[2],argv[3],argv[4]);return 0;}
+    if((argc==5 || argc==7) && !strcmp(argv[1],"node0-bench")) {
+        node0_bench(argv[2],argv[3],argv[4],argc==7?argv[5]:"100",argc==7?argv[6]:"4096");return 0;}
     if (argc==2 && (!strcmp(argv[1],"numa-info") || !strcmp(argv[1],"numa-meminfo"))) {guest_numa(!strcmp(argv[1],"numa-info"));return 0;}
     if (argc==3 && !strcmp(argv[1],"numa-seed")) {numa_payload(1,0,strtoull(argv[2],NULL,10));return 0;}
     if (argc==4 && !strcmp(argv[1],"numa-check")) {numa_payload(0,strtoull(argv[2],NULL,10),strtoull(argv[3],NULL,10));return 0;}

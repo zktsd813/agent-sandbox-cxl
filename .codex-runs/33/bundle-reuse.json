@@ -1,0 +1,107 @@
+[
+  {
+    "file": "SHA256SUMS",
+    "changed": true,
+    "hardlink": false
+  },
+  {
+    "file": "firecracker",
+    "changed": true,
+    "hardlink": false
+  },
+  {
+    "file": "gin-gonic__gin-3741-initramfs.cpio",
+    "changed": true,
+    "hardlink": false
+  },
+  {
+    "file": "gin-gonic__gin-3741.raw",
+    "changed": false,
+    "hardlink": true
+  },
+  {
+    "file": "guest.config",
+    "changed": true,
+    "hardlink": false
+  },
+  {
+    "file": "heavy.json",
+    "changed": false,
+    "hardlink": false
+  },
+  {
+    "file": "l2-vmlinux",
+    "changed": true,
+    "hardlink": false
+  },
+  {
+    "file": "manifest.json",
+    "changed": true,
+    "hardlink": false
+  },
+  {
+    "file": "metal-probe",
+    "changed": false,
+    "hardlink": false
+  },
+  {
+    "file": "micropython__micropython-13039-initramfs.cpio",
+    "changed": true,
+    "hardlink": false
+  },
+  {
+    "file": "micropython__micropython-13039.raw",
+    "changed": false,
+    "hardlink": true
+  },
+  {
+    "file": "modules/SHA256SUMS",
+    "changed": false,
+    "hardlink": false
+  },
+  {
+    "file": "modules/kvm-intel.ko",
+    "changed": false,
+    "hardlink": false
+  },
+  {
+    "file": "modules/kvm.ko",
+    "changed": false,
+    "hardlink": false
+  },
+  {
+    "file": "page-hash",
+    "changed": false,
+    "hardlink": false
+  },
+  {
+    "file": "php-cs-fixer__php-cs-fixer-8331-initramfs.cpio",
+    "changed": true,
+    "hardlink": false
+  },
+  {
+    "file": "php-cs-fixer__php-cs-fixer-8331.raw",
+    "changed": false,
+    "hardlink": true
+  },
+  {
+    "file": "shared-probe",
+    "changed": true,
+    "hardlink": false
+  },
+  {
+    "file": "traces/gin-gonic__gin-3741.traj.json",
+    "changed": false,
+    "hardlink": false
+  },
+  {
+    "file": "traces/micropython__micropython-13039.traj.json",
+    "changed": false,
+    "hardlink": false
+  },
+  {
+    "file": "traces/php-cs-fixer__php-cs-fixer-8331.traj.json",
+    "changed": false,
+    "hardlink": false
+  }
+]

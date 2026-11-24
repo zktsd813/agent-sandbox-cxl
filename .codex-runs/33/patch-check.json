@@ -1,0 +1,7 @@
+{
+  "files": 33,
+  "fuzz": 0,
+  "apply_reverse_apply": true,
+  "byte_equal": true,
+  "patch_sha256": "3ad6e810fd57728f569dab692703deb936e462b354023e04175497eacc54c3d8"
+}

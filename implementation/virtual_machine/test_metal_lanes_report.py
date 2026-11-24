@@ -282,7 +282,7 @@ class ReportTests(unittest.TestCase):
                     bg_promotion=dict(chunks=128,promoted=128,batches=len(pauses),cancelled=False,copy_ns=800,recopy_pages=19,
                         total_ns=1000,start_mono_ns=10000,end_mono_ns=11000,pause_ns=pauses,pause_max_ns=max(pauses)),
                     receiver=dict(node0_bench=dict(ready=dict(start_ns=500),host_before_ns=10000,host_after_ns=10020,
-                        rows=[{'pass':0,'start_ns':600,'ns':100,'bytes':4096},{'pass':1,'start_ns':1600,'ns':50,'bytes':4096}])))
+                        rows=[{'window':0,'passes':7,'start_ns':600,'ns':100,'bytes':7*4096},{'window':1,'passes':11,'start_ns':1600,'ns':50,'bytes':11*4096}])))
             report=dict(arguments=dict(measure=True,node0_mib=256,bg_promote=True),transitions=[hop([10,100]),hop([20])])
             (folder/'report.json').write_text(json.dumps(report))
             (root/'suite.json').write_text(json.dumps(dict(result='passed',cases=[dict(name=folder.name,lane=0,result='passed')])))
@@ -291,6 +291,9 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(row['recopy_pages'],38);self.assertEqual(row['demotion_per_chunk_ns'],4)
             self.assertEqual({r['phase'] for r in result['node0_bench']},{'during','after'})
             self.assertEqual({r['n'] for r in result['node0_bench']},{2})
+            after=next(r for r in result['node0_bench'] if r['phase']=='after')
+            self.assertEqual(after['passes'],22)
+            self.assertAlmostEqual(after['gib_s'],22*4096/(1024**3)/(100/1e9))
             md=metal_report.markdown(result)
             for label in ['Background promotion','node0_bench','Recopy pages total','Batch pause maximum ms']:
                 self.assertIn(label,md)

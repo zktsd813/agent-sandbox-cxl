@@ -148,6 +148,21 @@ class WorkloadEvidence(unittest.TestCase):
     def test_complete_raw_command_and_diff(self):
         self.assertEqual(self.verify()['commands'], 1)
 
+    def test_benchmark_hex_labels_do_not_change_swe_order_and_require_pairs(self):
+        from verify_swe_handoff import sha
+        original=(self.root/'serial').read_text()
+        start='{"event":"trace_node0_bench","label":"a3f09e77","start_ns":100}\n'
+        end='{"event":"trace_node0_bench_end","label":"a3f09e77"}\n'
+        def replace(data):
+            (self.root/'serial').write_text(data)
+            next(r for r in self.receipts if r['file']=='serial')['sha256']=sha(data.encode())
+        replace(original+start+end)
+        self.assertEqual(self.verify()['commands'],1)
+        for extra in [start,end,start+start+end,start+end+end,end+start]:
+            replace(original+extra)
+            with self.assertRaisesRegex(ValueError,'benchmark'):
+                self.verify()
+
     def test_changed_submission_is_rejected(self):
         source = json.loads((self.root/'source.traj.json').read_text())
         source['info']['submission'] = 'different diff\n'

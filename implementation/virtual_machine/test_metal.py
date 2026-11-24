@@ -327,14 +327,14 @@ class BackgroundPromotionTests(unittest.TestCase):
                 self.assertEqual(env['FC_COPY_ENGINE'],'dsa')
                 a.copy_engine='cpu';env=metal.numa_environment(a,role,Path('/tmp/unused'))
                 self.assertNotIn('FC_DSA_WQ',env);self.assertNotIn('FC_COPY_ENGINE',env)
-        self.assertTrue(all(row['iterations']==25 and not row.get('baseline') for _,row in cases))
+        self.assertTrue(all(row['iterations']==(50 if 'correct-complete' in n else 25) and not row.get('baseline') for n,row in cases))
 
     def test_case_counts_scheduler_and_optional_swe(self):
         cases=metal.select_suite_cases('^numa-bg-');self.assertEqual(len(cases),17)
         correct=[(n,c) for n,c in cases if n.startswith('numa-bg-correct')]
         timing=[(n,c) for n,c in cases if c.get('measure')]
         self.assertEqual(len(correct),3);self.assertEqual(len(timing),12)
-        self.assertTrue(all(c['iterations']==25 and c['hashes'] and c['dirty_node']==0 and c['node0_bench'] for _,c in correct))
+        self.assertTrue(all(c['iterations']==(50 if 'complete' in n else 25) and c['hashes'] and c['dirty_node']==0 and c['node0_bench'] for n,c in correct))
         self.assertTrue(all(c['iterations']==25 and not c['hashes'] and not c.get('baseline',False) for _,c in timing))
         calls=[];metal.schedule_suite(correct+timing,[0,1,2],lambda n,c,l:(calls.append((n,l)) or dict(result='passed')),lambda r:None)
         self.assertTrue(all(l==0 for n,l in calls if n.startswith('numa-bg-time')))
@@ -465,14 +465,24 @@ int __wrap_open(const char *path, int flags, ...) {
             self.assertEqual(proc.returncode,0,proc.stderr)
             lines=proc.stdout.splitlines();self.assertEqual(json.loads(lines[0])['event'],'trace_node0_bench')
             rows=[json.loads(line.split(' ',1)[1]) for line in lines[1:]]
-            self.assertEqual([r['pass'] for r in rows[:-1]],[0,1,2]);self.assertEqual(rows[-1]['passes'],3)
-            self.assertTrue(all(r['ns']>0 and r['bytes']==2*metal.MIB for r in rows))
+            self.assertEqual([r['window'] for r in rows[:-1]],[0]);self.assertEqual(rows[0]['passes'],3);self.assertEqual(rows[-1]['passes'],3)
+            self.assertTrue(all(r['ns']>0 and r['bytes']==6*metal.MIB for r in rows))
             with backing.open('rb') as f:
                 for page in [0,1,511]:
                     f.seek(256*metal.MIB+page*4096)
                     self.assertEqual(struct.unpack('QQ',f.read(16)),(3,0))
                 f.seek(256*metal.MIB-8);self.assertEqual(f.read(8),bytes(8))
                 f.seek(258*metal.MIB);self.assertEqual(f.read(8),bytes(8))
+            # Actual mapped bytes distinguish the bandwidth stride from page stride.
+            proc=subprocess.run([self.binary,'node0-bench','1','1000','stride','100','64'],env=env,capture_output=True,text=True,timeout=5)
+            self.assertEqual(proc.returncode,0,proc.stderr)
+            with backing.open('rb') as f:
+                f.seek(256*metal.MIB+64);self.assertEqual(struct.unpack('QQ',f.read(16)),(1,0))
+            proc=subprocess.run([self.binary,'node0-bench','0','250','windows','100','4096'],env=env,capture_output=True,text=True,timeout=5)
+            windows=[json.loads(line.split(' ',1)[1]) for line in proc.stdout.splitlines()[1:-1]]
+            self.assertGreaterEqual(len(windows),3)
+            self.assertTrue(all(r['ns']>=100_000_000 for r in windows[:-1]))
+            self.assertTrue(all(r['bytes']==r['passes']*2*metal.MIB for r in windows))
             proc=subprocess.run([self.binary,'node0-bench','0','10','time'],env=env,capture_output=True,text=True,timeout=5)
             summary=json.loads(proc.stdout.splitlines()[-1].split(' ',1)[1])
             self.assertGreaterEqual(summary['end_ns']-summary['start_ns'],10_000_000)
