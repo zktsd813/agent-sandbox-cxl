@@ -104,8 +104,8 @@ memlock 변경은 전용 shell 종료로 끝난다.
 ## run 초기화와 전체 suite
 
 `metal.py run`은 VM 생성 전에 B run 경로를 원자 예약한다. 이미 있으면 거절한다.
-양쪽에 FC/QEMU/KVM VM fd가 없고 선택 장치를 연 프로세스가 없어야 한다.
-proc 접근 실패, fuser 오류도 거절한다. 그 뒤 A가 EPT16MiB와 metadata64MiB만 **0으로 채우고
+양쪽에서 선택 lane 장치를 연 프로세스가 없어야 한다.
+root 가시성과 fuser 오류도 거절한다. 다른 lane의 VM은 허용한다. 그 뒤 A가 EPT16MiB와 metadata64MiB만 **0으로 채우고
 clwb+sfence**한다. 완료 후 B가 같은 범위를 **clflushopt+mfence**한다. RAM은 초기화하지 않는다.
 각 범위·명령·실제 cache line 수·시각이 report.initialization에 남는다.
 외부 cxl-reset 도구는 필요 없다. 초기화는 해당 예약 영역의 이전 내용을 버리며 되돌릴 수 없다.
@@ -141,7 +141,7 @@ SWE는 Gin3741, PHP-CS-Fixer8331, MicroPython13039 원본 heavy 경계와 verifi
 
 정상 통과: report.passed, guest 오류0, RAM hash·adopt 전후 사용 EPT hash 일치, SWE verifier 통과.
 오류 주입 통과: VMM의 `METAL_HASH_REJECT guest_stopped=true`와 cleanup 성공을 확인한다.
-SSH/boot 오류는 검출 성공으로 세지 않는다. 미검출이나 일반 실패가 있으면 suite를 중단한다.
+SSH/boot 오류는 검출 성공으로 세지 않는다. 미검출이나 일반 실패도 기록해 나머지 case를 계속하고 마지막에 실패를 모은다. smoke 실패는 중단한다.
 cache eviction 때문에 생략이 항상 값 오류를 만든다는 보장은 없다.
 실패한 worker는 재개하지 않고 자기 PID/starttime이 일치하는 프로세스만 정리한다.
 
@@ -223,3 +223,124 @@ runner는 자기 agent를 종료하고 기존 PID+starttime 검사로 양쪽 자
 그 뒤 앞의 stock-module 복구 절차를 따른다. orphan이 남으면 worker의 fc.pid와 /proc starttime을
 운영자가 대조한 뒤 그 PID만 종료한다. 양쪽 VM/fd/장치 사용자0 확인 후 새 output 경로에서
 초기화한다. 이전 epoch/clean 표시나 TCP 연결은 재사용하지 않는다. crash recovery/동시 claim은 없다.
+
+## 27c: 여러 장치 쌍의 lane suite
+
+`--lane N`만으로 장치·offset·port·CPU·run 경로·API socket을 정한다.
+명시한 배치나 port가 lane과 다르면 거절한다. 기존 명시적 배치도 계속 읽지만,
+여러 장치 쌍을 동시에 돌릴 때는 반드시 lane을 사용한다.
+
+| Lane | RAM (2 GiB) | EPT / metadata | TCP | 본 thread / agent | vCPU | ACK observer | 기본 flush |
+|---|---|---|---|---|---|---|---|
+| 0 | dax62.0 | dax63.0 | 19124 | 0–1 | 2–3 | 7 | 4 |
+| 1 | dax60.0 | dax61.0 | 19125 | 8–9 | 10–11 | 15 | 12 |
+| 2 | dax58.0 | dax59.0 | 19126 | 16–17 | 18–19 | 23 | 20 |
+
+EPT는 장치 offset0의16MiB, metadata는 offset16777216의64MiB다.
+각 lane은 CPU8N..8N+7만 사용한다. NUMA1 및 SMT sibling64–95를 사용하지 않는다.
+`flush8` 팔은 guest가 멈춰 있는 동안 자기 lane의8개 CPU를 모두 사용한다.
+lane0 시간 팔의 flush8 배치는0–7이다(26번의4–11에서 변경). 기본1-worker와 observer는 분리한다.
+Firecracker는 boot 전부터 `FC_VCPU_CPU`, `FC_ACK_CPU`, `FC_FLUSH_CPUS`를 받는다.
+ACK 환경변수를 지원하도록 새 Firecracker를 빌드했으므로 **26 bundle 전체를 그대로 쓰면 안 된다**.
+guest·SWE·모듈은26 bundle을 재사용하고 Firecracker와 manifest/SHA256SUMS를 갱신했다.
+27b coherence 팔을 합친 뒤에는 그 코드의 Firecracker를 다시 빌드·배포해야 한다.
+
+`run --lane 1 --output "$M/example"`의 실제 디렉터리는 `$M/example/lane1`이다.
+suite는 `$M/suite-01/laneN/<case>`를 쓰며 원격도 같은 상대 경로다.
+API socket은 `/tmp/fcm-lN-<run-directory-hash>.sock`이다.
+다른 lane의 Firecracker나 KVM refcount가 있어도 자기 lane 장치가 비어 있으면 admission을 통과한다.
+모듈 identity/holders, NUMA/core, HPA/resource/iomem, root evidence 검사는 유지한다.
+각 초기화는 자기 EPT/metadata 범위만 zero/writeback 및 peer invalidate한다.
+모듈 교체 단계에서는 여전히 host 전체 VM0·refcount0 조건을 지켜야 한다.
+
+### bud04 dax58–61 준비 — Claude가 운영자 root shell에서 실행
+
+Codex는 아래 명령을 실행하지 않았다. 대상4개 장치의 기존 데이터는 폐기된다.
+먼저 `daxctl list -d dax58.0 -M` 등으로 상태와 해당 memory block이 **모두 offline**인지 확인한다.
+online block, 다른 사용자가 있거나 장치별 범위를 확정할 수 없으면 중단한다.
+공유 region 전체나 cxl_pci를 재probe하지 않고 지정4개 장치만 바꾼다.
+
+```bash
+# bud04, 운영자 root, NUMA0. 각 장치의 fuser는 출력 없이 rc=1이어야 한다.
+numactl --cpunodebind=0 --membind=0 bash -e <<'ROOT'
+for n in 58 59 60 61; do
+    d=dax${n}.0
+    daxctl list -d "$d" -M
+    # 앞서 해당 kmem memory block 전체의 offline을 확인한 경우만 전환한다.
+    # kmem에는 /dev node가 없을 수 있다. --force/자동 memory-offline을 쓰지 않는다.
+    if test "$(basename "$(readlink -f "/sys/bus/dax/devices/$d/driver")")" = kmem; then
+        daxctl reconfigure-device --mode=devdax "$d"
+    fi
+    # devdax node가 생긴 뒤 점유 검사. fuser 오류/사용 중은 중단한다.
+    set +e
+    out=$(fuser -v "/dev/$d" 2>&1); rc=$?
+    set -e
+    test "$rc" = 1 && test -z "$out"
+    # align은 driver가 붙어 있으면 -EBUSY이므로 먼저 해당 device만 unbind.
+    driver=$(readlink -f "/sys/bus/dax/devices/$d/driver")
+    test "$(basename "$driver")" = device_dax
+    printf '%s' "$d" > "$driver/unbind"
+    printf '4096' > "/sys/bus/dax/devices/$d/align"
+    printf '%s' "$d" > /sys/bus/dax/drivers/device_dax/bind
+    test "$(cat "/sys/bus/dax/devices/$d/align")" = 4096
+    test "$(cat "/sys/bus/dax/devices/$d/size")" = 2147483648
+    test "$(basename "$(readlink -f "/sys/bus/dax/devices/$d/driver")")" = device_dax
+    ls -l "/dev/$d"
+done
+ROOT
+```
+
+daxctl이 없으면, **offline을 확인한 해당 장치에 한해** `/sys/bus/dax/drivers/kmem/unbind`에
+장치 이름을 쓴 뒤 align4096, device_dax/bind 순서로 진행한다. driver가 이미 없으면 unbind는 생략한다.
+align/bind 실패 시 suite를 시작하지 않는다. 원래 driver/align을 기록해 두고, 원복이 필요하면
+자기 VM0·장치 점유0에서 device_dax/unbind → 원래 align → kmem/bind로 되돌린다.
+이 과정에서 memory를 online하지 않는다. 데이터는 복구되지 않는다.
+
+### 실행과 비교
+
+27c의 배포 경로는 아래와 같다. module 적재·root 증거는 위 운영 절차를 따른다.
+`preflight`는 비root에서 가능하다. suite는 각 case 앞에 양쪽 root-check를 새로 수행하므로
+별도 `--root-evidence` 인자는 필요 없다. 단일 `run`은 기존처럼 해당 lane의 root evidence가 필요하다.
+
+```bash
+cd /home/ijkim/agent-sandbox-cxl-wt/27c
+V=$PWD/implementation/virtual_machine
+M=$V/.local/metal/20261124-lanes
+R=/home/ijkim/agent-sandbox-cxl-metal/lanes-20261124
+N=(numactl --cpunodebind=0 --membind=0)
+# 비root: sudo/prefix 없이 inspect/preflight만.
+for lane in 0 1 2; do
+    "${N[@]}" python3 "$V/metal.py" plan --lane "$lane"
+    "${N[@]}" python3 "$V/metal.py" preflight --lane "$lane" --peer bud04 \
+      --remote-root "$R" --bundle "$M/bundle" --output "$M/preflight-lane${lane}.json"
+done
+# 아래는 모듈·장치·memlock 준비가 끝난 운영자 root shell에서만 실행.
+H=(--peer bud04 --ssh-command 'runuser -u ijkim -- ssh' --remote-exec-prefix 'sudo -n' --remote-root "$R")
+"${N[@]}" python3 "$V/metal.py" suite --lanes 0 1 2 "${H[@]}" \
+  --bundle "$M/bundle" --iterations 200 --output "$M/suite-01" > "$M/suite-01.log" 2>&1
+# 1-lane 비교는 --lanes 0, 반드시 다른 새 output으로 실행한다.
+"${N[@]}" python3 "$V/metal_report.py" \
+  /home/ijkim/agent-sandbox-cxl-latest/implementation/virtual_machine/.local/metal/20261123-mapper-free/suite-01 "$M/suite-01" \
+  --json "$M/comparison.json" --markdown "$M/comparison.md"
+```
+
+suite 순서는 smoke(lane0 단독) → 정확성12case 공유 queue → timing16case(lane0 순차)다.
+빈 lane이 다음 case를 받는다. 정확성 실패도 모아서 마지막에 nonzero로 보고하고 시간 팔까지 진행한다.
+smoke 실패는 즉시 중단한다. 시간 case 시작 전에는 양쪽 **모든 선택 lane 장치**가 비었는지도
+확인하므로 cleanup 실패로 VM이 남으면 시간 VM은 만들지 않는다.
+`suite.json`은 case별 lane, 시작/끝 Unix wall ns, CLOCK_MONOTONIC duration ns, 결과·실패를 남긴다.
+같은 code 경로의 lab.lock으로 suite는 독점하며, 단일 run끼리는 lane lock으로 분리한다.
+quiet.lock은 정확성에서 공유·시간에서 독점이다. 서로 다른 checkout의 lock은 공유되지 않으므로
+한 실험 coordinator/code 경로만 사용한다.
+
+비교 표는 case별 hop/hash 기록·불일치/guest 오류/fault 문구/SWE verifier를 보여 준다.
+시간은 adopt/baseline × 옵션 × 방향으로 중앙값·선형 보간 p90을 낸다.
+각 trial의 첫 hop만 별도 `first` 집계하며 `steady`에서는 뺀다.
+26 이후의 stop_ns·성분·guest ACK monotonic 시각, VMM export/import 단계와 마지막 mark 뒤 꼬리,
+RAM line 수/시간, controller pause→verified를 포함한다.
+26 이전은 stop/guest ACK를 비우고 TCP ACK 대기를 별도 열로 남긴다.
+JSON은 ns/line 원래 단위, Markdown 시간은ms다. host 간 절대 monotonic 시각은 서로 빼거나 비교하지 않는다.
+
+26의45–90분 추정에서 시간 구간15–30분은 병렬화되지 않는다.
+정확성 나머지30–60분이 균등하다면3 lanes는25–50분 정도다. boot/SWE 편차,
+공유 CXL 대역폭 때문에 실측은 달라진다. 총3배 빨라진다고 가정하지 않는다.
