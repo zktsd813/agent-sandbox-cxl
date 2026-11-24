@@ -85,7 +85,7 @@ def main():
                            ('include/generated/autoconf.h','#define CONFIG_KVM_EPT_ADOPT 1\n')]:
             with (build/name).open('a') as f: f.write(line)
         # Do not build AMD with the changed layout unless it is explicitly needed.
-        run('make', '-C', build, f'M={src}/arch/x86/kvm', 'CONFIG_KVM_AMD=', '-j16', 'modules')
+        run('make', '-C', build, f'M={src}/arch/x86/kvm', 'CONFIG_KVM_AMD=', '-j8', 'modules')
         modules = out/'modules'; modules.mkdir()
         for path in [src/'arch/x86/kvm/kvm.ko', src/'arch/x86/kvm/kvm-intel.ko']:
             shutil.copy2(path, modules/path.name)
