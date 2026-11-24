@@ -975,49 +975,53 @@
          self.fd()
 --- a/src/vmm/src/builder.rs
 +++ b/src/vmm/src/builder.rs
-@@ -325,6 +325,9 @@
+@@ -325,6 +325,10 @@
          machine_config: vm_resources.machine_config.clone(),
          boot_source_config: vm_resources.boot_source.config.clone(),
          shutdown_exit_code: None,
 +        worker_restore_failed: false,
 +        worker_prepared: None,
 +            ept_retire_epoch: None,
++            bg_promoter: None,
          vm,
          device_manager,
      };
-@@ -515,6 +518,9 @@
+@@ -515,6 +519,10 @@
          machine_config: vm_resources.machine_config.clone(),
          boot_source_config: vm_resources.boot_source.config.clone(),
          shutdown_exit_code: None,
 +        worker_restore_failed: false,
 +        worker_prepared: None,
 +            ept_retire_epoch: None,
++            bg_promoter: None,
          vm,
          device_manager,
      };
-@@ -853,6 +859,9 @@
+@@ -853,6 +861,10 @@
              machine_config: MachineConfig::default(),
              boot_source_config: BootSourceConfig::default(),
              shutdown_exit_code: None,
 +        worker_restore_failed: false,
 +        worker_prepared: None,
 +            ept_retire_epoch: None,
++            bg_promoter: None,
              vm: Vm::Kvm(Arc::new(vm)),
              device_manager: default_device_manager(),
          }
-@@ -871,6 +880,9 @@
+@@ -871,6 +883,10 @@
              machine_config: MachineConfig::default(),
              boot_source_config: BootSourceConfig::default(),
              shutdown_exit_code: None,
 +        worker_restore_failed: false,
 +        worker_prepared: None,
 +            ept_retire_epoch: None,
++            bg_promoter: None,
              vm: Vm::Kvm(vm),
              device_manager,
          }
 --- /dev/null
 +++ b/src/vmm/src/cxl_ram.rs
-@@ -0,0 +1,574 @@
+@@ -0,0 +1,782 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Linear node1 RAM and process-local node0 CXL homes. Ownership is a cooperative stopped-worker protocol.
 +use std::fs::{File, OpenOptions};
@@ -1272,9 +1276,14 @@
 +        let Some(off)=page_offset(m.ram_offset,&m.homes,c*512) else {continue};
 +        if previous.is_some_and(|p|p.ram_bytes==m.ram_bytes && page_offset(p.ram_offset,&p.homes,c*512)==Some(off)) {continue}
 +        let start=c*CHUNK;
-+        if let Some((s,o,n))=runs.last_mut() {if *s+*n==start && *o+*n as u64==off {*n+=CHUNK;continue}}
-+        runs.push((start,off,CHUNK));
++        append_run(&mut runs,start,off,CHUNK);
 +    } runs
++}
++fn append_run(runs:&mut Vec<(usize,u64,usize)>,start:usize,off:u64,bytes:usize) {
++    if let Some((s,o,n))=runs.last_mut() {
++        if *s+*n==start && *o+*n as u64==off {*n+=bytes;return}
++    }
++    runs.push((start,off,bytes));
 +}
 +fn premapped()-> &'static Mutex<Option<Manifest>> {static P:OnceLock<Mutex<Option<Manifest>>>=OnceLock::new();P.get_or_init(||Mutex::new(None))}
 +pub(crate) fn premap(mem:&GuestMemoryMmap,m:&Manifest)->io::Result<(usize,usize)> {
@@ -1368,21 +1377,140 @@
 +    std::fs::write(env("FC_POOL_MEMORY_REPORT")?,br#"{"result":"passed","ram_snapshot_bytes":0}"#)?;pool_state()?;Ok(())
 +}
 +// A staged memfd gives fallible populate/mlock a rollback point before MAP_FIXED.
++struct Overlay {file:File,view:View,copy_ns:u64}
++impl Overlay {
++    fn copy(source:*const u8)->io::Result<Self> {
++        let fd=unsafe {libc::memfd_create(c"cxl-tier".as_ptr(),libc::MFD_CLOEXEC)};
++        if fd<0 {return Err(io::Error::last_os_error())}
++        use std::os::fd::FromRawFd;
++        let file=unsafe {File::from_raw_fd(fd)};file.set_len(CHUNK as u64)?;
++        let view=View{ptr:map(&file,0,CHUNK,None,libc::MAP_SHARED|libc::MAP_POPULATE)?,bytes:CHUNK};
++        if unsafe {libc::mlock(view.ptr,CHUNK)}<0 {return Err(io::Error::last_os_error())}
++        let copy=std::time::Instant::now();
++        unsafe {std::ptr::copy_nonoverlapping(source,view.ptr.cast(),CHUNK);}
++        Ok(Self{file,view,copy_ns:copy.elapsed().as_nanos() as u64})
++    }
++    fn install(&self,address:usize)->io::Result<()> {
++        FAILED.store(true,std::sync::atomic::Ordering::Release);
++        let p=map(&self.file,0,CHUNK,Some(address),libc::MAP_SHARED|libc::MAP_POPULATE)?;
++        if unsafe {libc::mlock(p,CHUNK)}<0 {return Err(io::Error::last_os_error())}
++        Ok(())
++    }
++}
 +fn local_overlay(address:usize,source:*const u8)->io::Result<(u64,u64)> {
++    let start=std::time::Instant::now();let overlay=Overlay::copy(source)?;
++    overlay.install(address)?;
++    Ok((overlay.copy_ns,start.elapsed().as_nanos() as u64-overlay.copy_ns))
++}
++/// Staging owns its memfd and keeps the old home alias alive until post-resume flush.
++pub(crate) struct Promotion {pub chunk:u64,offset:u64,span:usize,home:std::sync::Arc<View>,overlay:Overlay}
++pub(crate) fn promotion_chunks()->Vec<u64> {
++    manifest_for_profile().map_or_else(Vec::new,|m|m.homes.iter().enumerate()
++        .filter_map(|(c,h)|(*h!=u64::MAX).then_some(c as u64)).collect())
++}
++pub(crate) fn stage_promotion(chunk:u64)->io::Result<Promotion> {
++    let (offset,span,home)={
++        let guard=state().lock().unwrap();let a=guard.as_ref().ok_or_else(||invalid("CXL absent"))?;
++        let offset=*a.manifest.homes.get(chunk as usize).ok_or_else(||invalid("node0 chunk absent"))?;
++        if offset==u64::MAX {return Err(invalid("already DRAM"))}
++        (offset,(a.manifest.ram_offset+offset) as usize,a.home.clone())
++    };
++    Promotion::stage(chunk,offset,span,home)
++}
++/// Used by the real pause boundary and tests; dirty bits are GPA page bits.
++fn recopy_pages(source:*const u8,target:*mut u8,dirty:&[u64])->u64 {
++    let mut copied=0;
++    for (word,bits) in dirty.iter().enumerate() {
++        let mut bits=*bits;
++        while bits!=0 {
++            let page=word*64+bits.trailing_zeros() as usize;bits&=bits-1;
++            unsafe {std::ptr::copy_nonoverlapping(source.add(page*4096),target.add(page*4096),4096);}
++            copied+=1;
++        }
++    } copied
++}
++impl Promotion {
++    fn stage(chunk:u64,offset:u64,span:usize,home:std::sync::Arc<View>)->io::Result<Self> {
++        let overlay=Overlay::copy(unsafe {home.ptr.cast::<u8>().add(span)})?;
++        Ok(Self{chunk,offset,span,home,overlay})
++    }
++    pub(crate) fn copy_ns(&self)->u64 {self.overlay.copy_ns}
++    pub(crate) fn install(&self,dirty:&[u64])->io::Result<u64> {
++        let copied=recopy_pages(unsafe {self.home.ptr.cast::<u8>().add(self.span)},self.overlay.view.ptr.cast(),dirty);
++        self.overlay.install(HVA+self.chunk as usize*CHUNK)?;Ok(copied)
++    }
++    pub(crate) fn commit(&self)->io::Result<()> {
++        let mut guard=state().lock().unwrap();let a=guard.as_mut().unwrap();
++        commit_promotion(a,self.chunk,self.offset)?;
++        FAILED.store(false,std::sync::atomic::Ordering::Release);Ok(())
++    }
++    pub(crate) fn release(self)->io::Result<()> {
++        // The guest has resumed on DRAM. Flush before another allocation can use this home.
++        return_home(pool().lock().unwrap().as_mut().unwrap(),&self.home,self.span,self.offset)
++    }
++}
++fn return_home(pool:&mut Pool,home:&View,span:usize,offset:u64)->io::Result<()> {
++    cache(home.ptr as usize+span,CHUNK,true);pool.put(offset)
++}
++fn commit_promotion(active:&mut Active,chunk:u64,offset:u64)->io::Result<()> {
++    if active.manifest.homes[chunk as usize]!=offset {return Err(invalid("promotion home changed"))}
++    active.manifest.homes[chunk as usize]=u64::MAX;active.local.insert(chunk);
++    write_owner(&active.metadata,&active.manifest);Ok(())
++}
++struct CopyJob {chunk:u64,offset:u64,source:usize,target:usize,dirty:[u64;8],node0:bool}
++fn copy_cpus()->io::Result<Vec<usize>> {
++    let Some(value)=std::env::var_os("FC_COPY_CPUS") else {return Ok(Vec::new())};
++    value.to_str().ok_or_else(||invalid("FC_COPY_CPUS encoding"))?.split(',').map(|s| {
++        if s.is_empty() || !s.bytes().all(|b|b.is_ascii_digit()) {return Err(invalid("FC_COPY_CPUS decimal list"))}
++        let cpu=s.parse::<usize>().map_err(invalid)?;
++        if cpu>=libc::CPU_SETSIZE as usize {return Err(invalid("FC_COPY_CPUS range"))} Ok(cpu)
++    }).collect()
++}
++fn copy_jobs(jobs:&mut [CopyJob],cpus:&[usize])->io::Result<()> {
++    if cpus.is_empty() {
++        for job in jobs {copy_to_home(job.source,job.target as *mut u8,&mut job.dirty,job.node0);}
++        return Ok(())
++    }
++    let size=jobs.len().div_ceil(cpus.len()).max(1);
++    std::thread::scope(|scope| {
++        let handles=jobs.chunks_mut(size).zip(cpus).map(|(group,cpu)|scope.spawn(move || {
++            crate::noncoherent::pin_cpu(*cpu)?;
++            for job in group {
++                if job.node0 {copy_to_home(job.source,job.target as *mut u8,&mut job.dirty,true);}
++                else {copy_dirty_non_temporal(job.source,job.target as *mut u8,&job.dirty);}
++            }
++            // copy_non_temporal includes sfence in each worker before join.
++            Ok(())
++        })).collect::<Vec<_>>();
++        let mut result=Ok(());
++        for h in handles {let r=h.join().map_err(|_|invalid("demotion copy panic"))?;if result.is_ok() {result=r;}}
++        result
++    })
++}
++/// Allocate/copy all selected chunks, then map contiguous guest/home runs once.
++pub(crate) fn demote_chunks(chunks:&[(u64,[u64;8])])->io::Result<Vec<[u64;6]>> {
++    let cpus=copy_cpus()?;
++    let guard=state().lock().unwrap();let a=guard.as_ref().ok_or_else(||invalid("CXL absent"))?;
++    if a.manifest.state!=1 || read_owner(&a.metadata)!=owner_words(&a.manifest) {return Err(invalid("demotion owner"))}
++    let n0=a.manifest.homes.len() as u64;
++    let offsets=pool().lock().unwrap().as_mut().unwrap().allocate(chunks.iter().filter(|(c,_)|*c<n0).count())?;
++    let mut offsets=offsets.into_iter();let mut jobs=Vec::new();let mut runs=Vec::new();
++    for &(chunk,dirty) in chunks {
++        if !a.local.contains(&chunk) {return Err(invalid("demotion not local"))}
++        let node0=chunk<n0;let offset=if node0 {offsets.next().unwrap()} else {a.manifest.ram_offset+chunk*CHUNK as u64};
++        let span=offset+if node0 {a.manifest.ram_offset} else {0};
++        jobs.push(CopyJob{chunk,offset,source:HVA+chunk as usize*CHUNK,
++            target:a.home.ptr as usize+span as usize,dirty,node0});
++        append_run(&mut runs,chunk as usize*CHUNK,span,CHUNK);
++    }
++    let start=std::time::Instant::now();copy_jobs(&mut jobs,&cpus)?;
++    let copy_ns=start.elapsed().as_nanos() as u64;
++    FAILED.store(true,std::sync::atomic::Ordering::Release);
 +    let start=std::time::Instant::now();
-+    let fd=unsafe {libc::memfd_create(c"cxl-tier".as_ptr(),libc::MFD_CLOEXEC)};
-+    if fd<0 {return Err(io::Error::last_os_error())}
-+    use std::os::fd::FromRawFd;
-+    let f=unsafe {File::from_raw_fd(fd)};f.set_len(CHUNK as u64)?;
-+    let view=View{ptr:map(&f,0,CHUNK,None,libc::MAP_SHARED|libc::MAP_POPULATE)?,bytes:CHUNK};
-+    if unsafe {libc::mlock(view.ptr,CHUNK)}<0 {return Err(io::Error::last_os_error())}
-+    let copy_start=std::time::Instant::now();
-+    unsafe {std::ptr::copy_nonoverlapping(source,view.ptr.cast(),CHUNK);}
-+    let copy_ns=copy_start.elapsed().as_nanos() as u64;
-+    let p=map(&f,0,CHUNK,Some(address),libc::MAP_SHARED|libc::MAP_POPULATE)?;
-+    // Keep the final VMA locked as well; failure fences the stopped worker.
-+    if unsafe {libc::mlock(p,CHUNK)}<0 {FAILED.store(true,std::sync::atomic::Ordering::Release);return Err(io::Error::last_os_error())}
-+    Ok((copy_ns,start.elapsed().as_nanos() as u64-copy_ns))
++    for (at,off,bytes) in runs {map_span(off,at,bytes)?;}
++    let map_ns=start.elapsed().as_nanos() as u64;
++    Ok(jobs.iter().enumerate().map(|(i,j)|[j.chunk,0,j.offset,if j.node0 {512} else {j.dirty.iter().map(|w|w.count_ones() as u64).sum()},
++        if i==0 {copy_ns} else {0},if i==0 {map_ns} else {0}]).collect())
 +}
 +pub(crate) fn tier_chunk(chunk:u64,dram:bool,dirty:&mut [u64;8])->io::Result<[u64;6]> {
 +    let guard=state().lock().unwrap();let a=guard.as_ref().ok_or_else(||invalid("CXL absent"))?;
@@ -1425,6 +1553,11 @@
 +        dirty.fill(u64::MAX);512
 +    } else {copy_dirty(address,home,dirty)}
 +}
++fn copy_dirty_non_temporal(address:usize,home:*mut u8,dirty:&[u64;8]) {
++    for page in 0..512 {if dirty[page/64]&(1<<(page%64))!=0 {
++        unsafe {crate::noncoherent::copy_non_temporal((address+page*4096) as *const u8,home.add(page*4096),4096);}
++    }}
++}
 +fn copy_dirty(address:usize,home:*mut u8,dirty:&[u64;8])->u64 {
 +    let mut copied=0;
 +    for i in 0..512 {if dirty[i/64]&(1<<(i%64))!=0 {
@@ -1439,6 +1572,85 @@
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++    fn memfd_view(bytes:usize)->(File,View) {
++        use std::os::fd::FromRawFd;
++        let fd=unsafe {libc::memfd_create(c"bg-test".as_ptr(),libc::MFD_CLOEXEC)};assert!(fd>=0);
++        let file=unsafe {File::from_raw_fd(fd)};file.set_len(bytes as u64).unwrap();
++        let view=View{ptr:map(&file,0,bytes,None,libc::MAP_SHARED).unwrap(),bytes};(file,view)
++    }
++    #[test]
++    fn background_recopy_selects_actual_dirty_pages_in_memfd_overlay() {
++        let (_file,source)=memfd_view(CHUNK);
++        unsafe {std::ptr::write_bytes(source.ptr,0x31,CHUNK);}
++        let overlay=Overlay::copy(source.ptr.cast()).unwrap();
++        let dirty=[1|(1<<63),1,0,0,0,0,0,1<<63];
++        // Change all pages after running-copy; recopy must select only bitmap pages.
++        unsafe {std::ptr::write_bytes(source.ptr,0x72,CHUNK);}
++        assert_eq!(recopy_pages(source.ptr.cast(),overlay.view.ptr.cast(),&dirty),4);
++        let copied=[0,63,64,511];
++        for page in 0..512 {
++            let data=unsafe {std::slice::from_raw_parts(overlay.view.ptr.cast::<u8>().add(page*4096),4096)};
++            assert!(data.iter().all(|b|*b==if copied.contains(&page) {0x72} else {0x31}));
++        }
++        assert_eq!(recopy_pages(source.ptr.cast(),overlay.view.ptr.cast(),&[0;8]),0);
++    }
++    #[test]
++    fn background_cancel_preserves_committed_remaining_homes_and_pool() {
++        let (_file,view)=memfd_view(4*CHUNK);let home=std::sync::Arc::new(view);
++        let (_meta,metadata)=memfd_view(4096);
++        let mut manifest=pooled_manifest();manifest.node0_bytes=3*CHUNK as u64;
++        manifest.homes=vec![0,CHUNK as u64,2*CHUNK as u64];
++        let mut active=Active{manifest,home:home.clone(),metadata,local:BTreeSet::new()};
++        let mut pool=Pool{free:BTreeSet::from([3*CHUNK as u64])};
++        let promoted=Promotion::stage(0,0,0,home.clone()).unwrap();
++        let abandoned=Promotion::stage(1,CHUNK as u64,CHUNK,home.clone()).unwrap();
++        let abandoned_fd=abandoned.overlay.file.as_raw_fd();
++        commit_promotion(&mut active,promoted.chunk,promoted.offset).unwrap();
++        assert_eq!(read_owner(&active.metadata),owner_words(&active.manifest));
++        assert_eq!(read_owner(&active.metadata)[7],homes_hash(&[u64::MAX,CHUNK as u64,2*CHUNK as u64]));
++        // Commit changes homes before post-resume cleanup makes the old home free.
++        assert_eq!(active.manifest.homes,vec![u64::MAX,CHUNK as u64,2*CHUNK as u64]);
++        assert!(!pool.free.contains(&0));
++        return_home(&mut pool,&home,promoted.span,promoted.offset).unwrap();drop(promoted);
++        let before=(active.manifest.homes.clone(),active.local.clone(),pool.free.clone());
++        drop(abandoned); // Cancellation releases only the staged DRAM memfd/view.
++        assert_eq!(unsafe {libc::fcntl(abandoned_fd,libc::F_GETFD)},-1);
++        assert_eq!((active.manifest.homes.clone(),active.local.clone(),pool.free.clone()),before);
++        assert_eq!(active.local,BTreeSet::from([0]));
++        assert_eq!(pool.free,BTreeSet::from([0,3*CHUNK as u64]));
++        // Next demotion allocates for the promoted chunk only; retained homes survive.
++        assert_eq!(pool.allocate(active.local.len()).unwrap(),vec![0]);active.manifest.homes[0]=0;
++        assert_eq!(active.manifest.homes,vec![0,CHUNK as u64,2*CHUNK as u64]);
++        assert_eq!(pool.free,BTreeSet::from([3*CHUNK as u64]));
++    }
++    #[test]
++    fn threaded_non_temporal_copy_is_byte_identical_to_serial_memfd() {
++        let count=5;let bytes=count*CHUNK;
++        let (_source_file,source)=memfd_view(bytes);
++        let (_one_file,one)=memfd_view(bytes);let (_many_file,many)=memfd_view(bytes);
++        unsafe {
++            for i in 0..bytes {source.ptr.cast::<u8>().add(i).write((i.wrapping_mul(37)^(i>>11)) as u8);}
++            std::ptr::write_bytes(one.ptr,0xa9,bytes);std::ptr::write_bytes(many.ptr,0xa9,bytes);
++        }
++        let jobs=|target:usize| (0..count).map(|c|CopyJob{chunk:c as u64,offset:c as u64*CHUNK as u64,
++            source:source.ptr as usize+c*CHUNK,target:target+c*CHUNK,
++            dirty:[0x8000000000000001;8],node0:c%2==0}).collect::<Vec<_>>();
++        let mut serial=jobs(one.ptr as usize);let mut parallel=jobs(many.ptr as usize);
++        copy_jobs(&mut serial,&[]).unwrap();copy_jobs(&mut parallel,&[24,25,26]).unwrap();
++        assert_eq!(unsafe {std::slice::from_raw_parts(one.ptr.cast::<u8>(),bytes)},
++            unsafe {std::slice::from_raw_parts(many.ptr.cast::<u8>(),bytes)});
++        assert_eq!(serial.iter().map(|j|j.dirty).collect::<Vec<_>>(),parallel.iter().map(|j|j.dirty).collect::<Vec<_>>());
++        assert!(parallel[0].dirty.iter().all(|w|*w==u64::MAX));
++        assert_eq!(parallel[1].dirty,[0x8000000000000001;8]);
++    }
++    #[test]
++    fn demotion_runs_require_both_guest_and_home_contiguity() {
++        let mut runs=Vec::new();
++        for (chunk,home) in [(0,8),(1,9),(3,10),(4,12),(5,13)] {
++            append_run(&mut runs,chunk*CHUNK,home*CHUNK as u64,CHUNK);
++        }
++        assert_eq!(runs,vec![(0,8*CHUNK as u64,2*CHUNK),(3*CHUNK,10*CHUNK as u64,CHUNK),(4*CHUNK,12*CHUNK as u64,2*CHUNK)]);
++    }
 +    fn pooled_manifest()->Manifest {
 +        Manifest{version:1,vm_id:"pool-test".into(),pool_path:"unused".into(),phys_base:0,device_bytes:256<<20,
 +            ram_offset:0,ram_bytes:16<<20,metadata:128<<20,allocation_generation:9,owner:1,generation:3,state:1,
@@ -2076,7 +2288,7 @@
      type ConstructorArgs = MmioTransportConstructorArgs;
 --- /dev/null
 +++ b/src/vmm/src/ept_adopt.rs
-@@ -0,0 +1,357 @@
+@@ -0,0 +1,360 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! CXL RAM/EPT only. Semantic state enters an ordinary prepared KVM worker.
 +use std::fs::OpenOptions;
@@ -2215,6 +2427,7 @@
 +impl Vmm {
 +    /// Publish owner writes, or preinvalidate RAM on the prepared observer.
 +    pub fn ept_clean(&mut self) -> io::Result<()> {
++        self.stop_bg_promoter()?;
 +        if self.ept_retire_epoch.is_some() {return Err(invalid("retire source before preinvalidate"));}
 +        if !enabled() || self.worker_restore_failed {return Err(invalid("EPT clean unavailable"));}
 +        if self.worker_prepared.is_some() {
@@ -2258,6 +2471,7 @@
 +        timing.mark("packet_ready");timing.finish();Ok(bytes)
 +    }
 +    fn ept_send_timed(&mut self, events:&mut EventManager, timing:&mut RestoreTiming)->io::Result<Vec<u8>> {
++        self.stop_bg_promoter()?;
 +        if !enabled() || self.worker_prepared.is_some() || self.worker_restore_failed {return Err(invalid("EPT source unavailable"));}
 +        if let Some(watch)=ACK_WATCH.lock().unwrap().take() {watch.join().map_err(|_|invalid("guest ACK watcher panic"))?;}
 +        timing.mark("pause_request");
@@ -2389,6 +2603,7 @@
 +        self.worker_restore_failed=false;
 +        self.resume_vm().map_err(invalid)?;
 +        let resume=crate::persist::monotonic_ns();
++        self.start_bg_promoter(resume)?;
 +        timing.mark("resume");timing.finish();
 +        watch_guest_ack(self.vm.as_kvm().unwrap().guest_memory(),import_start,resume)?;
 +        Ok(())
@@ -2436,7 +2651,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/ept_tier.rs
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,399 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Stopped-owner 2 MiB overlays with node0 homes carried by the RAM manifest.
 +use std::collections::{BTreeMap, BTreeSet};
@@ -2469,6 +2684,10 @@
 +        }
 +        for (a,b) in union.iter_mut().zip(&self.pending) {*a|=*b;}
 +    }
++    fn retain(&mut self,words:&[u64]) {
++        self.pending.resize(words.len(),0);
++        for (pending,word) in self.pending.iter_mut().zip(words) {*pending|=*word;}
++    }
 +    fn demoted(&mut self,chunk:u64,record:&[u64;8],pages:u64) {
 +        self.chunks.remove(&chunk);
 +        self.pending.resize(pages.div_ceil(64) as usize,0);
@@ -2476,15 +2695,27 @@
 +    }
 +}
 +fn kernel(vm: &KvmVm, chunk: u64, dram: u64, eager: bool) -> io::Result<[u64;6]> {
-+    let flags=u64::from(eager) | if fail("tier-flush") && dram!=2 {2} else {0};
++    let flags=tier_flags(dram,eager,std::env::var_os("FC_COPY_CPUS").is_some(),fail("tier-flush"));
 +    let mut q=[chunk,dram,flags,0,0,0];
 +    // Baseline retains ordinary local KVM EPT: MAP_FIXED's MMU notifier
 +    // retires its leaves, and later guest faults populate them normally.
 +    if crate::ept_adopt::enabled() && !crate::ept_adopt::retained() {return Ok(q)}
 +    if unsafe {libc::ioctl(vm.fd().as_raw_fd(),0xc030aefcu32 as _,q.as_mut_ptr())}<0 {
-+        return Err(io::Error::last_os_error());
++        let error=io::Error::last_os_error();
++        if !fallback_request(&mut q,error.raw_os_error()) {return Err(error)}
++        if unsafe {libc::ioctl(vm.fd().as_raw_fd(),0xc030aefcu32 as _,q.as_mut_ptr())}<0 {
++            return Err(io::Error::last_os_error())
++        }
 +    }
 +    Ok(q)
++}
++fn tier_flags(dram:u64,eager:bool,direct:bool,skip_flush:bool)->u64 {
++    u64::from(eager) | if eager && dram==0 && direct {4} else {0}
++        | if skip_flush && dram!=2 {2} else {0}
++}
++fn fallback_request(q:&mut [u64;6],errno:Option<i32>)->bool {
++    if errno!=Some(libc::EINVAL) || q[1]!=0 || q[2]&4==0 {return false}
++    q[2]&=!4;q[3..].fill(0);true
 +}
 +fn publish(vm: &KvmVm) -> io::Result<()> {
 +    let ledger=crate::noncoherent::collect(vm)?;
@@ -2503,21 +2734,45 @@
 +    let n0=crate::cxl_ram::node0_chunks() as u64;
 +    publish(vm)?; // Preserve CXL dirty pages harvested at the stopped boundary.
 +    let current: BTreeSet<_>=STATE.lock().unwrap().chunks.keys().copied().collect();
-+    for chunk in current.difference(target) {
-+        let dirty=STATE.lock().unwrap().chunks[chunk];
-+        let k=Instant::now();kernel(vm,*chunk,2,false)?;kvm_ns+=k.elapsed().as_nanos() as u64;
-+        crate::noncoherent::tier_boundary(mem,*chunk,7,&dirty)?;
-+        let mut copied=dirty;
-+        if fail("demote-copy") { if let Some(w)=copied.iter_mut().find(|w|**w!=0) {*w &= *w-1;} }
-+        let stats=crate::cxl_ram::tier_chunk(*chunk,false,&mut copied)?;
-+        copy_ns+=stats[4];map_ns+=stats[5];
-+        let k=Instant::now();let pt=kernel(vm,*chunk,0,*chunk<n0)?;kvm_ns+=k.elapsed().as_nanos() as u64;eager_pages+=pt[5];
-+        crate::cxl_ram::tier_committed(*chunk,false,stats[2])?;
-+        crate::noncoherent::tier_boundary(mem,*chunk,8,&dirty)?;
-+        let mut record=if *chunk<n0 {[u64::MAX;8]} else {dirty};
-+        if fail("demote-record") {if let Some(w)=record.iter_mut().find(|w|**w!=0) {*w &= *w-1;}}
-+        STATE.lock().unwrap().demoted(*chunk,&record,pages);
-+        demoted+=1;node0_demoted+=u64::from(*chunk<n0);
++    if std::env::var_os("FC_COPY_CPUS").is_none() {
++        for chunk in current.difference(target) {
++            let dirty=STATE.lock().unwrap().chunks[chunk];
++            let k=Instant::now();kernel(vm,*chunk,2,false)?;kvm_ns+=k.elapsed().as_nanos() as u64;
++            crate::noncoherent::tier_boundary(mem,*chunk,7,&dirty)?;
++            let mut copied=dirty;
++            if fail("demote-copy") { if let Some(w)=copied.iter_mut().find(|w|**w!=0) {*w &= *w-1;} }
++            let stats=crate::cxl_ram::tier_chunk(*chunk,false,&mut copied)?;
++            copy_ns+=stats[4];map_ns+=stats[5];
++            let k=Instant::now();let pt=kernel(vm,*chunk,0,*chunk<n0)?;kvm_ns+=k.elapsed().as_nanos() as u64;eager_pages+=pt[5];
++            crate::cxl_ram::tier_committed(*chunk,false,stats[2])?;
++            crate::noncoherent::tier_boundary(mem,*chunk,8,&dirty)?;
++            let mut record=if *chunk<n0 {[u64::MAX;8]} else {dirty};
++            if fail("demote-record") {if let Some(w)=record.iter_mut().find(|w|**w!=0) {*w &= *w-1;}}
++            STATE.lock().unwrap().demoted(*chunk,&record,pages);
++            demoted+=1;node0_demoted+=u64::from(*chunk<n0);
++        }
++    } else {
++        let mut demotions=Vec::new();
++        for chunk in current.difference(target) {
++            let dirty=STATE.lock().unwrap().chunks[chunk];
++            let k=Instant::now();kernel(vm,*chunk,2,false)?;kvm_ns+=k.elapsed().as_nanos() as u64;
++            crate::noncoherent::tier_boundary(mem,*chunk,7,&dirty)?;
++            let mut copied=dirty;
++            if fail("demote-copy") {if let Some(w)=copied.iter_mut().find(|w|**w!=0) {*w &= *w-1;}}
++            demotions.push((*chunk,copied));
++        }
++        let stats=if demotions.is_empty() {Vec::new()} else {crate::cxl_ram::demote_chunks(&demotions)?};
++        for stat in stats {
++            let chunk=stat[0];let dirty=STATE.lock().unwrap().chunks[&chunk];
++            copy_ns+=stat[4];map_ns+=stat[5];
++            let k=Instant::now();let pt=kernel(vm,chunk,0,true)?;kvm_ns+=k.elapsed().as_nanos() as u64;eager_pages+=pt[5];
++            crate::cxl_ram::tier_committed(chunk,false,stat[2])?;
++            crate::noncoherent::tier_boundary(mem,chunk,8,&dirty)?;
++            let mut record=if chunk<n0 {[u64::MAX;8]} else {dirty};
++            if fail("demote-record") {if let Some(w)=record.iter_mut().find(|w|**w!=0) {*w &= *w-1;}}
++            STATE.lock().unwrap().demoted(chunk,&record,pages);
++            demoted+=1;node0_demoted+=u64::from(chunk<n0);
++        }
 +    }
 +    for chunk in target.difference(&current) {
 +        let mut bits=[0;8];
@@ -2573,9 +2828,208 @@
 +    }
 +}
 +
++// Only copying and old-home flushing run on the promoter. Vmm event dispatch owns
++// pause, dirty harvest, remapping, KVM and resume, under the ordinary Vmm mutex.
++use std::sync::{Arc, mpsc};
++use std::thread::JoinHandle;
++use vmm_sys_util::eventfd::EventFd;
++type Batch=Vec<crate::cxl_ram::Promotion>;
++struct Pending {batch:Batch,reply:mpsc::Sender<(Batch,u64,u64)>}
++#[derive(Default)]
++struct Progress {cancelled:bool,finished:bool,pending:Option<Pending>}
++impl std::fmt::Debug for Promoter {
++    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {f.debug_struct("Promoter").finish_non_exhaustive()}
++}
++pub(crate) struct Promoter {progress:Arc<Mutex<Progress>>,handle:JoinHandle<io::Result<PromotionStats>>}
++#[derive(Default)]
++struct PromotionStats {chunks:usize,promoted:usize,batches:usize,copy_ns:u64,recopy_pages:u64,pause_ns:Vec<u64>,start_mono_ns:u64,end_mono_ns:u64}
++pub(crate) fn bg_enabled()->bool {std::env::var("FC_BG_PROMOTE").as_deref()==Ok("1")}
++pub(crate) fn bg_event()->&'static EventFd {
++    static EVENT:std::sync::OnceLock<EventFd>=std::sync::OnceLock::new();
++    EVENT.get_or_init(||EventFd::new(libc::EFD_NONBLOCK).expect("background promotion eventfd"))
++}
++fn batch_plan(chunks:&[u64],batch:usize)->io::Result<Vec<Vec<u64>>> {
++    if batch==0 {return Err(invalid("FC_BG_PROMOTE_BATCH must be positive"))}
++    Ok(chunks.chunks(batch).map(|c|c.to_vec()).collect())
++}
++fn bg_owner_ready(prepared:bool,failed:bool,state:&crate::vmm_config::instance_info::VmState)->io::Result<()> {
++    if prepared || failed || state!=&crate::vmm_config::instance_info::VmState::Running {
++        return Err(invalid("background promotion requires running owner"))
++    } Ok(())
++}
++fn run_promoter(progress:&Mutex<Progress>,plan:Vec<Vec<u64>>,mut stats:PromotionStats,cpu:Option<usize>)->io::Result<PromotionStats> {
++    if let Some(cpu)=cpu {crate::noncoherent::pin_cpu(cpu)?;}
++    for chunks in plan {
++        let mut batch=Vec::new();
++        for chunk in chunks {
++            if progress.lock().unwrap().cancelled {return Ok(stats)}
++            let staged=crate::cxl_ram::stage_promotion(chunk)?;
++            stats.copy_ns+=staged.copy_ns();batch.push(staged);
++        }
++        let Some(wait)=submit_batch(progress,batch) else {return Ok(stats)};
++        bg_event().write(1)?;
++        let Ok((committed,pages,pause))=wait.recv() else {return Ok(stats)};
++        stats.promoted+=committed.len();stats.batches+=1;stats.recopy_pages+=pages;stats.pause_ns.push(pause);
++        // Once committed, finish flushing/returning every home even when cancelled.
++        for chunk in committed {chunk.release()?;}
++    }
++    Ok(stats)
++}
++fn submit_batch(progress:&Mutex<Progress>,batch:Batch)->Option<mpsc::Receiver<(Batch,u64,u64)>> {
++    let (reply,wait)=mpsc::channel();let mut p=progress.lock().unwrap();
++    if p.cancelled {return None} // Drop uncommitted memfds; no homes/pool mutation.
++    p.pending=Some(Pending{batch,reply});Some(wait)
++}
++impl Progress {
++    fn cancel(&mut self) {
++        if !self.finished {self.cancelled=true;}
++        self.pending.take(); // Drop reply before join, waking an uncommitted waiter.
++    }
++}
++impl Promoter {
++    fn finish(self,cancel:bool)->io::Result<()> {
++        let cancelled={
++            let mut p=self.progress.lock().unwrap();
++            // A completed worker emits cancelled=false even if Pause arrives before
++            // its completion event is dispatched.
++            if cancel {p.cancel();}
++            p.cancelled
++        };
++        let stats=self.handle.join().map_err(|_|invalid("promoter panic"))??;
++        let end=stats.end_mono_ns;
++        // Publish the diagnostic state before the receipt wakes the runner.
++        crate::cxl_ram::pool_state()?;
++        crate::logger::info_unrestricted!("EPT_BGPROMOTE_JSON {}",serde_json::json!({
++            "chunks":stats.chunks,"promoted":stats.promoted,"batches":stats.batches,"cancelled":cancelled,
++            "copy_ns":stats.copy_ns,"recopy_pages":stats.recopy_pages,"pause_ns":stats.pause_ns,
++            "pause_max_ns":stats.pause_ns.iter().max().copied().unwrap_or(0),
++            "start_mono_ns":stats.start_mono_ns,"end_mono_ns":end,"total_ns":end-stats.start_mono_ns}));
++        Ok(())
++    }
++}
++impl crate::Vmm {
++    pub(crate) fn start_bg_promoter(&mut self,resume:u64)->io::Result<()> {
++        if !bg_enabled() {return Ok(())}
++        bg_owner_ready(self.worker_prepared.is_some(),self.worker_restore_failed,&self.instance_info.state)?;
++        crate::cxl_ram::check_execution_owner()?;
++        if self.bg_promoter.is_some() {return Err(invalid("background promotion already running"))}
++        let chunks=crate::cxl_ram::promotion_chunks();
++        let batch=std::env::var("FC_BG_PROMOTE_BATCH").unwrap_or_else(|_|"16".into()).parse().map_err(invalid)?;
++        let plan=batch_plan(&chunks,batch)?;
++        let cpu=std::env::var("FC_BG_PROMOTE_CPU").ok().map(|v|v.parse::<usize>().map_err(invalid)).transpose()?;
++        if cpu.is_some_and(|c|c>=libc::CPU_SETSIZE as usize) {return Err(invalid("FC_BG_PROMOTE_CPU range"))}
++        let progress=Arc::new(Mutex::new(Progress::default()));let work=progress.clone();
++        let stats=PromotionStats{chunks:chunks.len(),start_mono_ns:resume,..Default::default()};
++        let handle=std::thread::Builder::new().name("bg_promoter".into()).spawn(move || {
++            let mut result=run_promoter(&work,plan,stats,cpu);
++            if let Ok(stats)=&mut result {stats.end_mono_ns=crate::persist::monotonic_ns();}
++            work.lock().unwrap().finished=true;
++            // Notify on success and failure; the event loop joins and fences failures.
++            let _=bg_event().write(1);result
++        })?;
++        self.bg_promoter=Some(Promoter{progress,handle});Ok(())
++    }
++    pub(crate) fn stop_bg_promoter(&mut self)->io::Result<()> {
++        if let Some(promoter)=self.bg_promoter.take() {promoter.finish(true)?;}
++        Ok(())
++    }
++    pub(crate) fn bg_promote_event(&mut self)->io::Result<()> {
++        let _=bg_event().read();
++        let Some(promoter)=self.bg_promoter.as_ref() else {return Ok(())};
++        let pending=promoter.progress.lock().unwrap().pending.take();
++        if let Some(Pending{batch,reply})=pending {
++            bg_owner_ready(self.worker_prepared.is_some(),self.worker_restore_failed,&self.instance_info.state)?;
++            let start=Instant::now();
++            self.pause_vm_inner().map_err(invalid)?;
++            self.worker_restore_failed=true; // Every partial mapping error is fatal/fenced.
++            self.device_manager.prepare_memory_remap();
++            self.check_block_snapshot_preparation().map_err(invalid)?;
++            let vm=self.vm.as_kvm().unwrap();
++            self.device_manager.mark_virtio_queue_memory_dirty(vm.guest_memory());
++            // Use exactly the handoff harvest path, and retain *all* harvested bits.
++            let ledger=crate::noncoherent::collect(vm)?;
++            STATE.lock().unwrap().retain(&ledger.union);
++            let mut recopy=0;
++            for chunk in &batch {
++                let at=chunk.chunk as usize*8;
++                recopy+=chunk.install(&ledger.union[at..at+8])?;
++                kernel(vm,chunk.chunk,1,false)?; // Lazy DRAM EPT.
++                chunk.commit()?;
++                STATE.lock().unwrap().chunks.insert(chunk.chunk,[0;8]);
++            }
++            self.worker_restore_failed=false;
++            self.resume_vm().map_err(invalid)?;
++            let pause=start.elapsed().as_nanos() as u64;
++            reply.send((batch,recopy,pause)).map_err(|_|invalid("promoter reply lost"))?;
++        }
++        let done=self.bg_promoter.as_ref().is_some_and(|p|p.progress.lock().unwrap().finished);
++        if done {self.bg_promoter.take().unwrap().finish(false)?;}
++        Ok(())
++    }
++}
++
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++    #[test]
++    fn background_guard_and_optional_demotion_flags() {
++        use crate::vmm_config::instance_info::VmState::{Running,Paused};
++        assert!(bg_owner_ready(false,false,&Running).is_ok());
++        for (prepared,failed,state) in [(true,false,Running),(true,false,Paused),(false,true,Running),(false,false,Paused)] {
++            assert!(bg_owner_ready(prepared,failed,&state).is_err());
++        }
++        assert_eq!(tier_flags(0,true,true,false),5);
++        assert_eq!(tier_flags(0,true,false,false),1); // No FC_COPY_CPUS: previous flags.
++        assert_eq!(tier_flags(0,false,true,false),0);
++        assert_eq!(tier_flags(1,true,true,false),1);
++        assert_eq!(tier_flags(1,false,true,false),0); // Background promotion is lazy.
++        assert_eq!(tier_flags(2,false,true,true),0);
++    }
++    #[test]
++    fn background_batch_plan_is_ordered_bounded_and_rejects_zero() {
++        assert_eq!(batch_plan(&[0,2,3,7,8],2).unwrap(),vec![vec![0,2],vec![3,7],vec![8]]);
++        assert!(batch_plan(&[],16).unwrap().is_empty());
++        assert_eq!(batch_plan(&[1,4],16).unwrap(),vec![vec![1,4]]);
++        assert!(batch_plan(&[0],0).is_err());
++    }
++    #[test]
++    fn background_harvest_retains_unpromoted_and_node1_dirty_until_publish() {
++        let mut tiers=Tiers::default();
++        let mut first=vec![0;24];first[0]=1;first[8]=2;first[23]=1<<63;
++        tiers.accumulate(&mut first);tiers.retain(&first);
++        // Promoting chunk0 must not consume the saved bits of chunk1/node1.
++        tiers.chunks.insert(0,[0;8]);
++        let mut second=vec![0;24];second[8]=4;tiers.accumulate(&mut second);tiers.retain(&second);
++        assert_eq!(second[0],1);assert_eq!(second[8],6);assert_eq!(second[23],1<<63);
++        let mut handoff=vec![0;24];tiers.accumulate(&mut handoff);assert_eq!(handoff,second);
++        tiers.pending.fill(0); // Same operation as published(), only after send succeeds.
++        let mut after=vec![0;24];tiers.accumulate(&mut after);assert!(after.iter().all(|w|*w==0));
++    }
++    #[test]
++    fn background_cancel_drops_pending_reply_before_join_and_rejects_late_submit() {
++        let progress=Arc::new(Mutex::new(Progress::default()));
++        let receiver=submit_batch(&progress,Vec::new()).unwrap();
++        let work=progress.clone();
++        let handle=std::thread::spawn(move || {
++            assert!(receiver.recv().is_err());
++            assert!(submit_batch(&work,Vec::new()).is_none());
++        });
++        progress.lock().unwrap().cancel();handle.join().unwrap();
++        let p=progress.lock().unwrap();assert!(p.cancelled);assert!(p.pending.is_none());
++        let mut done=Progress{finished:true,..Default::default()};done.cancel();assert!(!done.cancelled);
++    }
++    #[test]
++    fn direct_fill_fallback_only_on_einval_and_preserves_eager() {
++        let mut q=[3,0,5,0,9,512];
++        assert!(fallback_request(&mut q,Some(libc::EINVAL)));assert_eq!(q,[3,0,1,0,0,0]);
++        assert!(!fallback_request(&mut q,Some(libc::EINVAL))); // Exactly one retry.
++        for (dram,flags,errno) in [(0,5,libc::EIO),(1,5,libc::EINVAL),(0,1,libc::EINVAL)] {
++            let mut q=[7,dram,flags,0,0,0];let before=q;
++            assert!(!fallback_request(&mut q,Some(errno)));assert_eq!(q,before);
++        }
++        let mut injected=[1,0,7,0,0,0];assert!(fallback_request(&mut injected,Some(libc::EINVAL)));
++        assert_eq!(injected[2],3); // Keep the existing lab skip-flush bit.
++    }
 +    #[test]
 +    fn full_node0_demote_stays_pending_until_publish() {
 +        let mut t=Tiers{chunks:BTreeMap::from([(1,[0;8])]),pending:vec![]};
@@ -2624,17 +3078,18 @@
      #[cfg(target_arch = "aarch64")]
      /// Invalid command line error.
      Cmdline,
-@@ -303,6 +314,9 @@
+@@ -303,6 +314,10 @@
      pub machine_config: MachineConfig,
      boot_source_config: BootSourceConfig,
      shutdown_exit_code: Option<FcExitCode>,
 +    pub(crate) worker_restore_failed: bool,
 +    pub(crate) ept_retire_epoch: Option<u64>,
++    pub(crate) bg_promoter: Option<ept_tier::Promoter>,
 +    pub(crate) worker_prepared: Option<worker::Prepared>,
 
      /// VM object.
      pub vm: Vm,
-@@ -459,8 +473,83 @@
+@@ -459,8 +474,84 @@
          }
      }
 
@@ -2657,6 +3112,7 @@
 +
 +    /// Promote the paused private DRAM guest into its CXL RAM grant.
 +    pub fn memory_tier(&mut self) -> Result<(), VmmError> {
++        self.stop_bg_promoter().map_err(VmmError::MemoryTier)?;
 +        if cxl_ram::mapping_failed() || self.worker_restore_failed {
 +            return Err(VmmError::MemoryTier(io::Error::other("failed pool mapping: restart from the last valid snapshot")));
 +        }
@@ -2718,7 +3174,47 @@
          let kvm_vm = self
              .vm
              .as_kvm()
-@@ -837,3 +926,5 @@
+@@ -473,6 +564,10 @@
+
+     /// Sends a pause command to the vCPUs.
+     pub fn pause_vm(&mut self) -> Result<(), VmmError> {
++        self.stop_bg_promoter().map_err(VmmError::MemoryTier)?;
++        self.pause_vm_inner()
++    }
++    pub(crate) fn pause_vm_inner(&mut self) -> Result<(), VmmError> {
+         let kvm_vm = self
+             .vm
+             .as_kvm()
+@@ -764,6 +859,7 @@
+
+ impl Drop for Vmm {
+     fn drop(&mut self) {
++        crate::noncoherent::require(self.stop_bg_promoter());
+         if let Some(kvm_vm) = self.vm.as_kvm() {
+             info!("Killing vCPU threads");
+             kvm_vm.shutdown_vcpus();
+@@ -791,6 +887,10 @@
+     fn process(&mut self, event: Events, _: &mut EventOps) {
+         let source = event.fd();
+         let event_set = event.event_set();
++        if ept_tier::bg_enabled() && source == ept_tier::bg_event().as_raw_fd() && event_set == EventSet::IN {
++            crate::noncoherent::require(self.bg_promote_event());
++            return;
++        }
+
+         match &self.vm {
+             Vm::Kvm(kvm_vm) => {
+@@ -828,6 +928,9 @@
+     }
+
+     fn init(&mut self, ops: &mut EventOps) {
++        if ept_tier::bg_enabled() {
++            ops.add(Events::new(ept_tier::bg_event(),EventSet::IN)).expect("register promoter event");
++        }
+         match &self.vm {
+             Vm::Kvm(kvm_vm) => {
+                 if let Err(err) = ops.add(Events::new(kvm_vm.vcpus_exit_evt(), EventSet::IN)) {
+@@ -837,3 +940,5 @@
          }
      }
  }
@@ -3518,7 +4014,7 @@
 +    }
 +    #[test]
 +    fn actual_parallel_cache_workers_match_single_thread() {
-+        let cpus=cpu_list("4-11").unwrap();
++        let cpus=cpu_list("24-31").unwrap();
 +        let data=aligned_ram();let base=data.ptr as usize;
 +        for invalidate in [false,true] {
 +            for n in [1,2,8] {assert_eq!(maintain_on_cpus(base,130,&[1,1,2],invalidate,&cpus[..n],0,&[]).unwrap(),192);}
