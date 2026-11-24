@@ -572,7 +572,9 @@ static void guest_heartbeat(int sleeping, int quiet)
     if (dirty_lines && dirty_words) {
         int payload_fd=open("/dev/mem",O_RDWR|O_CLOEXEC);
         if (payload_fd<0) die("open controlled physical payload");
-        dirty=mmap(NULL,dirty_words*8,PROT_READ|PROT_WRITE,MAP_SHARED,payload_fd,128*1024*1024);
+        const char *gpa_setting=getenv("LAB_HEARTBEAT_DIRTY_GPA");
+        uint64_t gpa=gpa_setting?strtoull(gpa_setting,NULL,10):128*1024*1024;
+        dirty=mmap(NULL,dirty_words*8,PROT_READ|PROT_WRITE,MAP_SHARED,payload_fd,gpa);
         close(payload_fd);
         if ((void *)dirty==MAP_FAILED) die("controlled physical payload");
     } else if (dirty_words) {
@@ -668,8 +670,70 @@ static void heartbeat_status(uint64_t epoch, int payload)
     munmap(h,4096);if(errors)exit(1);
 }
 
+/* Reserved 2 MiB regions on either side of the SRAT boundary. They are checked
+ * only by correctness commands, after the measured pause-to-ACK interval. */
+static void numa_payload(int seed, uint64_t previous, uint64_t next)
+{
+    const char *setting=getenv("LAB_GUEST_NODE0_MIB");
+    uint64_t node0=setting?strtoull(setting,NULL,10):0;
+    if (node0<4 || node0%2) {fprintf(stderr,"NUMA payload needs node 0\n");exit(1);}
+    int fd=open("/dev/mem",O_RDWR|O_CLOEXEC);
+    if(fd<0)die("NUMA payload open");
+    uint64_t errors[2]={0,0},gpa[2]={(node0-2)*1024*1024,(node0+2)*1024*1024};
+    const size_t size=2*1024*1024;
+    for(unsigned node=0;node<2;node++) {
+        volatile uint64_t *data=mmap(NULL,size,PROT_READ|PROT_WRITE,MAP_SHARED,fd,gpa[node]);
+        if((void *)data==MAP_FAILED)die("NUMA payload map");
+        for(size_t i=0;i<size/8;i++) {
+            uint64_t pattern=UINT64_C(0x6e756d6100000000)^((uint64_t)node<<48)^i;
+            if(!seed && data[i]!=(pattern^previous))errors[node]++;
+            data[i]=pattern^next;
+        }
+        munmap((void *)data,size);
+    }
+    close(fd);
+    printf("{\"ok\":%s,\"epoch\":%"PRIu64",\"regions\":[{\"node\":0,\"gpa\":%"PRIu64",\"errors\":%"PRIu64"},"
+           "{\"node\":1,\"gpa\":%"PRIu64",\"errors\":%"PRIu64"}]}\n",
+           errors[0]+errors[1]?"false":"true",next,gpa[0],errors[0],gpa[1],errors[1]);
+    if(errors[0]+errors[1])exit(1);
+}
+
+static void guest_numa(int boot)
+{
+    if(boot)printf("GUEST_NUMA_JSON ");
+    printf("{\"nodes\":[");
+    unsigned found=0;
+    for(unsigned node=0;node<64;node++) {
+        char path[160],cpus[1024],line[1024];
+        snprintf(path,sizeof(path),"/sys/devices/system/node/node%u/cpulist",node);
+        FILE *f=fopen(path,"r");if(!f)continue;
+        cpus[0]=0;if(fgets(cpus,sizeof(cpus),f))cpus[strcspn(cpus,"\n")]=0;fclose(f);
+        snprintf(path,sizeof(path),"/sys/devices/system/node/node%u/meminfo",node);
+        f=fopen(path,"r");if(!f)die("node meminfo");
+        uint64_t total=0,free_kib=0;
+        while(fgets(line,sizeof(line),f)) {
+            unsigned n;uint64_t value;
+            if(sscanf(line,"Node %u MemTotal: %"SCNu64" kB",&n,&value)==2)total=value;
+            if(sscanf(line,"Node %u MemFree: %"SCNu64" kB",&n,&value)==2)free_kib=value;
+        }
+        fclose(f);
+        printf("%s{\"node\":%u,\"cpulist\":",found++?",":"",node);bench_print_json_string(cpus);
+        printf(",\"mem_total_kib\":%"PRIu64",\"mem_free_kib\":%"PRIu64",\"distance\":[",total,free_kib);
+        snprintf(path,sizeof(path),"/sys/devices/system/node/node%u/distance",node);
+        f=fopen(path,"r");if(!f)die("node distance");
+        unsigned distance,count=0;
+        while(fscanf(f,"%u",&distance)==1)printf("%s%u",count++?",":"",distance);
+        fclose(f);printf("]}");
+    }
+    printf("]}\n");
+    if(!found)exit(1);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc==2 && (!strcmp(argv[1],"numa-info") || !strcmp(argv[1],"numa-meminfo"))) {guest_numa(!strcmp(argv[1],"numa-info"));return 0;}
+    if (argc==3 && !strcmp(argv[1],"numa-seed")) {numa_payload(1,0,strtoull(argv[2],NULL,10));return 0;}
+    if (argc==4 && !strcmp(argv[1],"numa-check")) {numa_payload(0,strtoull(argv[2],NULL,10),strtoull(argv[3],NULL,10));return 0;}
     if (argc==4 && !strcmp(argv[1],"heartbeat-status")) {heartbeat_status(strtoull(argv[2],NULL,10),atoi(argv[3]));return 0;}
     if (argc > 1 && !strcmp(argv[1], "api")) {
         if (argc != 6 && argc != 7) return 2;

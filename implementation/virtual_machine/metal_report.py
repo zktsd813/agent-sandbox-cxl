@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import statistics
 
-MARKERS = ['RESTORE_TIMING', 'NONCOHERENT_JSON', 'METAL_HASH_JSON', 'GUEST_ACK_JSON']
+MARKERS = ['RESTORE_TIMING', 'NONCOHERENT_JSON', 'METAL_HASH_JSON', 'GUEST_ACK_JSON', 'EPT_TIER_JSON', 'GUEST_NUMA_JSON']
 OPTIONAL_METRICS = ['stop_ns','source_pause_to_sent_ns','transport_estimate_ns','receiver_packet_to_ack_ns',
                     'guest_ack_monotonic_ns','resume_to_guest_ack_ns']
 
@@ -33,7 +33,8 @@ def log_records(directory, report):
         if role is None:
             role=next((r['role'] for r in launches if r['directory'] in text),None)
         for line in text.splitlines():
-            if 'METAL_HASH_REJECT' in line:faults.append('METAL_HASH_REJECT '+line.split('METAL_HASH_REJECT',1)[1].strip())
+            for marker in ['METAL_HASH_REJECT','METAL_HOMES_REJECT']:
+                if marker in line:faults.append(marker+' '+line.split(marker,1)[1].strip())
             for marker in MARKERS:
                 prefix=marker+' '
                 if prefix in line:
@@ -49,13 +50,21 @@ def correctness(name, case, report, directory, records, faults):
     errors=[h['guest']['receipt']['status']['errors'] for h in report.get('transitions',[])
             if 'errors' in h.get('guest',{}).get('receipt',{}).get('status',{})]
     verification=directory/'verification.json'
-    return dict(case=name,result=case.get('result',report.get('result')),lane=case.get('lane'),
+    result=dict(case=name,result=case.get('result',report.get('result')),lane=case.get('lane'),
         hops=len(report.get('transitions',[])),hash_records=len(hashes),
         hash_mismatches=sum(row.get('equal') is False for row in hashes),
         guest_errors=sum(errors) if errors else None,
         fault_detection='; '.join(dict.fromkeys(faults)) or None,
         swe_verifier=read(verification).get('result') if verification.exists() else None,
         error=case.get('error') or report.get('verification_error') or report.get('error'))
+    if 'node0_mib' in report.get('arguments',{}):
+        checks=[h.get('pool_conservation') for h in report.get('transitions',[])]
+        result.update(node0_mib=report['arguments']['node0_mib'],
+            conservation_checks=sum(bool(c and c.get('ok')) for c in checks),
+            numa_region_errors=sum(region['errors'] for h in report.get('transitions',[])
+                for region in h.get('numa_guest',{}).get('receipt',{}).get('status',{}).get('regions',[])))
+    return result
+
 
 
 def timing_metrics(hop, export, imported, cache_export, cache_import):
@@ -71,6 +80,22 @@ def timing_metrics(hop, export, imported, cache_export, cache_import):
             # Timing marks are successive stage durations, not cumulative times.
             metrics[label+'_tail_ns']=(row['total_us']-sum(stages.values()))*1000
             for stage,value in stages.items():metrics[label+'.'+stage+'_ns']=value*1000
+    if imported:
+        for key in ['homes','map_calls']:
+            if key in imported:metrics['import_'+key]=imported[key]
+    for operation in ['demotion','promotion']:
+        tier=hop.get(operation)
+        if not tier:continue
+        for key in ['control_ns','paused_ns']:
+            if key in tier:metrics[operation+'_'+key]=tier[key]
+        receipt=tier['receipt']
+        for key,value in receipt.items():metrics[operation+'_'+key]=value
+        count=receipt.get('node0_demoted' if operation=='demotion' else 'node0_promoted',0)
+        if count:metrics[operation+'_per_chunk_ns']=receipt['total_ns']/count
+    if 'pf_fixed' in hop:metrics['pf_fixed']=hop['pf_fixed']['delta']
+    if 'homes' in hop.get('cxl_import',{}):metrics['vm_homes']=hop['cxl_import']['homes']
+    for key in ['cxl_import','cxl_promote']:
+        if key in hop:metrics[key+'_bytes']=hop[key]['cxl_bytes']
     for label,row in [('ram_writeback',cache_export),('ram_invalidate',cache_import)]:
         if row:
             metrics[label+'_lines']=row.get('lines')
@@ -80,7 +105,7 @@ def timing_metrics(hop, export, imported, cache_export, cache_import):
         if key in maintenance:metrics[label]=int(maintenance[key])
     for label,row in [('preclean',(hop.get('preclean') or {}).get('source',{})),
                       ('preinvalidate',(hop.get('preclean') or {}).get('peer',{}))]:
-        for key in ['lines','release_clean','writeback_ns','invalidate_ns']:
+        for key in ['lines','release_clean','writeback_ns','invalidate_ns','premapped']:
             if key in row:metrics[label+'_'+key]=int(row[key])
     if cache_import and 'release_clean' in cache_import:
         metrics['ram_import_release_clean']=int(cache_import['release_clean'])
@@ -118,7 +143,7 @@ def quantile(values,p):
 
 
 def compare(directories):
-    correct=[];groups=defaultdict(list);suites=[]
+    correct=[];groups=defaultdict(list);suites=[];capacity=[]
     for directory in map(lambda p:Path(p).resolve(),directories):
         suite=read(directory/'suite.json');label=str(directory);suites.append(dict(suite=label,result=suite.get('result')))
         for case in suite['cases']:
@@ -130,13 +155,15 @@ def compare(directories):
             report=read(path) if path else {};folder=path.parent if path else directory/case['name']
             records,faults=log_records(folder,report)
             args=report.get('arguments',{})
-            if not args.get('measure',case['name'].startswith(('time-','v2-time-'))):
+            capacity.extend(dict(point,suite=label,case=case['name']) for point in report.get('cxl_timeline',[]))
+            if not args.get('measure',case['name'].startswith(('time-','v2-time-','numa-time-'))):
                 correct.append(dict(suite=label,**correctness(case['name'],case,report,folder,records,faults)));continue
             arm='baseline' if report.get('baseline',args.get('baseline',False)) else 'adopt'
             options=dict(vcpus=args.get('vcpus'),flush_cpus=args.get('flush_cpus','4'),
                 preclean=args.get('preclean',False),release_invalidate=args.get('release_invalidate',False),
                 coherence=args.get('coherence','noncoherent'),heartbeat_poll_us=args.get('heartbeat_poll_us'))
-            if 'dirty_mib' in args:options['dirty_mib']=args['dirty_mib']
+            for key in ['dirty_mib','node0_mib','dirty_node','demote_before_hop','promote_node0']:
+                if key in args:options[key]=args[key]
             option_label=', '.join(f'{k}={v}' for k,v in options.items() if v is not None)
             for row in samples(report,records):
                 for metric in set(row['metrics'])|set(OPTIONAL_METRICS):
@@ -145,9 +172,10 @@ def compare(directories):
     timing=[]
     for (suite,arm,options,direction,cohort,metric),values in sorted(groups.items()):
         dirty=re.search(r'(?:^|, )dirty_mib=(\d+)(?:,|$)',options)
-        timing.append(dict(**({'dirty_mib':int(dirty[1])} if dirty else {}),suite=suite,arm=arm,options=options,direction=direction,cohort=cohort,
+        node0=re.search(r'(?:^|, )node0_mib=(\d+)(?:,|$)',options)
+        timing.append(dict(**({'node0_mib':int(node0[1])} if node0 else {}),**({'dirty_mib':int(dirty[1])} if dirty else {}),suite=suite,arm=arm,options=options,direction=direction,cohort=cohort,
             metric=metric,n=len(values),median=statistics.median(values) if values else None,p90=quantile(values,.9) if values else None))
-    return dict(schema='metal-comparison-v1',suites=suites,correctness=correct,timing=timing,
+    return dict(**({'cxl_timeline':capacity} if capacity else {}),schema='metal-comparison-v1',suites=suites,correctness=correct,timing=timing,
         semantics='first = first hop of each trial; steady excludes those hops; p90 = linear interpolation; ns use host-local monotonic clocks; old tcp_ack_wait_ns is TCP ACK wait, not guest ACK or stop; absent metrics are blank')
 
 
@@ -165,7 +193,7 @@ def markdown(result):
                 elif isinstance(value,float):value=f'{value:.3f}'
                 values.append(str(value).replace('|','\\|').replace('\n',' '))
             lines.append('| '+' | '.join(values)+' |')
-    table('Correctness',[('Suite','suite'),('Case','case'),('Lane','lane'),('Result','result'),('Hops','hops'),
+    table('Correctness',[('Suite','suite'),('Case','case'),('Lane','lane'),('Result','result'),('Hops','hops'),('N0 MiB','node0_mib'),('Pool checks','conservation_checks'),('NUMA errors','numa_region_errors'),
         ('Hashes','hash_records'),('Mismatch','hash_mismatches'),('Guest errors','guest_errors'),
         ('Fault detection','fault_detection'),('SWE verifier','swe_verifier')],
         [dict(r,suite=labels[r['suite']]) for r in result['correctness']])
@@ -176,7 +204,7 @@ def markdown(result):
         if key not in options:options[key]=f'O{len(options)+1}'
         is_time=r['metric'].endswith('_ns');scale=1e6 if is_time else 1
         timing.append(dict(r,suite=label,options=options[key],metric=r['metric'][:-3] if is_time else r['metric'],
-            unit='ms (host local)' if r['metric']=='guest_ack_monotonic_ns' else 'ms' if is_time else 'flag (0/1)' if r['metric'].endswith('release_clean') else 'lines',
+            unit='ms (host local)' if r['metric']=='guest_ack_monotonic_ns' else 'ms' if is_time else 'flag (0/1)' if r['metric'].endswith('release_clean') else 'bytes' if r['metric'].endswith('_bytes') else 'count' if r['metric'] in ['pf_fixed','vm_homes'] or r['metric'].endswith(('_homes','_map_calls','_premapped','_demoted','_promoted','_free','_eager_pages')) else 'lines',
             median=r['median']/scale if r['median'] is not None else None,p90=r['p90']/scale if r['p90'] is not None else None))
     lines.extend(['','Options:'])
     for (suite,description),label in options.items():lines.append(f'- {label} ({suite}): {description}')
@@ -194,6 +222,29 @@ def markdown(result):
             row[str(r['dirty_mib'])]=f"{r['median']:.3f} / {r['p90']:.3f} (n={r['n']})" if r['median'] is not None else ''
         table('Dirty size comparison (median / p90)',[('Suite','suite'),('Arm','arm'),('Options','options'),
             ('Direction','direction'),('Hops','cohort'),('Metric','metric'),('Unit','unit')]+[(f'{size} MiB',str(size)) for size in sizes],pivot.values())
+    numa={}
+    columns=[('N0 MiB','node0_mib'),('Stop ms','stop'),('Demote ms/chunk','demotion_per_chunk'),
+             ('Mapping ms','import.map_homes'),('mmap calls','import_map_calls'),('VM homes','vm_homes'),
+             ('Premapped','preinvalidate_premapped'),('Promote ms','promotion_total'),('pf_fixed','pf_fixed'),
+             ('CXL at import MiB','cxl_import_bytes'),('CXL after promote MiB','cxl_promote_bytes')]
+    for r in timing:
+        if 'node0_mib' not in r:continue
+        key=tuple(r[k] for k in ['suite','arm','options','direction','cohort'])
+        row=numa.setdefault(key,{k:r[k] for k in ['suite','arm','options','direction','cohort','node0_mib']})
+        value=r['median']
+        if value is not None and r['metric'].startswith('cxl_') and r['metric'].endswith('_bytes'):value/=1024**2
+        row[r['metric']]=value
+    if numa:
+        table('NUMA (medians; demotion and promotion separate from VM stop)',
+              [('Suite','suite'),('Arm','arm'),('Options','options'),('Direction','direction'),('Hops','cohort')]+columns,numa.values())
+    if result.get('cxl_timeline'):
+        origin={}
+        points=[]
+        for point in result['cxl_timeline']:
+            key=point['suite'],point['case'];start=origin.setdefault(key,point['monotonic_ns'])
+            points.append(dict(point,suite=labels[point['suite']],elapsed_ms=(point['monotonic_ns']-start)/1e6,cxl_mib=point['cxl_bytes']/1024**2))
+        table('CXL usage timeline (controller samples)',[('Suite','suite'),('Case','case'),('Epoch','epoch'),
+              ('Host','role'),('Event','event'),('Elapsed ms','elapsed_ms'),('Homes','homes'),('CXL MiB','cxl_mib')],points)
     return '\n'.join(lines)+'\n'
 
 

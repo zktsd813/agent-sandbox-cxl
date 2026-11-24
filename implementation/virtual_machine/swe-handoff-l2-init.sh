@@ -6,6 +6,13 @@ export PATH=/bin:/lab
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in
+        lab_node0_mib=*) export LAB_GUEST_NODE0_MIB=${arg#*=} ;;
+        lab_dirty_gpa=*) export LAB_HEARTBEAT_DIRTY_GPA=${arg#*=} ;;
+    esac
+done
+/lab/shared-probe numa-info
 mkdir -p /lower /ram /newroot
 mount -t ext4 -o ro,noload,noatime /dev/vda /lower
 mount -t tmpfs -o mode=0755 tmpfs /ram

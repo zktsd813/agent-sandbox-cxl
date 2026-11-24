@@ -32,6 +32,7 @@ def main():
     p.add_argument('--guest-build', type=Path)
     p.add_argument('--fc-source', type=Path)
     p.add_argument('--modules', type=Path)
+    p.add_argument('--kvm-header', type=Path, help='kvm_dax.h for the guest probe (default: modules sibling source tree)')
     p.add_argument('--base-assets', type=Path, default=HERE/'.local/assets07-trace')
     a = p.parse_args()
     if a.package:
@@ -111,13 +112,15 @@ def package(a):
     out=a.output.resolve();out.mkdir(parents=True,exist_ok=False)
     manifest=copy.deepcopy(json.loads((a.base_assets/'manifest.json').read_text()))
     config=(a.guest_build/'.config').read_text().splitlines()
-    for item in ['CONFIG_EXT4_FS=y','CONFIG_OVERLAY_FS=y','CONFIG_TMPFS=y','CONFIG_VIRTIO_BLK=y','CONFIG_DEVMEM=y']:
+    for item in ['CONFIG_EXT4_FS=y','CONFIG_OVERLAY_FS=y','CONFIG_TMPFS=y','CONFIG_VIRTIO_BLK=y','CONFIG_DEVMEM=y',
+                 'CONFIG_NUMA=y','CONFIG_ACPI_NUMA=y','CONFIG_X86_64_ACPI_NUMA=y']:
         assert item in config,item
     shutil.copy2(a.guest_build/'vmlinux',out/'l2-vmlinux')
     shutil.copy2(a.guest_build/'.config',out/'guest.config')
     shutil.copy2(a.fc_source/'build/cargo_target/x86_64-unknown-linux-musl/release/firecracker',out/'firecracker')
     shutil.copytree(a.modules,out/'modules')
-    header=(a.modules.parent/'source/include/uapi/linux/kvm_dax.h').resolve()
+    header=(a.kvm_header or a.modules.parent/'source/include/uapi/linux/kvm_dax.h').resolve()
+    assert header.is_file(),header
     for source,binary,flags in [('shared_probe.c','shared-probe',['-static','-pthread',f'-DCXL_KVM_DAX_HEADER="{header}"']),
                                 ('page_hash.c','page-hash',['-ldl']),('metal_probe.c','metal-probe',['-static'])]:
         run('gcc','-O2','-Wall','-Wextra','-Werror',HERE/source,'-o',out/binary,*flags)
@@ -148,6 +151,7 @@ def package(a):
     manifest['inputs']={name:{'path':str((out/name).resolve()),'sha256':sha(out/name)} for name in ['firecracker','l2-vmlinux','guest.config']}
     manifest['source_hashes']={name:sha(HERE/name) for name in ['firecracker.patch','kvm-dax-state.patch','shared_probe.c','swe-handoff-l2-init.sh','swe-handoff-guest-run.sh','metal.py','metal_build.py','metal_probe.c']}
     manifest.update(schema='metal-assets-v2',ram_backend='Firecracker linear devdax mmap; no mapper module; packet v2',source_manifest_sha256=sha(a.base_assets/'manifest.json'),
+                    guest_numa='GUEST_NUMA_JSON boot record; two reserved 2MiB payloads; command node meminfo',
                     storage='same local readonly virtio-blk image on both physical hosts; no NFS')
     manifest['artifacts']={str(path.relative_to(out)):sha(path) for path in sorted(out.rglob('*')) if path.is_file()}
     (out/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
