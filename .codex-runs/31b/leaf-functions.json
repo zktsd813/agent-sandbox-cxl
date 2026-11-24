@@ -1,0 +1,16 @@
+{
+  "static inline bool is_shadow_present_pte(": "50af13b3e7e311cb0401ccf973cdd857982e1f7b525aad8fcdf2b68b194ec330",
+  "static inline bool spte_ad_enabled(": "961cd3d403a16d49723558ff900891ac62345aa655ce56dd0369e20250ff417f",
+  "static inline u64 spte_shadow_accessed_mask(": "3c14bb264b1aa901562bd44059ae7a7052fce1c9fafb4906b14cf180ad86abba",
+  "static inline u64 spte_shadow_dirty_mask(": "499bf261bc66b04a8429b50d4a9212ba6902904eb3b707d05e30bcf947b51e0d",
+  "static inline bool is_access_track_spte(": "41705c82b6880cd51f37adf3f4ed76befd80a83fa90834010b7f66b1fd45f6ce",
+  "static inline bool is_writable_pte(": "35d2cc810e72ac62bcef6ff4305ec2e82020d185893c06d7dcb92b7d21fb700e",
+  "static inline void check_spte_writable_invariants(": "e160f10e1fa9c80844ecf8dcf854601805093a76056c3a70eacf8d28abe4e6ea",
+  "static inline bool kvm_mmu_page_ad_need_write_protect(": "dd022da0f0d9dd894fe125e6fee981ec4ca707b8be68cec972b2123ccd00e198",
+  "static bool kvm_is_mmio_pfn(": "7dbfc456190defd058169c483302073c21a2f328de8fc753b54b8523c813bb51",
+  "static u8 vmx_get_mt_mask(": "6a59579e79c735da259ff2262c0ae4b7516a4539ab4708a562f02a1d245b1145",
+  "u64 mark_spte_for_access_track(": "4a155ce642bd87acda4480fa1e4cd89419c588316349e431dc947a681e25e5f3",
+  "bool make_spte(": "241232483aabfeff9b681e58af8c92cc211e629317e3475a3dc6c20e4781de49",
+  "static int ept_tier_fill_pt(": "52f1704911ddc19c5ec080dbcba4f3dfc3e03e5f44a4697c6e1bfacf9d710102",
+  "static inline int mmu_invalidate_retry(": "de62f9e751da5d24b4d6cdb1242501990a230bac19e9c3162476b23c905b8771"
+}
