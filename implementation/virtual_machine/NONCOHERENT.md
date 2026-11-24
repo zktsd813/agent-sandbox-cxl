@@ -104,3 +104,39 @@ preinvalidate까지 연결한다. guest 쓰기 완료 후 호출하고 마지막
 consumed epoch의 임시파일·rename은 제거했다. run-scoped Shared의 메모리 값만 보존하며 crash 복구는 없다.
 `noncoherent::complete`의 mailbox/identity 검사는 정확성 계약이므로 timing에도 남긴다. lab oracle gate와
 hash executable은 timing에 실행하지 않는다. 세부 hot-path 점검표는 `.codex-runs/26.report.md`에 있다.
+
+## 27d: preclean + release-invalidate와 dirty 크기
+
+두 옵션은 함께 쓸 수 있다. source의 preclean은 guest payload 검증·쓰기가 완료된 뒤 dirty를
+내려쓰고 기록을 발행한다. peer preinvalidate의 응답까지 기다린 후 export한다. export는
+preclean 뒤 새로 쓴 page만 내려쓴다. heartbeat·guest kernel·진행 중 race writer의 page는 이
+잔여 집합에 포함될 수 있으므로 source RAM line 수 전체가 반드시 0인 것은 아니다.
+
+수신 host가 이전 owner였으면, 그 host의 release background는 guest HVA를 PROT_NONE으로
+바꾼 뒤 **RAM 전체 2GiB**를 무효화한다. nonowner가 RAM을 다시 읽지 않는 위 협력 계약 아래에서
+이 작업은 peer의 이후 쓰기 여부와 무관하게 그 host의 stale RAM cache line을 제거한다.
+다음 preinvalidate는 background를 join하되 완료 표시를 소비하지 않는다. 표시가 있으면
+RAM 명령은 0개이고 metadata record replay/consume은 수행한다. 실제 import가 표시를 한 번
+소비하여 RAM 무효화 0개로 처리한다. EPT·owner·metadata·mailbox 검증은 원래대로다.
+따라서 background가 늦으면 기다림은 다음 preclean에 포함된다. preclean을 쓰지 않는 release
+단독 팔은 이 기다림이 import/hop 안에 남을 수 있다. 정리 비용 자체가 사라지는 것은 아니다.
+
+첫 B는 release 표시가 없으므로 preinvalidate가 초기 full-RAM 기록을 처리한다. 이 비용도
+hop 전이다. 첫 import는 preclean 뒤 추가 발행된 page만 무효화한다. 이후 warm import는
+release 표시가 있어 RAM line 수가 0이어야 한다. `report.transitions[].ram_maintenance`는
+source export와 destination import의 실제 RAM 명령 수를 따로 기록하고, warm release 표시와
+0-line import를 검사한다. preclean 양쪽 영수증도 같은 hop의 `preclean`에 남긴다.
+원본 `NONCOHERENT_JSON`과 `RELEASE_INVALIDATE_JSON`은 VMM 로그에 보존한다. 숫자는 EPT나
+metadata cache 명령을 포함하지 않으며, file/localhost dry-run의 mock 숫자는 물리 증거가 아니다.
+
+release 생략 fault는 완료 표시만 거짓으로 남긴다. 조합에서도 preinvalidate가 그 표시를
+따라 RAM 정리를 생략해야 fault를 가리지 않는다. hash 모드는 기존 CHANGED 합집합으로
+preclean에서 발행한 payload까지 export proof에 포함한다. 다음 A import에서 stale line이
+남으면 재개 전 hash 거절을 요구한다. cache eviction 탓에 검출되지 않을 수 있으며, 이 경우
+suite는 통과시키지 않는다. 실제 비일관 CXL에서의 검출은 별도로 실행해야 한다.
+
+`--dirty-mib`는 기본256, 정수0..1024다. guest heartbeat 예약은 GPA64..66MiB,
+payload 예약은 GPA128..(128+N)MiB이며 2GiB RAM 안에서 겹치지 않는다. 0은 payload memmap,
+payload mapping 및 기존16MiB retained heap 검증이 모두 없는 heartbeat다. guest kernel과
+heartbeat 자체의 dirty는 남는다. controlled dirty는 모든 크기에서 숨은 retained heap을 제거했다.
+VM은2vCPU여도 기존 dirty generator는 한 CPU에서 돌며, race case는 기존 SMP writer를 쓴다.

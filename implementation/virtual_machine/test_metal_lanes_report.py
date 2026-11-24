@@ -85,7 +85,7 @@ class LaneTests(unittest.TestCase):
 
     def test_suite_saves_all_failures_and_continues_to_timing(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp)/'suite';a=SimpleNamespace(output=root,lanes=[0,1],lane=0)
+            root=Path(tmp)/'suite';a=SimpleNamespace(output=root,lanes=[0,1],lane=0,only='.*')
             cases=[('smoke',{}),('bad1',{}),('bad2',{}),('good',{}),('time',{'measure':True})]
             def trial(a,root,name,changes,lane):return SimpleNamespace(name=name)
             def run(a):return dict(result='failed' if a.name.startswith('bad') else 'passed')
@@ -105,6 +105,29 @@ class LaneTests(unittest.TestCase):
                 self.assertEqual(t.output,root/f'lane{lane}'/'case')
                 self.assertEqual(metal.flush_cpu_list(t.flush_cpus),metal.lane_resources(lane)['flush_cpus'])
                 self.assertEqual(metal.get_layout(t)['ram']['device'],'/dev/'+metal.lane_resources(lane)['ram_device'])
+
+    def test_filtered_v2_runs_use_lane_queue_then_lane0_timing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)/'suite'
+            with patch('sys.argv',['metal.py','suite','--lanes','0','1','2','--only','^v2-',
+                                   '--bundle','/tmp/bundle','--output',str(root)]):
+                a=metal.arguments()
+            barrier=threading.Barrier(3);calls=[]
+            def execute(trial):
+                if not trial.measure:barrier.wait(timeout=3)
+                calls.append((trial.output.name,trial.lane,trial.flush_cpus,trial.dirty_mib,trial.measure))
+                return dict(result='passed')
+            with patch.object(metal,'remote_run',return_value=Path('/unused')),patch.object(metal,'remote_command',return_value=['true']),patch.object(metal,'suite_case',side_effect=execute),patch.object(metal,'assert_suite_idle'):
+                metal.run_suite(a)
+            result=json.loads((root/'suite.json').read_text())
+            self.assertEqual(len(result['selected_cases']),51)
+            self.assertEqual(len(result['cases']),51)
+            self.assertEqual({lane for _,lane,_,_,measure in calls if not measure},{0,1,2})
+            self.assertTrue(all(lane==0 and cpu=='4' for _,lane,cpu,_,measure in calls if measure))
+            self.assertTrue(all(not measure for *_,measure in calls[:3]))
+            self.assertEqual({size for *_,size,measure in calls if measure},{0,4,16,64,256})
+            self.assertEqual([r['name'] for r in result['cases'][3:]],
+                             [name for name,row in metal.v2_cases() if row.get('measure')])
 
     def test_embedded_thread_pinning_script_compiles(self):
         tree=ast.parse((metal.HERE/'metal.py').read_text())
@@ -153,6 +176,26 @@ class ReportTests(unittest.TestCase):
         self.assertNotIn('tcp_ack_wait_ns',metrics)
         self.assertEqual(rows[0]['cohort'],'first')
         self.assertAlmostEqual(metal_report.quantile([1,2,3,4],.9),3.7)
+
+    def test_v2_receipts_dirty_columns_and_case_name_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);cases=[]
+            for size in [0,4,256]:
+                name=f'v2-time-dirty{size}-combo-A1';folder=root/'lane0'/name;folder.mkdir(parents=True)
+                cases.append(dict(name=name,lane=0,result='passed'))
+                hop=dict(source='A',epoch=1,ram_maintenance=dict(export_lines=3,import_lines=0,release_clean=True),
+                    preclean=dict(source=dict(lines=5,writeback_ns=70),peer=dict(lines=0,release_clean=True,invalidate_ns=20)),
+                    receiver=dict(ram_import=dict(lines=0,release_clean=True,invalidate_ns=0)))
+                (folder/'report.json').write_text(json.dumps(dict(arguments=dict(dirty_mib=size,preclean=True,release_invalidate=True),transitions=[hop])))
+            (root/'suite.json').write_text(json.dumps(dict(cases=cases,result='passed')))
+            result=metal_report.compare([root]);text=metal_report.markdown(result)
+            self.assertEqual(result['correctness'],[])
+            self.assertEqual({r['dirty_mib'] for r in result['timing']},{0,4,256})
+            for metric,value in [('ram_writeback_lines',3),('ram_invalidate_lines',0),('preinvalidate_lines',0),('preinvalidate_release_clean',1),('ram_import_release_clean',1)]:
+                rows=[r for r in result['timing'] if r['metric']==metric]
+                self.assertEqual(len(rows),3);self.assertTrue(all(r['median']==value for r in rows))
+            self.assertIn('| 0 MiB | 4 MiB | 256 MiB |',text)
+            self.assertIn('Dirty MiB',text)
 
     def test_parser_truncated_line_missing_measurements_and_multiple_suites(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -539,9 +539,11 @@ static void guest_heartbeat(int sleeping, int quiet)
     struct heartbeat *hb = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 64 * 1024 * 1024);
     if (hb == MAP_FAILED) die("guest heartbeat mmap");
     close(fd);
-    size_t size = 16 * 1024 * 1024;
-    unsigned char *state=malloc(size);
-    if (!state) die("heartbeat retained heap");
+    const char *dirty_setting=getenv("LAB_HEARTBEAT_DIRTY_MIB");
+    /* Controlled dirty (including zero) has no hidden retained payload. */
+    size_t size = dirty_setting ? 0 : 16 * 1024 * 1024;
+    unsigned char *state=size ? malloc(size) : NULL;
+    if (size && !state) die("heartbeat retained heap");
     for (size_t i=0;i<size;i++) state[i]=(unsigned char)(i*31u+77u);
     atomic_store(&hb->sequence, 0);
     atomic_store(&hb->epoch, 0);
@@ -552,11 +554,13 @@ static void guest_heartbeat(int sleeping, int quiet)
     atomic_store(&hb->tsc,0);atomic_store(&hb->tsc_errors,0);
     atomic_store(&hb->ack_tsc,0);atomic_store(&hb->ack_epoch,0);
     atomic_store(&hb->warm_done, 0);
-    const char *dirty_setting=getenv("LAB_HEARTBEAT_DIRTY_MIB");
-    unsigned dirty_mib=dirty_setting?strtoul(dirty_setting,NULL,10):0;
-    if(dirty_setting && dirty_mib!=0 && dirty_mib!=16 && dirty_mib!=64 && dirty_mib!=256 && dirty_mib!=1024) {
+    char *dirty_end=NULL;
+    errno=0;
+    unsigned long dirty_value=dirty_setting?strtoul(dirty_setting,&dirty_end,10):0;
+    if(dirty_setting && (errno || dirty_end==dirty_setting || *dirty_end || dirty_setting[0]=='-' || dirty_value>1024)) {
         fprintf(stderr,"Unsupported controlled dirty size\n");exit(1);
     }
+    unsigned dirty_mib=(unsigned)dirty_value;
     size_t dirty_words=(size_t)dirty_mib*1024*1024/8;
     volatile uint64_t *dirty=NULL;
     const char *line_setting=getenv("LAB_HEARTBEAT_DIRTY_LINES");

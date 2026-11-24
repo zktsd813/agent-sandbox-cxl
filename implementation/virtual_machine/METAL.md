@@ -48,7 +48,7 @@ H=(--peer bud04 --ssh-command 'runuser -u ijkim -- ssh' --remote-exec-prefix 'su
 비root 준비 점검은 `--ssh-command ssh --remote-exec-prefix ''`로 실행한다.
 `inspect/preflight`는 proc/sysfs·일반 파일만 읽고 DAX/KVM을 열지 않는다.
 커널·microcode·cmdline(root UUID 제외)·SMT·CPU core·자산 hash가 같아야 한다.
-node0 free는 host별 예산8GiB + 여유4GiB 이상이어야 한다. controller0–1, vCPU2–3을 쓴다.
+node0의 MemFree + Inactive(file)는 host별 예산8GiB + 여유4GiB 이상이어야 한다. controller0–1, vCPU2–3을 쓴다.
 2026-11-23 현장 인계 상태는 양쪽 stock KVM, SMT on, dax62/63 device_dax·align4096이다.
 SMT나 장치 상태를 자동 변경하지 않는다. 불일치하면 운영자가 원인을 확인한다.
 
@@ -132,10 +132,10 @@ PY
 순서: smoke → dirty1·2vCPU 각400hop → race2vCPU400hop → tier-smoke →
 RAM invalidate/writeback·EPT invalidate/writeback·release background invalidate 생략5종 →
 원본 SWE3개 → hash off timing4개 설정, 설정마다 adopt/빈EPT ABAB 각400hop이다.
-설정은 1 thread(CPU4), 8 thread(CPU4–11), 8 thread+preclean/선무효화,
-8 thread+release-invalidate다. 29 trial이며 iterations=200은 각 방향200회(400hop)다.
+설정은 1 thread(CPU4), 8 thread+preclean/선무효화,
+8 thread+release-invalidate다. 기존25 trial이며 iterations=200은 각 방향200회(400hop)다.
 예상 전체45–90분(측정 전 추정), timeout이나 SWE 부하에 따라 더 걸릴 수 있다.
-timing은 총6400hop이며 대략15–30분, hash trial 약10–20분, 나머지는 boot/초기화/SWE다.
+기존 timing은 총4800hop이며 대략15–30분, hash trial 약10–20분, 나머지는 boot/초기화/SWE다.
 SWE는 Gin3741, PHP-CS-Fixer8331, MicroPython13039 원본 heavy 경계와 verifier를 쓴다.
 시간 구간은 quiet.lock 독점이다. suite.json과 각 report/verification/raw log를 보존한다.
 
@@ -242,8 +242,8 @@ EPT는 장치 offset0의16MiB, metadata는 offset16777216의64MiB다.
 lane0 시간 팔의 flush8 배치는0–7이다(26번의4–11에서 변경). 기본1-worker와 observer는 분리한다.
 Firecracker는 boot 전부터 `FC_VCPU_CPU`, `FC_ACK_CPU`, `FC_FLUSH_CPUS`를 받는다.
 ACK 환경변수를 지원하도록 새 Firecracker를 빌드했으므로 **26 bundle 전체를 그대로 쓰면 안 된다**.
-guest·SWE·모듈은26 bundle을 재사용하고 Firecracker와 manifest/SHA256SUMS를 갱신했다.
-27b coherence 팔을 합친 뒤에는 그 코드의 Firecracker를 다시 빌드·배포해야 한다.
+28 병합 bundle은 guest·shared-probe·initramfs를27d에서, KVM 모듈은26과 같은 byte로 재사용한다.
+Firecracker는 FC_ACK_CPU와 preinvalidate release 표시 처리를 합친 patch로 다시 빌드한다.
 
 `run --lane 1 --output "$M/example"`의 실제 디렉터리는 `$M/example/lane1`이다.
 suite는 `$M/suite-01/laneN/<case>`를 쓰며 원격도 같은 상대 경로다.
@@ -303,10 +303,10 @@ align/bind 실패 시 suite를 시작하지 않는다. 원래 driver/align을 �
 별도 `--root-evidence` 인자는 필요 없다. 단일 `run`은 기존처럼 해당 lane의 root evidence가 필요하다.
 
 ```bash
-cd /home/ijkim/agent-sandbox-cxl-wt/27c
+cd /home/ijkim/agent-sandbox-cxl-wt/28
 V=$PWD/implementation/virtual_machine
-M=$V/.local/metal/20261124-lanes
-R=/home/ijkim/agent-sandbox-cxl-metal/lanes-20261124
+M=$V/.local/metal/20261124-merged
+R=/home/ijkim/agent-sandbox-cxl-metal/merged-20261124
 N=(numactl --cpunodebind=0 --membind=0)
 # 비root: sudo/prefix 없이 inspect/preflight만.
 for lane in 0 1 2; do
@@ -324,9 +324,9 @@ H=(--peer bud04 --ssh-command 'runuser -u ijkim -- ssh' --remote-exec-prefix 'su
   --json "$M/comparison.json" --markdown "$M/comparison.md"
 ```
 
-suite 순서는 smoke(lane0 단독) → 정확성12case 공유 queue → timing16case(lane0 순차)다.
+suite 순서는 smoke(lane0 단독) → 정확성15case 공유 queue → timing60case(lane0 순차)다.
 빈 lane이 다음 case를 받는다. 정확성 실패도 모아서 마지막에 nonzero로 보고하고 시간 팔까지 진행한다.
-smoke 실패는 즉시 중단한다. 시간 case 시작 전에는 양쪽 **모든 선택 lane 장치**가 비었는지도
+선택 목록에 smoke가 있을 때만 먼저 실행하고, smoke 실패는 즉시 중단한다. 시간 case 시작 전에는 양쪽 **모든 선택 lane 장치**가 비었는지도
 확인하므로 cleanup 실패로 VM이 남으면 시간 VM은 만들지 않는다.
 `suite.json`은 case별 lane, 시작/끝 Unix wall ns, CLOCK_MONOTONIC duration ns, 결과·실패를 남긴다.
 같은 code 경로의 lab.lock으로 suite는 독점하며, 단일 run끼리는 lane lock으로 분리한다.
@@ -338,9 +338,44 @@ quiet.lock은 정확성에서 공유·시간에서 독점이다. 서로 다른 c
 각 trial의 첫 hop만 별도 `first` 집계하며 `steady`에서는 뺀다.
 26 이후의 stop_ns·성분·guest ACK monotonic 시각, VMM export/import 단계와 마지막 mark 뒤 꼬리,
 RAM line 수/시간, controller pause→verified를 포함한다.
+27d의 ram_maintenance, preinvalidate release_clean/lines도 집계하며 dirty MiB별 열을 따로 낸다.
 26 이전은 stop/guest ACK를 비우고 TCP ACK 대기를 별도 열로 남긴다.
 JSON은 ns/line 원래 단위, Markdown 시간은ms다. host 간 절대 monotonic 시각은 서로 빼거나 비교하지 않는다.
 
 26의45–90분 추정에서 시간 구간15–30분은 병렬화되지 않는다.
 정확성 나머지30–60분이 균등하다면3 lanes는25–50분 정도다. boot/SWE 편차,
 공유 CXL 대역폭 때문에 실측은 달라진다. 총3배 빨라진다고 가정하지 않는다.
+## 27d v2 선택 실행
+
+28 병합 bundle은 `20261124-merged/bundle`, bud04는 `merged-20261124/{code,bundle}`다.
+`--only`와 `--lanes`를 함께 쓴다. `--dirty-mib N`은0..1024(기본256), 0은 payload 없는
+heartbeat이며 예약 범위는 실행 전 검사한다. `--preclean --release-invalidate` 조합을 지원한다.
+두 옵션의 범위와 fault 검출 조건은 [NONCOHERENT.md](NONCOHERENT.md)의27d 절을 따른다.
+
+`suite --only REGEX`는 case 이름에 regex search를 적용한다. invalid regex나0개 선택은
+VM/remote run 생성 전 거절한다. 옵션 생략은 기존25개와 v2의51개, 총76개를 실행한다.
+기존 `time-flush8-*` 4개는 기본 목록에서 제외했다(수동 `--flush-cpus` 옵션은 유지). v2 정확성3개는 hashes·2vCPU·200 iteration이며,
+시간48개는 hashes off·2vCPU·lane0 CPU4 한 개, 각 설정 adopt/빈EPT A1 B1 A2 B2 순서다.
+256MiB는 base/preclean/release-invalidate/combo 각200 iteration,
+0/4/16/64MiB는 base/combo 각100 iteration이다. iteration은 왕복이므로 총12,800hop이다.
+
+운영자 root shell의 기존 P/H/N 변수와 module/root 검사 절차를 사용하되 경로를 바꾼다.
+v2 정확성은 세 lane 공유 queue, 시간은 lane0 단독으로 실행한다. 실행 중인 다른 suite가 끝난 뒤 시작한다.
+
+```bash
+V=/home/ijkim/agent-sandbox-cxl-wt/28/implementation/virtual_machine
+M=$V/.local/metal/20261124-merged
+R=/home/ijkim/agent-sandbox-cxl-metal/merged-20261124
+H=(--peer bud04 --ssh-command 'runuser -u ijkim -- ssh' --remote-exec-prefix 'sudo -n' --remote-root "$R")
+# root evidence는 기존 runbook대로 새 M/root.json에 생성한다.
+"${N[@]}" python3 "$V/metal.py" suite --lanes 0 1 2 "${H[@]}" --bundle "$M/bundle" \
+  --only '^v2-(dirty|race|fault)-' \
+  --output "$M/v2-correct-01" > "$M/v2-correct-01.log" 2>&1
+"${N[@]}" python3 "$V/metal.py" suite --lanes 0 "${H[@]}" --bundle "$M/bundle" \
+  --only '^v2-time-' \
+  --output "$M/v2-time-01" > "$M/v2-time-01.log" 2>&1
+```
+
+예상 시간은 `.codex-runs/27d.report.md`의 계산을 참조한다. hashes fault가 검출되지 않거나
+warm combo import RAM line 수가0이 아니면 중단한다. source의 preclean 이후 잔여 dirty는
+실제 line 수로 보고하며, idle도 kernel/heartbeat 때문에 전체 RAM 정리가0임을 뜻하지 않는다.

@@ -75,6 +75,15 @@ def timing_metrics(hop, export, imported, cache_export, cache_import):
         if row:
             metrics[label+'_lines']=row.get('lines')
             metrics[label+'_ns']=row.get('writeback_ns' if label=='ram_writeback' else 'invalidate_ns')
+    maintenance=hop.get('ram_maintenance',{})
+    for key,label in [('export_lines','ram_writeback_lines'),('import_lines','ram_invalidate_lines'),('release_clean','ram_import_release_clean')]:
+        if key in maintenance:metrics[label]=int(maintenance[key])
+    for label,row in [('preclean',(hop.get('preclean') or {}).get('source',{})),
+                      ('preinvalidate',(hop.get('preclean') or {}).get('peer',{}))]:
+        for key in ['lines','release_clean','writeback_ns','invalidate_ns']:
+            if key in row:metrics[label+'_'+key]=int(row[key])
+    if cache_import and 'release_clean' in cache_import:
+        metrics['ram_import_release_clean']=int(cache_import['release_clean'])
     ack=hop.get('receiver',{}).get('guest_ack')
     if ack:
         metrics['guest_ack_monotonic_ns']=ack.get('ack')
@@ -99,7 +108,7 @@ def samples(report,records):
         export=hop.get('export_timing') or export
         imported=hop.get('receiver',{}).get('import_timing') or imported
         result.append(dict(direction=source+'→'+dest,cohort='first' if index==0 else 'steady',
-            metrics=timing_metrics(hop,export,imported,cache.get((source,'export',epoch)),cache.get((dest,'import',epoch)))))
+            metrics=timing_metrics(hop,export,imported,hop.get('ram_export') or cache.get((source,'export',epoch)),hop.get('receiver',{}).get('ram_import') or cache.get((dest,'import',epoch)))))
     return result
 
 
@@ -121,12 +130,13 @@ def compare(directories):
             report=read(path) if path else {};folder=path.parent if path else directory/case['name']
             records,faults=log_records(folder,report)
             args=report.get('arguments',{})
-            if not args.get('measure',case['name'].startswith('time-')):
+            if not args.get('measure',case['name'].startswith(('time-','v2-time-'))):
                 correct.append(dict(suite=label,**correctness(case['name'],case,report,folder,records,faults)));continue
             arm='baseline' if report.get('baseline',args.get('baseline',False)) else 'adopt'
             options=dict(vcpus=args.get('vcpus'),flush_cpus=args.get('flush_cpus','4'),
                 preclean=args.get('preclean',False),release_invalidate=args.get('release_invalidate',False),
                 coherence=args.get('coherence','noncoherent'),heartbeat_poll_us=args.get('heartbeat_poll_us'))
+            if 'dirty_mib' in args:options['dirty_mib']=args['dirty_mib']
             option_label=', '.join(f'{k}={v}' for k,v in options.items() if v is not None)
             for row in samples(report,records):
                 for metric in set(row['metrics'])|set(OPTIONAL_METRICS):
@@ -134,7 +144,8 @@ def compare(directories):
                     if metric in row['metrics']:values.append(row['metrics'][metric])
     timing=[]
     for (suite,arm,options,direction,cohort,metric),values in sorted(groups.items()):
-        timing.append(dict(suite=suite,arm=arm,options=options,direction=direction,cohort=cohort,
+        dirty=re.search(r'(?:^|, )dirty_mib=(\d+)(?:,|$)',options)
+        timing.append(dict(**({'dirty_mib':int(dirty[1])} if dirty else {}),suite=suite,arm=arm,options=options,direction=direction,cohort=cohort,
             metric=metric,n=len(values),median=statistics.median(values) if values else None,p90=quantile(values,.9) if values else None))
     return dict(schema='metal-comparison-v1',suites=suites,correctness=correct,timing=timing,
         semantics='first = first hop of each trial; steady excludes those hops; p90 = linear interpolation; ns use host-local monotonic clocks; old tcp_ack_wait_ns is TCP ACK wait, not guest ACK or stop; absent metrics are blank')
@@ -165,12 +176,24 @@ def markdown(result):
         if key not in options:options[key]=f'O{len(options)+1}'
         is_time=r['metric'].endswith('_ns');scale=1e6 if is_time else 1
         timing.append(dict(r,suite=label,options=options[key],metric=r['metric'][:-3] if is_time else r['metric'],
-            unit='ms (host local)' if r['metric']=='guest_ack_monotonic_ns' else 'ms' if is_time else 'lines',
+            unit='ms (host local)' if r['metric']=='guest_ack_monotonic_ns' else 'ms' if is_time else 'flag (0/1)' if r['metric'].endswith('release_clean') else 'lines',
             median=r['median']/scale if r['median'] is not None else None,p90=r['p90']/scale if r['p90'] is not None else None))
     lines.extend(['','Options:'])
     for (suite,description),label in options.items():lines.append(f'- {label} ({suite}): {description}')
-    table('Timing',[('Suite','suite'),('Arm','arm'),('Options','options'),('Direction','direction'),('Hops','cohort'),
+    table('Timing',[('Suite','suite'),('Arm','arm'),('Options','options'),('Dirty MiB','dirty_mib'),('Direction','direction'),('Hops','cohort'),
         ('Metric','metric'),('Unit','unit'),('N','n'),('Median','median'),('p90','p90')],timing)
+    sizes=sorted({r['dirty_mib'] for r in timing if r.get('dirty_mib') is not None})
+    if sizes:
+        pivot={}
+        for r in timing:
+            if r.get('dirty_mib') is None:continue
+            description=next(desc for (suite,desc),label in options.items() if label==r['options'])
+            description=re.sub(r', dirty_mib=\d+','',description)
+            key=tuple(r[k] for k in ['suite','arm','direction','cohort','metric','unit'])+(description,)
+            row=pivot.setdefault(key,dict(r,options=description))
+            row[str(r['dirty_mib'])]=f"{r['median']:.3f} / {r['p90']:.3f} (n={r['n']})" if r['median'] is not None else ''
+        table('Dirty size comparison (median / p90)',[('Suite','suite'),('Arm','arm'),('Options','options'),
+            ('Direction','direction'),('Hops','cohort'),('Metric','metric'),('Unit','unit')]+[(f'{size} MiB',str(size)) for size in sizes],pivot.values())
     return '\n'.join(lines)+'\n'
 
 

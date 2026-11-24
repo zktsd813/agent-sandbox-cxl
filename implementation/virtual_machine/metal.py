@@ -168,7 +168,7 @@ class LogTail:
         lines=(self.pending+data).split('\n');self.pending=lines.pop()
         for line in lines:
             require('Kernel panic' not in line and 'TRACE_FATAL' not in line,'Guest failed: '+line)
-            for marker in ['RESTORE_TIMING ', 'GUEST_ACK_JSON ', 'EPT_RELEASE_JSON ']:
+            for marker in ['RESTORE_TIMING ', 'GUEST_ACK_JSON ', 'EPT_RELEASE_JSON ', 'NONCOHERENT_JSON ']:
                 if marker in line:
                     self.rows.append((marker.strip(),json.loads(line.split(marker,1)[1])));break
             else:
@@ -215,7 +215,8 @@ class Agent:
                     if message['op']=='ping':result={}
                     elif message['op']=='preinvalidate':
                         (self.directory/'memory-manifest.json').write_text(message['manifest'])
-                        self.action('EptAdoptRetire');self.action('EptAdoptClean');result={}
+                        self.action('EptAdoptRetire');self.action('EptAdoptClean')
+                        result=self.vmm.wait('NONCOHERENT_JSON',lambda r:r['event']=='preinvalidate',180)
                     elif message['op']=='packet':
                         packet=base64.b64decode(message['packet'],validate=True)
                         require(0<len(packet)<65536,'State packet bounds')
@@ -227,7 +228,8 @@ class Agent:
                         if self.heartbeat:
                             ack=self.vmm.wait('GUEST_ACK_JSON',lambda r:r['import_start']==timing['start_ns'],6)
                             require(ack.get('ack') is not None,'Guest ACK timeout')
-                        result=dict(ok=True,wire_bytes=len(raw)+4,packet_sha256=sha(packet),packet_received_ns=received,import_timing=timing,guest_ack=ack)
+                        ram_import=self.vmm.wait('NONCOHERENT_JSON',lambda r:r['event']=='import',5)
+                        result=dict(ram_import=ram_import,ok=True,wire_bytes=len(raw)+4,packet_sha256=sha(packet),packet_received_ns=received,import_timing=timing,guest_ack=ack)
                     else:raise RuntimeError('Unknown peer operation')
                     self.send(dict(ok=True,result=result))
                 except Exception as e:self.send(dict(ok=False,error=str(e)))
@@ -251,12 +253,14 @@ class Agent:
             return dict(samples_ns=samples,median_ns=int(statistics.median(samples)))
         if op=='preclean':
             self.action('EptAdoptClean')
-            return self.request('preinvalidate',manifest=(self.directory/'memory-manifest.json').read_text())
+            cleaned=self.vmm.wait('NONCOHERENT_JSON',lambda r:r['event']=='clean',180)
+            return dict(source=cleaned,peer=self.request('preinvalidate',manifest=(self.directory/'memory-manifest.json').read_text()))
         if op=='hop':
             self.action('EptAdoptExport')
             packet=(self.directory/'ept.packet').read_bytes();require(0<len(packet)<65536,'State packet bounds')
             proof=(self.directory/'proof.json').read_text() if self.hashes else None
             timing=self.vmm.wait('RESTORE_TIMING',lambda r:r['scope']=='ept_export',5)
+            ram_export=self.vmm.wait('NONCOHERENT_JSON',lambda r:r['event']=='export',5)
             self.vmm.poll()
             releases=[r for kind,r in self.vmm.rows if kind=='EPT_RELEASE_JSON'];self.vmm.rows=[(k,r) for k,r in self.vmm.rows if k!='EPT_RELEASE_JSON']
             wire_bytes=self.send(dict(op='packet',packet=base64.b64encode(packet).decode(),proof=proof));sent=time.monotonic_ns()
@@ -266,7 +270,7 @@ class Agent:
             if isinstance(reply,Exception):raise reply
             require(reply.get('ok'),str(reply));receiver=reply['result']
             require(receiver['packet_sha256']==sha(packet),'Peer packet mismatch')
-            return dict(packet_bytes=len(packet),wire_bytes=wire_bytes,packet_sent_ns=sent,export_timing=timing,receiver=receiver,proof=proof,release_receipts=releases)
+            return dict(ram_export=ram_export,packet_bytes=len(packet),wire_bytes=wire_bytes,packet_sent_ns=sent,export_timing=timing,receiver=receiver,proof=proof,release_receipts=releases)
         raise RuntimeError('Unknown agent command: '+op)
 
 def agent_main(a):
@@ -477,7 +481,7 @@ class Metal(HandoffController):
         self.shell(role,f'nohup bash -c {shlex.quote("exec 3<>"+s.directory+"/input; exec bash "+s.directory+"/launch.sh <&3")} > {s.directory}/fc.log 2> {s.directory}/stderr.log &\np=$!\npython3 - "$p" {s.directory}/fc.pid <<\'PID\'\nimport pathlib,sys\np=sys.argv[1];text=pathlib.Path("/proc/"+p+"/stat").read_text();start=text[text.rfind(")")+2:].split()[19];pathlib.Path(sys.argv[2]).write_text(p+" "+start+"\\n")\nPID\nfor i in $(seq 1 1000); do test ! -S {s.directory}/api.sock || exit 0; kill -0 "$p"; sleep .02; done\nexit 1','launch')
         self.active.append((role,s.directory));self.launches.append(dict(role=role,epoch=1,directory=s.directory))
         bootargs='console=ttyS0 loglevel=4 reboot=k panic=1 pci=off rdinit=/init'
-        if a.workload:bootargs+=' memmap=2M$64M nmi_watchdog=0'+(' memmap=256M$128M' if a.workload=='dirty' else '')
+        if a.workload:bootargs+=guest_reservations(a.workload,a.dirty_mib,a.memory_mib)+' nmi_watchdog=0'
         for path,body in [('/machine-config',dict(vcpu_count=a.vcpus,mem_size_mib=a.memory_mib,track_dirty_pages=True)),
             ('/boot-source',dict(kernel_image_path=str(b/'l2-vmlinux'),initrd_path=str(b/(a.name+'-initramfs.cpio')),boot_args=bootargs)),
             ('/drives/data',dict(drive_id='data',path_on_host='data.raw',is_root_device=False,is_read_only=True,cache_type='Writeback',io_engine='Async'))]:
@@ -613,6 +617,52 @@ def initialize_run(a,l,rows=None):
     rows['B']=json.loads(raw)
     return rows
 
+def dirty_mib(value):
+    n=int(value)
+    if not 0<=n<=1024:raise argparse.ArgumentTypeError('dirty MiB must be 0..1024')
+    return n
+
+def guest_reservations(workload,dirty,memory_mib):
+    require(0<=dirty<=1024,'dirty MiB must be 0..1024')
+    spans=[(64,2,'heartbeat')] if workload else []
+    if workload=='dirty' and dirty:spans.append((128,dirty,'payload'))
+    for i,(start,size,label) in enumerate(spans):
+        require(start+size<=memory_mib,label+' reservation outside guest RAM')
+        require(all(start+size<=other or other+count<=start for other,count,_ in spans[:i]),'guest reservations overlap')
+    return ''.join(f' memmap={size}M${start}M' for start,size,_ in spans)
+
+def v2_cases():
+    combo=dict(preclean=True,release_invalidate=True,vcpus=2,flush_cpus='4',dirty_mib=256,iterations=200)
+    cases=[('v2-dirty-2-combo',dict(combo,workload='dirty',hashes=True)),
+           ('v2-race-2-combo',dict(combo,workload='race',hashes=True)),
+           ('v2-fault-release-invalidate-combo',dict(combo,workload='dirty',hashes=True,fail='release-invalidate'))]
+    sizes=[(256,['base','preclean','release-invalidate','combo'],200)]
+    sizes += [(size,['base','combo'],100) for size in [0,4,16,64]]
+    for size,modes,iterations in sizes:
+        for mode in modes:
+            for arm in ['A1','B1','A2','B2']:
+                cases.append((f'v2-time-dirty{size}-{mode}-{arm}',dict(workload='dirty',measure=True,hashes=False,
+                    vcpus=2,flush_cpus='4',dirty_mib=size,iterations=iterations,baseline=arm.startswith('B'),
+                    preclean=mode in ['preclean','combo'],release_invalidate=mode in ['release-invalidate','combo'],heartbeat_poll_us=50)))
+    return cases
+
+def select_suite_cases(pattern):
+    try:match=re.compile(pattern)
+    except re.error as e:raise RuntimeError('Invalid --only regex: '+str(e)) from e
+    cases=[(name,row) for name,row in suite_cases() if match.search(name)]
+    require(cases,'--only matched no suite cases: '+pattern)
+    return cases
+
+def ram_receipt(row,preclean,release_invalidate,warm):
+    exported=row['ram_export'];imported=row['receiver']['ram_import']
+    source_lines=exported['lines'];dest_lines=imported['lines']
+    require(source_lines>=0 and dest_lines>=0,'Negative RAM line receipt')
+    if imported['release_clean']:require(dest_lines==0,'release clean import performed RAM maintenance')
+    if release_invalidate and warm:require(imported['release_clean'],'Missing warm release clean receipt')
+    return dict(export_lines=source_lines,import_lines=dest_lines,after_preclean=preclean,
+                release_clean=imported['release_clean'],warm_destination=warm,
+                scope='hop RAM cache instructions; preclean/release and EPT/metadata excluded')
+
 def suite_cases():
     cases=[('smoke',dict(workload='dirty',vcpus=1,iterations=1,hashes=True)),
            ('dirty-1',dict(workload='dirty',vcpus=1,hashes=True)),
@@ -624,18 +674,18 @@ def suite_cases():
     cases.append(('fault-release-invalidate',dict(workload='dirty',iterations=2,hashes=True,fail='release-invalidate',release_invalidate=True)))
     for name in ['gin-gonic__gin-3741','php-cs-fixer__php-cs-fixer-8331','micropython__micropython-13039']:
         cases.append(('swe-'+name,dict(name=name,workload=None,hashes=True)))
-    for mode,cpus,preclean,release in [('single','4',False,False),('flush8','4-11',False,False),
+    for mode,cpus,preclean,release in [('single','4',False,False),
                                         ('preclean8','4-11',True,False),('release8','4-11',False,True)]:
         for arm in ['A1','B1','A2','B2']:
             cases.append(('time-'+mode+'-'+arm,dict(workload='dirty',measure=True,baseline=arm.startswith('B'),
                 flush_cpus=cpus,preclean=preclean,release_invalidate=release,heartbeat_poll_us=50)))
-    return cases
+    return cases+v2_cases()
 
 def suite_trial(a,root,name,changes,lane):
     trial=configure_lane(copy.copy(a),lane);trial.command='run';trial.output=root/f'lane{lane}'/name
     trial.output.parent.mkdir(exist_ok=True)
     trial.workload=None;trial.hashes=False;trial.measure=False;trial.baseline=False;trial.fail=None
-    trial.tier_chunks='0';trial.tier_pre_demote=False;trial.vcpus=2;trial.preclean=False;trial.release_invalidate=False
+    trial.dirty_mib=256;trial.tier_chunks='0';trial.tier_pre_demote=False;trial.vcpus=2;trial.preclean=False;trial.release_invalidate=False
     for key,value in changes.items():
         if key=='flush_cpus':
             cpus=flush_cpu_list(value);resource=selected_lane(trial)
@@ -697,11 +747,13 @@ def schedule_suite(cases,lanes,execute,record):
         row=dict(name=name,lane=lane,phase=phase,started_wall_ns=start,ended_wall_ns=time.time_ns(),
                  duration_ns=time.monotonic_ns()-clock,**result)
         record(row);return row
-    require(cases and cases[0][0]=='smoke','suite must begin with smoke')
-    smoke=run(cases[0],0,'smoke')
-    if smoke['result']!='passed':return
+    require(cases,'suite has no cases')
+    if cases[0][0]=='smoke':
+        smoke=run(cases[0],0,'smoke')
+        if smoke['result']!='passed':return
+        cases=cases[1:]
     pending=queue.Queue()
-    for case in cases[1:]:
+    for case in cases:
         if not case[1].get('measure'):pending.put(case)
     def worker(lane):
         while True:
@@ -711,7 +763,7 @@ def schedule_suite(cases,lanes,execute,record):
     with ThreadPoolExecutor(max_workers=len(lanes)) as pool:
         futures=[pool.submit(worker,lane) for lane in lanes]
         for future in futures:future.result()
-    for case in cases[1:]:
+    for case in cases:
         if case[1].get('measure'):run(case,0,'timing')
 
 def assert_suite_idle(a,lanes):
@@ -720,9 +772,10 @@ def assert_suite_idle(a,lanes):
     subprocess.run(remote_command(a,['python3',a.remote_root/'code/metal.py','idle','--devices',*devices]),check=True)
 
 def run_suite(a):
+    selected=select_suite_cases(a.only)
     root=a.output.resolve();root.mkdir(parents=True,exist_ok=False)
     lanes=lane_numbers(a.lanes or [a.lane or 0]);lock=threading.Lock()
-    report=dict(result='running',lanes=[lane_resources(n) for n in lanes],cases=[],started_wall_ns=time.time_ns(),
+    report=dict(result='running',only=a.only,selected_cases=[name for name,_ in selected],lanes=[lane_resources(n) for n in lanes],cases=[],started_wall_ns=time.time_ns(),
                 clock='wall ns: Unix UTC; duration ns: controller CLOCK_MONOTONIC')
     save(root/'suite.json',report)
     def record(row):
@@ -736,10 +789,11 @@ def run_suite(a):
                 require(not any(r.get('cleanup_error') for r in report['cases']),'Timing refused after incomplete cleanup')
                 assert_suite_idle(a,lanes)
             return suite_case(suite_trial(a,root,name,changes,lane))
-        schedule_suite(suite_cases(),lanes,execute,record)
+        schedule_suite(selected,lanes,execute,record)
         report['failures']=[r for r in report['cases'] if r['result']=='failed']
         report['result']='failed' if report['failures'] else 'passed'
         require(not report['failures'],'Suite failures: '+', '.join(r['name'] for r in report['failures']))
+
     except Exception as e:report.update(result='failed',error=str(e));raise
     finally:
         report['ended_wall_ns']=time.time_ns();save(root/'suite.json',report)
@@ -749,6 +803,7 @@ def run_trial(a):
     require(not a.fail or a.workload in ['dirty','race'],'Fault injection only for synthetic workloads')
     require(not a.fail or a.hashes,'Fault runs require hashes')
     require(a.tier_chunks=='0' or not a.baseline,'Tier split needs retained EPT')
+    guest_reservations(a.workload,a.dirty_mib,a.memory_mib)
     require(a.iterations>0,'iterations must be positive')
     require(0<a.heartbeat_poll_us<=100,'heartbeat poll must be 1..100us')
     require(a.fail!='release-invalidate' or a.release_invalidate,'release-invalidate fault needs its mode')
@@ -779,7 +834,7 @@ def run_trial(a):
         c.start_agents();report['agent_rtt']=c.rtt
         report['initial_identity']=c.command_vm(s,'identity')
         if a.workload:
-            mode='dirty256:64:write' if a.workload=='dirty' else 'race'
+            mode=f'dirty{a.dirty_mib}:64:write' if a.workload=='dirty' else 'race'
             mode+='@'+str(a.heartbeat_poll_us)
             report['heartbeat']=c.trace_command(s,'heartbeat',mode,event='trace_heartbeat')
         c.promote_metal(s)
@@ -787,8 +842,10 @@ def run_trial(a):
             for _ in range(a.iterations*2):
                 if a.tier_chunks!='0': set_tier(c,s,selected_tiers(c),a.tier_start,a.tier_refault=='eager')
                 if a.tier_pre_demote:set_tier(c,s,0,0,False)
-                if a.preclean:clean_metal(c,s)
+                preclean=clean_metal(c,s) if a.preclean else None
                 row=c.hop(s)
+                row['preclean']=preclean
+                row['ram_maintenance']=ram_receipt(row,a.preclean,a.release_invalidate,len(c.transitions)>1)
                 row['guest']=c.trace_command(s,'heartbeat_check',f'{s.epoch}:{int(a.workload=="dirty")}',event='trace_heartbeat_check')
                 row['controller_pause_to_verified_ns']=row['guest']['host_receive_ns']-row['pause_request_ns']
                 save(c.out/'report.json',report)
@@ -946,6 +1003,7 @@ def dry_agent_hops(root,lane=0):
     done=threading.Event();threads=[];clients={};listeners=[];fifo_fds=[];actions=[];failures=[]
     with tempfile.TemporaryDirectory(prefix='metal-api-') as short:
         def server(role,directory,listener):
+            owner=role=='A';released=False;clean=False
             try:
                 while not done.is_set():
                     try:conn,_=listener.accept()
@@ -958,12 +1016,19 @@ def dry_agent_hops(root,lane=0):
                         while len(body)<length:body+=conn.recv(length-len(body))
                         action=json.loads(body)['action_type'];start=time.monotonic_ns()
                         actions.append(dict(role=role,action=action,start_ns=start))
-                        row=None
+                        row=None;ram=None
+                        if action=='EptAdoptClean':
+                            ram=dict(event='clean' if owner else 'preinvalidate',lines=0 if clean else 64,release_clean=clean)
+                        elif action=='EptAdoptRetire' and released:
+                            clean=True;released=False
                         if action=='EptAdoptExport':
+                            owner=False;released=True;ram=dict(event='export',lines=64)
                             row=dict(scope='ept_export',start_ns=start,stamps_ns=dict(pause_request=start,packet_ready=time.monotonic_ns()))
                         elif action=='EptAdoptImport':
+                            ram=dict(event='import',lines=0 if clean else 64,release_clean=clean);owner=True;clean=False
                             row=dict(scope='ept_import',start_ns=start,stamps_ns=dict(resume=time.monotonic_ns()))
                         with (directory/'vmm.log').open('a') as log:
+                            if ram:log.write('NONCOHERENT_JSON '+json.dumps(ram)+'\n')
                             if row:log.write('RESTORE_TIMING '+json.dumps(row)+'\n')
                             if action=='EptAdoptImport':log.write('GUEST_ACK_JSON '+json.dumps(dict(import_start=start,resume=row['stamps_ns']['resume'],ack=time.monotonic_ns()))+'\n')
                         conn.sendall(b'HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n')
@@ -993,7 +1058,8 @@ def dry_agent_hops(root,lane=0):
             require(event['ok'] and os.read(fifo_fds[1],4096)==b'identity dry\n','Guest FIFO/event protocol')
             rows=[]
             for role in ['A','B','A','B']:
-                clients[role].call('preclean');row=clients[role].call('hop')
+                preclean=clients[role].call('preclean');row=clients[role].call('hop')
+                row['preclean']=preclean;row['ram_maintenance']=ram_receipt(row,True,True,bool(rows))
                 row.update(source=role,**stop_components(row,rtt[role]['median_ns']));rows.append(row)
                 target=root/('B' if role=='A' else 'A')
                 require((target/'ept.packet').read_bytes()==(root/role/'ept.packet').read_bytes(),'Agent packet mismatch')
@@ -1002,9 +1068,10 @@ def dry_agent_hops(root,lane=0):
             for row in rows:
                 require(any(a['role']==row['source'] and a['start_ns']>=row['packet_sent_ns'] for a in retires),'Retire preceded send')
             require(not failures,'Fake endpoint failure: '+str(failures))
-            return dict(hops=rows,rtt=rtt,actions=actions,agent_pids={r:c.process.pid for r,c in clients.items()},guest_fifo_event=True,lane=lane,tcp_port=port,
+            return dict(scope='mock VMM receipts; real agents/TCP; no hardware cache claim',hops=rows,rtt=rtt,actions=actions,agent_pids={r:c.process.pid for r,c in clients.items()},guest_fifo_event=True,lane=lane,tcp_port=port,
                 started_monotonic_ns=started,ended_monotonic_ns=time.monotonic_ns(),
                 agent_cpus={r:sorted(os.sched_getaffinity(c.process.pid)) for r,c in clients.items()})
+
         finally:
             for client in clients.values():client.close()
             done.set()
@@ -1074,7 +1141,9 @@ def arguments():
             q.add_argument('--vcpus',type=int,choices=[1,2],default=2);q.add_argument('--baseline',action='store_true')
             q.add_argument('--flush-cpus');q.add_argument('--release-invalidate',action='store_true')
             q.add_argument('--heartbeat-poll-us',type=int,default=50)
+            q.add_argument('--dirty-mib',type=dirty_mib,default=256)
             q.add_argument('--fail',choices=['ram-invalidate','ram-writeback','ept-invalidate','ept-writeback','release-invalidate'])
+        if name=='suite':q.add_argument('--only',default='.*',help='Run case names matching this regex (search); no matches is an error')
         if name=='initialize':q.add_argument('--role',choices=['B'],required=True)
     q=sub.add_parser('idle');q.add_argument('--devices',nargs='+',required=True)
     q=sub.add_parser('inspect');q.add_argument('--lane',type=int,choices=[0,1,2]);q.add_argument('--devices',nargs='+');q.add_argument('--flush-cpus');hosts(q)
