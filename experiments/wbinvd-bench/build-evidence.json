@@ -1,0 +1,96 @@
+{
+  "date_utc": "2026-11-24",
+  "host": "bud05",
+  "kernel": "6.6.0-rc6-niagara-lreclaim-20260923",
+  "vermagic": "6.6.0-rc6-niagara-lreclaim-20260923 SMP preempt mod_unload modversions",
+  "module_build": "pass",
+  "undefined_symbols_resolved_against_kernel_exports": 27,
+  "unresolved_symbols": [],
+  "module_version_entries": 28,
+  "crc_mismatches": {},
+  "external_build_and_source_newer_before": [],
+  "external_build_and_source_newer_after": [],
+  "userspace_static": true,
+  "dry_runs": [
+    {
+      "size_mib": 0,
+      "mode": "concurrent",
+      "samples": 2,
+      "result": "pass"
+    },
+    {
+      "size_mib": 0,
+      "mode": "serial",
+      "samples": 2,
+      "result": "pass"
+    },
+    {
+      "size_mib": 16,
+      "mode": "concurrent",
+      "samples": 2,
+      "result": "pass"
+    },
+    {
+      "size_mib": 16,
+      "mode": "serial",
+      "samples": 2,
+      "result": "pass"
+    },
+    {
+      "size_mib": 64,
+      "mode": "concurrent",
+      "samples": 2,
+      "result": "pass"
+    },
+    {
+      "size_mib": 64,
+      "mode": "serial",
+      "samples": 2,
+      "result": "pass"
+    },
+    {
+      "size_mib": 256,
+      "mode": "concurrent",
+      "samples": 2,
+      "result": "pass"
+    },
+    {
+      "size_mib": 256,
+      "mode": "serial",
+      "samples": 2,
+      "result": "pass"
+    },
+    {
+      "size_mib": 1024,
+      "mode": "concurrent",
+      "samples": 2,
+      "result": "pass"
+    },
+    {
+      "size_mib": 1024,
+      "mode": "serial",
+      "samples": 2,
+      "result": "pass"
+    }
+  ],
+  "mask_parse_cases_passed": 5,
+  "invalid_argument_cases_passed": 15,
+  "observer_dry_run": "pass",
+  "anon_clwb_smoke": "pass",
+  "missing_device_fails": "pass",
+  "not_run": [
+    "module loading",
+    "real ioctl",
+    "devdax mapping",
+    "VM creation"
+  ],
+  "artifacts_sha256": {
+    "wbinvd_bench.ko": "baaf3a5e806bc0791f88f2b753e79b569f1c0dff0ee50d866a98fb4c15f58a38",
+    "wbinvd-bench": "f6a23dda5ebf53bf39ed528f5194628f5bb20b5527b72c8530dd37115dbe5876"
+  },
+  "external_audit_paths": [
+    "/Serverless/Niagara-serverless/.work/kernel-l-page-build",
+    "/Serverless/Niagara-serverless/.work/kernel-l-page-source"
+  ],
+  "module_build_command": "make -C /Serverless/Niagara-serverless/.work/kernel-l-page-build M=/home/ijkim/agent-sandbox-cxl-wt/27a/experiments/wbinvd-bench modules"
+}
