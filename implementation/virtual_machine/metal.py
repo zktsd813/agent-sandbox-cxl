@@ -749,8 +749,9 @@ def guest_reservations(workload,dirty,memory_mib,node0=0,dirty_node=1,verify=Fal
 def numa_cases():
     combo=dict(preclean=True,release_invalidate=True,vcpus=2,flush_cpus='4',iterations=200,
                demote_before_hop=True,promote_node0=True,node0_mib=1024,dirty_mib=64)
-    cases=[('numa-correct-node0',dict(combo,workload='dirty',dirty_node=0,hashes=True)),
-           ('numa-correct-node1',dict(combo,workload='dirty',dirty_node=1,hashes=True)),
+    # node0 hops demote and promote 1 GiB each (~3 s per hop), so node0 cases use fewer round trips.
+    cases=[('numa-correct-node0',dict(combo,workload='dirty',dirty_node=0,hashes=True,iterations=50)),
+           ('numa-correct-node1',dict(combo,workload='dirty',dirty_node=1,hashes=True,iterations=50)),
            ('numa-homes-tamper',dict(combo,workload='dirty',hashes=True,fail='homes-tamper',iterations=2)),
            ('numa-regression-node0-zero',dict(workload='dirty',node0_mib=0,hashes=True,iterations=200,preclean=True,release_invalidate=True))]
     for node0 in [0,256,1024]:
@@ -758,6 +759,7 @@ def numa_cases():
             for arm in ['A1','B1','A2','B2']:
                 cases.append((f'numa-time-n{node0}-dirty-node{dirty_node}-combo-{arm}',dict(combo,workload='dirty',
                     node0_mib=node0,dirty_node=dirty_node,measure=True,hashes=False,baseline=arm.startswith('B'),
+                    iterations=25 if node0 else 100,
                     promote_node0=bool(node0),demote_before_hop=bool(node0))))
     # Optional placement traces are explicit --only opt-in; see select_suite_cases.
     for node0 in [256,1024]:
@@ -832,12 +834,14 @@ def select_suite_cases(pattern):
     require(cases,'--only matched no suite cases: '+pattern)
     return cases
 
-def ram_receipt(row,preclean,release_invalidate,warm):
+def ram_receipt(row,preclean,release_invalidate,warm,node0=False):
     exported=row['ram_export'];imported=row['receiver']['ram_import']
     source_lines=exported['lines'];dest_lines=imported['lines']
     require(source_lines>=0 and dest_lines>=0,'Negative RAM line receipt')
     if imported['release_clean']:require(dest_lines==0,'release clean import performed RAM maintenance')
-    if release_invalidate and warm:require(imported['release_clean'],'Missing warm release clean receipt')
+    # With node-0 homes the destination always invalidates (homes move per hop), so FC never skips.
+    if release_invalidate and warm and not node0:require(imported['release_clean'],'Missing warm release clean receipt')
+    if node0:require(not imported['release_clean'],'node0 import must not skip RAM invalidation')
     return dict(export_lines=source_lines,import_lines=dest_lines,after_preclean=preclean,
                 release_clean=imported['release_clean'],warm_destination=warm,
                 scope='hop RAM cache instructions; preclean/release and EPT/metadata excluded')
@@ -1037,7 +1041,7 @@ def run_trial(a):
                 preclean=clean_metal(c,s) if a.preclean else None
                 row=c.hop(s)
                 row.update(preclean=preclean,demotion=demotion)
-                row['ram_maintenance']=ram_receipt(row,a.preclean,a.release_invalidate,len(c.transitions)>1)
+                row['ram_maintenance']=ram_receipt(row,a.preclean,a.release_invalidate,len(c.transitions)>1,bool(a.node0_mib))
                 row['guest']=c.trace_command(s,'heartbeat_check',f'{s.epoch}:{int(a.workload=="dirty")}',event='trace_heartbeat_check')
                 if a.node0_mib and a.hashes:
                     row['numa_guest']=c.trace_command(s,'numa_check',f'{s.epoch-1}:{s.epoch}',event='trace_numa_check')

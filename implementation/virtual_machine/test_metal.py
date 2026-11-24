@@ -256,7 +256,8 @@ class NumaTests(unittest.TestCase):
         cases=metal.select_suite_cases('^numa-(correct|homes|regression)')
         self.assertEqual(len(cases),4)
         self.assertTrue(all(c['hashes'] for _,c in cases))
-        self.assertTrue(all(c['iterations']==200 for _,c in cases if not c.get('fail')))
+        expected=lambda name,c:200 if name=='numa-regression-node0-zero' else 50 if name.startswith('numa-correct') else (25 if c['node0_mib'] else 100) if name.startswith('numa-time') else c['iterations']
+        self.assertTrue(all(c['iterations']==expected(name,c) for name,c in cases if not c.get('fail')))
         timing=metal.select_suite_cases('^numa-time-')
         self.assertEqual(len(timing),20)
         for i in range(0,len(timing),4):
