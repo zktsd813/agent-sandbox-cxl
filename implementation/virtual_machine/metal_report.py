@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import statistics
 
-MARKERS = ['RESTORE_TIMING', 'NONCOHERENT_JSON', 'METAL_HASH_JSON', 'GUEST_ACK_JSON', 'EPT_TIER_JSON', 'GUEST_NUMA_JSON']
+MARKERS = ['RESTORE_TIMING', 'NONCOHERENT_JSON', 'METAL_HASH_JSON', 'GUEST_ACK_JSON', 'EPT_TIER_JSON', 'EPT_BGPROMOTE_JSON', 'NODE0_BENCH_JSON', 'GUEST_NUMA_JSON']
 OPTIONAL_METRICS = ['stop_ns','source_pause_to_sent_ns','transport_estimate_ns','receiver_packet_to_ack_ns',
                     'guest_ack_monotonic_ns','resume_to_guest_ack_ns']
 
@@ -92,6 +92,12 @@ def timing_metrics(hop, export, imported, cache_export, cache_import):
         for key,value in receipt.items():metrics[operation+'_'+key]=value
         count=receipt.get('node0_demoted' if operation=='demotion' else 'node0_promoted',0)
         if count:metrics[operation+'_per_chunk_ns']=receipt['total_ns']/count
+    bg=hop.get('bg_promotion')
+    if bg:
+        for key in ['total_ns','copy_ns','recopy_pages','promoted','chunks','batches','pause_max_ns','cancelled']:
+            if key in bg:metrics['bg_'+key]=int(bg[key])
+        if bg.get('pause_ns'):metrics['bg_pause_median_ns']=statistics.median(bg['pause_ns'])
+    if 'bg_cancel_control_ns' in hop:metrics['bg_cancel_control_ns']=hop['bg_cancel_control_ns']
     if 'pf_fixed' in hop:metrics['pf_fixed']=hop['pf_fixed']['delta']
     if 'homes' in hop.get('cxl_import',{}):metrics['vm_homes']=hop['cxl_import']['homes']
     for key in ['cxl_import','cxl_promote']:
@@ -142,8 +148,34 @@ def quantile(values,p):
     return ordered[lo]+(ordered[hi]-ordered[lo])*(position-lo)
 
 
+def bench_samples(hop):
+    """Conservative clock alignment from a guest-ready round trip on ONE host.
+
+    A pass crossing the uncertain boundary is retained as boundary, never silently
+    assigned to the faster phase. Host and guest clocks are not subtracted raw.
+    """
+    bench=hop.get('receiver',{}).get('node0_bench')
+    if not bench or 'rows' not in bench:return []
+    ready=bench['ready']['start_ns'];result=[]
+    bg=hop.get('bg_promotion');tier=hop.get('promotion')
+    for row in bench['rows']:
+        if 'pass' not in row:continue
+        lo=row['start_ns']-ready+bench['host_before_ns']
+        hi=row['start_ns']-ready+bench['host_after_ns']+row['ns']
+        phase='boundary'
+        if bg:
+            if lo>=bg['start_mono_ns'] and hi<=bg['end_mono_ns']:phase='during'
+            elif lo>=bg['end_mono_ns']:phase='after_cancel' if bg['cancelled'] else 'after'
+        elif tier and 'started_ns' in tier:
+            if hi<=tier['started_ns']:phase='all_cxl'
+            elif lo>=tier['resumed_ns']:phase='after'
+        elif not tier:phase='all_cxl'
+        result.append(dict(row,phase=phase,alignment_bound_ns=bench['host_after_ns']-bench['host_before_ns']))
+    return result
+
+
 def compare(directories):
-    correct=[];groups=defaultdict(list);suites=[];capacity=[]
+    correct=[];groups=defaultdict(list);suites=[];capacity=[];background=[];benches=defaultdict(list)
     for directory in map(lambda p:Path(p).resolve(),directories):
         suite=read(directory/'suite.json');label=str(directory);suites.append(dict(suite=label,result=suite.get('result')))
         for case in suite['cases']:
@@ -156,13 +188,31 @@ def compare(directories):
             records,faults=log_records(folder,report)
             args=report.get('arguments',{})
             capacity.extend(dict(point,suite=label,case=case['name']) for point in report.get('cxl_timeline',[]))
-            if not args.get('measure',case['name'].startswith(('time-','v2-time-','numa-time-'))):
+            bg_hops=[h for h in report.get('transitions',[]) if h.get('bg_promotion')]
+            if bg_hops:
+                pauses=[ns for h in bg_hops for ns in h['bg_promotion']['pause_ns']]
+                stops=[h['stop_ns'] for h in bg_hops if 'stop_ns' in h]
+                demotion=[h['demotion']['receipt']['total_ns']/h['demotion']['receipt']['node0_demoted'] for h in bg_hops
+                          if h.get('demotion',{}).get('receipt',{}).get('node0_demoted')]
+                background.append(dict(suite=label,case=case['name'],node0_mib=args.get('node0_mib'),hops=len(bg_hops),
+                    stop_median_ns=statistics.median(stops) if stops else None,
+                    demotion_per_chunk_ns=statistics.median(demotion) if demotion else None,
+                    completion_median_ns=statistics.median(h['bg_promotion']['total_ns'] for h in bg_hops),
+                    pause_median_ns=statistics.median(pauses) if pauses else None,pause_max_ns=max(pauses) if pauses else None,
+                    recopy_pages=sum(h['bg_promotion']['recopy_pages'] for h in bg_hops),
+                    cancelled=sum(h['bg_promotion']['cancelled'] for h in bg_hops)))
+            for hop in report.get('transitions',[]):
+                for point in bench_samples(hop):
+                    mode='background' if args.get('bg_promote') else 'stopped' if args.get('promote_node0') else 'all_cxl'
+                    key=label,case['name'],args.get('node0_mib'),mode,point['phase'],point['bytes']
+                    benches[key].append(point)
+            if not args.get('measure',case['name'].startswith(('time-','v2-time-','numa-time-','numa-bg-time-'))):
                 correct.append(dict(suite=label,**correctness(case['name'],case,report,folder,records,faults)));continue
             arm='baseline' if report.get('baseline',args.get('baseline',False)) else 'adopt'
             options=dict(vcpus=args.get('vcpus'),flush_cpus=args.get('flush_cpus','4'),
                 preclean=args.get('preclean',False),release_invalidate=args.get('release_invalidate',False),
                 coherence=args.get('coherence','noncoherent'),heartbeat_poll_us=args.get('heartbeat_poll_us'))
-            for key in ['dirty_mib','node0_mib','dirty_node','demote_before_hop','promote_node0']:
+            for key in ['dirty_mib','node0_mib','dirty_node','demote_before_hop','promote_node0','bg_promote','bg_promote_batch','bg_promote_wait']:
                 if key in args:options[key]=args[key]
             option_label=', '.join(f'{k}={v}' for k,v in options.items() if v is not None)
             for row in samples(report,records):
@@ -175,7 +225,11 @@ def compare(directories):
         node0=re.search(r'(?:^|, )node0_mib=(\d+)(?:,|$)',options)
         timing.append(dict(**({'node0_mib':int(node0[1])} if node0 else {}),**({'dirty_mib':int(dirty[1])} if dirty else {}),suite=suite,arm=arm,options=options,direction=direction,cohort=cohort,
             metric=metric,n=len(values),median=statistics.median(values) if values else None,p90=quantile(values,.9) if values else None))
-    return dict(**({'cxl_timeline':capacity} if capacity else {}),schema='metal-comparison-v1',suites=suites,correctness=correct,timing=timing,
+    bench_table=[dict(suite=suite,case=case,node0_mib=node0,mode=mode,phase=phase,bytes=size,n=len(points),
+                      median_ns=statistics.median(p['ns'] for p in points),p90_ns=quantile([p['ns'] for p in points],.9),
+                      alignment_max_ns=max(p['alignment_bound_ns'] for p in points))
+                 for (suite,case,node0,mode,phase,size),points in sorted(benches.items())]
+    return dict(**({'background_promotion':background} if background else {}),**({'node0_bench':bench_table} if bench_table else {}),**({'cxl_timeline':capacity} if capacity else {}),schema='metal-comparison-v1',suites=suites,correctness=correct,timing=timing,
         semantics='first = first hop of each trial; steady excludes those hops; p90 = linear interpolation; ns use host-local monotonic clocks; old tcp_ack_wait_ns is TCP ACK wait, not guest ACK or stop; absent metrics are blank')
 
 
@@ -226,7 +280,9 @@ def markdown(result):
     columns=[('N0 MiB','node0_mib'),('Stop ms','stop'),('Demote ms/chunk','demotion_per_chunk'),
              ('Mapping ms','import.map_homes'),('mmap calls','import_map_calls'),('VM homes','vm_homes'),
              ('Premapped','preinvalidate_premapped'),('Promote ms','promotion_total'),('pf_fixed','pf_fixed'),
-             ('CXL at import MiB','cxl_import_bytes'),('CXL after promote MiB','cxl_promote_bytes')]
+             ('CXL at import MiB','cxl_import_bytes'),('CXL after promote MiB','cxl_promote_bytes'),('BG completion ms','bg_total'),
+             ('Batch pause median ms','bg_pause_median'),('Batch pause max ms','bg_pause_max'),
+             ('Recopy pages','bg_recopy_pages'),('Cancelled','bg_cancelled')]
     for r in timing:
         if 'node0_mib' not in r:continue
         key=tuple(r[k] for k in ['suite','arm','options','direction','cohort'])
@@ -237,6 +293,24 @@ def markdown(result):
     if numa:
         table('NUMA (medians; demotion and promotion separate from VM stop)',
               [('Suite','suite'),('Arm','arm'),('Options','options'),('Direction','direction'),('Hops','cohort')]+columns,numa.values())
+    if result.get('background_promotion'):
+        rows=[]
+        for r in result['background_promotion']:
+            row=dict(r,suite=labels[r['suite']])
+            for key,value in r.items():
+                if key.endswith('_ns'):row[key]=value/1e6 if value is not None else None
+            rows.append(row)
+        table('Background promotion (all batch pauses pooled; completion includes cancellation)',
+              [('Suite','suite'),('Case','case'),('N0 MiB','node0_mib'),('Hops','hops'),('Stop ms','stop_median_ns'),
+               ('Demote ms/chunk','demotion_per_chunk_ns'),('Completion median ms','completion_median_ns'),
+               ('Batch pause median ms','pause_median_ns'),('Batch pause maximum ms','pause_max_ns'),
+               ('Recopy pages total','recopy_pages'),('Cancelled','cancelled')],rows)
+    if result.get('node0_bench'):
+        table('node0_bench (whole passes; boundary includes clock uncertainty)',
+              [('Suite','suite'),('Case','case'),('N0 MiB','node0_mib'),('Mode','mode'),('Phase','phase'),
+               ('Span MiB','mib'),('Passes','n'),('Median ms','median_ms'),('p90 ms','p90_ms'),('Clock bound ms','bound_ms')],
+              [dict(r,suite=labels[r['suite']],mib=r['bytes']/1024**2,median_ms=r['median_ns']/1e6,
+                    p90_ms=r['p90_ns']/1e6,bound_ms=r['alignment_max_ns']/1e6) for r in result['node0_bench']])
     if result.get('cxl_timeline'):
         origin={}
         points=[]

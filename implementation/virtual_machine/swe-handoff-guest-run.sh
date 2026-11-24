@@ -84,6 +84,30 @@ while read -r OP ARG TOKEN EXTRA; do
             fi
             printf '{"event":"trace_heartbeat","label":"%s","pid":%s}\n' "$TOKEN" "$HEARTBEAT_PID"
             ;;
+        node0_bench)
+            # The worker writes a private file; serial emits the complete records
+            # only at collection, so passes do not block on the serial console.
+            [ -z "${NODE0_BENCH_PID:-}" ] || exit 1
+            BENCH_MASK=1
+            [ "$(awk '/^cpu[0-9]+ / {n++} END {print n}' /proc/stat)" -le 1 ] || BENCH_MASK=2
+            taskset "$BENCH_MASK" /lab/shared-probe node0-bench "${EXTRA%:*}" "${EXTRA#*:}" "$TOKEN" > /ram/node0-bench.log 2>&1 &
+            NODE0_BENCH_PID=$!
+            attempt=0
+            while ! grep -q '^{' /ram/node0-bench.log; do
+                kill -0 "$NODE0_BENCH_PID" || { cat /ram/node0-bench.log; exit 1; }
+                attempt=$((attempt+1)); [ "$attempt" -lt 3000 ] || exit 1
+                sleep .001
+            done
+            head -n 1 /ram/node0-bench.log
+            ;;
+        node0_bench_collect)
+            [ -n "${NODE0_BENCH_PID:-}" ] || exit 1
+            kill -TERM "$NODE0_BENCH_PID" 2>/dev/null || true
+            wait "$NODE0_BENCH_PID"
+            NODE0_BENCH_PID=
+            sed -n '/^NODE0_BENCH_JSON /p' /ram/node0-bench.log
+            printf '{"event":"trace_node0_bench_end","label":"%s"}\n' "$TOKEN"
+            ;;
         numa_seed)
             STATUS=$(/lab/shared-probe numa-seed "$EXTRA")
             printf '{"event":"trace_numa_seed","label":"%s","status":%s}\n' "$TOKEN" "$STATUS"

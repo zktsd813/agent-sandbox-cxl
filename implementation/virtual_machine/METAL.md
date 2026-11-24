@@ -470,3 +470,61 @@ H=(--peer bud04 --ssh-command 'runuser -u ijkim -- ssh' --remote-exec-prefix 'su
 보고서는 기존 first/steady median/p90 표를 유지하고 N0별 VM stop, 내리기 ms/chunk, import mapping,
 올리기, pf_fixed, CXL 사용량을 별도 NUMA 표로 낸다. 전체 관측 시간선도 JSON/Markdown에 남는다.
 미측정 값은 공란이며 mock/파일 시험을 실제 VM 수치로 넣지 않는다.
+
+## 31c: 도착 뒤 background promotion
+
+`BG_PROMOTION_PLAN.md`의 고정 인터페이스를 사용한다. demotion은 DRAM → CXL,
+promotion은 CXL → DRAM이다. 기존 `operation='promote'` 초기 CXL 배치는 실제로 demotion이다.
+FC/KVM 변경은 별도 31a/31b를 병합해야 하며, 30e binary만으로 background 시험을 할 수 없다.
+
+- `--bg-promote --node0-mib N --demote-before-hop`: 양쪽 FC에 `FC_BG_PROMOTE=1`,
+  `FC_BG_PROMOTE_BATCH`(기본16), `FC_BG_PROMOTE_CPU`(lane base+5)를 전달한다.
+  `--promote-node0`도 주어졌다면 background가 우선한다. 도착 뒤 멈춘 채 promotion은 하지 않는다.
+- `--bg-promote-wait complete`가 기본이다. 완료 영수증을 받은 뒤 다음 hop으로 간다.
+  `<ms>`는 수신 host의 Import resume 시각부터 센다. 시간이 지나도 끝나지 않았으면
+  Pause로 promoter를 join하고 영수증과 pool을 검사한 뒤 resume하여 다음 demotion/hop으로 간다.
+  중단 확인용 pause/resume의 controller 시간은 `bg_cancel_control_ns`다. API/guest 검증 지연 때문에
+  실제 중단은 지정 시각보다 늦을 수 있으며 `end_mono_ns-start_mono_ns`가 실제 경과 시간이다.
+- `--bg-promote-batch N`은 양수다. N0>0의 **모든** 실행은 background 옵션과 관계없이
+  `FC_COPY_CPUS=base+2,...,base+6`을 전달한다. launch에서 상속된 네 env를 먼저 지운다.
+- 정확성의 pool 보존 검사는 영수증 뒤에만 한다. 완료라면 homes0, 중단이라면
+  `chunks-promoted`개의 homes를 기대한다. freeA/freeB/active homes의 정확한 분할을 기존 함수로 검사한다.
+  Import 시점의 CXL capacity는 demotion 영수증을 사용한 논리적 도착 상태다. 비동기 작업 중 실제 순간 사용량은 아니다.
+
+background는 `node0_bench`도 켠다. 멈춘 채 비교는 `--node0-bench --promote-node0`로 켠다.
+runner가 memmap으로 node0의 낮은16MiB, heartbeat, 양쪽 확인 영역, dirty payload를 피한
+가장 큰 연속 구간을 예약한다. 최대256MiB이며 작으면 줄인다(시간 case N0=256은188MiB,
+N0=1024는256MiB). 너무 작은 node0에 안전한 구간이 없으면 부팅 전에 실패한다.
+`lab_node0_bench_gpa/bytes` → init env → 실제 `/dev/mem` mmap으로 연결된다.
+
+수신 agent는 Import API가 돌아오자마자 guest 명령으로 worker를 시작한다. worker는 별도 process로
+vCPU1(1 vCPU이면0)에 pin하고 4KiB마다64-bit 읽기/쓰기를 반복한다. heartbeat dirty는 vCPU0에서 돈다.
+`--node0-bench-passes`(기본0=횟수 제한 없음) 또는 `--node0-bench-ms`(기본10000ms) 중 먼저 닿으면 끝난다.
+runner도 promotion 뒤100ms 관측 후 SIGTERM으로 정상 요약을 받는다. 멈춘 채 비교에는 promotion 전100ms의
+node0 전부 CXL pass도 둔다. 중단 case에는 추가100ms를 기다리지 않는다.
+pass는 guest CLOCK_MONOTONIC의 `NODE0_BENCH_JSON {"pass":i,"start_ns":..,"ns":..,"bytes":..}`,
+끝에는 `{"summary":true,"passes":..,"start_ns":..,"end_ns":..,"ns":..,"bytes":..}`다.
+serial 출력이 pass 속도를 제한하지 않게 `/ram/node0-bench.log`에 쓰고 수집 명령에서 serial로 내보낸다.
+
+`EPT_BGPROMOTE_JSON`은 그대로 `transition.bg_promotion`, pass와 시계 기준은
+`transition.receiver.node0_bench`에 보존한다. guest-ready 요청 전후 host monotonic과 ready의 guest 시각으로
+변환 가능한 구간을 만들고 pass 전체가 속한 경우만 `during`/`after`/`all_cxl`로 분류한다.
+경계/시계 불확실성은 `boundary`, 중단 후는 `after_cancel`이다. 서로 다른 host 시각을 빼지 않는다.
+이 구간은 시계 offset이 관측 동안 안정적이라는 전제이며 guest clock pause/drift의 물리 검증은 남아 있다.
+`pf_fixed`는 기존처럼 guest 확인까지이며 background mapping/fault도 함께 들어갈 수 있다.
+
+| suite 선택 | case 수 | 실행 |
+|---|---:|---|
+| `^numa-bg-correct-` | 2 | N0=1GiB, dirty node0, hashes on, 25왕복, complete / 200ms cancel; lane queue 병렬 |
+| `^numa-bg-time-` | 8 | N0=256/1024 × background/stopped × 반복1/2, adopt, hashes off, 25왕복; lane0 순차 |
+| `^numa-bg-swe-` | 1 | 선택 Gin, N0=1GiB, 명령별 meminfo; 기존 numa-swe-n1024와 비교 |
+
+정확성은 매 hop 두 확인 영역과 pool을 검사하고, 전체 `recopy_pages`가0이면 실패한다.
+`metal_report.py`는 기존 표와 함께 completion/copy, 묶음 pause 중앙값/최대, recopy pages와 benchmark pass 표를 낸다.
+Background 표의 pause 중앙값/최대는 case의 **모든 묶음**을 합친 값이다. completion은 중단까지의 시간도 포함한다.
+벤치 표는 pass를 합친 중앙값/p90와 bytes, 시계 정렬 구간 폭을 표시한다.
+
+initramfs 재포장은 기존 `metal_build.py --package`를 쓴다. `--reference-images`를 함께 주면
+새 package의 raw 파일은 검증한 `--base-assets` raw에 대한 symlink라12GB 복사를 피한다.
+이 package는 참조 경로가 유지되는 로컬 검증용이다. 배포용 합친 bundle은 기존 package 방식으로 만든다.
+실제 root 실행 명령과 검증 범위는 `.codex-runs/31c.report.md`에 있다.

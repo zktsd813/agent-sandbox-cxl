@@ -160,7 +160,7 @@ class MetalTests(unittest.TestCase):
         self.assertEqual([name for name,_ in metal.select_suite_cases('^smoke$')],['smoke'])
         for pattern in ['[','^missing$']:
             with self.assertRaises(RuntimeError):metal.select_suite_cases(pattern)
-        self.assertEqual(len(metal.select_suite_cases('.*')),100)
+        self.assertEqual(len(metal.select_suite_cases('.*')),110)
 
     def test_v2_cases_keep_abab_modes_sizes_and_fixed_iterations(self):
         cases=metal.v2_cases();self.assertEqual(len(cases),51)
@@ -287,6 +287,72 @@ class NumaTests(unittest.TestCase):
         row['nodes'][1]['cpulist']='1'
         with self.assertRaises(RuntimeError):metal.validate_guest_numa(row,256,14)
 
+class BackgroundPromotionTests(unittest.TestCase):
+    def test_env_all_numa_runs_and_exact_lane_cpus(self):
+        from types import SimpleNamespace
+        for lane in [0,1,2]:
+            for bg in [False,True]:
+                args=SimpleNamespace(node0_mib=1024,memory_mib=2048,slit_remote=14,lane=lane,bg_promote=bg,bg_promote_batch=7)
+                for role in ['A','B']:
+                    env=metal.numa_environment(args,role,'/owned')
+                    self.assertEqual(env['FC_COPY_CPUS'],','.join(str(8*lane+i) for i in range(2,7)))
+                    if bg:
+                        self.assertEqual(env['FC_BG_PROMOTE'],'1');self.assertEqual(env['FC_BG_PROMOTE_BATCH'],'7')
+                        self.assertEqual(env['FC_BG_PROMOTE_CPU'],str(8*lane+5))
+                    else:self.assertNotIn('FC_BG_PROMOTE',env)
+                args.node0_mib=0;self.assertEqual(metal.numa_environment(args,'A','/owned'),{})
+
+    def test_actual_reservation_functions_shrink_and_never_overlap(self):
+        for node0 in [32,64,128,256,1024]:
+            for node in [0,1]:
+                dirty=64 if node0>=256 or node else 0
+                start,size=metal.node0_bench_region('dirty',dirty,node0,node)
+                self.assertTrue(0<size<=256);self.assertLessEqual(start+size,node0-2)
+                reservations=metal.guest_reservations('dirty',dirty,2048,node0,node,True,True)
+                self.assertIn(f'memmap={size}M${start}M',reservations)
+        self.assertEqual(metal.node0_bench_region('dirty',64,1024,0),(192,256))
+        with self.assertRaises(RuntimeError):metal.node0_bench_region('dirty',64,4,0)
+
+    def test_case_counts_scheduler_and_optional_swe(self):
+        cases=metal.select_suite_cases('^numa-bg-');self.assertEqual(len(cases),11)
+        correct=[(n,c) for n,c in cases if n.startswith('numa-bg-correct')]
+        timing=[(n,c) for n,c in cases if c.get('measure')]
+        self.assertEqual(len(correct),2);self.assertEqual(len(timing),8)
+        self.assertTrue(all(c['iterations']==25 and c['hashes'] and c['dirty_node']==0 and c['node0_bench'] for _,c in correct))
+        self.assertTrue(all(c['iterations']==25 and not c['hashes'] and not c.get('baseline',False) for _,c in timing))
+        calls=[];metal.schedule_suite(correct+timing,[0,1,2],lambda n,c,l:(calls.append((n,l)) or dict(result='passed')),lambda r:None)
+        self.assertTrue(all(l==0 for n,l in calls if n.startswith('numa-bg-time')))
+        self.assertFalse(any(n.startswith('numa-bg-swe') for n,_ in metal.select_suite_cases('.*')))
+
+    def test_correctness_requires_actual_recopy_and_expected_completion_or_cancel(self):
+        complete=dict(chunks=512,promoted=512,cancelled=False,recopy_pages=8)
+        cancelled=dict(complete,promoted=16,cancelled=True)
+        metal.validate_bg_trial([dict(bg_promotion=complete)],'complete')
+        metal.validate_bg_trial([dict(bg_promotion=complete),dict(bg_promotion=cancelled)],'200')
+        for receipt,wait in [(dict(complete,recopy_pages=0),'complete'),(cancelled,'complete'),(complete,'200')]:
+            with self.assertRaises(RuntimeError):metal.validate_bg_trial([dict(bg_promotion=receipt)],wait)
+
+    def test_real_agent_receipt_polling_deadline_and_partial_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent=metal.Agent(tmp,'token');path=Path(tmp)/'vmm.log'
+            path.write_text('EPT_BGPROMOTE_JSON {"chunks":512,')
+            self.assertIsNone(agent.bg_wait(0))
+            receipt=dict(chunks=512,promoted=16,batches=1,cancelled=True,copy_ns=30,recopy_pages=7,
+                         pause_ns=[10],pause_max_ns=10,start_mono_ns=100,end_mono_ns=200,total_ns=100)
+            path.write_text('EPT_BGPROMOTE_JSON '+json.dumps(receipt)+'\n')
+            # A tail owns an append-only stream; start a fresh one after replacement.
+            agent.vmm=metal.LogTail(path)
+            result=agent.command(dict(op='bg-wait',wait='0',resume_ns=0))['receipt']
+            self.assertEqual(result,receipt);self.assertEqual(metal.validate_bg_receipt(result,1024),496)
+            self.assertIsNone(agent.command(dict(op='bg-wait',wait='1',resume_ns=0))['receipt'])
+            with self.assertRaises(RuntimeError):metal.validate_bg_receipt(dict(receipt,cancelled=False),1024)
+            with self.assertRaises(RuntimeError):metal.validate_bg_receipt(dict(receipt,batches=2),1024)
+        self.assertEqual(metal.bg_wait_value('00200'),'200')
+        for bad in ['-1','1.5','bad']:
+            with self.assertRaises(Exception):metal.bg_wait_value(bad)
+        with self.assertRaises(Exception):metal.positive_int('0')
+
+
 class HeartbeatPayloadTests(unittest.TestCase):
     """Run the real C loop; link-wrap /dev/mem open to a private sparse file."""
     @classmethod
@@ -372,6 +438,37 @@ int __wrap_open(const char *path, int flags, ...) {
                     self.assertEqual(struct.unpack_from('Q',memory,gpa+8)[0],1)
                     self.assertEqual(struct.unpack_from('Q',memory,128*metal.MIB+8)[0],0)
                 finally:proc.terminate();proc.communicate(timeout=10)
+
+    def test_node0_bench_real_c_passes_duration_stop_and_exact_page_stride(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            backing=Path(tmp)/'memory'
+            with backing.open('wb') as f:f.truncate(1024*metal.MIB)
+            env=dict(os.environ,CXL_TEST_MEMORY=str(backing),LAB_GUEST_NODE0_MIB='1024',
+                     LAB_NODE0_BENCH_GPA=str(256*metal.MIB),LAB_NODE0_BENCH_BYTES=str(2*metal.MIB))
+            proc=subprocess.run([self.binary,'node0-bench','3','1000','test'],env=env,capture_output=True,text=True,timeout=5)
+            self.assertEqual(proc.returncode,0,proc.stderr)
+            lines=proc.stdout.splitlines();self.assertEqual(json.loads(lines[0])['event'],'trace_node0_bench')
+            rows=[json.loads(line.split(' ',1)[1]) for line in lines[1:]]
+            self.assertEqual([r['pass'] for r in rows[:-1]],[0,1,2]);self.assertEqual(rows[-1]['passes'],3)
+            self.assertTrue(all(r['ns']>0 and r['bytes']==2*metal.MIB for r in rows))
+            with backing.open('rb') as f:
+                for page in [0,1,511]:
+                    f.seek(256*metal.MIB+page*4096)
+                    self.assertEqual(struct.unpack('QQ',f.read(16)),(3,0))
+                f.seek(256*metal.MIB-8);self.assertEqual(f.read(8),bytes(8))
+                f.seek(258*metal.MIB);self.assertEqual(f.read(8),bytes(8))
+            proc=subprocess.run([self.binary,'node0-bench','0','10','time'],env=env,capture_output=True,text=True,timeout=5)
+            summary=json.loads(proc.stdout.splitlines()[-1].split(' ',1)[1])
+            self.assertGreaterEqual(summary['end_ns']-summary['start_ns'],10_000_000)
+            proc=subprocess.Popen([self.binary,'node0-bench','0','10000','stop'],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+            self.assertEqual(json.loads(proc.stdout.readline())['label'],'stop')
+            proc.terminate();out,err=proc.communicate(timeout=5);self.assertEqual(proc.returncode,0,err)
+            self.assertTrue(json.loads(out.splitlines()[-1].split(' ',1)[1])['summary'])
+            for gpa,size in [(64,2),(1022,2),(128,256),(256,0)]:
+                bad=dict(env,LAB_NODE0_BENCH_GPA=str(gpa*metal.MIB),LAB_NODE0_BENCH_BYTES=str(size*metal.MIB),
+                         LAB_HEARTBEAT_DIRTY_MIB='64',LAB_HEARTBEAT_DIRTY_GPA=str(128*metal.MIB))
+                result=subprocess.run([self.binary,'node0-bench','1','10','bad'],env=bad,capture_output=True,text=True,timeout=5)
+                self.assertNotEqual(result.returncode,0)
 
     def test_invalid_payload_sizes_are_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
