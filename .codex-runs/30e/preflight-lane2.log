@@ -1,0 +1,320 @@
+{
+  "layout": {
+    "devices": [
+      "/dev/dax58.0",
+      "/dev/dax59.0"
+    ],
+    "phys_base": 298500227072,
+    "device_bytes": 4294967296,
+    "ram": {
+      "device": "/dev/dax58.0",
+      "offset": 0,
+      "bytes": 2147483648,
+      "phys": 298500227072,
+      "pool_offset": 0
+    },
+    "ept": {
+      "device": "/dev/dax59.0",
+      "offset": 2063597568,
+      "bytes": 16777216,
+      "phys": 302711308288,
+      "pool_offset": 4211081216
+    },
+    "metadata": {
+      "device": "/dev/dax59.0",
+      "offset": 2080374784,
+      "bytes": 67108864,
+      "phys": 302728085504,
+      "pool_offset": 4227858432
+    },
+    "window_bytes": 4211081216
+  },
+  "A": {
+    "euid": 1001,
+    "uname_v": "#4 SMP PREEMPT_DYNAMIC Wed Sep 23 03:14:32 UTC 2026",
+    "kernel": "6.6.0-rc6-niagara-lreclaim-20260923",
+    "cmdline": "BOOT_IMAGE=/vmlinuz-6.6.0-rc6-niagara-lreclaim-20260923 root=UUID=e2531370-ee7c-4d76-a2f9-7fa5b07bbe1b ro nosmt no5lvl intel_iommu=on,sm_on memhp_default_state=offline panic=10 memmap=128G^0x2880000000",
+    "microcode": [
+      "0x210002d3"
+    ],
+    "smt_active": "1",
+    "smt_control": "on",
+    "loadavg": "0.48 1.29 1.56 1/2341 4099988",
+    "numa": "Node 0 MemTotal:       131658104 kB\nNode 0 MemFree:         1929412 kB\nNode 0 MemUsed:        129728692 kB\nNode 0 SwapCached:         9156 kB\nNode 0 Active:          6995320 kB\nNode 0 Inactive:       110279212 kB\nNode 0 Active(anon):     485920 kB\nNode 0 Inactive(anon):     5500 kB\nNode 0 Active(file):    6509400 kB\nNode 0 Inactive(file): 110273712 kB\nNode 0 Unevictable:       19928 kB\nNode 0 Mlocked:           19928 kB\nNode 0 Dirty:                 0 kB\nNode 0 Writeback:             0 kB\nNode 0 FilePages:      116793844 kB\nNode 0 Mapped:           437468 kB\nNode 0 AnonPages:        506264 kB\nNode 0 Shmem:               196 kB\nNode 0 KernelStack:       19960 kB\nNode 0 PageTables:        18904 kB\nNode 0 SecPageTables:         0 kB\nNode 0 NFS_Unstable:          0 kB\nNode 0 Bounce:                0 kB\nNode 0 WritebackTmp:          0 kB\nNode 0 KReclaimable:    7280140 kB\nNode 0 Slab:            9358276 kB\nNode 0 SReclaimable:    7280140 kB\nNode 0 SUnreclaim:      2078136 kB\nNode 0 AnonHugePages:         0 kB\nNode 0 ShmemHugePages:        0 kB\nNode 0 ShmemPmdMapped:        0 kB\nNode 0 FileHugePages:         0 kB\nNode 0 FilePmdMapped:         0 kB\nNode 0 Unaccepted:            0 kB\nNode 0 HugePages_Total:     0\nNode 0 HugePages_Free:      0\nNode 0 HugePages_Surp:      0",
+    "processes": [],
+    "dax": {
+      "dax58.0": {
+        "size": "2147483648",
+        "align": "4096",
+        "driver": "device_dax"
+      },
+      "dax59.0": {
+        "size": "2147483648",
+        "align": "4096",
+        "driver": "device_dax"
+      }
+    },
+    "modules": {
+      "kvm": {
+        "srcversion": "7E528258FF03D6FE3AD9E5A",
+        "build_id": "240de372cc0db5b9751ace0900ae6ea3d824e2be",
+        "refcount": "1",
+        "holders": [
+          "kvm_intel"
+        ]
+      },
+      "kvm_intel": {
+        "srcversion": "390AC658FAB3461BDC5A951",
+        "build_id": "6b17082e9a68d54ab97ef3b8cb11ce6c4b992218",
+        "refcount": "0",
+        "holders": []
+      }
+    },
+    "hashes": {
+      "firecracker": "777538f7417b77baf04f8090398a545294d471e24aa38d4992ceb063a3f0a7fc",
+      "gin-gonic__gin-3741-initramfs.cpio": "0413e535e3f537f52e86baef93e07a20df5dd30a61b0e2867bed3329fc5ab528",
+      "gin-gonic__gin-3741.raw": "1c2c9e2036e05b87a57a275282ae65b40418201cfc90d30c9105fee3cdc82fb3",
+      "guest.config": "cd4f84e51edce2edd20ee876324645812804bdcdc74c77e6bdab4d91d83273be",
+      "heavy.json": "10d4856b2e4aa024697c473524b5b6377165043741f7ba216c8fab61a9317210",
+      "l2-vmlinux": "5f09d55d03278a1e2380634ffbe1a3374210ac446505808f2dc6e4665c3d7eac",
+      "manifest.json": "8e8791762980d0b73f53a54223dcba27f9c1aa9c32eff5fe8d7f590e2165c02a",
+      "metal-probe": "e9eb6f50fc9fec54aeccedcd5d6d7babe71a3a83da0a0aff09cbd2d2b480cf69",
+      "micropython__micropython-13039-initramfs.cpio": "0b9eacd9188b163d13625770dba24580e7e28910bcb15b0784ae62c531410b74",
+      "micropython__micropython-13039.raw": "66aecb23c28c5cb22e40b297e8ca925370c9e0805f2779b78519e815cdcc5136",
+      "modules/kvm-intel.ko": "db6a87146accdf8b8cac965df24719a072f7f9b1570bed8841cb05775db4732f",
+      "modules/kvm.ko": "2cb710e31e8262f4a1e6a05c0ddb3bf8100ed168c7aeb4438cdd45e2c0ff2993",
+      "page-hash": "8cd7e1a90b5cbd02727e998674713efc087c67dd1d9de0755a37095f7e6d7cb4",
+      "php-cs-fixer__php-cs-fixer-8331-initramfs.cpio": "4cacecf72da801a401eb1cc00658d5d7e94c2674f127472a68302fa18063f5f1",
+      "php-cs-fixer__php-cs-fixer-8331.raw": "b4e53444d73f0356fe8f63db3b71f6df8b28a3af7b72b2fa27946c83f11a3574",
+      "shared-probe": "aaf97e1fbd77d9bcef0b1a3afa7fe7691da40e57d569a2ca97f03e7d1b964e59",
+      "traces/gin-gonic__gin-3741.traj.json": "5837d6d1dc2e53031ed8c4e11c122fd1f822097c0735c741ece201285947f997",
+      "traces/micropython__micropython-13039.traj.json": "2d7e8554e2c813758727a7bea75588a99a473f9d2cf70ec8280856a9d0519f84",
+      "traces/php-cs-fixer__php-cs-fixer-8331.traj.json": "bbcf3a9cd07fc7d3c324f5c7d3338309ff88e0b126a3bd91e9e05ac62397a022"
+    },
+    "failures": [],
+    "node0_free_kib": 1929412,
+    "node0_available_kib": 112203124,
+    "code_hashes": {
+      "metal.py": "953de2b49c64ad5c133cbb64876a7e1ab9f4e4b11e91855e15b632cf9332dd78",
+      "handoff_bench.py": "a80c2d4a3c8ea08f7a8a7d4f8468a848713328ef85a576cfe17570dcb1f56cba",
+      "ept_adopt.py": "63da704f1c37cdc7f69350ac8c0460177bb300ce9e96fbb866b9ac3e292a6e27",
+      "lab.py": "1ddc7a98e16a9e256cbbad44e402960929a4e060a7f15438d7a7464cd7bfb3ad",
+      "nfs_bench.py": "65920c5d539599c42c34554a16afbc5704153e66447ef69c4f35073caf074eee",
+      "verify_swe_handoff.py": "9723e0f17a635d287e849e2d2ebd8bdc167508f3e6a9077f079dfca2caa762bb",
+      "experiment_sources.py": "ca88913a08e919b90880a1bbda643c8f5e54015e5da900653659f9a19045be89"
+    },
+    "lsmod": "Module                  Size  Used by\nkvm_intel             479232  0\nkvm                  1388544  1 kvm_intel\ntcp_diag               12288  0\ninet_diag              28672  1 tcp_diag\ndummy                  12288  0\ncpuid                  12288  0\ncxl_mem                20480  0\ncxl_port               16384  0\nnf_conntrack_netlink    57344  0\nveth                   40960  0\noverlay               204800  0\nxt_comment             12288  4\ntls                   151552  0\nsnd_hda_codec_realtek   188416  1\nsnd_hda_codec_generic   122880  1 snd_hda_codec_realtek\nledtrig_audio          12288  1 snd_hda_codec_generic\nxt_conntrack           12288  2\nxt_MASQUERADE          16384  2\nbridge                401408  0\nstp                    12288  1 bridge\nllc                    16384  2 bridge,stp\nxfrm_user              57344  1\nxt_set                 20480  0\nip_set                 61440  1 xt_set\nnft_chain_nat          12288  5\nnf_nat                 61440  2 nft_chain_nat,xt_MASQUERADE\nnf_conntrack          200704  4 xt_conntrack,nf_nat,nf_conntrack_netlink,xt_MASQUERADE\nnf_defrag_ipv6         24576  1 nf_conntrack\nnf_defrag_ipv4         12288  1 nf_conntrack\nxt_addrtype            12288  4\nnft_compat             20480  12\nnf_tables             372736  74 nft_compat,nft_chain_nat\nqrtr                   53248  4\ncfg80211             1306624  0\nsunrpc                811008  1\nbinfmt_misc            24576  1\nintel_rapl_msr         20480  0\nintel_rapl_common      36864  1 intel_rapl_msr\nintel_uncore_frequency    16384  0\nintel_uncore_frequency_common    16384  1 intel_uncore_frequency\nintel_ifs              24576  0\ni10nm_edac             32768  0\nnfit                   81920  1 i10nm_edac\nx86_pkg_temp_thermal    20480  0\nintel_powerclamp       24576  0\ncoretemp               24576  0\ncmdlinepart            12288  0\nspi_nor               131072  0\nsnd_hda_intel          61440  0\npmt_telemetry          12288  0\nsnd_intel_dspcfg       36864  1 snd_hda_intel\nmtd                   106496  3 spi_nor,cmdlinepart\nintel_sdsi             16384  0\npmt_class              16384  1 pmt_telemetry\nsnd_intel_sdw_acpi     16384  1 snd_intel_dspcfg\nsnd_hda_codec         212992  3 snd_hda_codec_generic,snd_hda_intel,snd_hda_codec_realtek\nsnd_hda_core          147456  4 snd_hda_codec_generic,snd_hda_intel,snd_hda_codec,snd_hda_codec_realtek\nsnd_hwdep              20480  1 snd_hda_codec\nrndis_host             24576  0\nirqbypass              12288  1 kvm\nixgbe                 483328  0\ncrct10dif_pclmul       12288  1\nsnd_pcm               200704  3 snd_hda_intel,snd_hda_codec,snd_hda_core\ncdc_ether              24576  1 rndis_host\nxfrm_algo              20480  2 xfrm_user,ixgbe\ncrc32_pclmul           12288  0\nnvme                   57344  1\nusbnet                 61440  2 rndis_host,cdc_ether\nipmi_ssif              45056  0\nsnd_timer              49152  1 snd_pcm\nmdio                   16384  1 ixgbe\nqat_4xxx               20480  0\npolyval_clmulni        12288  0\npolyval_generic        12288  1 polyval_clmulni\nghash_clmulni_intel    16384  0\nrapl                   20480  0\nintel_cstate           20480  0\nnls_iso8859_1          12288  1\nmii                    20480  1 usbnet\nnvme_core             184320  2 nvme\nintel_qat             294912  1 qat_4xxx\ndca                    16384  1 ixgbe\nmei_me                 53248  0\ncxl_pci                28672  0\ncrc8                   12288  1 intel_qat\nisst_if_mbox_pci       12288  0\nsnd                   147456  7 snd_hda_codec_generic,snd_hwdep,snd_hda_intel,snd_hda_codec,snd_hda_codec_realtek,snd_timer,snd_pcm\nidxd                  143360  0\ni2c_i801               36864  0\nspi_intel_pci          12288  0\nisst_if_mmio           12288  0\nisst_if_common         24576  2 isst_if_mmio,isst_if_mbox_pci\nauthenc                12288  1 intel_qat\nsoundcore              16384  1 snd\nmei                   167936  1 mei_me\nwmi                    40960  0\ni2c_ismt               28672  0\nspi_intel              32768  1 spi_intel_pci\nintel_vsec             20480  0\nidxd_bus               16384  1 idxd\ni2c_smbus              16384  1 i2c_i801\nacpi_ipmi              20480  0\nipmi_si                86016  1\nipmi_devintf           16384  0\nipmi_msghandler        90112  4 ipmi_devintf,ipmi_si,acpi_ipmi,ipmi_ssif\njoydev                 32768  0\ncxl_acpi               24576  0\ncxl_core              323584  4 cxl_port,cxl_mem,cxl_pci,cxl_acpi\nacpi_power_meter       20480  0\nacpi_pad              184320  0\npfr_update             20480  0\npfr_telemetry          16384  0\nsch_fq_codel           24576  64\ndm_multipath           45056  0\nmsr                    12288  0\nefi_pstore             12288  0\nnfnetlink              20480  7 nft_compat,nf_conntrack_netlink,nf_tables,ip_set\ndmi_sysfs              24576  0\nip_tables              32768  0\nx_tables               65536  7 xt_conntrack,nft_compat,xt_addrtype,xt_comment,xt_set,ip_tables,xt_MASQUERADE\nautofs4                57344  2\ninput_leds             12288  0\nhid_generic            12288  0\nusbhid                 77824  0\nhid                   180224  2 usbhid,hid_generic\nraid10                 73728  0\nraid456               188416  0\nlibcrc32c              12288  4 nf_conntrack,nf_nat,nf_tables,raid456\nasync_raid6_recov      20480  1 raid456\nasync_memcpy           16384  2 raid456,async_raid6_recov\nasync_pq               20480  2 raid456,async_raid6_recov\nasync_xor              16384  3 async_pq,raid456,async_raid6_recov\nxor                    20480  1 async_xor\nasync_tx               16384  5 async_pq,async_memcpy,async_xor,raid456,async_raid6_recov\nraid6_pq              126976  3 async_pq,raid456,async_raid6_recov\nraid1                  61440  0\nraid0                  24576  0\naesni_intel           356352  0\ncrypto_simd            16384  1 aesni_intel\ncryptd                 24576  2 crypto_simd,ghash_clmulni_intel\nahci                   49152  5\nast                    81920  0\ni2c_algo_bit           16384  1 ast\nxhci_pci               24576  0\nlibahci                53248  1 ahci\nxhci_pci_renesas       16384  1 xhci_pci\npinctrl_emmitsburg     20480  0\nmac_hid                12288  0",
+    "device_users": {
+      "/dev/dax58.0": {
+        "rc": 1,
+        "stdout": "",
+        "stderr": ""
+      },
+      "/dev/dax59.0": {
+        "rc": 1,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    "flush_cpus": [
+      20
+    ],
+    "kvm_parameters": {
+      "/sys/module/kvm/parameters/dax_nested_root_sync": {
+        "unavailable": "[Errno 2] No such file or directory: '/sys/module/kvm/parameters/dax_nested_root_sync'"
+      },
+      "/sys/module/kvm/parameters/nx_huge_pages": "N"
+    },
+    "cpu_topology": {
+      "16": [
+        "0",
+        "16",
+        "16,80"
+      ],
+      "17": [
+        "0",
+        "17",
+        "17,81"
+      ],
+      "18": [
+        "0",
+        "18",
+        "18,82"
+      ],
+      "19": [
+        "0",
+        "19",
+        "19,83"
+      ],
+      "20": [
+        "0",
+        "20",
+        "20,84"
+      ],
+      "21": [
+        "0",
+        "21",
+        "21,85"
+      ],
+      "22": [
+        "0",
+        "22",
+        "22,86"
+      ],
+      "23": [
+        "0",
+        "23",
+        "23,87"
+      ]
+    },
+    "module_identity": {
+      "kvm": "stock",
+      "kvm_intel": "stock"
+    }
+  },
+  "B": {
+    "euid": 1001,
+    "uname_v": "#4 SMP PREEMPT_DYNAMIC Wed Sep 23 03:14:32 UTC 2026",
+    "kernel": "6.6.0-rc6-niagara-lreclaim-20260923",
+    "cmdline": "BOOT_IMAGE=/vmlinuz-6.6.0-rc6-niagara-lreclaim-20260923 root=UUID=8be7948a-9181-4ffb-b5e5-f3dcd46ab248 ro nosmt no5lvl intel_iommu=on,sm_on memhp_default_state=offline panic=10 memmap=128G^0x2880000000",
+    "microcode": [
+      "0x210002d3"
+    ],
+    "smt_active": "1",
+    "smt_control": "on",
+    "loadavg": "0.69 0.29 0.11 2/1496 1199561",
+    "numa": "Node 0 MemTotal:       131666912 kB\nNode 0 MemFree:        24956504 kB\nNode 0 MemUsed:        106710408 kB\nNode 0 SwapCached:            0 kB\nNode 0 Active:           858496 kB\nNode 0 Inactive:       99888632 kB\nNode 0 Active(anon):     452952 kB\nNode 0 Inactive(anon):     5244 kB\nNode 0 Active(file):     405544 kB\nNode 0 Inactive(file): 99883388 kB\nNode 0 Unevictable:       25856 kB\nNode 0 Mlocked:           25856 kB\nNode 0 Dirty:                 8 kB\nNode 0 Writeback:             0 kB\nNode 0 FilePages:      100301216 kB\nNode 0 Mapped:           311452 kB\nNode 0 AnonPages:        471896 kB\nNode 0 Shmem:              5024 kB\nNode 0 KernelStack:       13864 kB\nNode 0 PageTables:         7548 kB\nNode 0 SecPageTables:         0 kB\nNode 0 NFS_Unstable:          0 kB\nNode 0 Bounce:                0 kB\nNode 0 WritebackTmp:          0 kB\nNode 0 KReclaimable:    2122260 kB\nNode 0 Slab:            2888828 kB\nNode 0 SReclaimable:    2122260 kB\nNode 0 SUnreclaim:       766568 kB\nNode 0 AnonHugePages:         0 kB\nNode 0 ShmemHugePages:        0 kB\nNode 0 ShmemPmdMapped:        0 kB\nNode 0 FileHugePages:         0 kB\nNode 0 FilePmdMapped:         0 kB\nNode 0 Unaccepted:            0 kB\nNode 0 HugePages_Total:     0\nNode 0 HugePages_Free:      0\nNode 0 HugePages_Surp:      0",
+    "processes": [],
+    "dax": {
+      "dax58.0": {
+        "size": "2147483648",
+        "align": "4096",
+        "driver": "device_dax"
+      },
+      "dax59.0": {
+        "size": "2147483648",
+        "align": "4096",
+        "driver": "device_dax"
+      }
+    },
+    "modules": {
+      "kvm": {
+        "srcversion": "7E528258FF03D6FE3AD9E5A",
+        "build_id": "240de372cc0db5b9751ace0900ae6ea3d824e2be",
+        "refcount": "1",
+        "holders": [
+          "kvm_intel"
+        ]
+      },
+      "kvm_intel": {
+        "srcversion": "390AC658FAB3461BDC5A951",
+        "build_id": "6b17082e9a68d54ab97ef3b8cb11ce6c4b992218",
+        "refcount": "0",
+        "holders": []
+      }
+    },
+    "hashes": {
+      "firecracker": "777538f7417b77baf04f8090398a545294d471e24aa38d4992ceb063a3f0a7fc",
+      "gin-gonic__gin-3741-initramfs.cpio": "0413e535e3f537f52e86baef93e07a20df5dd30a61b0e2867bed3329fc5ab528",
+      "gin-gonic__gin-3741.raw": "1c2c9e2036e05b87a57a275282ae65b40418201cfc90d30c9105fee3cdc82fb3",
+      "guest.config": "cd4f84e51edce2edd20ee876324645812804bdcdc74c77e6bdab4d91d83273be",
+      "heavy.json": "10d4856b2e4aa024697c473524b5b6377165043741f7ba216c8fab61a9317210",
+      "l2-vmlinux": "5f09d55d03278a1e2380634ffbe1a3374210ac446505808f2dc6e4665c3d7eac",
+      "manifest.json": "8e8791762980d0b73f53a54223dcba27f9c1aa9c32eff5fe8d7f590e2165c02a",
+      "metal-probe": "e9eb6f50fc9fec54aeccedcd5d6d7babe71a3a83da0a0aff09cbd2d2b480cf69",
+      "micropython__micropython-13039-initramfs.cpio": "0b9eacd9188b163d13625770dba24580e7e28910bcb15b0784ae62c531410b74",
+      "micropython__micropython-13039.raw": "66aecb23c28c5cb22e40b297e8ca925370c9e0805f2779b78519e815cdcc5136",
+      "modules/kvm-intel.ko": "db6a87146accdf8b8cac965df24719a072f7f9b1570bed8841cb05775db4732f",
+      "modules/kvm.ko": "2cb710e31e8262f4a1e6a05c0ddb3bf8100ed168c7aeb4438cdd45e2c0ff2993",
+      "page-hash": "8cd7e1a90b5cbd02727e998674713efc087c67dd1d9de0755a37095f7e6d7cb4",
+      "php-cs-fixer__php-cs-fixer-8331-initramfs.cpio": "4cacecf72da801a401eb1cc00658d5d7e94c2674f127472a68302fa18063f5f1",
+      "php-cs-fixer__php-cs-fixer-8331.raw": "b4e53444d73f0356fe8f63db3b71f6df8b28a3af7b72b2fa27946c83f11a3574",
+      "shared-probe": "aaf97e1fbd77d9bcef0b1a3afa7fe7691da40e57d569a2ca97f03e7d1b964e59",
+      "traces/gin-gonic__gin-3741.traj.json": "5837d6d1dc2e53031ed8c4e11c122fd1f822097c0735c741ece201285947f997",
+      "traces/micropython__micropython-13039.traj.json": "2d7e8554e2c813758727a7bea75588a99a473f9d2cf70ec8280856a9d0519f84",
+      "traces/php-cs-fixer__php-cs-fixer-8331.traj.json": "bbcf3a9cd07fc7d3c324f5c7d3338309ff88e0b126a3bd91e9e05ac62397a022"
+    },
+    "failures": [],
+    "node0_free_kib": 24956504,
+    "node0_available_kib": 124839892,
+    "code_hashes": {
+      "metal.py": "953de2b49c64ad5c133cbb64876a7e1ab9f4e4b11e91855e15b632cf9332dd78",
+      "handoff_bench.py": "a80c2d4a3c8ea08f7a8a7d4f8468a848713328ef85a576cfe17570dcb1f56cba",
+      "ept_adopt.py": "63da704f1c37cdc7f69350ac8c0460177bb300ce9e96fbb866b9ac3e292a6e27",
+      "lab.py": "1ddc7a98e16a9e256cbbad44e402960929a4e060a7f15438d7a7464cd7bfb3ad",
+      "nfs_bench.py": "65920c5d539599c42c34554a16afbc5704153e66447ef69c4f35073caf074eee",
+      "verify_swe_handoff.py": "9723e0f17a635d287e849e2d2ebd8bdc167508f3e6a9077f079dfca2caa762bb",
+      "experiment_sources.py": "ca88913a08e919b90880a1bbda643c8f5e54015e5da900653659f9a19045be89"
+    },
+    "lsmod": "Module                  Size  Used by\nkvm_intel             479232  0\nkvm                  1388544  1 kvm_intel\ntls                   151552  0\nxt_conntrack           12288  1\nxt_MASQUERADE          16384  1\nxfrm_user              57344  1\nsnd_hda_codec_realtek   188416  1\nsnd_hda_codec_generic   122880  1 snd_hda_codec_realtek\nledtrig_audio          12288  1 snd_hda_codec_generic\nxt_set                 20480  0\nip_set                 61440  1 xt_set\nnft_chain_nat          12288  5\nnf_nat                 61440  2 nft_chain_nat,xt_MASQUERADE\nnf_conntrack          200704  3 xt_conntrack,nf_nat,xt_MASQUERADE\nnf_defrag_ipv6         24576  1 nf_conntrack\nnf_defrag_ipv4         12288  1 nf_conntrack\nxt_addrtype            12288  4\nnft_compat             20480  6\nnf_tables             372736  57 nft_compat,nft_chain_nat\nlibcrc32c              12288  3 nf_conntrack,nf_nat,nf_tables\nnfnetlink              20480  4 nft_compat,nf_tables,ip_set\nbinfmt_misc            24576  1\nnls_iso8859_1          12288  1\nintel_rapl_msr         20480  0\nintel_rapl_common      36864  1 intel_rapl_msr\nintel_uncore_frequency    16384  0\nintel_uncore_frequency_common    16384  1 intel_uncore_frequency\ni10nm_edac             32768  0\nnfit                   81920  1 i10nm_edac\nx86_pkg_temp_thermal    20480  0\nintel_powerclamp       24576  0\ncoretemp               24576  0\ncmdlinepart            12288  0\nspi_nor               131072  0\nmtd                   106496  3 spi_nor,cmdlinepart\ncxl_mem                20480  0\npmt_telemetry          12288  0\nintel_sdsi             16384  0\ncxl_port               16384  0\npmt_class              16384  1 pmt_telemetry\nirqbypass              12288  1 kvm\nrapl                   20480  0\nsnd_hda_intel          61440  0\nsnd_intel_dspcfg       36864  1 snd_hda_intel\nintel_cstate           20480  0\nsnd_intel_sdw_acpi     16384  1 snd_intel_dspcfg\nsnd_hda_codec         212992  3 snd_hda_codec_generic,snd_hda_intel,snd_hda_codec_realtek\nsnd_hda_core          147456  4 snd_hda_codec_generic,snd_hda_intel,snd_hda_codec,snd_hda_codec_realtek\nsnd_hwdep              20480  1 snd_hda_codec\nsnd_pcm               200704  3 snd_hda_intel,snd_hda_codec,snd_hda_core\nrndis_host             24576  0\nixgbe                 483328  0\ninput_leds             12288  0\njoydev                 32768  0\ncdc_ether              24576  1 rndis_host\nxfrm_algo              20480  2 xfrm_user,ixgbe\nusbnet                 61440  2 rndis_host,cdc_ether\nast                    81920  0\nsnd_timer              49152  1 snd_pcm\nmdio                   16384  1 ixgbe\nmii                    20480  1 usbnet\nisst_if_mbox_pci       12288  0\ni2c_algo_bit           16384  1 ast\nsnd                   147456  7 snd_hda_codec_generic,snd_hwdep,snd_hda_intel,snd_hda_codec,snd_hda_codec_realtek,snd_timer,snd_pcm\ndca                    16384  1 ixgbe\nmei_me                 53248  0\nisst_if_mmio           12288  0\ni2c_i801               36864  0\nidxd                  143360  0\nisst_if_common         24576  2 isst_if_mmio,isst_if_mbox_pci\nspi_intel_pci          12288  0\nsoundcore              16384  1 snd\nmei                   167936  1 mei_me\nintel_vsec             20480  0\ni2c_smbus              16384  1 i2c_i801\nidxd_bus               16384  1 idxd\ni2c_ismt               28672  0\ncxl_pci                28672  0\nspi_intel              32768  1 spi_intel_pci\nipmi_ssif              45056  0\nacpi_ipmi              20480  0\nipmi_si                86016  1\ncxl_acpi               24576  0\nipmi_devintf           16384  0\nipmi_msghandler        90112  4 ipmi_devintf,ipmi_si,acpi_ipmi,ipmi_ssif\ncxl_core              323584  4 cxl_port,cxl_mem,cxl_pci,cxl_acpi\nacpi_power_meter       20480  0\nacpi_pad              184320  0\nmac_hid                12288  0\nnfsd                  831488  5\npfr_update             20480  0\npfr_telemetry          16384  0\nauth_rpcgss           180224  1 nfsd\nnfs_acl                12288  1 nfsd\nlockd                 143360  1 nfsd\ndm_multipath           45056  0\ngrace                  12288  2 nfsd,lockd\nscsi_dh_rdac           16384  0\nscsi_dh_emc            12288  0\nsch_fq_codel           24576  64\nscsi_dh_alua           20480  0\nefi_pstore             12288  0\nsunrpc                811008  17 nfsd,auth_rpcgss,lockd,nfs_acl\nip_tables              32768  0\nx_tables               65536  6 xt_conntrack,nft_compat,xt_addrtype,xt_set,ip_tables,xt_MASQUERADE\nhid_generic            12288  0\nusbhid                 77824  0\nhid                   180224  2 usbhid,hid_generic\nqat_4xxx               20480  0\ncrct10dif_pclmul       12288  1\ncrc32_pclmul           12288  0\npolyval_clmulni        12288  0\npolyval_generic        12288  1 polyval_clmulni\nghash_clmulni_intel    16384  0\naesni_intel           356352  0\ncrypto_simd            16384  1 aesni_intel\nintel_qat             294912  1 qat_4xxx\ncryptd                 24576  2 crypto_simd,ghash_clmulni_intel\nnvme                   57344  1\nauthenc                12288  1 intel_qat\nxhci_pci               24576  0\nahci                   49152  5\nnvme_core             184320  2 nvme\ncrc8                   12288  1 intel_qat\nlibahci                53248  1 ahci\nxhci_pci_renesas       16384  1 xhci_pci\nwmi                    40960  0\npinctrl_emmitsburg     20480  0\nbr_netfilter           32768  0\nbridge                401408  1 br_netfilter\nstp                    12288  1 bridge\nllc                    16384  2 bridge,stp\noverlay               204800  0\nmsr                    12288  0\nautofs4                57344  2",
+    "device_users": {
+      "dax58.0": {
+        "rc": 1,
+        "stdout": "",
+        "stderr": ""
+      },
+      "dax59.0": {
+        "rc": 1,
+        "stdout": "",
+        "stderr": ""
+      }
+    },
+    "flush_cpus": [
+      20
+    ],
+    "kvm_parameters": {
+      "/sys/module/kvm/parameters/dax_nested_root_sync": {
+        "unavailable": "[Errno 2] No such file or directory: '/sys/module/kvm/parameters/dax_nested_root_sync'"
+      },
+      "/sys/module/kvm/parameters/nx_huge_pages": "N"
+    },
+    "cpu_topology": {
+      "16": [
+        "0",
+        "16",
+        "16,80"
+      ],
+      "17": [
+        "0",
+        "17",
+        "17,81"
+      ],
+      "18": [
+        "0",
+        "18",
+        "18,82"
+      ],
+      "19": [
+        "0",
+        "19",
+        "19,83"
+      ],
+      "20": [
+        "0",
+        "20",
+        "20,84"
+      ],
+      "21": [
+        "0",
+        "21",
+        "21,85"
+      ],
+      "22": [
+        "0",
+        "22",
+        "22,86"
+      ],
+      "23": [
+        "0",
+        "23",
+        "23,87"
+      ]
+    },
+    "module_identity": {
+      "kvm": "stock",
+      "kvm_intel": "stock"
+    }
+  },
+  "failures": [],
+  "ready": true
+}

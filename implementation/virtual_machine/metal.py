@@ -202,7 +202,7 @@ class Agent:
     def __init__(self, directory, token, hashes=False, heartbeat=False, pf_fixed=False):
         self.directory=Path(directory);self.token=token;self.hashes=hashes;self.heartbeat=heartbeat
         self.guest=LogTail(self.directory/'fc.log');self.vmm=LogTail(self.directory/'vmm.log')
-        self.pf_fixed=pf_fixed
+        self.pf_fixed=pf_fixed;self.pf_before=None
         self.peer=None;self.ready=threading.Event();self.replies=queue.Queue();self.send_lock=threading.Lock()
     def attach(self, connection):
         self.peer=connection;connection.settimeout(None);connection.setsockopt(socket.IPPROTO_TCP,socket.TCP_NODELAY,1)
@@ -229,15 +229,19 @@ class Agent:
                         (self.directory/'memory-manifest.json').write_text(message['manifest'])
                         self.action('EptAdoptRetire');self.action('EptAdoptClean')
                         result=self.vmm.wait('NONCOHERENT_JSON',lambda r:r['event']=='preinvalidate',180)
+                        if self.pf_fixed:self.pf_before=read_pf_fixed(self.directory)
+                    elif message['op']=='prepare-import':
+                        if self.pf_fixed and self.pf_before is None:
+                            self.action('EptAdoptRetire')
+                            self.pf_before=read_pf_fixed(self.directory)
+                        result={}
                     elif message['op']=='packet':
                         packet=base64.b64decode(message['packet'],validate=True)
                         require(0<len(packet)<65536,'State packet bounds')
                         (self.directory/'ept.packet').write_bytes(packet)
                         if message['proof'] is not None:(self.directory/'proof.json').write_text(message['proof'])
-                        before=None
-                        if self.pf_fixed:
-                            self.action('EptAdoptRetire')
-                            before=read_pf_fixed(self.directory)
+                        before=self.pf_before;self.pf_before=None
+                        require(not self.pf_fixed or before is not None,'Missing idle receiver pf_fixed sample')
                         self.action('EptAdoptImport')
                         timing=self.vmm.wait('RESTORE_TIMING',lambda r:r['scope']=='ept_import',5)
                         ack=None
@@ -281,6 +285,7 @@ class Agent:
             self.action('EptAdoptClean')
             cleaned=self.vmm.wait('NONCOHERENT_JSON',lambda r:r['event']=='clean',180)
             return dict(source=cleaned,peer=self.request('preinvalidate',manifest=(self.directory/'memory-manifest.json').read_text()))
+        if op=='prepare-import':return self.request('prepare-import')
         if op=='hop':
             self.action('EptAdoptExport')
             packet=(self.directory/'ept.packet').read_bytes();require(0<len(packet)<65536,'State packet bounds')
@@ -568,6 +573,8 @@ class Metal(HandoffController):
         return row
     def hop(self,s):
         source=s.role;dest='B' if source=='A' else 'A';target=self.workers[dest]
+        # Receiver remains prepared with no vCPU execution until Import.
+        if self.args.measure or self.args.node0_mib:self.agents[source].call('prepare-import')
         pause_request_ns=time.monotonic_ns()
         row=self.agents[source].call('hop')
         proof=row.pop('proof')

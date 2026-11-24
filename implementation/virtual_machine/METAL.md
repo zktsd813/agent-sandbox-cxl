@@ -421,14 +421,15 @@ node0 dirty는128MiB, node1 dirty는N0+128MiB에서 시작한다(legacy는128MiB
 
 NUMA 실행과 시간 실행의 root agent는 자신의 fc.pid에 해당하는
 `/sys/kernel/debug/kvm/<pid>-<fd>/pf_fixed` 한 개를 읽는다. import API 내부에서 resume하므로
-receiver retire/prepared 상태에서 import 직전에 읽고, guest heartbeat_check 뒤에 다시 읽는다.
+preinvalidate 때 receiver retire/prepared 상태에서 첫 값을 읽고, guest heartbeat_check 뒤에 다시 읽는다.
+preclean이 없는 팔은 source export/pause 전에 prepare-import를 보내 같은 idle 상태에서 읽는다.
 그 사이 stopped import 준비에서는 vCPU가 실행되지 않는다. path/raw counter/host-local ns/delta를 기록한다.
 이 구간에는 import 내부 작업과 guest 확인 명령의 EPT fault도 포함된다. 정확한 resume 직전 hook이
 필요하면 FC 범위에서 별도 논의해야 한다. 읽기 실패나 counter identity 변경은 실패 처리한다.
-`stop_ns`에는 receiver debugfs 관측 overhead도 들어간다. debugfs 준비는 운영자가 맡는다.
+첫 debugfs 읽기는 source pause 전에 끝나므로 `stop_ns`에 들어가지 않는다. debugfs 준비는 운영자가 맡는다.
 
 `EPT_TIER_JSON`, import `stages_us.map_homes`/`homes`/`map_calls`, preinvalidate `premapped`를 수집한다.
-import homes는 새 mapping 수일 수 있다(미리 mapping한 경우0). VM 소유 homes는 성공한 내리기 영수증과
+import homes는 manifest의 전체 node0 집 수이며, map_calls는 이번 Import가 실제 수행한 mmap 수다. VM 소유 homes는 성공한 내리기 영수증과
 정확성 pool-state로 구분한다. CXL 시간선은 controller monotonic clock에서 boot/demote/import/promote 뒤
 관측하며 `(RAM−N0)+VM homes×2MiB`다. 두 host의 free pool/EPT/metadata는 VM 사용량에 더하지 않는다.
 
@@ -441,10 +442,8 @@ import homes는 새 mapping 수일 수 있다(미리 mapping한 경우0). VM 소
 - `^numa-swe-`2개: 선택 Gin SWE trace, N0=256/1024. 각 명령 직전/직후 node meminfo를 serial JSON과
   guest archive의 `numa-*.meminfo`에 남긴다. 기본 `--only '.*'`에서는 이2개를 제외한다.
 
-병합 전 확인: base FC의 `retained()`/`memory_tier()` guard는 `FC_EPT_BASELINE=1` tier를 막는다.
-05:29 UTC에 읽기 전용으로 확인한30c 작업 patch에는 enabled guard와 baseline kernel tier 우회가
-추가되어 있다. 합친 binary에서 NUMA 시간 B arm도 확인한다. driver는 고정된 `FC_EPT_BASELINE`을
-그대로 쓰며30d는 FC/KVM patch를 수정하지 않는다.
+병합 FC는 `enabled()`로 NUMA tier를 허용하고 baseline에서는 kernel tier ioctl을 생략한다.
+새 backing의 MAP_FIXED notifier와 정상 KVM fault로 빈 EPT를 채운다. 실제 두 host 시간 검증은 운영자 실행으로 남는다.
 
 아래는 합친 FC/KVM과 새 cpio를 포함한 bundle을 **운영자가 준비한 뒤** 실행할 명령이다.
 경로는30d worktree 기준이며 bud04의 새 경로에 같은 code/bundle을 배포해야 한다.

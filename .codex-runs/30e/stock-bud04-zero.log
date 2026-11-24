@@ -1,0 +1,58 @@
+{
+  "command": [
+    "nice",
+    "-n",
+    "19",
+    "numactl",
+    "--cpunodebind=0",
+    "--membind=0",
+    "taskset",
+    "-c",
+    "24-31",
+    "/home/ijkim/agent-sandbox-cxl-metal/numa-20261124/bundle/firecracker",
+    "--no-api",
+    "--no-seccomp",
+    "--config-file",
+    "/home/ijkim/agent-sandbox-cxl-metal/numa-20261124/stock-bud04-zero/config.json"
+  ],
+  "environment": {},
+  "loaded_modules": {
+    "kvm": "7E528258FF03D6FE3AD9E5A",
+    "kvm_intel": "390AC658FAB3461BDC5A951"
+  },
+  "pid": 1199211,
+  "threads": {
+    "1199211": {
+      "name": "firecracker",
+      "cpus": "24-31"
+    },
+    "1199215": {
+      "name": "fc_vcpu 0",
+      "cpus": "24-31"
+    },
+    "1199216": {
+      "name": "fc_vcpu 1",
+      "cpus": "24-31"
+    }
+  },
+  "result": "passed",
+  "guest": {
+    "nodes": [
+      {
+        "node": 0,
+        "cpulist": "0-1",
+        "mem_total_kib": 2024992,
+        "mem_free_kib": 1995584,
+        "distance": [
+          10
+        ]
+      }
+    ]
+  },
+  "controller_meminfo": true,
+  "anonymous_memory_node0": true,
+  "returncode": -15,
+  "pid_reaped": true,
+  "pid_gone": true,
+  "elapsed_s": 0.33479603099112865
+}

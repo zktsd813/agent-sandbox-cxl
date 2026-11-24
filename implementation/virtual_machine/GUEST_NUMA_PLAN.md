@@ -200,7 +200,7 @@ struct kvm_ept_tier { __u64 chunk, dram, flags, local_pt, cxl_pt, eager_pages; }
 - struct 크기가 바뀌므로 `_IOWR` 번호도 바뀐다. 양쪽이 같은 정의를 쓰면 된다.
 - 창: [`data_base`, `data_base + window_bytes`). 2 MiB 정렬, `window_bytes ≥ data_bytes`, EPT 영역과 겹치면 거절한다.
 - CXL 계층 leaf PFN은 창 안이어야 한다. DRAM 계층 leaf는 창과 EPT 영역 밖이어야 한다.
-- release의 leaf 검사도 같은 창을 쓴다. node 0의 집(창 안, `data_bytes` 밖)을 가리키는 leaf를 받아들여야 한다.
+- release는 leaf를 읽지 않는다. 비-leaf가 EPT extent/bump 안인지와 DRAM bit가 비었는지만 검사한다. CXL leaf의 창 검사는 fault 때 수행하고, ADOPT의 window 비교와 eager 내리기는 유지한다.
 - adopt는 넘겨받은 `window_bytes`가 release 때 값과 같은지 비교한다.
 - `KVM_EPT_TIER`의 `flags & 1`(eager)을 `dram = 0`에도 허용한다.
 

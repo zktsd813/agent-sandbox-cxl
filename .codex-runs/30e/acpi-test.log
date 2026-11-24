@@ -1,0 +1,120 @@
+   Compiling libc v0.2.189
+   Compiling syn v2.0.119
+   Compiling vm-memory v0.18.0
+   Compiling zerocopy-derive v0.8.56
+   Compiling zerocopy v0.8.56
+   Compiling acpi_tables v0.1.0 (/home/ijkim/agent-sandbox-cxl-wt/30e/implementation/virtual_machine/.local/metal/20261124-merged2/fc/src/acpi-tables)
+    Finished `release` profile [optimized] target(s) in 9.10s
+     Running unittests src/lib.rs (build/cargo_target/x86_64-unknown-linux-musl/release/deps/acpi_tables-2b1091fb0281d412)
+
+running 24 tests
+test aml::tests::test_arg_if ... ok
+test aml::tests::test_buffer ... ok
+test aml::tests::test_eisa_name ... ok
+test aml::tests::test_local_if ... ok
+test aml::tests::test_create_field ... ok
+test aml::tests::test_method ... ok
+test aml::tests::test_device ... ok
+test aml::tests::test_field ... ok
+test aml::tests::test_method_call ... ok
+test aml::tests::test_mutex ... ok
+test aml::tests::test_name ... ok
+test aml::tests::test_name_path ... ok
+test aml::tests::test_notify ... ok
+test aml::tests::test_numbers ... ok
+test aml::tests::test_op_region ... ok
+test aml::tests::test_package ... ok
+test aml::tests::test_pkg_length ... ok
+test aml::tests::test_resource_template ... ok
+test aml::tests::test_scope ... ok
+test aml::tests::test_string ... ok
+test aml::tests::test_while ... ok
+test numa::tests::slit_length_checksum_and_distances ... ok
+test tests::test_checksum ... ok
+test numa::tests::srat_covers_ram_and_all_cpus ... ok
+
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests acpi_tables
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+warning: variable does not need to be mutable
+   --> src/vmm/src/arch/x86_64/vm.rs:307:13
+    |
+307 |         let mut vm = setup_vm_with_memory(0x1000);
+    |             ----^^
+    |             |
+    |             help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> src/vmm/src/arch/x86_64/vm.rs:331:13
+    |
+331 |         let mut vm = setup_vm_with_memory(0x1000);
+    |             ----^^
+    |             |
+    |             help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> src/vmm/src/arch/x86_64/vm.rs:346:13
+    |
+346 |         let mut vm = setup_vm_with_memory(0x1000);
+    |             ----^^
+    |             |
+    |             help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> src/vmm/src/arch/x86_64/vm.rs:366:13
+    |
+366 |         let mut vm = setup_vm_with_memory(0x1000);
+    |             ----^^
+    |             |
+    |             help: remove this `mut`
+
+warning: variable does not need to be mutable
+   --> src/vmm/src/arch/x86_64/vm.rs:389:13
+    |
+389 |         let mut vm = setup_vm_with_memory(0x1000);
+    |             ----^^
+    |             |
+    |             help: remove this `mut`
+
+warning: variable does not need to be mutable
+    --> src/vmm/src/vstate/vm.rs:1194:13
+     |
+1194 |         let mut vm = setup_vm_with_memory(0x1000);
+     |             ----^^
+     |             |
+     |             help: remove this `mut`
+
+warning: `vmm` (lib test) generated 6 warnings (run `cargo fix --lib -p vmm --tests` to apply 6 suggestions)
+    Finished `release` profile [optimized] target(s) in 0.06s
+     Running unittests src/lib.rs (build/cargo_target/x86_64-unknown-linux-musl/release/deps/vmm-978564fa50d4521a)
+
+running 2 tests
+test acpi::tests::test_guest_numa_validation ... ok
+test acpi::tests::test_guest_numa_tables_and_disabled_bytes ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 842 filtered out; finished in 0.00s
+
+     Running tests/devices.rs (build/cargo_target/x86_64-unknown-linux-musl/release/deps/devices-34070e59228aa561)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+
+     Running tests/integration_tests.rs (build/cargo_target/x86_64-unknown-linux-musl/release/deps/integration_tests-6a7834574eb27897)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.00s
+
+     Running tests/io_uring.rs (build/cargo_target/x86_64-unknown-linux-musl/release/deps/io_uring-dfae6c0e5a60cb55)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s

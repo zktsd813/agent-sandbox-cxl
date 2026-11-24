@@ -1,0 +1,30 @@
+2026-11-24T05:36:36.922388599 [anonymous-instance:main] Running Firecracker v1.17.0
+2026-11-24T05:36:36.952889033 [anonymous-instance:main] Artificially kick devices
+2026-11-24T05:36:36.952919508 [anonymous-instance:fc_vcpu 0] Received a VcpuEvent::Resume message with immediate_exit enabled. immediate_exit was disabled before proceeding
+2026-11-24T05:36:36.952926138 [anonymous-instance:fc_vcpu 1] Received a VcpuEvent::Resume message with immediate_exit enabled. immediate_exit was disabled before proceeding
+2026-11-24T05:36:36.952954824 [anonymous-instance:main] Successfully started microvm that was configured from one single json
+2026-11-24T05:36:36.961136693 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0xcf8:0x4 failed: Failed to find address range.
+2026-11-24T05:36:36.961158721 [anonymous-instance:fc_vcpu 0] vcpu: IO read @ 0xcfc:0x2 failed: Failed to find address range.
+2026-11-24T05:36:37.010420502 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x70:0x1 failed: Failed to find address range.
+2026-11-24T05:36:37.010445224 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x71:0x1 failed: Failed to find address range.
+2026-11-24T05:36:37.010646437 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x70:0x1 failed: Failed to find address range.
+2026-11-24T05:36:37.010651117 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x71:0x1 failed: Failed to find address range.
+2026-11-24T05:36:37.011557377 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x70:0x1 failed: Failed to find address range.
+2026-11-24T05:36:37.011566243 [anonymous-instance:fc_vcpu 0] vcpu: IO read @ 0x71:0x1 failed: Failed to find address range.
+2026-11-24T05:36:37.011570882 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x70:0x1 failed: Failed to find address range.
+2026-11-24T05:36:37.011575334 [anonymous-instance:fc_vcpu 0] vcpu: IO read @ 0x71:0x1 failed: Failed to find address range.
+2026-11-24T05:36:37.011579310 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x70:0x1 failed: Failed to find address range.
+2026-11-24T05:36:37.011583360 [anonymous-instance:fc_vcpu 0] vcpu: IO read @ 0x71:0x1 failed: Failed to find address range.
+2026-11-24T05:36:37.011587271 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x70:0x1 failed: Failed to find address range.
+2026-11-24T05:36:37.011591157 [anonymous-instance:fc_vcpu 0] vcpu: IO read @ 0x71:0x1 failed: Failed to find address range.
+2026-11-24T05:36:37.011595033 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x70:0x1 failed: Failed to find address range.
+2026-11-24T05:36:37.011598834 [anonymous-instance:fc_vcpu 0] vcpu: IO read @ 0x71:0x1 failed: Failed to find address range.
+2026-11-24T05:36:37.011604371 [anonymous-instance:fc_vcpu 0] vcpu: IO read @ 0x71:0x1 failed: Failed to find address range.
+2026-11-24T05:36:37.011609822 [anonymous-instance:fc_vcpu 0] vcpu: IO read @ 0x71:0x1 failed: Failed to find address range.
+2026-11-24T05:36:37.011615234 [anonymous-instance:fc_vcpu 0] vcpu: IO read @ 0x71:0x1 failed: Failed to find address range.
+2026-11-24T05:36:37.011620793 [anonymous-instance:fc_vcpu 0] vcpu: IO read @ 0x71:0x1 failed: Failed to find address range.
+[    0.029873] PCI: Fatal: No config space access function found
+2026-11-24T05:36:37.084847464 [anonymous-instance:fc_vcpu 0] [Block:data] notifying queues
+GUEST_NUMA_JSON {"nodes":[{"node":0,"cpulist":"0-1","mem_total_kib":995904,"mem_free_kib":972564,"distance":[10,14]},{"node":1,"cpulist":"","mem_total_kib":1032136,"mem_free_kib":1021192,"distance":[14,10]}]}
+{"event":"trace_ready","boot_id":"311c50ea-bfe5-42c9-8612-2580144d3dab","pid":1,"command_count":27}
+{"event":"trace_numa_meminfo","label":"stockprobe","position":"before","index":0,"status":{"nodes":[{"node":0,"cpulist":"0-1","mem_total_kib":995904,"mem_free_kib":968536,"distance":[10,14]},{"node":1,"cpulist":"","mem_total_kib":1032136,"mem_free_kib":1021192,"distance":[14,10]}]}}

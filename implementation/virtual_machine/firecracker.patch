@@ -1,4 +1,3 @@
-diff --git a/src/acpi-tables/src/lib.rs b/src/acpi-tables/src/lib.rs
 --- a/src/acpi-tables/src/lib.rs
 +++ b/src/acpi-tables/src/lib.rs
 @@ -11,6 +11,7 @@
@@ -8,7 +7,7 @@ diff --git a/src/acpi-tables/src/lib.rs b/src/acpi-tables/src/lib.rs
 +pub mod numa;
  pub mod rsdp;
  pub mod xsdt;
- 
+
 @@ -19,6 +20,7 @@
  pub use fadt::Fadt;
  pub use madt::Madt;
@@ -17,8 +16,6 @@ diff --git a/src/acpi-tables/src/lib.rs b/src/acpi-tables/src/lib.rs
  pub use rsdp::Rsdp;
  pub use xsdt::Xsdt;
  use zerocopy::little_endian::{U32, U64};
-diff --git a/src/acpi-tables/src/numa.rs b/src/acpi-tables/src/numa.rs
-new file mode 100644
 --- /dev/null
 +++ b/src/acpi-tables/src/numa.rs
 @@ -0,0 +1,246 @@
@@ -268,242 +265,6 @@ new file mode 100644
 +        }
 +    }
 +}
-diff --git a/src/vmm/src/acpi/mod.rs b/src/vmm/src/acpi/mod.rs
---- a/src/vmm/src/acpi/mod.rs
-+++ b/src/vmm/src/acpi/mod.rs
-@@ -2,8 +2,9 @@
- // SPDX-License-Identifier: Apache-2.0
- 
- use acpi_tables::fadt::{FADT_F_HW_REDUCED_ACPI, FADT_F_PWR_BUTTON, FADT_F_SLP_BUTTON};
--use acpi_tables::{Dsdt, Fadt, Madt, Mcfg, Rsdp, Sdt, Xsdt, aml};
-+use acpi_tables::{Dsdt, Fadt, Madt, Mcfg, Rsdp, Sdt, Slit, Srat, Xsdt, aml};
- use vm_allocator::AllocPolicy;
-+use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
- 
- use crate::Vcpu;
- use crate::acpi::x86_64::{
-@@ -37,10 +38,50 @@
-     VmAllocator(#[from] vm_allocator::Error),
-     /// ACPI tables error: {0}
-     AcpiTables(#[from] acpi_tables::AcpiError),
-+    /// Invalid guest NUMA configuration: {0}
-+    GuestNuma(String),
-     /// Error creating AML bytecode: {0}
-     AmlError(#[from] aml::AmlError),
- }
- 
-+/// Parse the fixed guest NUMA interface before writing any ACPI tables.
-+/// Absent/zero N0 deliberately ignores SLIT and all NUMA-only constraints.
-+fn guest_numa_config(
-+    node0: Option<&str>,
-+    remote: Option<&str>,
-+    ram_bytes: u64,
-+) -> Result<Option<(u64, u8)>, AcpiError> {
-+    let decimal = |name: &str, value: &str| -> Result<u64, AcpiError> {
-+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-+            return Err(AcpiError::GuestNuma(format!("{name} must be a decimal integer")));
-+        }
-+        value
-+            .parse()
-+            .map_err(|_| AcpiError::GuestNuma(format!("{name} is out of range")))
-+    };
-+    let node0_bytes = decimal("FC_GUEST_NODE0_BYTES", node0.unwrap_or("0"))?;
-+    if node0_bytes == 0 {
-+        return Ok(None);
-+    }
-+    if node0_bytes % (2 << 20) != 0
-+        || node0_bytes < (4 << 20)
-+        || node0_bytes >= ram_bytes
-+        || ram_bytes > (3 << 30)
-+    {
-+        return Err(AcpiError::GuestNuma(format!(
-+            "FC_GUEST_NODE0_BYTES={node0_bytes}: require a 2 MiB multiple, >= 4 MiB and < RAM ({ram_bytes}); RAM must be <= 3 GiB"
-+        )));
-+    }
-+    let remote = decimal("FC_GUEST_SLIT_REMOTE", remote.unwrap_or("14"))?;
-+    // ACPI local distance is 10; Linux rejects a remote distance <= 10.
-+    if !(11..=255).contains(&remote) {
-+        return Err(AcpiError::GuestNuma(
-+            "FC_GUEST_SLIT_REMOTE must be in 11..=255".into(),
-+        ));
-+    }
-+    Ok(Some((node0_bytes, remote as u8)))
-+}
-+
- /// Helper type that holds the guest memory in which we write the tables in and a resource
- /// allocator for allocating space for the tables
- struct AcpiTableWriter<'a> {
-@@ -134,23 +175,47 @@
- 
-     /// Build the XSDT table for the guest
-     ///
--    /// Currently, we pass to the guest just FADT and MADT tables.
-+    /// NUMA tables are appended only when the guest NUMA interface is enabled.
-     fn build_xsdt(
-         &mut self,
-         resource_allocator: &mut ResourceAllocator,
-         fadt_addr: u64,
-         madt_addr: u64,
-         mcfg_addr: u64,
-+        numa_addrs: Vec<u64>,
-     ) -> Result<u64, AcpiError> {
-+        let mut tables = vec![fadt_addr, madt_addr, mcfg_addr];
-+        tables.extend(numa_addrs);
-         let mut xsdt = Xsdt::new(
-             OEM_ID,
-             *b"FCMVXSDT",
-             OEM_REVISION,
--            vec![fadt_addr, madt_addr, mcfg_addr],
-+            tables,
-         );
-         self.write_acpi_table(resource_allocator, &mut xsdt)
-     }
- 
-+    /// Build optional SRAT/SLIT and return their XSDT entries.
-+    fn build_numa(
-+        &mut self,
-+        resource_allocator: &mut ResourceAllocator,
-+        nr_vcpus: u8,
-+        ram_bytes: u64,
-+        config: Option<(u64, u8)>,
-+    ) -> Result<Vec<u64>, AcpiError> {
-+        let Some((node0_bytes, remote)) = config else {
-+            return Ok(Vec::new());
-+        };
-+        let mut srat = Srat::new(
-+            OEM_ID, *b"FCVMSRAT", OEM_REVISION, nr_vcpus, node0_bytes, ram_bytes,
-+        );
-+        let mut slit = Slit::new(OEM_ID, *b"FCVMSLIT", OEM_REVISION, remote);
-+        Ok(vec![
-+            self.write_acpi_table(resource_allocator, &mut srat)?,
-+            self.write_acpi_table(resource_allocator, &mut slit)?,
-+        ])
-+    }
-+
-     /// Build the MCFG table for the guest.
-     fn build_mcfg(
-         &mut self,
-@@ -190,13 +255,34 @@
-     resource_allocator: &mut ResourceAllocator,
-     vcpus: &[Vcpu],
- ) -> Result<(), AcpiError> {
-+    let read_env = |name| {
-+        std::env::var(name).map(Some).or_else(|err| match err {
-+            std::env::VarError::NotPresent => Ok(None),
-+            _ => Err(AcpiError::GuestNuma(format!("{name} must be a decimal integer"))),
-+        })
-+    };
-+    let node0 = read_env("FC_GUEST_NODE0_BYTES")?;
-+    // Keep the disabled path independent of FC_GUEST_SLIT_REMOTE.
-+    let remote = if node0.as_deref().is_some_and(|v| v.bytes().any(|b| b != b'0')) {
-+        read_env("FC_GUEST_SLIT_REMOTE")?
-+    } else {
-+        None
-+    };
-+    let ram_bytes = mem.iter().map(|region| region.len()).sum();
-+    let numa_config = guest_numa_config(node0.as_deref(), remote.as_deref(), ram_bytes)?;
-     let mut writer = AcpiTableWriter { mem };
-     let dsdt_addr = writer.build_dsdt(device_manager, resource_allocator)?;
- 
-     let fadt_addr = writer.build_fadt(resource_allocator, dsdt_addr)?;
-     let madt_addr = writer.build_madt(resource_allocator, vcpus.len().try_into().unwrap())?;
-     let mcfg_addr = writer.build_mcfg(resource_allocator, layout::PCI_MMCONFIG_START)?;
--    let xsdt_addr = writer.build_xsdt(resource_allocator, fadt_addr, madt_addr, mcfg_addr)?;
-+    let numa_addrs = writer.build_numa(
-+        resource_allocator,
-+        vcpus.len().try_into().unwrap(),
-+        ram_bytes,
-+        numa_config,
-+    )?;
-+    let xsdt_addr = writer.build_xsdt(resource_allocator, fadt_addr, madt_addr, mcfg_addr, numa_addrs)?;
-     writer.build_rsdp(xsdt_addr)
- }
- 
-@@ -212,6 +298,83 @@
-     use crate::vstate::resources::ResourceAllocator;
-     use crate::vstate::vm::tests::setup_vm_with_memory;
- 
-+    #[test]
-+    fn test_guest_numa_validation() {
-+        use super::guest_numa_config as config;
-+        let ram = 2 << 30;
-+        assert_eq!(config(None, Some("invalid"), 4 << 30).unwrap(), None);
-+        assert_eq!(config(Some("0"), Some("invalid"), ram).unwrap(), None);
-+        assert_eq!(
-+            config(Some("1073741824"), None, ram).unwrap(),
-+            Some((1 << 30, 14))
-+        );
-+        assert_eq!(
-+            config(Some("268435456"), Some("20"), ram).unwrap(),
-+            Some((256 << 20, 20))
-+        );
-+        assert!(config(Some("4194304"), None, 3 << 30).is_ok());
-+        for value in [
-+            "", "-1", "+4194304", "0x400000", " 4194304", "1", "2097152", "4194305",
-+            "2147483648", "4294967296", "18446744073709551616",
-+        ] {
-+            let err = config(Some(value), None, ram).unwrap_err().to_string();
-+            assert!(err.contains("FC_GUEST_NODE0_BYTES"), "{err}");
-+        }
-+        assert!(config(Some("4194304"), None, (3 << 30) + (2 << 20)).is_err());
-+        for remote in ["0", "10", "256", "-1", "abc"] {
-+            assert!(config(Some("4194304"), Some(remote), ram)
-+                .unwrap_err()
-+                .to_string()
-+                .contains("FC_GUEST_SLIT_REMOTE"));
-+        }
-+    }
-+
-+    // Exercise the same writer and XSDT registration used by create_acpi_tables.
-+    // No KVM or process-global env mutation is needed for ACPI serialization.
-+    #[test]
-+    fn test_guest_numa_tables_and_disabled_bytes() {
-+        use super::guest_numa_config;
-+        use crate::vstate::memory::GuestAddress;
-+        use crate::test_utils::single_region_mem;
-+        fn render(node0: Option<&str>) -> Vec<u8> {
-+            let mem = single_region_mem(2 << 20);
-+            let mut writer = AcpiTableWriter { mem: &mem };
-+            let mut allocator = ResourceAllocator::new();
-+            let config = guest_numa_config(node0, None, 2 << 30).unwrap();
-+            let addrs = writer
-+                .build_numa(&mut allocator, 2, 2 << 30, config)
-+                .unwrap();
-+            assert_eq!(addrs.len(), if config.is_some() { 2 } else { 0 });
-+            for (addr, signature) in addrs.iter().zip([b"SRAT", b"SLIT"]) {
-+                let mut actual = [0; 4];
-+                mem.read_slice(&mut actual, GuestAddress(*addr)).unwrap();
-+                assert_eq!(&actual, signature);
-+            }
-+            let xsdt = writer
-+                .build_xsdt(&mut allocator, 1, 2, 3, addrs.clone())
-+                .unwrap();
-+            let mut header = [0; 36];
-+            mem.read_slice(&mut header, GuestAddress(xsdt)).unwrap();
-+            let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-+            assert_eq!(len, 36 + 8 * (3 + addrs.len()));
-+            let mut table = vec![0; len];
-+            mem.read_slice(&mut table, GuestAddress(xsdt)).unwrap();
-+            assert_eq!(table.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)), 0);
-+            let entries: Vec<_> = table[36..]
-+                .chunks_exact(8)
-+                .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
-+                .collect();
-+            assert_eq!(&entries[..3], &[1, 2, 3]);
-+            assert_eq!(&entries[3..], &addrs);
-+            writer.build_rsdp(xsdt).unwrap();
-+            let mut data = vec![0; (SYSTEM_MEM_SIZE + 36) as usize];
-+            mem.read_slice(&mut data, GuestAddress(SYSTEM_MEM_START)).unwrap();
-+            data
-+        }
-+        assert_eq!(render(None), render(Some("0")));
-+        assert_ne!(render(None), render(Some("1073741824")));
-+    }
-+
-     struct MockSdt(Vec<u8>);
- 
-     impl Sdt for MockSdt {
-diff --git a/src/firecracker/src/api_server/request/actions.rs b/src/firecracker/src/api_server/request/actions.rs
 --- a/src/firecracker/src/api_server/request/actions.rs
 +++ b/src/firecracker/src/api_server/request/actions.rs
 @@ -16,6 +16,13 @@
@@ -522,7 +283,7 @@ diff --git a/src/firecracker/src/api_server/request/actions.rs b/src/firecracker
  }
 @@ -35,6 +42,13 @@
      })?;
- 
+
      match action_body.action_type {
 +        ActionType::MemoryTier => Ok(ParsedRequest::new_sync(VmmAction::MemoryTier)),
 +        ActionType::EptAdoptInit => Ok(ParsedRequest::new_sync(VmmAction::EptAdoptInit)),
@@ -535,7 +296,7 @@ diff --git a/src/firecracker/src/api_server/request/actions.rs b/src/firecracker
          ActionType::InstanceStart => Ok(ParsedRequest::new_sync(VmmAction::StartMicroVm)),
          ActionType::SendCtrlAltDel => {
 @@ -57,6 +71,10 @@
- 
+
      #[test]
      fn test_parse_put_actions_request() {
 +        for action in ["EptAdoptInit", "EptAdoptExport", "EptAdoptImport", "EptAdoptClean", "EptAdoptRetire"] {
@@ -544,13 +305,12 @@ diff --git a/src/firecracker/src/api_server/request/actions.rs b/src/firecracker
 +
          {
              parse_put_actions(&Body::new("invalid_body")).unwrap_err();
- 
-diff --git a/src/firecracker/src/api_server_adapter.rs b/src/firecracker/src/api_server_adapter.rs
+
 --- a/src/firecracker/src/api_server_adapter.rs
 +++ b/src/firecracker/src/api_server_adapter.rs
 @@ -2,10 +2,13 @@
  // SPDX-License-Identifier: Apache-2.0
- 
+
  use std::os::unix::io::AsRawFd;
 +use std::io::{Read, Write};
 +use std::os::unix::net::{UnixListener, UnixStream};
@@ -559,13 +319,13 @@ diff --git a/src/firecracker/src/api_server_adapter.rs b/src/firecracker/src/api
  use std::sync::{Arc, Mutex};
  use std::thread;
 +use std::time::Instant;
- 
+
  use event_manager::{EventOps, Events, MutEventSubscriber, SubscriberOps};
  use vmm::logger::{ProcessTimeReporter, error_unrestricted, info_unrestricted, warn_unrestricted};
 @@ -48,6 +51,112 @@
      request: Option<ApiRequest>,
  }
- 
+
 +/// A bounded local command channel serviced by the VMM event loop itself.
 +/// Only resident send/receive are exposed; boot/configuration retain the API.
 +struct ResidentControl {
@@ -707,7 +467,7 @@ diff --git a/src/firecracker/src/api_server_adapter.rs b/src/firecracker/src/api
 @@ -84,33 +204,37 @@
          Ok(())
      }
- 
+
 -    fn _handle_request(&mut self, req_action: VmmAction, event_manager: &mut EventManager) {
 +    fn _handle_request(&mut self, req_action: VmmAction, event_manager: &mut EventManager) -> bool {
          let response = self.controller.handle_request(req_action, event_manager);
@@ -719,15 +479,14 @@ diff --git a/src/firecracker/src/api_server_adapter.rs b/src/firecracker/src/api
              .expect("one-shot channel closed");
 +        succeeded
      }
- 
+
      fn handle_request(&mut self, event_manager: &mut EventManager) {
          if let Some(api_request) = self.request.take() {
              let request_is_pause = *api_request == VmmAction::Pause;
 -            self._handle_request(*api_request, event_manager);
--
--            // If the latest req is a pause request, temporarily switch to a mode where we
 +            let request_succeeded = self._handle_request(*api_request, event_manager);
-+
+
+-            // If the latest req is a pause request, temporarily switch to a mode where we
 +            // After an accepted pause request, temporarily switch to a mode where we
              // do blocking `recv`s on the `from_api` receiver in a loop, until we get
              // unpaused. The device emulation is implicitly paused since we do not
@@ -751,7 +510,7 @@ diff --git a/src/firecracker/src/api_server_adapter.rs b/src/firecracker/src/api
                      }
                  }
 @@ -272,3 +396,39 @@
- 
+
      result
  }
 +
@@ -790,7 +549,240 @@ diff --git a/src/firecracker/src/api_server_adapter.rs b/src/firecracker/src/api
 +
 +
 +}
-diff --git a/src/vmm/src/arch/x86_64/vcpu.rs b/src/vmm/src/arch/x86_64/vcpu.rs
+--- a/src/vmm/src/acpi/mod.rs
++++ b/src/vmm/src/acpi/mod.rs
+@@ -2,8 +2,9 @@
+ // SPDX-License-Identifier: Apache-2.0
+
+ use acpi_tables::fadt::{FADT_F_HW_REDUCED_ACPI, FADT_F_PWR_BUTTON, FADT_F_SLP_BUTTON};
+-use acpi_tables::{Dsdt, Fadt, Madt, Mcfg, Rsdp, Sdt, Xsdt, aml};
++use acpi_tables::{Dsdt, Fadt, Madt, Mcfg, Rsdp, Sdt, Slit, Srat, Xsdt, aml};
+ use vm_allocator::AllocPolicy;
++use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
+
+ use crate::Vcpu;
+ use crate::acpi::x86_64::{
+@@ -37,10 +38,50 @@
+     VmAllocator(#[from] vm_allocator::Error),
+     /// ACPI tables error: {0}
+     AcpiTables(#[from] acpi_tables::AcpiError),
++    /// Invalid guest NUMA configuration: {0}
++    GuestNuma(String),
+     /// Error creating AML bytecode: {0}
+     AmlError(#[from] aml::AmlError),
+ }
+
++/// Parse the fixed guest NUMA interface before writing any ACPI tables.
++/// Absent/zero N0 deliberately ignores SLIT and all NUMA-only constraints.
++fn guest_numa_config(
++    node0: Option<&str>,
++    remote: Option<&str>,
++    ram_bytes: u64,
++) -> Result<Option<(u64, u8)>, AcpiError> {
++    let decimal = |name: &str, value: &str| -> Result<u64, AcpiError> {
++        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
++            return Err(AcpiError::GuestNuma(format!("{name} must be a decimal integer")));
++        }
++        value
++            .parse()
++            .map_err(|_| AcpiError::GuestNuma(format!("{name} is out of range")))
++    };
++    let node0_bytes = decimal("FC_GUEST_NODE0_BYTES", node0.unwrap_or("0"))?;
++    if node0_bytes == 0 {
++        return Ok(None);
++    }
++    if node0_bytes % (2 << 20) != 0
++        || node0_bytes < (4 << 20)
++        || node0_bytes >= ram_bytes
++        || ram_bytes > (3 << 30)
++    {
++        return Err(AcpiError::GuestNuma(format!(
++            "FC_GUEST_NODE0_BYTES={node0_bytes}: require a 2 MiB multiple, >= 4 MiB and < RAM ({ram_bytes}); RAM must be <= 3 GiB"
++        )));
++    }
++    let remote = decimal("FC_GUEST_SLIT_REMOTE", remote.unwrap_or("14"))?;
++    // ACPI local distance is 10; Linux rejects a remote distance <= 10.
++    if !(11..=255).contains(&remote) {
++        return Err(AcpiError::GuestNuma(
++            "FC_GUEST_SLIT_REMOTE must be in 11..=255".into(),
++        ));
++    }
++    Ok(Some((node0_bytes, remote as u8)))
++}
++
+ /// Helper type that holds the guest memory in which we write the tables in and a resource
+ /// allocator for allocating space for the tables
+ struct AcpiTableWriter<'a> {
+@@ -134,23 +175,47 @@
+
+     /// Build the XSDT table for the guest
+     ///
+-    /// Currently, we pass to the guest just FADT and MADT tables.
++    /// NUMA tables are appended only when the guest NUMA interface is enabled.
+     fn build_xsdt(
+         &mut self,
+         resource_allocator: &mut ResourceAllocator,
+         fadt_addr: u64,
+         madt_addr: u64,
+         mcfg_addr: u64,
++        numa_addrs: Vec<u64>,
+     ) -> Result<u64, AcpiError> {
++        let mut tables = vec![fadt_addr, madt_addr, mcfg_addr];
++        tables.extend(numa_addrs);
+         let mut xsdt = Xsdt::new(
+             OEM_ID,
+             *b"FCMVXSDT",
+             OEM_REVISION,
+-            vec![fadt_addr, madt_addr, mcfg_addr],
++            tables,
+         );
+         self.write_acpi_table(resource_allocator, &mut xsdt)
+     }
+
++    /// Build optional SRAT/SLIT and return their XSDT entries.
++    fn build_numa(
++        &mut self,
++        resource_allocator: &mut ResourceAllocator,
++        nr_vcpus: u8,
++        ram_bytes: u64,
++        config: Option<(u64, u8)>,
++    ) -> Result<Vec<u64>, AcpiError> {
++        let Some((node0_bytes, remote)) = config else {
++            return Ok(Vec::new());
++        };
++        let mut srat = Srat::new(
++            OEM_ID, *b"FCVMSRAT", OEM_REVISION, nr_vcpus, node0_bytes, ram_bytes,
++        );
++        let mut slit = Slit::new(OEM_ID, *b"FCVMSLIT", OEM_REVISION, remote);
++        Ok(vec![
++            self.write_acpi_table(resource_allocator, &mut srat)?,
++            self.write_acpi_table(resource_allocator, &mut slit)?,
++        ])
++    }
++
+     /// Build the MCFG table for the guest.
+     fn build_mcfg(
+         &mut self,
+@@ -190,13 +255,34 @@
+     resource_allocator: &mut ResourceAllocator,
+     vcpus: &[Vcpu],
+ ) -> Result<(), AcpiError> {
++    let read_env = |name| {
++        std::env::var(name).map(Some).or_else(|err| match err {
++            std::env::VarError::NotPresent => Ok(None),
++            _ => Err(AcpiError::GuestNuma(format!("{name} must be a decimal integer"))),
++        })
++    };
++    let node0 = read_env("FC_GUEST_NODE0_BYTES")?;
++    // Keep the disabled path independent of FC_GUEST_SLIT_REMOTE.
++    let remote = if node0.as_deref().is_some_and(|v| v.bytes().any(|b| b != b'0')) {
++        read_env("FC_GUEST_SLIT_REMOTE")?
++    } else {
++        None
++    };
++    let ram_bytes = mem.iter().map(|region| region.len()).sum();
++    let numa_config = guest_numa_config(node0.as_deref(), remote.as_deref(), ram_bytes)?;
+     let mut writer = AcpiTableWriter { mem };
+     let dsdt_addr = writer.build_dsdt(device_manager, resource_allocator)?;
+
+     let fadt_addr = writer.build_fadt(resource_allocator, dsdt_addr)?;
+     let madt_addr = writer.build_madt(resource_allocator, vcpus.len().try_into().unwrap())?;
+     let mcfg_addr = writer.build_mcfg(resource_allocator, layout::PCI_MMCONFIG_START)?;
+-    let xsdt_addr = writer.build_xsdt(resource_allocator, fadt_addr, madt_addr, mcfg_addr)?;
++    let numa_addrs = writer.build_numa(
++        resource_allocator,
++        vcpus.len().try_into().unwrap(),
++        ram_bytes,
++        numa_config,
++    )?;
++    let xsdt_addr = writer.build_xsdt(resource_allocator, fadt_addr, madt_addr, mcfg_addr, numa_addrs)?;
+     writer.build_rsdp(xsdt_addr)
+ }
+
+@@ -212,6 +298,83 @@
+     use crate::vstate::resources::ResourceAllocator;
+     use crate::vstate::vm::tests::setup_vm_with_memory;
+
++    #[test]
++    fn test_guest_numa_validation() {
++        use super::guest_numa_config as config;
++        let ram = 2 << 30;
++        assert_eq!(config(None, Some("invalid"), 4 << 30).unwrap(), None);
++        assert_eq!(config(Some("0"), Some("invalid"), ram).unwrap(), None);
++        assert_eq!(
++            config(Some("1073741824"), None, ram).unwrap(),
++            Some((1 << 30, 14))
++        );
++        assert_eq!(
++            config(Some("268435456"), Some("20"), ram).unwrap(),
++            Some((256 << 20, 20))
++        );
++        assert!(config(Some("4194304"), None, 3 << 30).is_ok());
++        for value in [
++            "", "-1", "+4194304", "0x400000", " 4194304", "1", "2097152", "4194305",
++            "2147483648", "4294967296", "18446744073709551616",
++        ] {
++            let err = config(Some(value), None, ram).unwrap_err().to_string();
++            assert!(err.contains("FC_GUEST_NODE0_BYTES"), "{err}");
++        }
++        assert!(config(Some("4194304"), None, (3 << 30) + (2 << 20)).is_err());
++        for remote in ["0", "10", "256", "-1", "abc"] {
++            assert!(config(Some("4194304"), Some(remote), ram)
++                .unwrap_err()
++                .to_string()
++                .contains("FC_GUEST_SLIT_REMOTE"));
++        }
++    }
++
++    // Exercise the same writer and XSDT registration used by create_acpi_tables.
++    // No KVM or process-global env mutation is needed for ACPI serialization.
++    #[test]
++    fn test_guest_numa_tables_and_disabled_bytes() {
++        use super::guest_numa_config;
++        use crate::vstate::memory::GuestAddress;
++        use crate::test_utils::single_region_mem;
++        fn render(node0: Option<&str>) -> Vec<u8> {
++            let mem = single_region_mem(2 << 20);
++            let mut writer = AcpiTableWriter { mem: &mem };
++            let mut allocator = ResourceAllocator::new();
++            let config = guest_numa_config(node0, None, 2 << 30).unwrap();
++            let addrs = writer
++                .build_numa(&mut allocator, 2, 2 << 30, config)
++                .unwrap();
++            assert_eq!(addrs.len(), if config.is_some() { 2 } else { 0 });
++            for (addr, signature) in addrs.iter().zip([b"SRAT", b"SLIT"]) {
++                let mut actual = [0; 4];
++                mem.read_slice(&mut actual, GuestAddress(*addr)).unwrap();
++                assert_eq!(&actual, signature);
++            }
++            let xsdt = writer
++                .build_xsdt(&mut allocator, 1, 2, 3, addrs.clone())
++                .unwrap();
++            let mut header = [0; 36];
++            mem.read_slice(&mut header, GuestAddress(xsdt)).unwrap();
++            let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
++            assert_eq!(len, 36 + 8 * (3 + addrs.len()));
++            let mut table = vec![0; len];
++            mem.read_slice(&mut table, GuestAddress(xsdt)).unwrap();
++            assert_eq!(table.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)), 0);
++            let entries: Vec<_> = table[36..]
++                .chunks_exact(8)
++                .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
++                .collect();
++            assert_eq!(&entries[..3], &[1, 2, 3]);
++            assert_eq!(&entries[3..], &addrs);
++            writer.build_rsdp(xsdt).unwrap();
++            let mut data = vec![0; (SYSTEM_MEM_SIZE + 36) as usize];
++            mem.read_slice(&mut data, GuestAddress(SYSTEM_MEM_START)).unwrap();
++            data
++        }
++        assert_eq!(render(None), render(Some("0")));
++        assert_ne!(render(None), render(Some("1073741824")));
++    }
++
+     struct MockSdt(Vec<u8>);
+
+     impl Sdt for MockSdt {
 --- a/src/vmm/src/arch/x86_64/vcpu.rs
 +++ b/src/vmm/src/arch/x86_64/vcpu.rs
 @@ -16,6 +16,7 @@
@@ -798,14 +790,13 @@ diff --git a/src/vmm/src/arch/x86_64/vcpu.rs b/src/vmm/src/arch/x86_64/vcpu.rs
  use serde::{Deserialize, Serialize};
  use vmm_sys_util::fam::{self, FamStruct};
 +use vmm_sys_util::ioctl::ioctl_with_ref;
- 
+
  use crate::arch::EntryPoint;
  use crate::arch::x86_64::generated::msr_index::{MSR_IA32_TSC, MSR_IA32_TSC_DEADLINE};
-@@ -35,6 +36,15 @@
- // https://bugzilla.redhat.com/show_bug.cgi?id=1839095
+@@ -36,6 +37,15 @@
  const TSC_KHZ_TOL_NUMERATOR: i64 = 250;
  const TSC_KHZ_TOL_DENOMINATOR: i64 = 1_000_000;
-+
+
 +// kvm-ioctls 0.25 exposes vCPU device attributes only on aarch64. These
 +// definitions match Linux's public x86 TSC-offset migration interface.
 +mod tsc_attrs {
@@ -814,9 +805,10 @@ diff --git a/src/vmm/src/arch/x86_64/vcpu.rs b/src/vmm/src/arch/x86_64/vcpu.rs
 +    ioctl_iow_nr!(KVM_GET_DEVICE_ATTR, KVMIO, 0xe2, kvm_device_attr);
 +    ioctl_iow_nr!(KVM_SET_DEVICE_ATTR, KVMIO, 0xe1, kvm_device_attr);
 +}
- 
++
  /// A set of MSRs that should be restored separately after all other MSRs have already been restored
  const DEFERRED_MSRS: [u32; 1] = [
+     // MSR_IA32_TSC_DEADLINE must be restored after MSR_IA32_TSC, otherwise we risk "losing" timer
 @@ -95,6 +105,8 @@
      VcpuSetMsrs(kvm_ioctls::Error),
      /// Failed to set all KVM MSRs for this vCPU. Only a partial write was done.
@@ -828,7 +820,7 @@ diff --git a/src/vmm/src/arch/x86_64/vcpu.rs b/src/vmm/src/arch/x86_64/vcpu.rs
      /// Failed to set KVM vcpu sregs: {0}
 @@ -166,6 +178,12 @@
  }
- 
+
  impl KvmVcpu {
 +    /// Immutable snapshot MSR schema used to validate a prepared worker.
 +    pub(crate) fn snapshot_msr_indices(&self) -> Vec<u32> {
@@ -842,7 +834,7 @@ diff --git a/src/vmm/src/arch/x86_64/vcpu.rs b/src/vmm/src/arch/x86_64/vcpu.rs
 @@ -217,7 +235,31 @@
              u8::from(vcpu_count > 1 && smt),
          )?;
- 
+
 -        let kvm_cpuid = CpuId::try_from(cpuid)?;
 +        let mut kvm_cpuid = CpuId::try_from(cpuid)?;
 +        if crate::ept_adopt::enabled() {
@@ -875,17 +867,15 @@ diff --git a/src/vmm/src/arch/x86_64/vcpu.rs b/src/vmm/src/arch/x86_64/vcpu.rs
 @@ -631,6 +673,7 @@
              .get_vcpu_events()
              .map_err(KvmVcpuError::VcpuGetVcpuEvents)?;
- 
+
 +
          Ok(VcpuState {
              cpuid,
              saved_msrs,
-@@ -678,6 +721,42 @@
-     /// Scale the TSC frequency of this vCPU to the one provided as a parameter.
-     pub fn set_tsc_khz(&self, tsc_freq: u32) -> Result<(), SetTscError> {
+@@ -680,6 +723,42 @@
          self.fd.set_tsc_khz(tsc_freq).map_err(SetTscError)
-+    }
-+
+     }
+
 +
 +
 +    /// Preserve CPUID/template-dependent MSRs in subsequent DAX checkpoints.
@@ -920,14 +910,15 @@ diff --git a/src/vmm/src/arch/x86_64/vcpu.rs b/src/vmm/src/arch/x86_64/vcpu.rs
 +        }
 +        crate::logger::info!("EPT_TSC_REBASE saved={} observed={}", saved_tsc, current_tsc);
 +        Ok(())
-     }
- 
++    }
++
      /// Use provided state to populate KVM internal state.
-@@ -739,6 +818,14 @@
-             let nmsrs = self.fd.set_msrs(msrs).map_err(KvmVcpuError::VcpuSetMsrs)?;
+     pub fn restore_state(&self, state: &VcpuState) -> Result<(), KvmVcpuError> {
+         // Ordering requirements:
+@@ -740,6 +819,14 @@
              if nmsrs < msrs.as_fam_struct_ref().nmsrs as usize {
                  return Err(KvmVcpuError::VcpuSetMsrsIncomplete);
-+            }
+             }
 +            // Prepared EPT workers can return within KVM's near-TSC write window.
 +            if crate::ept_adopt::enabled() {
 +                if let Some(tsc) = msrs.as_slice().iter().find(|msr| msr.index == MSR_IA32_TSC) {
@@ -935,19 +926,19 @@ diff --git a/src/vmm/src/arch/x86_64/vcpu.rs b/src/vmm/src/arch/x86_64/vcpu.rs
 +                    // zero write. Restore the exact offset before the deadline chunk.
 +                    self.restore_exact_tsc(tsc.data)?;
 +                }
-             }
++            }
          }
          self.fd
-diff --git a/src/vmm/src/arch/x86_64/vm.rs b/src/vmm/src/arch/x86_64/vm.rs
+             .set_vcpu_events(&state.vcpu_events)
 --- a/src/vmm/src/arch/x86_64/vm.rs
 +++ b/src/vmm/src/arch/x86_64/vm.rs
 @@ -2,7 +2,7 @@
  // SPDX-License-Identifier: Apache-2.0
- 
+
  use std::fmt;
 -use std::sync::{Arc, Mutex};
 +use std::sync::Arc;
- 
+
  use kvm_bindings::{
      KVM_CLOCK_REALTIME, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE,
 @@ -135,7 +135,7 @@
@@ -959,7 +950,7 @@ diff --git a/src/vmm/src/arch/x86_64/vm.rs b/src/vmm/src/arch/x86_64/vm.rs
          state: &VmState,
          clock_realtime: bool,
      ) -> Result<(), KvmVmError> {
-@@ -162,9 +162,18 @@
+@@ -162,11 +162,20 @@
          self.fd()
              .set_irqchip(&state.ioapic)
              .map_err(KvmVmError::SetIrqChipIoAPIC)?;
@@ -967,8 +958,8 @@ diff --git a/src/vmm/src/arch/x86_64/vm.rs b/src/vmm/src/arch/x86_64/vm.rs
 -            Mutex::new(ResourceAllocator::restore((), &state.resource_allocator)?);
 +        *self.resource_allocator() = ResourceAllocator::restore((), &state.resource_allocator)?;
          Ok(())
-+    }
-+
+     }
+
 +    pub(crate) fn quiesce_worker_pit(&self) -> Result<(), KvmVmError> {
 +        let mut pit = kvm_pit_state2::default();
 +        for channel in &mut pit.channels { channel.mode = 0xff; }
@@ -977,10 +968,11 @@ diff --git a/src/vmm/src/arch/x86_64/vm.rs b/src/vmm/src/arch/x86_64/vm.rs
 +
 +    pub(crate) fn worker_pit_disabled(state: &VmState) -> bool {
 +        state.pitstate.channels[0].mode == 0xff
-     }
- 
++    }
++
      /// Creates the irq chip and an in-kernel device model for the PIT.
-diff --git a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
+     pub fn setup_irqchip(&self) -> Result<(), KvmVmError> {
+         self.fd()
 --- a/src/vmm/src/builder.rs
 +++ b/src/vmm/src/builder.rs
 @@ -325,6 +325,9 @@
@@ -1023,8 +1015,6 @@ diff --git a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
              vm: Vm::Kvm(vm),
              device_manager,
          }
-diff --git a/src/vmm/src/cxl_ram.rs b/src/vmm/src/cxl_ram.rs
-new file mode 100644
 --- /dev/null
 +++ b/src/vmm/src/cxl_ram.rs
 @@ -0,0 +1,574 @@
@@ -1602,12 +1592,11 @@ new file mode 100644
 +        unsafe {assert_eq!((at as *const u8).read(),0x72);assert_eq!(((at+4096) as *const u8).read(),0x31);assert_eq!(((at+CHUNK) as *const u8).read(),0x55);}
 +    }
 +}
-diff --git a/src/vmm/src/device_manager/acpi.rs b/src/vmm/src/device_manager/acpi.rs
 --- a/src/vmm/src/device_manager/acpi.rs
 +++ b/src/vmm/src/device_manager/acpi.rs
 @@ -32,6 +32,19 @@
  }
- 
+
  impl ACPIDeviceManager {
 +    pub(crate) fn restore_worker(&mut self, state: &super::persist::ACPIDeviceManagerState, mem: &GuestMemoryMmap) -> Result<(), ACPIDeviceError> {
 +        use vm_memory::Bytes;
@@ -1625,12 +1614,11 @@ diff --git a/src/vmm/src/device_manager/acpi.rs b/src/vmm/src/device_manager/acp
      /// Create a new ACPIDeviceManager object
      pub fn new(vmgenid: VmGenId, vmclock: VmClock) -> Self {
          ACPIDeviceManager {
-diff --git a/src/vmm/src/device_manager/mmio.rs b/src/vmm/src/device_manager/mmio.rs
 --- a/src/vmm/src/device_manager/mmio.rs
 +++ b/src/vmm/src/device_manager/mmio.rs
 @@ -136,6 +136,41 @@
  }
- 
+
  impl MMIOVirtioDevices {
 +    pub(crate) fn suspend_events(&mut self, events: &mut EventManager) {
 +        for device in self.virtio_devices.values_mut() {
@@ -1670,12 +1658,11 @@ diff --git a/src/vmm/src/device_manager/mmio.rs b/src/vmm/src/device_manager/mmi
      /// Create a new manager for virtio devices using the MMIO transport.
      pub fn new() -> MMIOVirtioDevices {
          Default::default()
-diff --git a/src/vmm/src/device_manager/mod.rs b/src/vmm/src/device_manager/mod.rs
 --- a/src/vmm/src/device_manager/mod.rs
 +++ b/src/vmm/src/device_manager/mod.rs
 @@ -431,6 +431,11 @@
      }
- 
+
      /// Run fn `f()` on all virtio devices
 +    /// Quiesce memory-writing devices without allocating serialized device state.
 +    pub(crate) fn prepare_memory_remap(&mut self) {
@@ -1685,11 +1672,10 @@ diff --git a/src/vmm/src/device_manager/mod.rs b/src/vmm/src/device_manager/mod.
      pub fn for_each_virtio_device(&self, mut f: impl FnMut(VirtioDeviceType, &dyn VirtioDevice)) {
          match &self.virtio_devices {
              VirtioDevices::Mmio(mmio_devices) => mmio_devices.for_each_virtio_device(&mut f),
-diff --git a/src/vmm/src/device_manager/persist.rs b/src/vmm/src/device_manager/persist.rs
 --- a/src/vmm/src/device_manager/persist.rs
 +++ b/src/vmm/src/device_manager/persist.rs
 @@ -171,8 +171,8 @@
- 
+
  #[derive(Default, Debug, Clone, Serialize, Deserialize)]
  pub struct ACPIDeviceManagerState {
 -    vmgenid: VMGenIDState,
@@ -1697,15 +1683,12 @@ diff --git a/src/vmm/src/device_manager/persist.rs b/src/vmm/src/device_manager/
 +    pub(crate) vmgenid: VMGenIDState,
 +    pub(crate) vmclock: VmClockState,
  }
- 
+
  /// Holds the states of the non-virtio (platform) devices connected over the MMIO transport.
-@@ -263,6 +263,27 @@
-         }
- 
-         Ok(platform_devices)
-+    }
-+}
-+
+@@ -266,6 +266,27 @@
+     }
+ }
+
 +impl MMIOVirtioDevices {
 +    pub(crate) fn restore_worker(&mut self, mem: &GuestMemoryMmap, state: &DeviceStates) -> Result<(), String> {
 +        if self.virtio_devices.len() != state.block_devices.len() {
@@ -1724,15 +1707,17 @@ diff --git a/src/vmm/src/device_manager/persist.rs b/src/vmm/src/device_manager/
 +            transport.restore_worker(&s.transport_state);
 +        }
 +        Ok(())
-     }
- }
- 
-diff --git a/src/vmm/src/devices/acpi/vmclock.rs b/src/vmm/src/devices/acpi/vmclock.rs
++    }
++}
++
+ impl<'a> Persist<'a> for MMIOVirtioDevices {
+     type State = DeviceStates;
+     type ConstructorArgs = MMIODevManagerConstructorArgs<'a>;
 --- a/src/vmm/src/devices/acpi/vmclock.rs
 +++ b/src/vmm/src/devices/acpi/vmclock.rs
 @@ -73,6 +73,10 @@
  }
- 
+
  impl VmClock {
 +    /// Replace the guest-visible state while retaining the registered IRQ eventfd.
 +    pub(crate) fn restore_worker(&mut self, state: &VmClockState) {
@@ -1741,12 +1726,11 @@ diff --git a/src/vmm/src/devices/acpi/vmclock.rs b/src/vmm/src/devices/acpi/vmcl
      /// Create a new [`VmClock`] device for a newly booted VM
      pub fn new(resource_allocator: &mut ResourceAllocator) -> Result<VmClock, VmClockError> {
          let addr = resource_allocator
-diff --git a/src/vmm/src/devices/legacy/i8042.rs b/src/vmm/src/devices/legacy/i8042.rs
 --- a/src/vmm/src/devices/legacy/i8042.rs
 +++ b/src/vmm/src/devices/legacy/i8042.rs
 @@ -118,6 +118,16 @@
  }
- 
+
  impl I8042Device {
 +    /// Match fresh snapshot restoration while retaining existing eventfds.
 +    pub(crate) fn reset_worker(&mut self) {
@@ -1761,7 +1745,6 @@ diff --git a/src/vmm/src/devices/legacy/i8042.rs b/src/vmm/src/devices/legacy/i8
      /// Constructs an i8042 device that will signal the given event when the guest requests it.
      pub fn new(reset_evt: EventFd) -> Result<I8042Device, std::io::Error> {
          Ok(I8042Device {
-diff --git a/src/vmm/src/devices/legacy/serial.rs b/src/vmm/src/devices/legacy/serial.rs
 --- a/src/vmm/src/devices/legacy/serial.rs
 +++ b/src/vmm/src/devices/legacy/serial.rs
 @@ -94,7 +94,7 @@
@@ -1771,11 +1754,11 @@ diff --git a/src/vmm/src/devices/legacy/serial.rs b/src/vmm/src/devices/legacy/s
 -    pub buffer_ready_event_fd: Option<EventFdTrigger>,
 +    pub buffer_ready_event_fd: Option<Arc<EventFdTrigger>>,
  }
- 
+
  impl SerialEvents for SerialEventsWrapper {
 @@ -265,6 +265,24 @@
  pub type SerialDevice = SerialWrapper<EventFdTrigger, SerialEventsWrapper, Stdin>;
- 
+
  impl SerialDevice {
 +    /// Restore UART registers while retaining the host's epoll registration.
 +    pub(crate) fn restore_worker(&mut self, state: &SerialState) -> io::Result<()> {
@@ -1805,11 +1788,11 @@ diff --git a/src/vmm/src/devices/legacy/serial.rs b/src/vmm/src/devices/legacy/s
 -            buffer_ready_event_fd: Some(buffer_read_event_fd),
 +            buffer_ready_event_fd: Some(Arc::new(buffer_read_event_fd)),
          };
- 
+
          let serial =
 @@ -502,6 +520,27 @@
      }
- 
+
      #[test]
 +    fn test_repeated_restore_retains_registered_buffer_event() {
 +        use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent};
@@ -1835,13 +1818,12 @@ diff --git a/src/vmm/src/devices/legacy/serial.rs b/src/vmm/src/devices/legacy/s
      fn test_is_fifo() {
          // invalid file descriptors arent fifos
          let invalid = -1;
-diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/devices/virtio/block/virtio/device.rs
 --- a/src/vmm/src/devices/virtio/block/virtio/device.rs
 +++ b/src/vmm/src/devices/virtio/block/virtio/device.rs
 @@ -5,6 +5,7 @@
  // Use of this source code is governed by a BSD-style license that can be
  // found in the THIRD-PARTY file.
- 
+
 +#[cfg(test)]
  use std::cmp;
  use std::convert::From;
@@ -1849,7 +1831,7 @@ diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/dev
 @@ -65,7 +66,11 @@
      pub image_id: [u8; VIRTIO_BLK_ID_BYTES as usize],
  }
- 
+
 +
 +
  impl DiskProperties {
@@ -1887,7 +1869,7 @@ diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/dev
 +            .map_err(VirtioBlockError::FileEngine)?;
 +        timing.mark("file_engine");
 +        timing.finish();
- 
+
          Ok(Self {
              file_path: disk_image_path,
 -            file_engine: FileEngine::from_file(disk_image, file_engine_type)
@@ -1899,7 +1881,7 @@ diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/dev
 @@ -132,35 +156,22 @@
          Ok(())
      }
- 
+
 -    fn build_device_id(disk_file: &File) -> Result<String, VirtioBlockError> {
 -        let blk_metadata = disk_file
 -            .metadata()
@@ -1928,12 +1910,10 @@ diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/dev
 -                let disk_id = disk_id_string.as_bytes();
 -                let bytes_to_copy = cmp::min(disk_id.len(), VIRTIO_BLK_ID_BYTES as usize);
 -                default_id[..bytes_to_copy].copy_from_slice(&disk_id[..bytes_to_copy]);
--            }
--        }
--        default_id
 +                [0; VIRTIO_BLK_ID_BYTES as usize]
-+            }
-+        }
+             }
+         }
+-        default_id
 +    }
 +
 +    fn image_id_from_metadata(metadata: &std::fs::Metadata) -> [u8; VIRTIO_BLK_ID_BYTES as usize] {
@@ -1944,7 +1924,7 @@ diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/dev
 +        bytes
      }
  }
- 
+
 @@ -403,6 +414,8 @@
      pub disk: DiskProperties,
      pub rate_limiter: RateLimiter,
@@ -1953,7 +1933,7 @@ diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/dev
 +    pub(crate) snapshot_prepare_error: Option<String>,
      pub metrics: Arc<BlockDeviceMetrics>,
  }
- 
+
 @@ -504,6 +517,7 @@
              disk: disk_properties,
              rate_limiter,
@@ -1963,14 +1943,14 @@ diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/dev
          })
      }
 @@ -744,11 +758,23 @@
- 
+
      /// Prepare device for being snapshotted.
      pub fn prepare_save(&mut self) {
 +        self.snapshot_prepare_error = None;
          if !self.is_activated() {
              return;
          }
- 
+
 -        self.drain_and_flush(false);
 +        // Persist::save is infallible. Retain a failure so Vmm::save_state can
 +        // reject the checkpoint before serializing it or collecting CPU state.
@@ -1988,7 +1968,7 @@ diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/dev
              self.process_async_completion_queue();
          }
 @@ -985,8 +1011,9 @@
- 
+
              assert_eq!(size, u64::from(SECTOR_SIZE) * num_sectors);
              assert_eq!(disk_properties.nsectors, num_sectors);
 -            // Testing `backing_file.virtio_block_disk_image_id()` implies
@@ -1996,12 +1976,12 @@ diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/dev
 +            // The single-metadata path must preserve the ID exposed by the
 +            // existing disk-update path, including truncation to virtio's ID.
 +            assert_eq!(disk_properties.image_id, DiskProperties::build_disk_image_id(f.as_file()));
- 
+
              let res = DiskProperties::new("invalid-disk-path".to_string(), true, engine);
              assert!(
 @@ -1969,6 +1996,29 @@
      }
- 
+
      #[test]
 +    fn test_prepare_save_flush_failure_is_reported_and_retryable() {
 +        for engine in [FileEngineType::Sync, FileEngineType::Async] {
@@ -2034,16 +2014,15 @@ diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/dev
              simulate_queue_event(&mut block, None);
              block.prepare_save();
 +            assert!(block.snapshot_prepare_error.is_none());
- 
+
              // Check that all the pending flush requests were processed during `prepare_save()`.
              check_flush_requests_batch(5, &vq);
-diff --git a/src/vmm/src/devices/virtio/block/virtio/persist.rs b/src/vmm/src/devices/virtio/block/virtio/persist.rs
 --- a/src/vmm/src/devices/virtio/block/virtio/persist.rs
 +++ b/src/vmm/src/devices/virtio/block/virtio/persist.rs
 @@ -66,6 +66,25 @@
      discard_sector_alignment: u32,
  }
- 
+
 +impl VirtioBlock {
 +    pub(crate) fn restore_worker(&mut self, mem: &crate::vstate::memory::GuestMemoryMmap, state: &VirtioBlockState) -> Result<(), String> {
 +        let mut old = serde_json::to_value(self.save()).map_err(|e| e.to_string())?;
@@ -2074,15 +2053,12 @@ diff --git a/src/vmm/src/devices/virtio/block/virtio/persist.rs b/src/vmm/src/de
              metrics: BlockMetricsPerDevice::alloc(state.id.clone()),
          })
      }
-diff --git a/src/vmm/src/devices/virtio/persist.rs b/src/vmm/src/devices/virtio/persist.rs
 --- a/src/vmm/src/devices/virtio/persist.rs
 +++ b/src/vmm/src/devices/virtio/persist.rs
-@@ -214,6 +214,18 @@
-     pub device: Arc<Mutex<dyn VirtioDevice>>,
-     /// Is device backed by vhost-user.
+@@ -216,6 +216,18 @@
      pub is_vhost_user: bool,
-+}
-+
+ }
+
 +impl MmioTransport {
 +    pub(crate) fn restore_worker(&mut self, state: &MmioTransportState) {
 +        self.features_select = state.features_select;
@@ -2093,11 +2069,11 @@ diff --git a/src/vmm/src/devices/virtio/persist.rs b/src/vmm/src/devices/virtio/
 +        while self.interrupt.irq_evt.read().is_ok() {}
 +        self.interrupt.irq_status.store(state.interrupt_status, Ordering::SeqCst);
 +    }
- }
- 
++}
++
  impl Persist<'_> for MmioTransport {
-diff --git a/src/vmm/src/ept_adopt.rs b/src/vmm/src/ept_adopt.rs
-new file mode 100644
+     type State = MmioTransportState;
+     type ConstructorArgs = MmioTransportConstructorArgs;
 --- /dev/null
 +++ b/src/vmm/src/ept_adopt.rs
 @@ -0,0 +1,357 @@
@@ -2458,8 +2434,6 @@ new file mode 100644
 +        assert_eq!(r.window_bytes,q.window_bytes);
 +    }
 +}
-diff --git a/src/vmm/src/ept_tier.rs b/src/vmm/src/ept_tier.rs
-new file mode 100644
 --- /dev/null
 +++ b/src/vmm/src/ept_tier.rs
 @@ -0,0 +1,160 @@
@@ -2623,7 +2597,6 @@ new file mode 100644
 +        t.pending.fill(0);assert!(t.pending.iter().all(|w|*w==0));
 +    }
 +}
-diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
 --- a/src/vmm/src/lib.rs
 +++ b/src/vmm/src/lib.rs
 @@ -81,6 +81,11 @@
@@ -2658,13 +2631,13 @@ diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
 +    pub(crate) worker_restore_failed: bool,
 +    pub(crate) ept_retire_epoch: Option<u64>,
 +    pub(crate) worker_prepared: Option<worker::Prepared>,
- 
+
      /// VM object.
      pub vm: Vm,
 @@ -459,8 +473,83 @@
          }
      }
- 
+
 +    fn check_block_snapshot_preparation(&self) -> Result<(), MicrovmStateError> {
 +        let mut failures = Vec::new();
 +        self.device_manager.for_each_virtio_device(|_, device| {
@@ -2751,8 +2724,6 @@ diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
  }
 +
 +mod metal;
-diff --git a/src/vmm/src/metal.rs b/src/vmm/src/metal.rs
-new file mode 100644
 --- /dev/null
 +++ b/src/vmm/src/metal.rs
 @@ -0,0 +1,129 @@
@@ -2885,8 +2856,6 @@ new file mode 100644
 +        assert!(!proof_matches(&p,&[],&[9;8],4096,true));
 +    }
 +}
-diff --git a/src/vmm/src/noncoherent.rs b/src/vmm/src/noncoherent.rs
-new file mode 100644
 --- /dev/null
 +++ b/src/vmm/src/noncoherent.rs
 @@ -0,0 +1,675 @@
@@ -3565,7 +3534,6 @@ new file mode 100644
 +        assert!(take_release_clean().is_err());assert!(!take_release_clean().unwrap());
 +    }
 +}
-diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
 --- a/src/vmm/src/persist.rs
 +++ b/src/vmm/src/persist.rs
 @@ -852,3 +852,64 @@
@@ -3633,7 +3601,6 @@ diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
 +    assert_eq!(unsafe {libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut t)},0);
 +    t.tv_sec as u64*1_000_000_000+t.tv_nsec as u64
 +}
-diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
 --- a/src/vmm/src/rpc_interface.rs
 +++ b/src/vmm/src/rpc_interface.rs
 @@ -100,6 +100,23 @@
@@ -3829,7 +3796,6 @@ diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
      fn default_preboot<'a>(
          vm_resources: &'a mut VmResources,
          event_manager: &'a mut EventManager,
-diff --git a/src/vmm/src/vstate/memory.rs b/src/vmm/src/vstate/memory.rs
 --- a/src/vmm/src/vstate/memory.rs
 +++ b/src/vmm/src/vstate/memory.rs
 @@ -46,6 +46,8 @@
@@ -3857,7 +3823,7 @@ diff --git a/src/vmm/src/vstate/memory.rs b/src/vmm/src/vstate/memory.rs
 +        fixed_address: Option<usize>,
 +    ) -> Result<Self, MemoryError> {
          let hugetlb_flags = Self::extract_huge_tlb_mmap_flags(flags);
- 
+
          // This function works by doing a mmap fixed over a GuestMmapRegion allocated with PROT_NONE.
 -        let ret = Self::allocate_protected(size, hugetlb_flags)?;
 +        let ret = if let Some(address) = fixed_address {
@@ -3901,7 +3867,7 @@ diff --git a/src/vmm/src/vstate/memory.rs b/src/vmm/src/vstate/memory.rs
 +        } else {
 +            Self::allocate_protected(size, hugetlb_flags)?
 +        };
- 
+
          // SAFETY: this mmap is performed over the same memory region we just allocated, so it's
          // guarantee it's not in use elsewhere.
 @@ -349,6 +402,26 @@
@@ -3941,13 +3907,13 @@ diff --git a/src/vmm/src/vstate/memory.rs b/src/vmm/src/vstate/memory.rs
 +        } else {
 +            RawGuestRegionMmap::allocate(size, prot, flags, fd, offset)?
 +        };
- 
+
          let mut builder = MmapRegionBuilder::new_with_bitmap(
              size,
 @@ -923,6 +1000,8 @@
          .collect::<Result<Vec<_>, _>>()
  }
- 
+
 +
 +
  /// Creates a GuestMemoryMmap with `size` in MiB backed by a memfd.
@@ -3956,7 +3922,7 @@ diff --git a/src/vmm/src/vstate/memory.rs b/src/vmm/src/vstate/memory.rs
 @@ -944,12 +1023,35 @@
      )
  }
- 
+
 +
 +
 +/// Optional fixed address contract shared by DAX, private RAM and linear CXL restore.
@@ -3991,7 +3957,7 @@ diff --git a/src/vmm/src/vstate/memory.rs b/src/vmm/src/vstate/memory.rs
          libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | huge_pages.mmap_flags(),
 @@ -2309,6 +2411,44 @@
      }
- 
+
      #[test]
 +    #[cfg(target_arch = "x86_64")]
 +    fn test_fixed_ram_hva_does_not_replace_mapping() {
@@ -4034,7 +4000,6 @@ diff --git a/src/vmm/src/vstate/memory.rs b/src/vmm/src/vstate/memory.rs
      fn test_extract_huge_tlb_mmap_flags() {
          let cases = [
              (0, 0),
-diff --git a/src/vmm/src/vstate/vcpu.rs b/src/vmm/src/vstate/vcpu.rs
 --- a/src/vmm/src/vstate/vcpu.rs
 +++ b/src/vmm/src/vstate/vcpu.rs
 @@ -71,6 +71,8 @@
@@ -4070,7 +4035,7 @@ diff --git a/src/vmm/src/vstate/vcpu.rs b/src/vmm/src/vstate/vcpu.rs
 +                vcpu.run(filter);
              })
              .map_err(StartThreadedError::Spawn)?;
- 
+
 -        Ok(VcpuHandle::new(
 +        let mut handle = VcpuHandle::new(
              event_sender,
@@ -4086,7 +4051,7 @@ diff --git a/src/vmm/src/vstate/vcpu.rs b/src/vmm/src/vstate/vcpu.rs
 +        }
 +        Ok(handle)
      }
- 
+
      /// Main loop of the vCPU thread.
 @@ -215,6 +231,16 @@
      /// Note that the state of the VCPU and associated VM must be setup first for this to do
@@ -4107,7 +4072,7 @@ diff --git a/src/vmm/src/vstate/vcpu.rs b/src/vmm/src/vstate/vcpu.rs
          // altogether is the desired behaviour.
 @@ -226,6 +252,12 @@
          }
- 
+
          // Start running the machine state in the `Paused` state.
 +        if std::env::var("FC_EPT_ADOPT").as_deref() == Ok("1") {
 +            // SAFETY: gettid takes no arguments and cannot invalidate Rust references.
@@ -4118,7 +4083,7 @@ diff --git a/src/vmm/src/vstate/vcpu.rs b/src/vmm/src/vstate/vcpu.rs
          let mut state = VcpuRunState::Paused;
          loop {
              state = match state {
-@@ -269,13 +301,38 @@
+@@ -269,14 +301,39 @@
          match self.event_receiver.try_recv() {
              // Running ---- Pause ----> Paused
              Ok(VcpuEvent::Pause) => {
@@ -4155,26 +4120,27 @@ diff --git a/src/vmm/src/vstate/vcpu.rs b/src/vmm/src/vstate/vcpu.rs
                  self.response_sender
                      .send(VcpuResponse::Paused)
                      .expect("vcpu channel unexpectedly closed");
--
+
 -                #[cfg(target_arch = "x86_64")]
 -                self.kvm_vcpu.kvmclock_ctrl();
- 
+-
                  // Move to 'paused' state.
                  state = VcpuRunState::Paused;
-@@ -292,6 +349,11 @@
-                         "save/restore unavailable while running",
+             }
+@@ -293,6 +350,11 @@
                      )))
                      .expect("vcpu channel unexpectedly closed");
-+            }
+             }
 +            #[cfg(target_arch = "x86_64")]
 +            Ok(VcpuEvent::RestoreState(_) | VcpuEvent::PrepareWorker) => {
 +                self.response_sender.send(VcpuResponse::NotAllowed(
 +                    "restore unavailable while running".into())).expect("vcpu channel unexpectedly closed");
-             }
++            }
              // DumpCpuConfig cannot be performed on a running Vcpu.
              Ok(VcpuEvent::DumpCpuConfig) => {
+                 self.response_sender
 @@ -355,6 +417,48 @@
- 
+
                  VcpuRunState::Paused
              }
 +            #[cfg(target_arch = "x86_64")]
@@ -4222,12 +4188,10 @@ diff --git a/src/vmm/src/vstate/vcpu.rs b/src/vmm/src/vstate/vcpu.rs
              Ok(VcpuEvent::DumpCpuConfig) => {
                  self.kvm_vcpu
                      .dump_cpu_config()
-@@ -378,6 +482,27 @@
-                 self.exit(FcExitCode::GenericError)
-             }
+@@ -380,6 +484,27 @@
          }
-+    }
-+
+     }
+
 +    /// Retire the old CPU translation context without KVM_RUN or any shared-RAM access.
 +    /// set_efer() resets KVM's MMU context. Final SREGS/MSRs restore EFER before entry;
 +    /// the next kvm_mmu_load flushes the context even when the EPT allocation is retained.
@@ -4247,12 +4211,14 @@ diff --git a/src/vmm/src/vstate/vcpu.rs b/src/vmm/src/vstate/vcpu.rs
 +            return Err(VcpuError::VcpuResponse(KvmVcpuError::VcpuSetMsrsIncomplete));
 +        }
 +        Ok(())
-     }
- 
++    }
++
      // Transition to the exited state and finish on command.
+     // Note that this function isn't called when the guest asks for a CPU
+     // reset via the i8042 controller on x86.
 @@ -530,7 +655,7 @@
  }
- 
+
  /// List of events that the Vcpu can receive.
 -#[derive(Debug, Clone)]
 +#[derive(Debug)]
@@ -4314,11 +4280,10 @@ diff --git a/src/vmm/src/vstate/vcpu.rs b/src/vmm/src/vstate/vcpu.rs
              event_sender,
              response_receiver,
              vcpu_fd,
-@@ -635,6 +780,25 @@
-             .kill(sigrtmin() + VCPU_RTSIG_OFFSET)?;
+@@ -636,6 +781,25 @@
          Ok(())
      }
-+
+
 +    /// Queue work for a vCPU known to be blocked in its Paused receive loop.
 +    #[cfg(target_arch = "x86_64")]
 +    pub(crate) fn restore_without_kick(&mut self, state: VcpuState) {
@@ -4337,9 +4302,10 @@ diff --git a/src/vmm/src/vstate/vcpu.rs b/src/vmm/src/vstate/vcpu.rs
 +        self.event_sender.send(VcpuEvent::SaveState).expect("vcpu event channel closed");
 +    }
 +
- 
++
      /// Returns a reference to the [`Received`] from which the vcpu's responses can be read.
      pub fn response_receiver(&self) -> &Receiver<VcpuResponse> {
+         &self.response_receiver
 @@ -841,11 +1005,12 @@
              use crate::VcpuResponse::*;
              // Guard match with no wildcard to make sure we catch new enum variants.
@@ -4355,7 +4321,6 @@ diff --git a/src/vmm/src/vstate/vcpu.rs b/src/vmm/src/vstate/vcpu.rs
                  (Exited(code), Exited(other_code)) => code == other_code,
                  (NotAllowed(_), NotAllowed(_))
                  | (SavedState(_), SavedState(_))
-diff --git a/src/vmm/src/vstate/vm.rs b/src/vmm/src/vstate/vm.rs
 --- a/src/vmm/src/vstate/vm.rs
 +++ b/src/vmm/src/vstate/vm.rs
 @@ -329,10 +329,25 @@
@@ -4374,7 +4339,7 @@ diff --git a/src/vmm/src/vstate/vm.rs b/src/vmm/src/vstate/vm.rs
 +    fn save_vcpu_states_impl(&self, paused: bool)
 +        -> Result<Vec<crate::vstate::vcpu::VcpuState>, crate::persist::MicrovmStateError> {
          use crate::persist::MicrovmStateError;
- 
+
          let mut handles = self.vcpus_handles();
          for handle in handles.iter_mut() {
 +            if paused {
@@ -4384,8 +4349,6 @@ diff --git a/src/vmm/src/vstate/vm.rs b/src/vmm/src/vstate/vm.rs
              handle
                  .send_event(crate::VcpuEvent::SaveState)
                  .map_err(MicrovmStateError::SignalVcpu)?;
-diff --git a/src/vmm/src/worker.rs b/src/vmm/src/worker.rs
-new file mode 100644
 --- /dev/null
 +++ b/src/vmm/src/worker.rs
 @@ -0,0 +1,593 @@
@@ -4982,7 +4945,6 @@ new file mode 100644
 +        assert!(contract.validate(&state).is_err());
 +    }
 +}
-diff --git a/src/vmm/tests/devices.rs b/src/vmm/tests/devices.rs
 --- a/src/vmm/tests/devices.rs
 +++ b/src/vmm/tests/devices.rs
 @@ -29,7 +29,7 @@
