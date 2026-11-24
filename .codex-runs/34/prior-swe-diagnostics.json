@@ -1,0 +1,101 @@
+{
+  "run": "/home/ijkim/agent-sandbox-cxl-wt/33/implementation/virtual_machine/.local/metal/20261124-bg3/20261124T082419Z-165587-swe",
+  "cases": [
+    {
+      "file": "/home/ijkim/agent-sandbox-cxl-wt/33/implementation/virtual_machine/.local/metal/20261124-bg3/20261124T082419Z-165587-swe/lane0/numa-bg-swe-n1024/report.json",
+      "result": "failed",
+      "engine": "cpu",
+      "hops": 3,
+      "fallbacks": 0
+    },
+    {
+      "file": "/home/ijkim/agent-sandbox-cxl-wt/33/implementation/virtual_machine/.local/metal/20261124-bg3/20261124T082419Z-165587-swe/lane0/numa-bg-swe-n1024-dsa/report.json",
+      "result": "failed",
+      "engine": "dsa",
+      "hops": 1,
+      "fallbacks": 0
+    },
+    {
+      "file": "/home/ijkim/agent-sandbox-cxl-wt/33/implementation/virtual_machine/.local/metal/20261124-bg3/20261124T082419Z-165587-swe/lane0/numa-swe-n1024/report.json",
+      "result": "passed",
+      "engine": "cpu",
+      "hops": 0,
+      "fallbacks": 0
+    }
+  ],
+  "failures": [
+    "/home/ijkim/agent-sandbox-cxl-wt/33/implementation/virtual_machine/.local/metal/20261124-bg3/20261124T082419Z-165587-swe/lane0/numa-bg-swe-n1024/report.json: not passed",
+    "/home/ijkim/agent-sandbox-cxl-wt/33/implementation/virtual_machine/.local/metal/20261124-bg3/20261124T082419Z-165587-swe/lane0/numa-bg-swe-n1024-dsa/report.json: {'ok': False, 'error': 'Log event timeout: guest'}",
+    "suite did not pass",
+    "paused DRAM/CXL mismatch"
+  ],
+  "arenas": [],
+  "dsa_batches": 0,
+  "dsa_drained_batches": 0,
+  "copy_samples": 0,
+  "unequal_pages_while_running": 0,
+  "mismatches": [
+    {
+      "file": "/home/ijkim/agent-sandbox-cxl-wt/33/implementation/virtual_machine/.local/metal/20261124-bg3/20261124T082419Z-165587-swe/lane0/numa-bg-swe-n1024-dsa/0059-final-vmm-log.bin",
+      "chunk": 18,
+      "gpa_pages": [
+        9216,
+        9217,
+        9218,
+        9219,
+        9220,
+        9221,
+        9222,
+        9223,
+        9224,
+        9225,
+        9226,
+        9227,
+        9228,
+        9229,
+        9230,
+        9231,
+        9232,
+        9233,
+        9234,
+        9235,
+        9236,
+        9237,
+        9238,
+        9239,
+        9240,
+        9241,
+        9242,
+        9243,
+        9244,
+        9245,
+        9246,
+        9247,
+        9248,
+        9249,
+        9250,
+        9251,
+        9252,
+        9253,
+        9254,
+        9255,
+        9256,
+        9257,
+        9258,
+        9259,
+        9260,
+        9261,
+        9262,
+        9263,
+        9264,
+        9265,
+        9266,
+        9267,
+        9268,
+        9269
+      ],
+      "guest_stopped": true,
+      "home_offset": 37748736
+    }
+  ]
+}

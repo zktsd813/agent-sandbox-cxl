@@ -1,0 +1,103 @@
+{
+  "scope": "actual cleanup body; shell stubs only, no root commands executed",
+  "cases": [
+    {
+      "initial": 0,
+      "injected_cleanup_failure": null,
+      "exit": 0,
+      "attempted": [
+        "reports",
+        "local-dsa",
+        "remote-dsa",
+        "local-kvm",
+        "remote-kvm",
+        "unlock8",
+        "unlock9"
+      ]
+    },
+    {
+      "initial": 7,
+      "injected_cleanup_failure": null,
+      "exit": 7,
+      "attempted": [
+        "reports",
+        "local-dsa",
+        "remote-dsa",
+        "local-kvm",
+        "remote-kvm",
+        "unlock8",
+        "unlock9"
+      ]
+    },
+    {
+      "initial": 7,
+      "injected_cleanup_failure": "local-dsa",
+      "exit": 1,
+      "attempted": [
+        "reports",
+        "local-dsa",
+        "remote-dsa",
+        "local-kvm",
+        "remote-kvm",
+        "unlock8",
+        "unlock9"
+      ]
+    },
+    {
+      "initial": 7,
+      "injected_cleanup_failure": "remote-dsa",
+      "exit": 1,
+      "attempted": [
+        "reports",
+        "local-dsa",
+        "remote-dsa",
+        "local-kvm",
+        "remote-kvm",
+        "unlock8",
+        "unlock9"
+      ]
+    },
+    {
+      "initial": 7,
+      "injected_cleanup_failure": "local-kvm",
+      "exit": 1,
+      "attempted": [
+        "reports",
+        "local-dsa",
+        "remote-dsa",
+        "local-kvm",
+        "remote-kvm",
+        "unlock8",
+        "unlock9"
+      ]
+    },
+    {
+      "initial": 7,
+      "injected_cleanup_failure": "remote-kvm",
+      "exit": 1,
+      "attempted": [
+        "reports",
+        "local-dsa",
+        "remote-dsa",
+        "local-kvm",
+        "remote-kvm",
+        "unlock8",
+        "unlock9"
+      ]
+    },
+    {
+      "initial": 7,
+      "injected_cleanup_failure": "reports",
+      "exit": 1,
+      "attempted": [
+        "reports",
+        "local-dsa",
+        "remote-dsa",
+        "local-kvm",
+        "remote-kvm",
+        "unlock8",
+        "unlock9"
+      ]
+    }
+  ]
+}

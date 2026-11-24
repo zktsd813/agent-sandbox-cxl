@@ -1,0 +1,58 @@
+{
+  "compared_build_files": 18363,
+  "shared_build_inodes": 0,
+  "symlinks_to_33": 0,
+  "changed_fc_files": [
+    "src/vmm/src/cxl_ram.rs",
+    "src/vmm/src/dsa.rs",
+    "src/vmm/src/ept_tier.rs"
+  ],
+  "actual_fc_source_sha256": {
+    "src/vmm/src/cxl_ram.rs": "3c1506a209add007aabc56c7ea31845b363979eed8dabac94799581f3a8d2541",
+    "src/vmm/src/dsa.rs": "fec50687ca59f5433d7581a6d9f05e0c318d4e642701f4192d61ec21b2b1d45a",
+    "src/vmm/src/ept_tier.rs": "c61fe5f8904fc281018b818756c16a793fffdf069bb9d870e910e35b51bb3e3a"
+  },
+  "source_patch_binary_manifest_equal": true,
+  "artifacts": {
+    "firecracker": "7500aae7f29388240b8618197328214f76788dae4d28422e85a14ba141baaf25",
+    "manifest.json": "574e91008ed34c014aebde64ebd3333d4eb7385f573df551dcc1928f4ac97b45",
+    "l2-vmlinux": "654057b5ea2eeb63f27d215caf39bb5e844ac97adf3f3dd0c46028db341bf9c0",
+    "shared-probe": "7246f439948a621351d6ade2a7b416db2c87631190d01cb75accd326f279be3f"
+  },
+  "local_raw_hardlinks": {
+    "php-cs-fixer__php-cs-fixer-8331.raw": true,
+    "micropython__micropython-13039.raw": true,
+    "gin-gonic__gin-3741.raw": true
+  },
+  "local_deployment_sha256_checks": 74,
+  "remote_deployment_sha256_checks": 74,
+  "host_kernel_patch_unchanged": true,
+  "no_new_privs": true,
+  "cpus": [
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30,
+    31
+  ],
+  "nice": 19,
+  "tests": {
+    "python_tests": 93,
+    "rust_unique": 50,
+    "rust_executions": 51,
+    "failed": 0,
+    "ignored": 0,
+    "full_exit": 0,
+    "rust_test_threads": 1
+  },
+  "patch_roundtrip": {
+    "files": 33,
+    "fuzz": 0,
+    "apply_reverse_apply": true,
+    "byte_equal": true,
+    "patch_sha256": "f9825ced241cf1c01ca99c379947e17f1239f15968b4d004a21453b780a9b1fc"
+  }
+}

@@ -1711,7 +1711,7 @@
          }
 --- /dev/null
 +++ b/src/vmm/src/cxl_ram.rs
-@@ -0,0 +1,859 @@
+@@ -0,0 +1,1043 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Linear node1 RAM and process-local node0 CXL homes. Ownership is a cooperative stopped-worker protocol.
 +use std::fs::{File, OpenOptions};
@@ -1719,7 +1719,8 @@
 +use std::os::fd::AsRawFd;
 +use std::path::Path;
 +use std::sync::{Mutex, OnceLock};
-+use std::collections::BTreeSet;
++use std::collections::{BTreeMap, BTreeSet};
++use std::sync::Arc;
 +use serde::{Deserialize, Serialize};
 +use vm_memory::{ GuestAddress, GuestMemoryBackend, GuestMemoryRegion};
 +use vm_memory::bitmap::Bitmap;
@@ -1829,6 +1830,7 @@
 +}
 +fn pool()-> &'static Mutex<Option<Pool>> {static P:OnceLock<Mutex<Option<Pool>>>=OnceLock::new();P.get_or_init(||Mutex::new(None))}
 +fn init_pool(m:&Manifest)->io::Result<()> {
++    init_staging(m.ram_bytes as usize)?;
 +    let mut p=pool().lock().unwrap();
 +    if p.is_none() {*p=Some(if m.node0_bytes==0 {Pool::default()} else {
 +        Pool::parse(&std::env::var("FC_POOL_FREE").unwrap_or_default(),m,crate::ept_adopt::window_bytes()?)?
@@ -1942,7 +1944,9 @@
 +    let ds=crate::metal::devices().ok_or_else(||invalid("explicit DAX devices required"))?;
 +    let segments=ds.iter().map(|d|Ok((OpenOptions::new().read(true).write(true).open(d)?,dax_device_geometry(d)?.1)))
 +        .collect::<io::Result<Vec<_>>>()?;
-+    map_segments(&segments,offset,HVA+start,bytes)
++    let calls=map_segments(&segments,offset,HVA+start,bytes)?;
++    reclaim_staging(HVA+start,bytes);
++    Ok(calls)
 +}
 +fn map_segments(segments:&[(File,u64)],mut offset:u64,mut dest:usize,mut left:usize)->io::Result<usize> {
 +    let mut calls=0;
@@ -2009,7 +2013,8 @@
 +    *premapped().lock().unwrap()=None;
 +    let r=mem.iter().next().ok_or_else(||invalid("RAM absent"))?;
 +    let p=unsafe {libc::mmap(r.as_ptr().cast(),r.len() as usize,libc::PROT_NONE,libc::MAP_PRIVATE|libc::MAP_ANONYMOUS|libc::MAP_FIXED,-1,0)};
-+    if p==libc::MAP_FAILED {return Err(io::Error::last_os_error())} Ok(())
++    if p==libc::MAP_FAILED {return Err(io::Error::last_os_error())}
++    reclaim_staging(r.as_ptr() as usize,r.len() as usize);Ok(())
 +}
 +pub(crate) fn import_worker_mapping(mem:&GuestMemoryMmap,mut m:Manifest)->io::Result<()> {
 +    validate_local(&m,mem)?;
@@ -2066,17 +2071,66 @@
 +    }
 +    std::fs::write(env("FC_POOL_MEMORY_REPORT")?,br#"{"result":"passed","ram_snapshot_bytes":0}"#)?;pool_state()?;Ok(())
 +}
-+// A staged memfd gives fallible populate/mlock a rollback point before MAP_FIXED.
-+struct Overlay {file:File,view:View,copy_ns:u64}
-+impl Overlay {
-+    fn empty()->io::Result<Self> {
-+        let fd=unsafe {libc::memfd_create(c"cxl-tier".as_ptr(),libc::MFD_CLOEXEC)};
++// One populated/locked memfd and persistent DMA VA mappings for this worker's
++// lifetime. Guest overlays alias file offsets; installed slots remain unavailable
++// until a successful guest remap has removed that alias (never at Promotion drop).
++struct ArenaSlots {free:BTreeSet<usize>,installed:BTreeMap<usize,usize>}
++struct StagingArena {file:File,view:View,slots:Mutex<ArenaSlots>}
++impl StagingArena {
++    fn new(bytes:usize)->io::Result<Arc<Self>> {
++        if bytes==0 || bytes%CHUNK!=0 {return Err(invalid("staging arena geometry"))}
++        let fd=unsafe {libc::memfd_create(c"cxl-staging-arena".as_ptr(),libc::MFD_CLOEXEC)};
 +        if fd<0 {return Err(io::Error::last_os_error())}
 +        use std::os::fd::FromRawFd;
-+        let file=unsafe {File::from_raw_fd(fd)};file.set_len(CHUNK as u64)?;
-+        let view=View{ptr:map(&file,0,CHUNK,None,libc::MAP_SHARED|libc::MAP_POPULATE)?,bytes:CHUNK};
-+        if unsafe {libc::mlock(view.ptr,CHUNK)}<0 {return Err(io::Error::last_os_error())}
-+        Ok(Self{file,view,copy_ns:0})
++        let file=unsafe {File::from_raw_fd(fd)};file.set_len(bytes as u64)?;
++        let view=View{ptr:map(&file,0,bytes,None,libc::MAP_SHARED|libc::MAP_POPULATE)?,bytes};
++        if unsafe {libc::mlock(view.ptr,bytes)}<0 {return Err(io::Error::last_os_error())}
++        Ok(Arc::new(Self{file,view,slots:Mutex::new(ArenaSlots {
++            free:(0..bytes/CHUNK).collect(),installed:BTreeMap::new()})}))
++    }
++    fn borrow(self:&Arc<Self>)->io::Result<Overlay> {
++        let slot=self.slots.lock().unwrap().free.pop_first().ok_or_else(||invalid("staging arena exhausted"))?;
++        let ptr=unsafe {self.view.ptr.cast::<u8>().add(slot*CHUNK).cast()};
++        Ok(Overlay{arena:self.clone(),slot,view:StagingView{ptr},copy_ns:0,installed:std::cell::Cell::new(false)})
++    }
++    fn reclaim(&self,address:usize,bytes:usize) {
++        let mut slots=self.slots.lock().unwrap();
++        let retired=slots.installed.range(address..address+bytes)
++            .filter(|(addr,_)|**addr+CHUNK<=address+bytes).map(|(a,s)|(*a,*s)).collect::<Vec<_>>();
++        for (addr,slot) in retired {slots.installed.remove(&addr);assert!(slots.free.insert(slot));}
++    }
++}
++fn arena_state()->&'static Mutex<Option<Arc<StagingArena>>> {
++    static ARENA:OnceLock<Mutex<Option<Arc<StagingArena>>>>=OnceLock::new();ARENA.get_or_init(||Mutex::new(None))
++}
++fn init_staging(bytes:usize)->io::Result<()> {
++    let mut arena=arena_state().lock().unwrap();
++    if let Some(a)=arena.as_ref() {
++        if a.view.bytes!=bytes {return Err(invalid("staging arena size changed"))}
++    } else {
++        let start=std::time::Instant::now();let a=StagingArena::new(bytes)?;
++        crate::logger::info_unrestricted!("METAL_STAGING_ARENA_JSON {}",serde_json::json!({
++            "va":a.view.ptr as usize,"bytes":bytes,"slots":bytes/CHUNK,"prepare_ns":start.elapsed().as_nanos() as u64}));
++        *arena=Some(a);
++    } Ok(())
++}
++fn reclaim_staging(address:usize,bytes:usize) {
++    if let Some(a)=arena_state().lock().unwrap().as_ref() {a.reclaim(address,bytes);}
++}
++struct StagingView {ptr:*mut libc::c_void}
++unsafe impl Send for StagingView {} // A leased disjoint arena slot, passed to the promoter.
++struct Overlay {arena:Arc<StagingArena>,slot:usize,view:StagingView,copy_ns:u64,installed:std::cell::Cell<bool>}
++impl Drop for Overlay {
++    fn drop(&mut self) {
++        if !self.installed.get() {assert!(self.arena.slots.lock().unwrap().free.insert(self.slot));}
++    }
++}
++impl Overlay {
++    fn empty()->io::Result<Self> {
++        // Production initializes the arena once in init_pool, before any promotion.
++        #[cfg(test)]
++        if arena_state().lock().unwrap().is_none() {init_staging(32*CHUNK)?;}
++        arena_state().lock().unwrap().as_ref().ok_or_else(||invalid("staging arena absent"))?.borrow()
 +    }
 +    fn copy(source:*const u8)->io::Result<Self> {
 +        let mut overlay=Self::empty()?;
@@ -2085,8 +2139,15 @@
 +        overlay.copy_ns=copy.elapsed().as_nanos() as u64;Ok(overlay)
 +    }
 +    fn install(&self,address:usize)->io::Result<()> {
++        if self.installed.get() {return Err(invalid("staging slot already installed"))}
 +        FAILED.store(true,std::sync::atomic::Ordering::Release);
-+        let p=map(&self.file,0,CHUNK,Some(address),libc::MAP_SHARED|libc::MAP_POPULATE)?;
++        let p=map(&self.arena.file,(self.slot*CHUNK) as u64,CHUNK,Some(address),libc::MAP_SHARED|libc::MAP_POPULATE)?;
++        // Mark ownership immediately after mmap: even an mlock error must retain
++        // the slot while the guest VMA still aliases its physical pages.
++        self.installed.set(true);
++        let mut slots=self.arena.slots.lock().unwrap();
++        if let Some(old)=slots.installed.insert(address,self.slot) {assert!(slots.free.insert(old));}
++        drop(slots);
 +        if unsafe {libc::mlock(p,CHUNK)}<0 {return Err(io::Error::last_os_error())}
 +        Ok(())
 +    }
@@ -2096,8 +2157,8 @@
 +    overlay.install(address)?;
 +    Ok((overlay.copy_ns,start.elapsed().as_nanos() as u64-overlay.copy_ns))
 +}
-+/// Staging owns its memfd and keeps the old home alias alive until post-resume flush.
-+pub(crate) struct Promotion {pub chunk:u64,offset:u64,span:usize,home:std::sync::Arc<View>,overlay:Overlay,dsa_ready:bool}
++/// Staging leases an arena slot and keeps the old home alias alive through flush.
++pub(crate) struct Promotion {pub chunk:u64,offset:u64,span:usize,home:std::sync::Arc<View>,overlay:Overlay,dsa_ready:bool,proof:Option<CopyProof>,recopied:std::cell::Cell<[u64;8]>}
 +pub(crate) fn promotion_chunks()->Vec<u64> {
 +    manifest_for_profile().map_or_else(Vec::new,|m|m.homes.iter().enumerate()
 +        .filter_map(|(c,h)|(*h!=u64::MAX).then_some(c as u64)).collect())
@@ -2107,7 +2168,8 @@
 +        let guard=state().lock().unwrap();let a=guard.as_ref().ok_or_else(||invalid("CXL absent"))?;
 +        let offset=*a.manifest.homes.get(chunk as usize).ok_or_else(||invalid("node0 chunk absent"))?;
 +        if offset==u64::MAX {return Err(invalid("already DRAM"))}
-+        (offset,(a.manifest.ram_offset+offset) as usize,a.home.clone())
++        (offset,page_offset(a.manifest.ram_offset,&a.manifest.homes,chunk as usize*512)
++            .ok_or_else(||invalid("promotion home absent"))? as usize,a.home.clone())
 +    };
 +    Promotion::stage(chunk,offset,span,home)
 +}
@@ -2118,8 +2180,12 @@
 +    let ranges:Vec<_>=batch.iter().map(|p|crate::dsa::CopyRange {
 +        source:unsafe {p.home.ptr.cast::<u8>().add(p.span)},target:p.overlay.view.ptr.cast(),populated:p.dsa_ready,
 +    }).collect();
-+    // All ranges are live, disjoint 2 MiB mappings until synchronous completion.
-+    unsafe {crate::dsa::copy(&ranges)}
++    let proof=std::env::var_os("FC_METAL_PROOF").is_some();
++    let before=if proof {batch.iter().map(|p|page_hashes(p.overlay.view.ptr.cast())).collect()} else {Vec::new()};
++    // All DMA mappings remain fixed even after the leases become guest overlays.
++    let stats=unsafe {crate::dsa::copy(&ranges)};
++    if proof {for (p,old) in batch.iter_mut().zip(before) {p.record_copy(old);}}
++    stats
 +}
 +/// Used by the real pause boundary and tests; dirty bits are GPA page bits.
 +fn recopy_pages(source:*const u8,target:*mut u8,dirty:&[u64])->u64 {
@@ -2135,13 +2201,16 @@
 +}
 +impl Promotion {
 +    fn stage(chunk:u64,offset:u64,span:usize,home:std::sync::Arc<View>)->io::Result<Self> {
++        if span.checked_add(CHUNK).is_none_or(|end|end>home.bytes) {return Err(invalid("promotion alias bounds"))}
 +        let source=unsafe {home.ptr.cast::<u8>().add(span)};
 +        // Populate PTEs without fetching CXL cache lines or changing cache ownership.
 +        let dsa_ready=unsafe {libc::madvise(source.cast(),CHUNK,libc::MADV_POPULATE_READ)}==0;
 +        let overlay=Overlay::empty()?;
-+        Ok(Self{chunk,offset,span,home,overlay,dsa_ready})
++        Ok(Self{chunk,offset,span,home,overlay,dsa_ready,proof:None,recopied:std::cell::Cell::new([0;8])})
 +    }
 +    pub(crate) fn install(&self,dirty:&[u64])->io::Result<u64> {
++        if dirty.len()!=8 {return Err(invalid("promotion dirty bitmap length"))}
++        self.recopied.set(dirty.try_into().unwrap());
 +        let copied=recopy_pages(unsafe {self.home.ptr.cast::<u8>().add(self.span)},self.overlay.view.ptr.cast(),dirty);
 +        self.overlay.install(HVA+self.chunk as usize*CHUNK)?;Ok(copied)
 +    }
@@ -2153,10 +2222,46 @@
 +            crate::logger::error_unrestricted!("METAL_BGPROMOTE_MISMATCH {}",serde_json::json!({
 +                "chunk":self.chunk,"home_offset":self.offset,
 +                "gpa_pages":pages.iter().map(|p|self.chunk*512+*p as u64).collect::<Vec<_>>(),
-+                "guest_stopped":true}));
++                "guest_stopped":true,"source_va":self.home.ptr as usize+self.span,
++                "staging_va":self.overlay.view.ptr as usize,"guest_va":HVA+self.chunk as usize*CHUNK,
++                "arena_offset":self.overlay.slot*CHUNK,
++                "evidence":pages.iter().take(8).map(|page|self.mismatch_evidence(*page)).collect::<Vec<_>>() }));
 +            return Err(invalid("promotion DRAM/CXL mismatch; keep guest stopped"))
 +        }
 +        Ok(())
++    }
++    fn record_copy(&mut self,before:Vec<u64>) {
++        let source=page_hashes(unsafe {self.home.ptr.cast::<u8>().add(self.span)});
++        let target=page_hashes(self.overlay.view.ptr.cast());
++        crate::logger::info_unrestricted!("METAL_PROMOTION_COPY_JSON {}",serde_json::json!({
++            "chunk":self.chunk,"home_offset":self.offset,"source_va":self.home.ptr as usize+self.span,
++            "staging_va":self.overlay.view.ptr as usize,"arena_offset":self.overlay.slot*CHUNK,
++            "unequal_pages_at_return":source.iter().zip(&target).enumerate().filter_map(|(i,(a,b))|(a!=b).then_some(i)).collect::<Vec<_>>() }));
++        self.proof=Some(CopyProof{before,source,target});
++    }
++    fn mismatch_evidence(&self,page:usize)->serde_json::Value {
++        let source=unsafe {self.home.ptr.cast::<u8>().add(self.span+page*4096)};
++        let guest=(HVA+self.chunk as usize*CHUNK+page*4096) as *const u8;
++        let staging=unsafe {self.overlay.view.ptr.cast::<u8>().add(page*4096)};
++        let hash=page_hash(guest);let home_hash=page_hash(source);
++        let manifest=manifest_for_profile();
++        let matches=manifest.as_ref().map(|m|m.homes.iter().copied().filter(|offset| {
++            if *offset==u64::MAX {return false}
++            let span=m.ram_offset+*offset+page as u64*PAGE;
++            span.checked_add(PAGE).is_some_and(|end|end<=self.home.bytes as u64)
++                && unsafe {libc::memcmp(self.home.ptr.cast::<u8>().add(span as usize).cast(),guest.cast(),4096)==0}
++        }).take(8).collect::<Vec<_>>()).unwrap_or_default();
++        serde_json::json!({"page":page,"recopied":self.recopied.get()[page/64]&(1<<(page%64))!=0,
++            "dram_hash":hash,"home_hash":home_hash,"staging_hash":page_hash(staging),
++            "matching_current_homes_same_page":matches,
++            "current_home_offset":manifest.as_ref().and_then(|m|m.homes.get(self.chunk as usize)).copied(),
++            "dram_zero":unsafe {std::slice::from_raw_parts(guest,4096)}.iter().all(|b|*b==0),
++            "dram_first64":unsafe {std::slice::from_raw_parts(guest,64)},
++            "home_first64":unsafe {std::slice::from_raw_parts(source,64)},
++            "copy_return":self.proof.as_ref().map(|p|serde_json::json!({
++                "destination_before":p.before[page],"source_after":p.source[page],"destination_after":p.target[page],
++                "dram_equals_before":hash==p.before[page],"dram_equals_source_after":hash==p.source[page],
++                "dram_equals_destination_after":hash==p.target[page],"home_changed_after":home_hash!=p.source[page]}))})
 +    }
 +    pub(crate) fn commit(&self)->io::Result<()> {
 +        let mut guard=state().lock().unwrap();let a=guard.as_mut().unwrap();
@@ -2174,6 +2279,12 @@
 +        return_home(pool().lock().unwrap().as_mut().unwrap(),&self.home,self.span,self.offset)
 +    }
 +}
++// Hashes are diagnostic only; the correctness decision remains full-page memcmp.
++struct CopyProof {before:Vec<u64>,source:Vec<u64>,target:Vec<u64>}
++fn page_hash(page:*const u8)->u64 {
++    unsafe {std::slice::from_raw_parts(page,4096)}.iter().fold(0xcbf29ce484222325,|h,b|(h^u64::from(*b)).wrapping_mul(0x100000001b3))
++}
++fn page_hashes(base:*const u8)->Vec<u64> {(0..512).map(|p|page_hash(unsafe {base.add(p*4096)})).collect()}
 +// Page-wise memcmp keeps the diagnostic bounded to 512 page numbers per chunk.
 +fn promotion_mismatches(home:*const u8,dram:*const u8)->Vec<usize> {
 +    (0..512).filter(|p|unsafe {
@@ -2313,6 +2424,79 @@
 +        let view=View{ptr:map(&file,0,bytes,None,libc::MAP_SHARED).unwrap(),bytes};(file,view)
 +    }
 +    #[test]
++    fn arena_installed_slot_survives_drop_until_guest_remap_and_reuses_same_va() {
++        let arena=StagingArena::new(2*CHUNK).unwrap();
++        let (_file,guest)=memfd_view(CHUNK);
++        let first=arena.borrow().unwrap();let slot=first.slot;let va=first.view.ptr;
++        unsafe {std::ptr::write_bytes(first.view.ptr,0x31,CHUNK);}
++        first.install(guest.ptr as usize).unwrap();
++        assert!(first.install(guest.ptr as usize).is_err());drop(first);
++        assert!(!arena.slots.lock().unwrap().free.contains(&slot));
++        let second=arena.borrow().unwrap();assert_ne!(second.slot,slot);
++        assert!(arena.borrow().is_err());
++        unsafe {std::ptr::write_bytes(second.view.ptr,0x72,CHUNK);}
++        assert_eq!(unsafe {guest.ptr.cast::<u8>().read()},0x31);
++        // Match production: replace guest VMA first, then reclaim its slot.
++        let (replacement,_view)=memfd_view(CHUNK);
++        map_segments(&[(replacement,CHUNK as u64)],0,guest.ptr as usize,CHUNK).unwrap();
++        arena.reclaim(guest.ptr as usize,CHUNK);
++        let next=arena.borrow().unwrap();assert_eq!(next.slot,slot);assert_eq!(next.view.ptr,va);
++        unsafe {std::ptr::write_bytes(next.view.ptr,0x99,CHUNK);}
++        assert_eq!(unsafe {guest.ptr.cast::<u8>().read()},0);
++        drop(second);drop(next);
++        assert_eq!(arena.slots.lock().unwrap().free.len(),2);
++        assert!(arena.slots.lock().unwrap().installed.is_empty());
++    }
++    #[test]
++    fn arena_nonzero_file_offset_installs_correct_pages_and_cancel_returns_slot() {
++        let arena=StagingArena::new(2*CHUNK).unwrap();
++        let cancelled=arena.borrow().unwrap();let slot=cancelled.slot;
++        let overlay=arena.borrow().unwrap();assert_eq!(overlay.slot,1);
++        unsafe {std::ptr::write_bytes(overlay.view.ptr,0xa3,CHUNK);}
++        let (_file,guest)=memfd_view(CHUNK);overlay.install(guest.ptr as usize).unwrap();
++        assert!(unsafe {std::slice::from_raw_parts(guest.ptr.cast::<u8>(),CHUNK)}.iter().all(|b|*b==0xa3));
++        drop(cancelled);assert!(arena.slots.lock().unwrap().free.contains(&slot));
++        drop(overlay);assert_eq!(arena.slots.lock().unwrap().free.len(),1);
++        // Unmap the guest before reclaim; arena still owns its stable mapping.
++        let address=guest.ptr as usize;drop(guest);arena.reclaim(address,CHUNK);
++        assert_eq!(arena.slots.lock().unwrap().free.len(),2);
++    }
++    #[test]
++    fn copy_evidence_distinguishes_previous_target_source_change_and_missed_recopy() {
++        let (_file,source)=memfd_view(CHUNK);let (_target_file,target)=memfd_view(CHUNK);
++        unsafe {std::ptr::write_bytes(source.ptr,0x31,CHUNK);std::ptr::write_bytes(target.ptr,0x19,CHUNK);}
++        let old=page_hashes(target.ptr.cast());
++        let range=crate::dsa::CopyRange{source:source.ptr.cast(),target:target.ptr.cast(),populated:true};
++        unsafe {crate::dsa::copy(&[range]);}
++        let source_after=page_hashes(source.ptr.cast());let target_after=page_hashes(target.ptr.cast());
++        assert_ne!(old,target_after);assert_eq!(source_after,target_after);
++        unsafe {std::ptr::write_bytes(source.ptr,0x72,4096);}
++        assert_ne!(page_hash(source.ptr.cast()),source_after[0]);
++        assert_eq!(promotion_mismatches(source.ptr.cast(),target.ptr.cast()),vec![0]);
++        assert_eq!(recopy_pages(source.ptr.cast(),target.ptr.cast(),&[1,0,0,0,0,0,0,0]),1);
++        assert!(promotion_mismatches(source.ptr.cast(),target.ptr.cast()).is_empty());
++    }
++    #[test]
++    fn actual_promotion_evidence_checks_installed_alias_and_recopy_history() {
++        let (_file,view)=memfd_view(CHUNK);let home=Arc::new(view);
++        unsafe {std::ptr::write_bytes(home.ptr,0x31,CHUNK);}
++        let reserve=unsafe {libc::mmap(HVA as *mut _,CHUNK,libc::PROT_NONE,
++            libc::MAP_PRIVATE|libc::MAP_ANONYMOUS|libc::MAP_FIXED_NOREPLACE,-1,0)};
++        assert_ne!(reserve,libc::MAP_FAILED);let guest=View{ptr:reserve,bytes:CHUNK};
++        let mut batch=vec![Promotion::stage(0,0,0,home.clone()).unwrap()];
++        let before=page_hashes(batch[0].overlay.view.ptr.cast());copy_promotions(&mut batch);
++        batch[0].record_copy(before);batch[0].install(&[0;8]).unwrap();
++        unsafe {std::ptr::write_bytes(home.ptr,0x72,4096);}
++        let proof=batch[0].mismatch_evidence(0);
++        assert_eq!(proof["recopied"],false);assert_eq!(proof["copy_return"]["home_changed_after"],true);
++        assert_eq!(proof["copy_return"]["dram_equals_source_after"],true);
++        assert_eq!(proof["staging_hash"],proof["dram_hash"]);
++        assert_eq!(promotion_mismatches(home.ptr.cast(),guest.ptr.cast()),vec![0]);
++        assert_eq!(recopy_pages(home.ptr.cast(),batch[0].overlay.view.ptr.cast(),&[1,0,0,0,0,0,0,0]),1);
++        assert!(promotion_mismatches(home.ptr.cast(),guest.ptr.cast()).is_empty());
++        drop(batch);drop(guest);reclaim_staging(HVA,CHUNK);
++    }
++    #[test]
 +    fn prepared_batch_copies_actual_memfd_aliases_and_populates_staging() {
 +        let (_file,view)=memfd_view(2*CHUNK);
 +        unsafe {std::ptr::write_bytes(view.ptr,0x19,CHUNK);std::ptr::write_bytes(view.ptr.cast::<u8>().add(CHUNK),0xa3,CHUNK);}
@@ -2371,7 +2555,7 @@
 +        let mut pool=Pool{free:BTreeSet::from([3*CHUNK as u64])};
 +        let promoted=Promotion::stage(0,0,0,home.clone()).unwrap();
 +        let abandoned=Promotion::stage(1,CHUNK as u64,CHUNK,home.clone()).unwrap();
-+        let abandoned_fd=abandoned.overlay.file.as_raw_fd();
++        let abandoned_slot=abandoned.overlay.slot;let arena=abandoned.overlay.arena.clone();
 +        commit_promotion(&mut active,promoted.chunk,promoted.offset).unwrap();
 +        assert_eq!(read_owner(&active.metadata),owner_words(&active.manifest));
 +        assert_eq!(read_owner(&active.metadata)[7],homes_hash(&[u64::MAX,CHUNK as u64,2*CHUNK as u64]));
@@ -2380,8 +2564,8 @@
 +        assert!(!pool.free.contains(&0));
 +        return_home(&mut pool,&home,promoted.span,promoted.offset).unwrap();drop(promoted);
 +        let before=(active.manifest.homes.clone(),active.local.clone(),pool.free.clone());
-+        drop(abandoned); // Cancellation releases only the staged DRAM memfd/view.
-+        assert_eq!(unsafe {libc::fcntl(abandoned_fd,libc::F_GETFD)},-1);
++        drop(abandoned); // Cancellation returns only the uninstalled arena slot.
++        assert!(arena.slots.lock().unwrap().free.contains(&abandoned_slot));
 +        assert_eq!((active.manifest.homes.clone(),active.local.clone(),pool.free.clone()),before);
 +        assert_eq!(active.local,BTreeSet::from([0]));
 +        assert_eq!(pool.free,BTreeSet::from([0,3*CHUNK as u64]));
@@ -3055,7 +3239,7 @@
      type ConstructorArgs = MmioTransportConstructorArgs;
 --- /dev/null
 +++ b/src/vmm/src/dsa.rs
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,248 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Synchronous, dedicated SVA DSA batches for node0 CXL -> DRAM promotion only.
 +use std::fs::{File, OpenOptions};
@@ -3074,6 +3258,8 @@
 +#[repr(C,align(64))]
 +struct Completion(std::cell::UnsafeCell<[u8;64]>);
 +impl Completion {
++    fn reset(&self) {unsafe {self.0.get().write([0;64]);}}
++    fn snapshot(&self)->Vec<u8> {(0..32).map(|i|unsafe {self.0.get().cast::<u8>().add(i).read_volatile()}).collect()}
 +    fn completed(&self)->u32 {
 +        unsafe {self.0.get().cast::<u8>().add(4).cast::<u32>().read_volatile()}
 +    }
@@ -3093,7 +3279,14 @@
 +    d.0[24..32].copy_from_slice(&target.to_le_bytes());
 +    d.0[32..36].copy_from_slice(&count.to_le_bytes());d
 +}
-+struct Queue {file:Option<File>,portal:usize,max_batch:usize}
++// Stable allocations also avoid recycling descriptor/completion VAs between batches.
++struct Scratch {done:Completion,completions:Vec<Completion>,leaves:Vec<Descriptor>}
++impl Scratch {
++    fn new(n:usize)->Box<Self> {Box::new(Self{done:Completion(std::cell::UnsafeCell::new([0;64])),
++        completions:(0..n).map(|_|Completion(std::cell::UnsafeCell::new([0;64]))).collect(),
++        leaves:vec![Descriptor([0;64]);n]})}
++}
++struct Queue {file:Option<File>,portal:usize,max_batch:usize,scratch:Box<Scratch>}
 +impl Drop for Queue {
 +    fn drop(&mut self) {
 +        // VMA holds a file reference: unmap AND close before backing buffers die.
@@ -3124,7 +3317,7 @@
 +        let file=OpenOptions::new().read(true).write(true).open(path)?;
 +        let portal=unsafe {libc::mmap(std::ptr::null_mut(),4096,libc::PROT_WRITE,libc::MAP_SHARED,file.as_raw_fd(),0)};
 +        if portal==libc::MAP_FAILED {return Err(io::Error::last_os_error())}
-+        Ok(Self{file:Some(file),portal:portal as usize,max_batch})
++        Ok(Self{file:Some(file),portal:portal as usize,max_batch,scratch:Scratch::new(max_batch)})
 +    }
 +    fn submit(&self,top:&Descriptor) {
 +        unsafe {
@@ -3151,7 +3344,19 @@
 +pub(crate) struct CopyRange {pub source:*const u8,pub target:*mut u8,pub populated:bool}
 +#[derive(Default)]
 +pub(crate) struct CopyStats {pub copy_ns:u64,pub dsa_fallbacks:u64}
-+fn needs_fallback(parent:u8,leaf:u8)->bool {parent!=SUCCESS || leaf!=SUCCESS}
++// Intel DSA 8.2.4: fully completed memmove reports ZERO bytes_completed.
++// Partial/page-fault statuses are always rejected, including BOF failures; never
++// interpret bytes_completed==CHUNK as success or resume an incomplete DMA here.
++fn needs_fallback(parent:u8,leaf:u8,bytes:u32)->bool {parent!=SUCCESS || leaf!=SUCCESS || bytes!=0}
++fn batch_ok(done:&Completion,leaves:&[Completion],descriptors:&[Descriptor],n:usize)->bool {
++    done.status()==SUCCESS && done.completed()==n as u32
++        && leaves[..n].iter().zip(&descriptors[..n]).all(|(c,d)| {
++            let status=c.status();
++            // NOOP has no bytes_completed contract; its unused fields may hold
++            // any value. Only MEMMOVE's successful byte count must be zero.
++            status==SUCCESS && (d.0[7]!=3 || !needs_fallback(SUCCESS,status,c.completed()))
++        })
++}
 +unsafe fn cpu(range:&CopyRange) {unsafe {std::ptr::copy_nonoverlapping(range.source,range.target,CHUNK);}}
 +/// Caller owns populated, disjoint source/destination ranges through completion.
 +/// No DMA can outlive this function, including error and timeout fallback.
@@ -3163,34 +3368,55 @@
 +    let start=Instant::now();let mut fallbacks=0;
 +    let mut at=0;
 +    while at<ranges.len() {
-+        let Some(queue)=engine.queue.as_ref() else {
++        let Some(queue)=engine.queue.as_mut() else {
 +            for range in &ranges[at..] {unsafe {cpu(range);}}
 +            if engine.requested {fallbacks+=(ranges.len()-at) as u64;}
 +            break
 +        };
 +        let count=(ranges.len()-at).min(queue.max_batch);let n=count.max(2);
-+        // Vec storage is aligned, zeroed/prefaulted, and never resized after submit.
-+        let done=Completion(std::cell::UnsafeCell::new([0;64]));
-+        let completions:Vec<_>=(0..n).map(|_|Completion(std::cell::UnsafeCell::new([0;64]))).collect();
-+        let leaves:Vec<_>=(0..n).map(|i| {
-+            if i<count && ranges[at+i].populated {let r=&ranges[at+i];descriptor(3,&completions[i],r.source as u64,r.target as u64,CHUNK as u32)}
-+            else {descriptor(0,&completions[i],0,0,0)} // batch needs >=2 descriptors
-+        }).collect();
-+        let top=descriptor(1,&done,leaves.as_ptr() as u64,0,n as u32);
++        let scratch=&mut queue.scratch;
++        scratch.done.reset();
++        for i in 0..n {
++            scratch.completions[i].reset();
++            scratch.leaves[i]=if i<count && ranges[at+i].populated {
++                let r=&ranges[at+i];descriptor(3,&scratch.completions[i],r.source as u64,r.target as u64,CHUNK as u32)
++            } else {descriptor(0,&scratch.completions[i],0,0,0)};
++        }
++        let top=descriptor(1,&scratch.done,scratch.leaves.as_ptr() as u64,0,n as u32);
++        static SEQUENCE:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
++        let sequence=SEQUENCE.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
++        let proof=std::env::var_os("FC_METAL_PROOF").is_some();
++        if proof {crate::logger::info_unrestricted!("METAL_DSA_SUBMIT_JSON {}",serde_json::json!({
++            "sequence":sequence,"at":at,"count":count,"portal_va":queue.portal,"descriptor":top.0.as_slice()}));}
 +        queue.submit(&top);
 +        let deadline=Instant::now()+Duration::from_secs(30);
-+        while done.status()==0 && Instant::now()<deadline {std::hint::spin_loop();}
-+        let status=done.status();
-+        let parent=if status==SUCCESS && done.completed()!=n as u32 {0xff} else {status};
-+        let bad=parent!=SUCCESS || completions[..count].iter().any(|c|c.status()!=SUCCESS);
-+        if bad {
++        let scratch=&queue.scratch;
++        while scratch.done.status()==0 && Instant::now()<deadline {std::hint::spin_loop();}
++        let parent=scratch.done.status();
++        let bad=!batch_ok(&scratch.done,&scratch.completions,&scratch.leaves,n);
++        // A failed/incomplete batch must be drained before CPU recopy, diagnostics
++        // of mutable device records, reuse, or dropping ANY DMA backing buffers.
++        // Move scratch out first: Queue drop must not free it before WQ drain.
++        let scratch=if bad {
 +            crate::logger::warn_unrestricted!("DSA batch failed status={parent}; draining WQ before CPU fallback");
-+            // Batch faults can leave later leaves unexecuted. Drain before any
-+            // fallback, reading leaf results, or freeing descriptors/completions.
-+            drop(engine.queue.take());
++            let mut failed=engine.queue.take().unwrap();
++            let records=std::mem::replace(&mut failed.scratch,Scratch::new(0));
++            drop(failed);Some(records)
++        } else {None};
++        let records=scratch.as_deref().unwrap_or_else(||engine.queue.as_ref().unwrap().scratch.as_ref());
++        if proof || bad {
++            crate::logger::info_unrestricted!("METAL_DSA_COMPLETE_JSON {}",serde_json::json!({
++                "sequence":sequence,"parent":records.done.snapshot(),"parent_va":&records.done as *const _ as usize,
++                "drained":bad,"address_space":"SVA process VA; no physical IOVA read",
++                "leaves":(0..n).map(|i|serde_json::json!({"index":at+i,
++                    "source_va":if i<count {ranges[at+i].source as usize} else {0},
++                    "target_va":if i<count {ranges[at+i].target as usize} else {0},
++                    "descriptor_va":&records.leaves[i] as *const _ as usize,"descriptor":records.leaves[i].0.as_slice(),
++                    "completion_va":&records.completions[i] as *const _ as usize,"completion":records.completions[i].snapshot(),
++                    "bytes_completed":records.completions[i].completed()})).collect::<Vec<_>>()}));
 +        }
 +        for i in 0..count {
-+            if !ranges[at+i].populated || needs_fallback(parent,completions[i].status()) {
++            if bad || !ranges[at+i].populated {
 +                unsafe {cpu(&ranges[at+i]);} fallbacks+=1;
 +            }
 +        }
@@ -3214,8 +3440,38 @@
 +        assert_eq!(u32::from_le_bytes(d.0[32..36].try_into().unwrap()),CHUNK as u32);
 +        let batch=descriptor(1,&done,0x1000,0,2);
 +        assert_eq!(u32::from_le_bytes(batch.0[4..8].try_into().unwrap()),0x0100000c);
-+        assert!(!needs_fallback(1,1));
-+        for (parent,leaf) in [(0,0),(3,1),(1,3),(1,0),(6,0)] {assert!(needs_fallback(parent,leaf));}
++        assert!(!needs_fallback(1,1,0));
++        assert!(needs_fallback(1,1,CHUNK as u32));
++        for (parent,leaf) in [(0,0),(3,1),(1,3),(1,0),(6,0)] {assert!(needs_fallback(parent,leaf,0));}
++    }
++    #[test]
++    fn actual_batch_validation_checks_every_leaf_and_success_zero_byte_contract() {
++        let mut scratch=Scratch::new(3);
++        let set=|c:&Completion,status:u8,bytes:u32|unsafe {
++            let raw=c.0.get().cast::<u8>();raw.write(status);raw.add(4).cast::<u32>().write(bytes);
++        };
++        set(&scratch.done,1,3);
++        for (i,c) in scratch.completions.iter().enumerate() {
++            set(c,1,0);scratch.leaves[i]=descriptor(3,c,0,0,CHUNK as u32);
++        }
++        assert!(batch_ok(&scratch.done,&scratch.completions,&scratch.leaves,3));
++        for status in [0,3,4,6,0x1f,0x83] {
++            set(&scratch.completions[2],status,4096);
++            assert!(!batch_ok(&scratch.done,&scratch.completions,&scratch.leaves,3));
++            assert_eq!(scratch.completions[2].completed(),4096);
++        }
++        set(&scratch.completions[2],1,CHUNK as u32);
++        assert!(!batch_ok(&scratch.done,&scratch.completions,&scratch.leaves,3));
++        set(&scratch.completions[2],1,0);set(&scratch.done,1,2);
++        assert!(!batch_ok(&scratch.done,&scratch.completions,&scratch.leaves,3));
++        set(&scratch.done,1,3);
++        scratch.leaves[2]=descriptor(0,&scratch.completions[2],0,0,0);
++        set(&scratch.completions[2],1,0xdeadbeef);
++        assert!(batch_ok(&scratch.done,&scratch.completions,&scratch.leaves,3));
++        set(&scratch.completions[2],3,0);
++        assert!(!batch_ok(&scratch.done,&scratch.completions,&scratch.leaves,3));
++        scratch.done.reset();assert_eq!(scratch.done.status(),0);assert_eq!(scratch.done.completed(),0);
++        assert_eq!(scratch.done.snapshot(),vec![0;32]);
 +    }
 +    #[test]
 +    fn actual_cpu_copy_and_no_queue_fallback() {
@@ -3744,7 +4000,7 @@
 +    }
 +    let mut dsa_fallbacks=0;
 +    let mut prepare_ns=0;
-+    let node0:Vec<_>=target.difference(&current).copied().filter(|c|*c<n0 && crate::dsa::engine()=="dsa").collect();
++    let node0:Vec<_>=target.difference(&current).copied().filter(|c|*c<n0).collect();
 +    let prepare=Instant::now();
 +    let mut batch=node0.iter().map(|c|crate::cxl_ram::stage_promotion(*c)).collect::<io::Result<Vec<_>>>()?;
 +    if !batch.is_empty() {prepare_ns=prepare.elapsed().as_nanos() as u64;}
