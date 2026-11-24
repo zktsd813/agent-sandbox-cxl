@@ -770,7 +770,7 @@ def preflight(a,ready=False):
                 if row['modules'].get(name,{}).get('refcount')!='0':failures.append(role+': '+name+' missing or in use')
         if ready and row['modules'].get('kvm_intel',{}).get('refcount')!='0':failures.append(role+': kvm_intel refcount not zero')
         if ready and set(row['modules'].get('kvm',{}).get('holders',[]))-{'kvm_intel'}:failures.append(role+': unexpected KVM struct consumer')
-        if ready and len({tuple(v[:2]) for v in row['cpu_topology'].values()})!=4:failures.append(role+': controller/vCPU cores are siblings')
+        if ready and len({tuple(v[:2]) for v in row['cpu_topology'].values()})!=len(row['cpu_topology']):failures.append(role+': controller/vCPU cores are siblings')
         if ready and row['modules'].get('kvm_intel',{}).get('refcount')!='0':failures.append(role+': KVM Intel is in use')
         if ready and 'pool_memory_module' in row['modules']:failures.append(role+': remove obsolete mapper before run')
         if ready and 'kvm_amd' in row['modules']:failures.append(role+': kvm_amd with old struct layout loaded')
