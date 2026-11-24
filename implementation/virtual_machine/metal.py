@@ -319,9 +319,11 @@ def inspect_host(devices, bundle, budget_gib, flush_spec="4"):
         microcode=sorted(set(re.findall(r'^microcode\s*:\s*(\S+)',Path('/proc/cpuinfo').read_text(),re.M))),
         smt_active=text('/sys/devices/system/cpu/smt/active'),smt_control=text('/sys/devices/system/cpu/smt/control'),loadavg=text('/proc/loadavg'),numa=text('/sys/devices/system/node/node0/meminfo'),
         processes=[],dax={},modules={},hashes={},failures=[])
-    free=re.search(r'MemFree:\s+(\d+)',result['numa'])
+    free=re.search(r'MemFree:\s+(\d+)',result['numa']);clean=re.search(r'Inactive\(file\):\s+(\d+)',result['numa'])
     result['node0_free_kib']=int(free[1]) if free else 0
-    if result['node0_free_kib']<(budget_gib+4)*1024**2: result['failures'].append('node0 memory below budget + 4GiB')
+    # Inactive page cache is reclaimed on demand under --membind=0; count it toward the budget.
+    result['node0_available_kib']=result['node0_free_kib']+(int(clean[1]) if clean else 0)
+    if result['node0_available_kib']<(budget_gib+4)*1024**2: result['failures'].append('node0 memory below budget + 4GiB')
     for line in command('ps','-eo','pid,ppid,comm,args').splitlines()[1:]:
         fields=line.split(None,3)
         if len(fields)>2 and (fields[2]=='firecracker' or fields[2].startswith('qemu-system')): result['processes'].append(line)
