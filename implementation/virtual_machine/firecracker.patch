@@ -2056,7 +2056,7 @@ diff --git a/src/vmm/src/noncoherent.rs b/src/vmm/src/noncoherent.rs
 new file mode 100644
 --- /dev/null
 +++ b/src/vmm/src/noncoherent.rs
-@@ -0,0 +1,646 @@
+@@ -0,0 +1,654 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Opt-in dirty ledger and a stopped-boundary lab oracle. Never enabled by default.
 +use std::fs::{File, OpenOptions};
@@ -2383,19 +2383,21 @@ new file mode 100644
 +    boundary(mem,4,0,Some(ledger))
 +}
 +fn preinvalidate_identity(id: Identity, hva: u64) -> io::Result<()> {
-+    wait_release()?;
++    let release_clean=release_clean_ready()?;
 +    with_shared(id,|s| {
 +        let header_lines=s.cache_metadata(LOG,64,true); fence(true);
 +        let epoch=s.header()?-1;
 +        s.inv_from=s.consumed; s.inv_to=epoch; s.epoch=epoch;
 +        let start=Instant::now(); s.inv_requested=s.replay(epoch)?;
 +        s.read_ns=start.elapsed().as_nanos() as u64;
-+        let start=Instant::now(); s.inv=s.maintain(&s.inv_requested,true)?;
++        let start=Instant::now();
++        if release_clean {s.inv=s.inv_requested.clone();s.ram_inv_lines.set(0);}
++        else {s.inv=s.maintain(&s.inv_requested,true)?;}
 +        s.inv_ns=start.elapsed().as_nanos() as u64;
 +        s.read_lines+=header_lines;
 +        s.consume(epoch)?;
 +        crate::logger::info_unrestricted!("NONCOHERENT_JSON {}",serde_json::json!({
-+            "event":"preinvalidate","epoch":epoch,"from":s.inv_from,"log_read_ns":s.read_ns,"invalidate_ns":s.inv_ns,
++            "event":"preinvalidate","epoch":epoch,"from":s.inv_from,"release_clean":release_clean,"lines":s.ram_inv_lines.get(),"log_read_ns":s.read_ns,"invalidate_ns":s.inv_ns,
 +            "pages":s.inv.iter().map(|b|b.count_ones() as u64).sum::<u64>()}));
 +        Ok(())
 +    })?;
@@ -2642,6 +2644,11 @@ new file mode 100644
 +    if let Some(worker)=state.worker.take() {worker.join().map_err(|_|invalid("release flush panic"))??;state.clean=true;}
 +    Ok(())
 +}
++// Preinvalidate may use the receipt, but only import consumes it.
++fn release_clean_ready()->io::Result<bool> {
++    wait_release()?;
++    Ok(RELEASE_CLEAN.lock().unwrap().clean)
++}
 +fn take_release_clean()->io::Result<bool> {
 +    wait_release()?;
 +    let mut state=RELEASE_CLEAN.lock().unwrap();let clean=state.clean;state.clean=false;Ok(clean)
@@ -2698,7 +2705,8 @@ new file mode 100644
 +    fn clean_receipt_waits_and_is_consumed_once() {
 +        let mut state=RELEASE_CLEAN.lock().unwrap();
 +        state.clean=false;state.worker=Some(std::thread::spawn(||{std::thread::sleep(Duration::from_millis(5));Ok(())}));drop(state);
-+        assert!(take_release_clean().unwrap());assert!(!take_release_clean().unwrap());
++        assert!(release_clean_ready().unwrap());assert!(release_clean_ready().unwrap());
++        assert!(take_release_clean().unwrap());assert!(!release_clean_ready().unwrap());assert!(!take_release_clean().unwrap());
 +        RELEASE_CLEAN.lock().unwrap().worker=Some(std::thread::spawn(||Err(invalid("injected flush failure"))));
 +        assert!(take_release_clean().is_err());assert!(!take_release_clean().unwrap());
 +    }

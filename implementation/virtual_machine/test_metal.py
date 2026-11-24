@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import mmap
 import os
 from pathlib import Path
 import socket
@@ -65,6 +66,7 @@ class MetalTests(unittest.TestCase):
             self.assertGreater(row['stop_ns'],0)
             self.assertEqual(row['endpoint'],'guest_ack')
         self.assertTrue(result['guest_fifo_event'])
+        self.assertTrue(all(r['preclean']['peer']['release_clean'] and r['ram_maintenance']['import_lines']==0 for r in result['hops'][1:]))
 
     def test_agent_rejects_foreign_tokens_and_unknown_commands(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -115,7 +117,7 @@ class MetalTests(unittest.TestCase):
         b['hashes']={'disk':'y'};self.assertIn('host mismatch: hashes',metal.compare_hosts(a,b))
 
     def test_suite_order_and_400_hop_blocks(self):
-        cases=metal.suite_cases();names=[name for name,_ in cases]
+        cases=metal.suite_cases()[:29];names=[name for name,_ in cases]
         self.assertEqual(names[:5],['smoke','dirty-1','dirty-2','race-2','tier-smoke'])
         self.assertEqual(len(cases),29)
         self.assertTrue(all(name.startswith('fault-') for name in names[5:10]))
@@ -124,6 +126,52 @@ class MetalTests(unittest.TestCase):
             self.assertEqual([row['baseline'] for _,row in cases[i:i+4]],[False,True,False,True])
         self.assertTrue(all(row['preclean'] for _,row in cases[21:25]))
         self.assertTrue(all(row['release_invalidate'] for _,row in cases[25:29]))
+
+    def test_dirty_size_and_guest_reservation_bounds(self):
+        for size in [0,1,4,16,64,256,1024]:
+            self.assertEqual(metal.dirty_mib(str(size)),size)
+            expected=' memmap=2M$64M'+(f' memmap={size}M$128M' if size else '')
+            self.assertEqual(metal.guest_reservations('dirty',size,2048),expected)
+        for value in ['-1','1025']:
+            with self.assertRaises(metal.argparse.ArgumentTypeError):metal.dirty_mib(value)
+        with self.assertRaises(RuntimeError):metal.guest_reservations('dirty',1024,1024)
+        with self.assertRaises(RuntimeError):metal.guest_reservations('race',0,64)
+        self.assertEqual(metal.guest_reservations('race',256,2048),' memmap=2M$64M')
+
+    def test_combo_cli_and_hop_receipts(self):
+        argv=['metal.py','run','--devices','dax62.0','dax63.0','--ram-device','dax62.0','--ram-offset','0','--memory-mib','2048',
+              '--ept-device','dax63.0','--ept-offset','0','--metadata-device','dax63.0','--metadata-offset',str(16*metal.MIB),
+              '--bundle','/tmp/bundle','--root-evidence','/tmp/root.json','--output','/tmp/out','--preclean','--release-invalidate']
+        for size in [0,4,1024]:
+            with patch.object(metal.sys,'argv',argv+['--dirty-mib',str(size)]):a=metal.arguments()
+            self.assertTrue(a.preclean and a.release_invalidate);self.assertEqual(a.dirty_mib,size)
+        with patch.object(metal.sys,'argv',argv):self.assertEqual(metal.arguments().dirty_mib,256)
+        row=dict(ram_export=dict(lines=64),receiver=dict(ram_import=dict(lines=0,release_clean=True)))
+        self.assertEqual(metal.ram_receipt(row,True,True,True)['import_lines'],0)
+        for lines,clean in [(64,True),(0,False)]:
+            row['receiver']['ram_import'].update(lines=lines,release_clean=clean)
+            with self.assertRaises(RuntimeError):metal.ram_receipt(row,True,True,True)
+
+    def test_only_regex_filters_and_refuses_empty_or_invalid(self):
+        correct=metal.select_suite_cases(r'^v2-(dirty|race|fault)-')
+        timing=metal.select_suite_cases(r'^v2-time-')
+        self.assertEqual(len(correct),3);self.assertEqual(len(timing),48)
+        self.assertEqual([name for name,_ in metal.select_suite_cases('^smoke$')],['smoke'])
+        for pattern in ['[','^missing$']:
+            with self.assertRaises(RuntimeError):metal.select_suite_cases(pattern)
+        self.assertEqual(len(metal.select_suite_cases('.*')),80)
+
+    def test_v2_cases_keep_abab_modes_sizes_and_fixed_iterations(self):
+        cases=metal.v2_cases();self.assertEqual(len(cases),51)
+        self.assertEqual([name for name,_ in cases[:3]],['v2-dirty-2-combo','v2-race-2-combo','v2-fault-release-invalidate-combo'])
+        self.assertTrue(all(r['hashes'] and r['preclean'] and r['release_invalidate'] and r['iterations']==200 for _,r in cases[:3]))
+        timing=cases[3:];self.assertEqual(sum(r['iterations']*2 for _,r in timing),12800)
+        for i in range(0,len(timing),4):
+            block=timing[i:i+4]
+            self.assertEqual([n.rsplit('-',1)[1] for n,_ in block],['A1','B1','A2','B2'])
+            self.assertEqual([r['baseline'] for _,r in block],[False,True,False,True])
+        self.assertEqual({r['dirty_mib'] for _,r in timing},{0,4,16,64,256})
+        self.assertTrue(all(r['measure'] and not r['hashes'] and r['vcpus']==2 and r['flush_cpus']=='4' for _,r in timing))
 
     def test_initialization_rejects_open_devices_and_visibility_errors(self):
         from types import SimpleNamespace
@@ -140,6 +188,68 @@ class MetalTests(unittest.TestCase):
             with patch.object(metal,'remote_run',return_value=Path(tmp)),patch.object(metal,'remote_command',side_effect=lambda _,argv:argv),patch.object(metal,'assert_idle') as idle,patch.object(metal,'initialize_host') as reset:
                 with self.assertRaises(subprocess.CalledProcessError):metal.initialize_run(a,{})
                 idle.assert_not_called();reset.assert_not_called()
+
+class HeartbeatPayloadTests(unittest.TestCase):
+    """Run the real C loop; link-wrap /dev/mem open to a private sparse file."""
+    @classmethod
+    def setUpClass(cls):
+        cls.temp=tempfile.TemporaryDirectory();root=Path(cls.temp.name);cls.binary=root/'heartbeat'
+        wrapper=root/'open.c'
+        wrapper.write_text('''#include <fcntl.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+int __real_open(const char *, int, ...);
+int __wrap_open(const char *path, int flags, ...) {
+    mode_t mode=0;
+    if (flags & O_CREAT) {va_list args;va_start(args,flags);mode=va_arg(args,int);va_end(args);}
+    if (!strcmp(path,"/dev/mem")) path=getenv("CXL_TEST_MEMORY");
+    return __real_open(path,flags,mode);
+}
+''')
+        # The ABI header is extracted from the tracked patch, without source caches.
+        patch_text=(metal.HERE/'kvm-dax-state.patch').read_text()
+        section=patch_text.split('+++ b/include/uapi/linux/kvm_dax.h\n',1)[1].split('diff --git ',1)[0]
+        header=root/'kvm_dax.h';header.write_text('\n'.join(line[1:] for line in section.splitlines() if line.startswith('+'))+'\n')
+        subprocess.run(['gcc','-O2','-Wall','-Wextra','-Werror','-static','-pthread',
+                        f'-DCXL_KVM_DAX_HEADER="{header}"',str(metal.HERE/'shared_probe.c'),str(wrapper),
+                        '-Wl,--wrap=open','-o',str(cls.binary)],check=True)
+    @classmethod
+    def tearDownClass(cls):cls.temp.cleanup()
+
+    def test_zero_small_and_one_gib_payload_across_epochs(self):
+        for size in [0,4,1024]:
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as tmp:
+                backing=Path(tmp)/'memory'
+                with backing.open('wb') as f:f.truncate((128+size)*metal.MIB+4096)
+                env=dict(os.environ,CXL_TEST_MEMORY=str(backing),LAB_HEARTBEAT_DIRTY_MIB=str(size),
+                         LAB_HEARTBEAT_DIRTY_LINES='64',LAB_HEARTBEAT_DIRTY_MODE='write',LAB_HEARTBEAT_VCPUS='1')
+                with backing.open('r+b') as f, mmap.mmap(f.fileno(),0) as memory:
+                    memory[128*metal.MIB:128*metal.MIB+4096]=bytes([0xa5])*4096
+                    proc=subprocess.Popen([self.binary,'heartbeat','A','2','1'],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+                    try:
+                        self.assertEqual(proc.stdout.readline().strip(),f'L2_DIRTY_READY mib={size}')
+                        for epoch in [1,2]:
+                            struct.pack_into('Q',memory,64*metal.MIB+16,epoch)
+                            deadline=time.monotonic()+30
+                            while struct.unpack_from('Q',memory,64*metal.MIB+136)[0]!=epoch:
+                                self.assertIsNone(proc.poll());self.assertLess(time.monotonic(),deadline);time.sleep(.001)
+                            self.assertEqual(struct.unpack_from('Q',memory,64*metal.MIB+40)[0],0)
+                            if size:
+                                last=(size*metal.MIB//4096-1)*512+63*8
+                                self.assertEqual(struct.unpack_from('Q',memory,128*metal.MIB+last*8)[0],last^epoch)
+                            else:self.assertEqual(memory[128*metal.MIB:128*metal.MIB+4096],bytes([0xa5])*4096)
+                    finally:
+                        proc.terminate();proc.communicate(timeout=10)
+
+    def test_invalid_payload_sizes_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            backing=Path(tmp)/'memory'
+            with backing.open('wb') as f:f.truncate(129*metal.MIB)
+            for value in ['-1','1025','junk','4x','']:
+                env=dict(os.environ,CXL_TEST_MEMORY=str(backing),LAB_HEARTBEAT_DIRTY_MIB=value,LAB_HEARTBEAT_VCPUS='1')
+                p=subprocess.run([self.binary,'heartbeat','A','2','1'],env=env,capture_output=True,text=True,timeout=5)
+                self.assertNotEqual(p.returncode,0);self.assertIn('Unsupported controlled dirty size',p.stderr)
 
 class ProbeTests(unittest.TestCase):
     @classmethod

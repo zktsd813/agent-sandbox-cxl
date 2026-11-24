@@ -223,3 +223,38 @@ runner는 자기 agent를 종료하고 기존 PID+starttime 검사로 양쪽 자
 그 뒤 앞의 stock-module 복구 절차를 따른다. orphan이 남으면 worker의 fc.pid와 /proc starttime을
 운영자가 대조한 뒤 그 PID만 종료한다. 양쪽 VM/fd/장치 사용자0 확인 후 새 output 경로에서
 초기화한다. 이전 epoch/clean 표시나 TCP 연결은 재사용하지 않는다. crash recovery/동시 claim은 없다.
+
+## 27d v2 선택 실행
+
+27d의 독립 bundle은 `20261124-v2/bundle`, bud04는 `v2-20261124/{code,bundle}`다.
+27c lane 변경은 포함하지 않는다. `--dirty-mib N`은0..1024(기본256), 0은 payload 없는
+heartbeat이며 예약 범위는 실행 전 검사한다. `--preclean --release-invalidate` 조합을 지원한다.
+두 옵션의 범위와 fault 검출 조건은 [NONCOHERENT.md](NONCOHERENT.md)의27d 절을 따른다.
+
+`suite --only REGEX`는 case 이름에 regex search를 적용한다. invalid regex나0개 선택은
+VM/remote run 생성 전 거절한다. 옵션 생략은 기존29개와 v2의51개를 모두 실행한다.
+기존 case의 옵션과 순서는 그대로다. v2 정확성3개는 hashes·2vCPU·200 iteration이며,
+시간48개는 hashes off·2vCPU·CPU4 한 개, 각 설정 adopt/빈EPT A1 B1 A2 B2 순서다.
+256MiB는 base/preclean/release-invalidate/combo 각200 iteration,
+0/4/16/64MiB는 base/combo 각100 iteration이다. iteration은 왕복이므로 총12,800hop이다.
+
+운영자 root shell의 기존 P/H/N 변수와 module/root 검사 절차를 사용하되 경로를 바꾼다.
+27d worktree를 독립 실행하는 명령이며, 27c와 병합 후에는 그 checkout의 V를 지정한다.
+
+```bash
+V=/home/ijkim/agent-sandbox-cxl-wt/27d/implementation/virtual_machine
+M=$V/.local/metal/20261124-v2
+R=/home/ijkim/agent-sandbox-cxl-metal/v2-20261124
+H=(--peer bud04 --ssh-command 'runuser -u ijkim -- ssh' --remote-exec-prefix 'sudo -n' --remote-root "$R")
+# root evidence는 기존 runbook대로 새 M/root.json에 생성한다.
+"${N[@]}" python3 "$V/metal.py" suite "${P[@]}" "${H[@]}" --bundle "$M/bundle" \
+  --root-evidence "$M/root.json" --only '^v2-(dirty|race|fault)-' \
+  --output "$M/v2-correct-01" > "$M/v2-correct-01.log" 2>&1
+"${N[@]}" python3 "$V/metal.py" suite "${P[@]}" "${H[@]}" --bundle "$M/bundle" \
+  --root-evidence "$M/root.json" --only '^v2-time-' \
+  --output "$M/v2-time-01" > "$M/v2-time-01.log" 2>&1
+```
+
+예상 시간은 `.codex-runs/27d.report.md`의 계산을 참조한다. hashes fault가 검출되지 않거나
+warm combo import RAM line 수가0이 아니면 중단한다. source의 preclean 이후 잔여 dirty는
+실제 line 수로 보고하며, idle도 kernel/heartbeat 때문에 전체 RAM 정리가0임을 뜻하지 않는다.
