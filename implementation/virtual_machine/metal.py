@@ -248,6 +248,14 @@ class Agent:
             save(self.directory/'timeout-diagnostics.json',result)
             try:result['api']=api(self.directory,'/actions','PUT',dict(action_type='VcpuDiagnostics'),timeout=10)
             except Exception as e:result['api_error']=str(e)
+            try:
+                result['uart']=[]
+                for line in (self.directory/'vmm.log').read_text(errors='replace').splitlines():
+                    if 'VCPU_DIAGNOSTICS_JSON ' not in line:continue
+                    row=json.loads(line.split('VCPU_DIAGNOSTICS_JSON ',1)[1])
+                    if row.get('uart') is not None:result['uart'].append(dict(phase=row['phase'],**row['uart']))
+                result['uart']=result['uart'][-2:]
+            except Exception as e:result['uart_error']=str(e)
             save(self.directory/'timeout-diagnostics.json',result)
     def peer_loop(self):
         try:

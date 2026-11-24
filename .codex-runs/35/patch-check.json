@@ -1,0 +1,14 @@
+{
+  "files": 34,
+  "fuzz": 0,
+  "apply_reverse_apply": true,
+  "byte_equal": true,
+  "changed_source_files": [
+    "src/vmm/src/devices/legacy/mod.rs",
+    "src/vmm/src/devices/legacy/serial.rs",
+    "src/vmm/src/lib.rs"
+  ],
+  "shared_inodes_with_33_fc": [],
+  "unowned_patch_sections_byte_identical": true,
+  "patch_sha256": "6c4a9f3b62a9801239710c39a1576ffc4a2d45872ace2ec14c1be966f2cdcb1a"
+}
