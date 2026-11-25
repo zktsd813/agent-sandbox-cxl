@@ -4816,9 +4816,9 @@
 +// io-wq defaults to cpu_possible_mask, independently of taskset. Initialize
 +// the submitting thread's context without SQEs, then constrain its workers.
 +// Used at ring creation for metal and tests, never on a promotion boundary.
-+fn constrain_iowq()->std::io::Result<()> {
++fn constrain_iowq(num_entries:u32)->std::io::Result<()> {
 +    let mut params=io_uring_params::default();
-+    let fd=SyscallReturnCode(unsafe {libc::syscall(libc::SYS_io_uring_setup,1u32,&mut params)})
++    let fd=SyscallReturnCode(unsafe {libc::syscall(libc::SYS_io_uring_setup,num_entries,&mut params)})
 +        .into_result()? as RawFd;
 +    let file=unsafe {File::from_raw_fd(fd)};
 +    // Empty SQ: to_submit=1 initializes io_uring_task/io_wq, submits no work.
@@ -4840,7 +4840,7 @@
          eventfd: Option<RawFd>,
      ) -> Result<Self, IoUringError> {
 +        if cfg!(test) || crate::cxl_ram::enabled() {
-+            constrain_iowq().map_err(IoUringError::Setup)?;
++            constrain_iowq(num_entries).map_err(IoUringError::Setup)?;
 +        }
          let mut params = io_uring_params {
              // Create the ring as disabled, so that we may register restrictions.
