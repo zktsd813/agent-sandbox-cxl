@@ -1,0 +1,47 @@
+[
+  {
+    "label": "correct-cpu-saving-lane1",
+    "lane": 1,
+    "name": "numa-bg-correct-cpu-saving",
+    "iterations": 50,
+    "hashes": true,
+    "guest_debug": true,
+    "engine": "dsa"
+  },
+  {
+    "label": "time-arm1-cpu5",
+    "lane": 0,
+    "name": "numa-bg-time-cpu-saving-arm1",
+    "iterations": 25,
+    "hashes": false,
+    "guest_debug": false,
+    "engine": "cpu"
+  },
+  {
+    "label": "time-arm2-cpu1",
+    "lane": 0,
+    "name": "numa-bg-time-cpu-saving-arm2",
+    "iterations": 25,
+    "hashes": false,
+    "guest_debug": false,
+    "engine": "cpu"
+  },
+  {
+    "label": "time-arm3-dsa-sleep",
+    "lane": 0,
+    "name": "numa-bg-time-cpu-saving-arm3",
+    "iterations": 25,
+    "hashes": false,
+    "guest_debug": false,
+    "engine": "dsa"
+  },
+  {
+    "label": "time-arm4-dsa-spin",
+    "lane": 0,
+    "name": "numa-bg-time-cpu-saving-arm4",
+    "iterations": 25,
+    "hashes": false,
+    "guest_debug": false,
+    "engine": "dsa"
+  }
+]

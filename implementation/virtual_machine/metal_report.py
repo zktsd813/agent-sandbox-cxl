@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import statistics
 
-MARKERS = ['RESTORE_TIMING', 'NONCOHERENT_JSON', 'METAL_HASH_JSON', 'GUEST_ACK_JSON', 'EPT_TIER_JSON', 'EPT_BGPROMOTE_JSON', 'EPT_BGPROMOTE_BATCH_JSON', 'METAL_BGPROMOTE_VERIFY_JSON', 'NODE0_BENCH_JSON', 'GUEST_NUMA_JSON']
+MARKERS = ['RESTORE_TIMING', 'NONCOHERENT_JSON', 'METAL_HASH_JSON', 'GUEST_ACK_JSON', 'EPT_TIER_JSON', 'EPT_BGPROMOTE_JSON', 'EPT_BGPROMOTE_BATCH_JSON', 'METAL_BGPROMOTE_VERIFY_JSON', 'NODE0_BENCH_JSON', 'GUEST_NUMA_JSON','OLD_HOME_CLEAN_JSON','DEMOTE_COPY_JSON','RELEASE_INVALIDATE_JSON','DSA_WAIT_JSON','DSA_OPERATION_JSON','THREAD_CPU_JSON']
 OPTIONAL_METRICS = ['stop_ns','source_pause_to_sent_ns','transport_estimate_ns','receiver_packet_to_ack_ns',
                     'guest_ack_monotonic_ns','resume_to_guest_ack_ns']
 
@@ -176,6 +176,7 @@ def bench_samples(hop):
 
 
 def compare(directories):
+    cpu_hops=[];cpu_stages=[];cpu_details=[];bench_hops=[]
     correct=[];groups=defaultdict(list);suites=[];capacity=[];background=[];benches=defaultdict(list)
     for directory in map(lambda p:Path(p).resolve(),directories):
         suite=read(directory/'suite.json');label=str(directory);suites.append(dict(suite=label,result=suite.get('result')))
@@ -188,6 +189,38 @@ def compare(directories):
             report=read(path) if path else {};folder=path.parent if path else directory/case['name']
             records,faults=log_records(folder,report)
             args=report.get('arguments',{})
+            for index,hop in enumerate(report.get('transitions',[])):
+                usage=hop.get('cpu_usage')
+                if not usage:continue
+                meta=dict(suite=label,case=case['name'],hop=index,source=hop['source'])
+                cpu_hops.append(dict(meta,**{k:v for k,v in usage.items() if k!='stages'},stop_ms=hop.get('stop_ns',0)/1e6))
+                cpu_stages.extend(dict(meta,**r) for r in usage['stages'])
+                destination=hop.get('destination','B' if hop['source']=='A' else 'A')
+                for operation,host,receipt in [('demotion',hop['source'],(hop.get('demotion') or {}).get('receipt',{})),
+                        ('export',hop['source'],hop.get('export_timing') or {}),
+                        ('import',destination,hop.get('receiver',{}).get('import_timing') or {})]:
+                    for stage,cpu_ns in receipt.get('stages_cpu_ns',{}).items():
+                        cpu_details.append(dict(meta,host=host,stage=operation+'.'+stage,cpu_ns=cpu_ns,core_seconds=cpu_ns/1e9))
+                bg=hop.get('bg_promotion') or {}
+                for phase in ['prepare','copy','release']:
+                    if phase+'_cpu_ns' in bg:
+                        cpu_ns=bg[phase+'_cpu_ns'];cpu_details.append(dict(meta,host=destination,stage='promoter.'+phase,cpu_ns=cpu_ns,core_seconds=cpu_ns/1e9))
+                for host,receipts in hop.get('cpu_receipts',{}).items():
+                    for r in receipts:
+                        if 'cpu_ns' in r:cpu_details.append(dict(meta,host=host,stage=r['marker']+('.'+r['phase'] if 'phase' in r else ''),**{k:v for k,v in r.items() if k!='marker'},core_seconds=r['cpu_ns']/1e9))
+                        if r['marker']=='EPT_BGPROMOTE_BATCH_JSON':
+                            for stage,cpu_ns in r.get('stages_cpu_ns',{}).items():
+                                cpu_details.append(dict(meta,host=host,stage='promotion_commit.'+stage,cpu_ns=cpu_ns,core_seconds=cpu_ns/1e9,total_ns=r.get(stage+'_ns')))
+                points=bench_samples(hop)
+                reference=[p for p in points if p['phase']=='after']
+                rate=lambda rows:sum(r['bytes'] for r in rows)/(sum(r['ns'] for r in rows)/1e9)/(1024**3) if rows and sum(r['ns'] for r in rows)>0 else None
+                reference_rate=rate(reference)
+                for phase in sorted({p['phase'] for p in points}):
+                    selected=[p for p in points if p['phase']==phase];observed=rate(selected)
+                    bench_hops.append(dict(meta,phase=phase,gib_s=observed,after_gib_s=reference_rate,
+                        loss_percent=100*(1-observed/reference_rate) if reference_rate and observed is not None else None,
+                        reference='same-hop after promotion whole windows; boundary windows excluded from loss' if phase!='boundary' else 'boundary: loss not attributed'))
+                    if phase=='boundary':bench_hops[-1]['loss_percent']=None
             capacity.extend(dict(point,suite=label,case=case['name']) for point in report.get('cxl_timeline',[]))
             bg_hops=[h for h in report.get('transitions',[]) if h.get('bg_promotion')]
             if bg_hops:
@@ -213,7 +246,7 @@ def compare(directories):
             options=dict(engine=args.get('copy_engine','cpu'),vcpus=args.get('vcpus'),flush_cpus=args.get('flush_cpus','4'),
                 preclean=args.get('preclean',False),release_invalidate=args.get('release_invalidate',False),
                 coherence=args.get('coherence','noncoherent'),heartbeat_poll_us=args.get('heartbeat_poll_us'))
-            for key in ['dirty_mib','node0_mib','dirty_node','demote_before_hop','promote_node0','bg_promote','bg_promote_batch','bg_promote_wait']:
+            for key in ['demote_engine','flush_engine','dsa_wait','copy_threads','dirty_mib','node0_mib','dirty_node','demote_before_hop','promote_node0','bg_promote','bg_promote_batch','bg_promote_wait']:
                 if key in args:options[key]=args[key]
             option_label=', '.join(f'{k}={v}' for k,v in options.items() if v is not None)
             for row in samples(report,records):
@@ -233,7 +266,19 @@ def compare(directories):
                       median_ns=statistics.median(p['ns'] for p in points),p90_ns=quantile([p['ns'] for p in points],.9),
                       alignment_max_ns=max(p['alignment_bound_ns'] for p in points))
                  for (suite,case,engine,node0,mode,phase,stride),points in sorted(benches.items())]
-    return dict(**({'background_promotion':background} if background else {}),**({'node0_bench':bench_table} if bench_table else {}),**({'cxl_timeline':capacity} if capacity else {}),schema='metal-comparison-v1',suites=suites,correctness=correct,timing=timing,
+    # Chunk/thread receipts remain raw in report.json; readable tables aggregate
+    # only within one host, hop and named phase, never across overlapping totals.
+    detail_groups={}
+    for row in cpu_details:
+        keys=['suite','case','hop','source','host','stage'];key=tuple(row[k] for k in keys)
+        group=detail_groups.setdefault(key,dict({k:row[k] for k in keys},n=0))
+        group['n']+=1
+        for field in ['cpu_ns','core_seconds','total_ns','wait_ns','expected_ns','over_expected_ns','bytes','dsa_fallbacks']:
+            if row.get(field) is not None:group[field]=group.get(field,0)+row[field]
+        for field in ['engine','mode']:
+            if field in row:group[field]=row[field]
+    cpu_details=list(detail_groups.values())
+    return dict(**(dict(cpu_hops=cpu_hops,cpu_stages=cpu_stages,cpu_details=cpu_details,bench_hops=bench_hops) if cpu_hops else {}),**({'background_promotion':background} if background else {}),**({'node0_bench':bench_table} if bench_table else {}),**({'cxl_timeline':capacity} if capacity else {}),schema='metal-comparison-v1',suites=suites,correctness=correct,timing=timing,
         semantics='first = first hop of each trial; steady excludes those hops; p90 = linear interpolation; ns use host-local monotonic clocks; old tcp_ack_wait_ns is TCP ACK wait, not guest ACK or stop; absent metrics are blank')
 
 
@@ -248,9 +293,20 @@ def markdown(result):
             for _,key in columns:
                 value=row.get(key)
                 if value is None:value=''
-                elif isinstance(value,float):value=f'{value:.3f}'
+                elif isinstance(value,float):value=f'{value:.6f}' if key.endswith('core_seconds') else f'{value:.3f}'
                 values.append(str(value).replace('|','\\|').replace('\n',' '))
             lines.append('| '+' | '.join(values)+' |')
+    if result.get('cpu_hops'):
+        table('CPU per hop (core-seconds)',[('Suite','suite'),('Case','case'),('Hop','hop'),('Source','source'),('Source core-s','source_core_seconds'),('Destination core-s','destination_core_seconds'),('Sum core-s','total_core_seconds'),('VM stop ms','stop_ms'),('Complete','complete')],
+              [dict(r,suite=labels[r['suite']]) for r in result['cpu_hops']])
+        table('CPU by stage per hop',[('Suite','suite'),('Case','case'),('Hop','hop'),('Host','host'),('Stage','stage'),('Core-s','core_seconds'),('Wall ns','wall_ns')],
+              [dict(r,suite=labels[r['suite']]) for r in result['cpu_stages']])
+    if result.get('cpu_details'):
+        table('CPU subphases (nested diagnostics; excluded from hop sums)',[('Suite','suite'),('Case','case'),('Hop','hop'),('Host','host'),('Stage','stage'),('Receipts','n'),('Core-s','core_seconds'),('Wall sum ns','total_ns'),('Wait ns','wait_ns'),('Expected ns','expected_ns'),('Over expected ns','over_expected_ns'),('Fallbacks','dsa_fallbacks')],
+              [dict(r,suite=labels[r['suite']]) for r in result['cpu_details']])
+    if result.get('bench_hops'):
+        table('Guest node0_bench loss per hop (relative to same-hop after promotion)',[('Suite','suite'),('Case','case'),('Hop','hop'),('Phase','phase'),('GiB/s','gib_s'),('After GiB/s','after_gib_s'),('Loss %','loss_percent')],
+              [dict(r,suite=labels[r['suite']]) for r in result['bench_hops']])
     table('Correctness',[('Suite','suite'),('Case','case'),('Engine','engine'),('Lane','lane'),('Result','result'),('Hops','hops'),('N0 MiB','node0_mib'),('Pool checks','conservation_checks'),('NUMA errors','numa_region_errors'),
         ('Hashes','hash_records'),('Mismatch','hash_mismatches'),('Guest errors','guest_errors'),
         ('Fault detection','fault_detection'),('SWE verifier','swe_verifier')],
@@ -262,7 +318,7 @@ def markdown(result):
         if key not in options:options[key]=f'O{len(options)+1}'
         is_time=r['metric'].endswith('_ns');scale=1e6 if is_time else 1
         timing.append(dict(r,suite=label,options=options[key],metric=r['metric'][:-3] if is_time else r['metric'],
-            unit='ms (host local)' if r['metric']=='guest_ack_monotonic_ns' else 'ms' if is_time else 'flag (0/1)' if r['metric'].endswith('release_clean') else 'bytes' if r['metric'].endswith('_bytes') else 'count' if r['metric'] in ['pf_fixed','vm_homes'] or r['metric'].endswith(('_homes','_map_calls','_premapped','_demoted','_promoted','_free','_eager_pages')) else 'lines',
+            unit='core-ms' if r['metric'].endswith('_cpu_ns') else 'ms (host local)' if r['metric']=='guest_ack_monotonic_ns' else 'ms' if is_time else 'flag (0/1)' if r['metric'].endswith('release_clean') else 'bytes' if r['metric'].endswith('_bytes') else 'count' if r['metric'] in ['pf_fixed','vm_homes'] or r['metric'].endswith(('_homes','_map_calls','_premapped','_demoted','_promoted','_free','_eager_pages')) else 'lines',
             median=r['median']/scale if r['median'] is not None else None,p90=r['p90']/scale if r['p90'] is not None else None))
     lines.extend(['','Options:'])
     for (suite,description),label in options.items():lines.append(f'- {label} ({suite}): {description}')
@@ -326,15 +382,32 @@ def markdown(result):
     return '\n'.join(lines)+'\n'
 
 
+def cpu_saving_failures(result):
+    failures=[];hops=[h for h in result.get('cpu_hops',[]) if 'cpu-saving' in h['case']]
+    if not hops:failures.append('No CPU-saving hop receipts')
+    for h in hops:
+        if not h['complete']:failures.append(f"{h['case']} hop{h['hop']}: incomplete CPU accounting")
+    for row in result.get('cpu_details',[]):
+        if 'cpu-saving' in row['case'] and row.get('dsa_fallbacks',0):
+            failures.append(f"{row['case']} hop{row['hop']} {row['host']} {row['stage']}: DSA fallback {row['dsa_fallbacks']}")
+    for suite in result['suites']:
+        if suite['result']!='passed':failures.append('Suite failed: '+suite['suite'])
+    return failures
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('suites',nargs='+',type=Path)
     parser.add_argument('--json',type=Path,required=True,help='JSON output with the same table data (ns and lines)')
     parser.add_argument('--markdown',type=Path,help='also save Markdown; always printed to stdout')
-    args=parser.parse_args();result=compare(args.suites);text=markdown(result)
+    parser.add_argument('--check-cpu-saving',action='store_true',help='fail on incomplete CPU receipts or DSA fallback in CPU-saving cases')
+    args=parser.parse_args();result=compare(args.suites)
+    if args.check_cpu_saving:result['cpu_saving_failures']=cpu_saving_failures(result)
+    text=markdown(result)
     args.json.write_text(json.dumps(result,indent=2,ensure_ascii=False)+'\n')
     if args.markdown:args.markdown.write_text(text)
     print(text,end='')
+    if args.check_cpu_saving and result['cpu_saving_failures']:raise SystemExit(1)
 
 
 if __name__=='__main__':main()

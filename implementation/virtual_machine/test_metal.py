@@ -62,6 +62,7 @@ class MetalTests(unittest.TestCase):
             result=metal.dry_agent_hops(Path(tmp))
         self.assertEqual([r['source'] for r in result['hops']],['A','B','A','B'])
         self.assertEqual(len(set(result['agent_pids'].values())),2)
+        self.assertTrue(all(set(cpus)==os.sched_getaffinity(0) for cpus in result['agent_cpus'].values()))
         for row in result['hops']:
             self.assertGreater(row['stop_ns'],0)
             self.assertEqual(row['endpoint'],'guest_ack')
@@ -185,7 +186,7 @@ class MetalTests(unittest.TestCase):
         self.assertEqual([name for name,_ in metal.select_suite_cases('^smoke$')],['smoke'])
         for pattern in ['[','^missing$']:
             with self.assertRaises(RuntimeError):metal.select_suite_cases(pattern)
-        self.assertEqual(len(metal.select_suite_cases('.*')),115)
+        self.assertEqual(len(metal.select_suite_cases('.*')),120)
 
     def test_v2_cases_keep_abab_modes_sizes_and_fixed_iterations(self):
         cases=metal.v2_cases();self.assertEqual(len(cases),51)
@@ -320,7 +321,7 @@ class BackgroundPromotionTests(unittest.TestCase):
                 args=SimpleNamespace(node0_mib=1024,memory_mib=2048,slit_remote=14,lane=lane,bg_promote=bg,bg_promote_batch=7)
                 for role in ['A','B']:
                     env=metal.numa_environment(args,role,'/owned')
-                    self.assertEqual(env['FC_COPY_CPUS'],','.join(str(8*lane+i) for i in range(2,7)))
+                    self.assertEqual(env['FC_COPY_CPUS'],str(8*lane+2))
                     if bg:
                         self.assertEqual(env['FC_BG_PROMOTE'],'1');self.assertEqual(env['FC_BG_PROMOTE_BATCH'],'7')
                         self.assertEqual(env['FC_BG_PROMOTE_CPU'],str(8*lane+5))
@@ -340,7 +341,7 @@ class BackgroundPromotionTests(unittest.TestCase):
 
     def test_dsa_cases_and_actual_lane_environments(self):
         from types import SimpleNamespace
-        cases=[(name,row) for name,row in metal.bg_cases() if row.get('copy_engine')=='dsa']
+        cases=[(name,row) for name,row in metal.bg_cases() if row.get('copy_engine')=='dsa' and 'cpu-saving' not in name]
         self.assertEqual(len(cases),6)
         self.assertEqual({name for name,row in cases if row.get('measure')},
             {f'numa-bg-time-n1024-dsa-{mode}-{repeat}' for mode in ['background','stopped'] for repeat in [1,2]})
@@ -351,11 +352,11 @@ class BackgroundPromotionTests(unittest.TestCase):
                 self.assertEqual(env['FC_DSA_WQ'],f'/dev/dsa/wq0.{lane}')
                 self.assertEqual(env['FC_COPY_ENGINE'],'dsa')
                 a.copy_engine='cpu';env=metal.numa_environment(a,role,Path('/tmp/unused'))
-                self.assertNotIn('FC_DSA_WQ',env);self.assertNotIn('FC_COPY_ENGINE',env)
+                self.assertNotIn('FC_DSA_WQ',env);self.assertEqual(env['FC_COPY_ENGINE'],'cpu')
         self.assertTrue(all(row['iterations']==(50 if 'correct-complete' in n else 25) and not row.get('baseline') for n,row in cases))
 
     def test_case_counts_scheduler_and_optional_swe(self):
-        cases=metal.select_suite_cases('^numa-bg-');self.assertEqual(len(cases),17)
+        cases=[(n,c) for n,c in metal.select_suite_cases('^numa-bg-') if 'cpu-saving' not in n];self.assertEqual(len(cases),17)
         correct=[(n,c) for n,c in cases if n.startswith('numa-bg-correct')]
         timing=[(n,c) for n,c in cases if c.get('measure')]
         self.assertEqual(len(correct),3);self.assertEqual(len(timing),12)
@@ -581,3 +582,66 @@ class ProbeTests(unittest.TestCase):
                 self.assertNotEqual(subprocess.run([self.binary,f.name,offset,size],capture_output=True).returncode,0)
 
 if __name__=='__main__':unittest.main()
+
+class CpuSavingTests(unittest.TestCase):
+    def test_real_cli_and_arm_environments(self):
+        for arm in range(1,5):
+            argv=['metal.py','suite','--lanes','0','--bundle','/tmp/bundle','--output','/tmp/codex38-unused','--only',f'^numa-bg-time-cpu-saving-arm{arm}$']
+            with patch.object(metal.sys,'argv',argv):args=metal.arguments()
+            name,options=metal.select_suite_cases(args.only)[0]
+            from types import SimpleNamespace
+            args=SimpleNamespace(**vars(args));metal.configure_lane(args,0)
+            for key,value in options.items():setattr(args,key,value)
+            env=metal.numa_environment(args,'A','/owned')
+            self.assertEqual(len(env['FC_COPY_CPUS'].split(',')),5 if arm==1 else 1)
+            self.assertEqual(env['FC_DEMOTE_ENGINE'],'cpu' if arm<3 else 'dsa')
+            self.assertEqual(env['FC_FLUSH_ENGINE'],'cpu' if arm<3 else 'dsa')
+            self.assertEqual(env['FC_DSA_WAIT'],'spin' if arm==4 else 'sleep')
+            self.assertEqual(args.iterations,25);self.assertFalse(args.hashes)
+        argv=['metal.py','suite','--lanes','1','--bundle','/tmp/bundle','--output','/tmp/codex38-unused','--only','^numa-bg-correct-cpu-saving$','--guest-debug']
+        with patch.object(metal.sys,'argv',argv):args=metal.arguments()
+        _,options=metal.select_suite_cases(args.only)[0]
+        self.assertEqual(options['iterations'],50);self.assertTrue(options['hashes'] and args.guest_debug)
+
+    def test_per_hop_core_seconds_sum_includes_workers_without_nested_double_count(self):
+        hop=dict(source='B',destination='A',demotion=dict(receipt=dict(cpu_ns=10,total_ns=100)),
+                 preclean=dict(source=dict(cpu_ns=20),peer=dict(cpu_ns=30)),export_timing=dict(cpu_ns=40),
+                 receiver=dict(import_timing=dict(cpu_ns=50)),bg_promotion=dict(cpu_ns=60,caller_cpu_ns=7),
+                 cpu_receipts={'A':[dict(marker='EPT_BGPROMOTE_BATCH_JSON',cpu_ns=70),
+                                    dict(marker='OLD_HOME_CLEAN_JSON',cpu_ns=600),dict(marker='DSA_WAIT_JSON',cpu_ns=6000)],
+                               'B':[dict(marker='RELEASE_INVALIDATE_JSON',cpu_ns=80,start_ns=1,end_ns=2)]})
+        usage=metal.hop_cpu_usage(hop)
+        self.assertTrue(usage['complete']);self.assertAlmostEqual(usage['source_core_seconds'],150/1e9)
+        self.assertAlmostEqual(usage['destination_core_seconds'],217/1e9)
+        self.assertAlmostEqual(usage['total_core_seconds'],367/1e9)
+        hop['receiver']['import_timing']={};self.assertFalse(metal.hop_cpu_usage(hop)['complete'])
+
+    def test_cpu_receipt_drain_preserves_other_log_events(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/'vmm.log';p.write_text('DSA_WAIT_JSON {"cpu_ns":3}\nEPT_BGPROMOTE_BATCH_JSON {"cpu_ns":7}\nGUEST_ACK_JSON {"ack":9}\n')
+            agent=metal.Agent(tmp,'test');rows=agent.drain_cpu_receipts()
+            self.assertEqual([r['cpu_ns'] for r in rows],[3,7]);self.assertEqual(agent.drain_cpu_receipts(),[])
+            self.assertEqual(agent.vmm.wait('GUEST_ACK_JSON',lambda r:True,.1),dict(ack=9))
+
+    def test_preinvalidate_is_sent_before_clean_and_old_internal_receipt_is_discarded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);(root/'memory-manifest.json').write_text('{"homes":[17]}')
+            log=root/'vmm.log';log.write_text('NONCOHERENT_JSON {"event":"clean","cpu_ns":1}\n')
+            agent=metal.Agent(tmp,'test');events=[]
+            def send(message):
+                events.append(message['op']);self.assertEqual(json.loads(message['manifest'])['homes'],[17])
+                agent.replies.put(dict(ok=True,result=dict(event='preinvalidate',cpu_ns=3)))
+            def action(name):
+                events.append(name)
+                with log.open('a') as f:f.write('NONCOHERENT_JSON {"event":"clean","cpu_ns":2}\n')
+            agent.send=send;agent.action=action
+            result=agent.command(dict(op='preclean'))
+            self.assertEqual(events,['preinvalidate','EptAdoptClean'])
+            self.assertEqual((result['source']['cpu_ns'],result['peer']['cpu_ns']),(2,3))
+
+    def test_flush_engine_configuration_also_applies_without_node0(self):
+        from types import SimpleNamespace
+        args=SimpleNamespace(lane=1,node0_mib=0,flush_engine='dsa')
+        env=metal.engine_environment(args)
+        self.assertEqual(env['FC_FLUSH_ENGINE'],'dsa');self.assertEqual(env['FC_COPY_ENGINE'],'cpu')
+        self.assertEqual(env['FC_DSA_WQ'],'/dev/dsa/wq0.1');self.assertEqual(env['FC_DSA_WAIT'],'sleep')

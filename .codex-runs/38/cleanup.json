@@ -1,0 +1,24 @@
+{
+  "removed_cargo_intermediate_apparent_bytes": 1275701706,
+  "kept_binary": "implementation/virtual_machine/.local/metal/20261125-bg7/fc/build/cargo_target/x86_64-unknown-linux-musl/release/firecracker",
+  "kept_binary_bytes": 6739472,
+  "removed_edit_scripts": [
+    "edit-fc.py",
+    "edit-paths.py",
+    "edit-accounting.py",
+    "edit-runner.py",
+    "edit-probe.py",
+    "refine-fc.py",
+    "add-tests.py",
+    "fix-report.py",
+    "prepare-root.py",
+    "refine-results.py",
+    "fix-early.py",
+    "final-metering.py",
+    "merge-friendly.py",
+    "initial-build.log",
+    "firecracker-build.log",
+    "build-test.log",
+    "python-final.log"
+  ]
+}

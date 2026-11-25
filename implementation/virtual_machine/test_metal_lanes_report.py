@@ -330,3 +330,24 @@ class ReportTests(unittest.TestCase):
 
 
 if __name__=='__main__':unittest.main()
+
+class CpuReportTests(unittest.TestCase):
+    def test_real_comparison_writes_per_hop_cpu_and_rejects_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);case=root/'numa-bg-time-cpu-saving-arm3';case.mkdir()
+            hop=dict(source='A',destination='B',stop_ns=5,demotion=dict(receipt=dict(cpu_ns=10,total_ns=100)),
+                export_timing=dict(cpu_ns=20),receiver=dict(import_timing=dict(cpu_ns=30)),
+                preclean=dict(source=dict(cpu_ns=40),peer=dict(cpu_ns=50)),
+                cpu_receipts={'A':[dict(marker='DSA_OPERATION_JSON',phase='demotion',cpu_ns=1,dsa_fallbacks=0)]})
+            hop['cpu_usage']=metal.hop_cpu_usage(hop)
+            report=dict(result='passed',arguments=dict(measure=True),transitions=[hop])
+            (case/'report.json').write_text(json.dumps(report))
+            (root/'suite.json').write_text(json.dumps(dict(result='passed',cases=[dict(name=case.name,result='passed')])) )
+            result=metal_report.compare([root]);self.assertEqual(len(result['cpu_hops']),1)
+            self.assertAlmostEqual(result['cpu_hops'][0]['total_core_seconds'],150/1e9)
+            self.assertIn('CPU per hop',metal_report.markdown(result))
+            self.assertIn('incomplete CPU accounting',metal_report.cpu_saving_failures(result)[0])
+            result['cpu_hops'][0]['complete']=True
+            self.assertEqual(metal_report.cpu_saving_failures(result),[])
+            result['cpu_details'][0]['dsa_fallbacks']=1
+            self.assertIn('DSA fallback',metal_report.cpu_saving_failures(result)[0])

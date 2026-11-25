@@ -1,0 +1,17 @@
+{
+  "php-cs-fixer__php-cs-fixer-8331.raw": {
+    "old_inode": 17088160,
+    "new_inode": 17088160,
+    "hardlink": true
+  },
+  "gin-gonic__gin-3741.raw": {
+    "old_inode": 17088153,
+    "new_inode": 17088153,
+    "hardlink": true
+  },
+  "micropython__micropython-13039.raw": {
+    "old_inode": 17088159,
+    "new_inode": 17088159,
+    "hardlink": true
+  }
+}
