@@ -20,15 +20,15 @@
       "base_sha256": "89ef9181bab9d9fc7acfbb67c4bbfbd967dd33da7d823de2f07bd9c3b8db621b"
     },
     "arch/x86/kvm/mmu/tdp_mmu.c": {
-      "patched_sha256": "5aa88973138ca80809d1f80f26bde26bcc542be69ea2737c105e61fe147d3549",
+      "patched_sha256": "c7b4a33ecd37b879a7274c92ca71bc17d20251283591cc150049bb93175d1c3e",
       "base_sha256": "416eb7932f2e3e12a039293eba4a958e173046ec62d786aa69f8b96217fb293a"
     },
     "arch/x86/kvm/x86.c": {
-      "patched_sha256": "764026a5a18f0b03bfe863f544596e06bf1ac9a4e3c4018e2bce2d305e4cef1a",
+      "patched_sha256": "4ac47dfa8413003a43edc86b2b9d31a6719739f27ee7228cf69c415c6d51deaa",
       "base_sha256": "fe9ae905263db74ef5876a2ae49e0ce1d82a6e15866703b64fd6586c39eed2a4"
     },
     "include/linux/kvm_dax.h": {
-      "patched_sha256": "950a62f9d8a27c4ef42ad4e5f47ddbc9dc341ce4e92b2b1e194aea4beeb0693e",
+      "patched_sha256": "71988f6b757543f2a73c8ba0228e0ac40900d167276b1a3deeae800bafd836f9",
       "new": true
     },
     "include/linux/kvm_host.h": {
@@ -36,7 +36,7 @@
       "base_sha256": "166219e363e1462216d5b753032bd8179b6a639b9e63ef966f9923cc51aa83f6"
     },
     "include/uapi/linux/kvm_dax.h": {
-      "patched_sha256": "c278a10cffae9204c36892b356e2cbaf270ab3784016b7b2b2afd3cea6337937",
+      "patched_sha256": "690d112abbc89ba0ce10e41810e7ac207f631d8b15dad60f47a6297ce028f8c6",
       "new": true
     },
     "virt/kvm/kvm_main.c": {
@@ -52,5 +52,6 @@
     ],
     "extent_bytes": 16777216,
     "nested_lab_option": "dax_nested_root_sync (default off)"
-  }
+  },
+  "debug_abi": "KVM_EPT_LEAF_QUERY _IOWR(0xae,0xfd,4120 bytes) = 0xd018aefd; root-only, read-only, per-vCPU root; absent PFN=UINT64_MAX"
 }

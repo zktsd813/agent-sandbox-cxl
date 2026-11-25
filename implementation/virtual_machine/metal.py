@@ -921,6 +921,7 @@ def bg_cases():
                 bg_promote=mode=='background',promote_node0=mode=='stopped',measure=True,hashes=False,baseline=False)))
     cases.append(('numa-bg-correct-complete-dsa',dict(common,iterations=50,copy_engine='dsa',bg_promote=True,bg_promote_wait='complete',dirty_node=0,hashes=True)))
     cases.append(('numa-bg-swe-n1024-dsa',dict(common,copy_engine='dsa',workload=None,bg_promote=True,hashes=True,guest_meminfo=True)))
+    cases.append(('numa-bg-swe-n1024-dsa-stopped',dict(common,copy_engine='dsa',workload=None,bg_promote=False,promote_node0=True,hashes=True,guest_meminfo=True)))
     return cases
 
 
@@ -1236,6 +1237,7 @@ def run_trial(a):
             mode=f'dirty{a.dirty_mib}:64:write' if a.workload=='dirty' else 'race'
             mode+='@'+str(a.heartbeat_poll_us)
             report['heartbeat']=c.trace_command(s,'heartbeat',mode,event='trace_heartbeat')
+        if a.hashes and not a.workload:check_guest_disk(c,s,report,'hop0')
         c.promote_metal(s)
         capacity_sample(report,a,0,'boot',s)
         if a.node0_mib and a.hashes:
@@ -1268,6 +1270,7 @@ def run_trial(a):
                     if a.node0_mib and a.hashes:
                         hop['numa_guest']=c.trace_command(s,'numa_check',f'{s.epoch-1}:{s.epoch}',event='trace_numa_check')
                     finish_numa_hop(c,s,hop,report)
+                    if a.hashes:check_guest_disk(c,s,report,'before_first_command')
                     if a.tier_chunks!='0':set_tier(c,s,selected_tiers(c,command['index']),a.tier_start,a.tier_refault=='eager')
                 if a.guest_meminfo:c.trace_command(s,'numa_meminfo','before',event='trace_numa_meminfo')
                 row=c.trace_command(s,'run',command['index'],event='trace_end',timeout=int(c.trace['environment']['timeout'])+30)
@@ -1277,6 +1280,7 @@ def run_trial(a):
                 if command['index'] in heavy and a.tier_chunks!='0':set_tier(c,s,0,0,False)
                 if a.preclean:clean_metal(c,s)
                 save(c.out/'report.json',report)
+            if a.hashes:check_guest_disk(c,s,report,'final')
             report['final_identity']=c.command_vm(s,'identity')
             exported=c.trace_command(s,'export',event='trace_export',timeout=180)
             _,archive=c.frame(s,exported,'TRACE_EXPORT','guest-archive')
@@ -1301,6 +1305,28 @@ def run_trial(a):
         except Exception as e:
             report.update(result='failed',verification_error=str(e));save(c.out/'report.json',report);raise
     print(json.dumps(dict(result='passed',report=str(c.out/'report.json'))))
+
+def check_guest_disk(c,s,report,phase):
+    baseline=report.get('disk_baseline')
+    expected=(baseline['content_sha256']+':'+baseline['metadata_sha256']) if baseline else 'baseline'
+    row=c.trace_command(s,'disk_check',expected,event='trace_disk_check',timeout=120)
+    receipt=row['receipt'];row.update(phase=phase,epoch=s.epoch,role=s.role)
+    report.setdefault('disk_checks',[]).append(row)
+    # Persist the evidence even when this check stops the trial.
+    if baseline is None:report['disk_baseline']=dict(receipt)
+    save(c.out/'report.json',report)
+    error=('Guest disk proof could not read fixed files' if not receipt['first_ok'] or receipt['files']==0 else
+           'Guest EXT4 error detected' if receipt['ext4_errors'] else
+           'Guest disk proof mismatch (drop_caches retry recorded)' if not receipt['equal'] else None)
+    if error:
+        try:
+            exported=c.trace_command(s,'export',event='trace_export',timeout=180)
+            _,archive=c.frame(s,exported,'TRACE_EXPORT','disk-failure-archive')
+            report['disk_failure_archive']=archive
+        except Exception as e:report['disk_failure_export_error']=str(e)
+        save(c.out/'report.json',report)
+        raise RuntimeError(error)
+    return row
 
 def selected_tiers(c,index=None):
     from ept_adopt import tier_chunks

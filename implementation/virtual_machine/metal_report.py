@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import statistics
 
-MARKERS = ['RESTORE_TIMING', 'NONCOHERENT_JSON', 'METAL_HASH_JSON', 'GUEST_ACK_JSON', 'EPT_TIER_JSON', 'EPT_BGPROMOTE_JSON', 'EPT_BGPROMOTE_BATCH_JSON', 'METAL_BGPROMOTE_VERIFY_JSON', 'NODE0_BENCH_JSON', 'GUEST_NUMA_JSON']
+MARKERS = ['RESTORE_TIMING', 'NONCOHERENT_JSON', 'METAL_HASH_JSON', 'GUEST_ACK_JSON', 'EPT_TIER_JSON', 'EPT_BGPROMOTE_JSON', 'EPT_BGPROMOTE_BATCH_JSON', 'METAL_BGPROMOTE_VERIFY_JSON', 'NODE0_BENCH_JSON', 'GUEST_NUMA_JSON', 'METAL_EPT_HVA_CHECK_JSON', 'METAL_EPT_HVA_MISMATCH']
 OPTIONAL_METRICS = ['stop_ns','source_pause_to_sent_ns','transport_estimate_ns','receiver_packet_to_ack_ns',
                     'guest_ack_monotonic_ns','resume_to_guest_ack_ns']
 
@@ -63,6 +63,18 @@ def correctness(name, case, report, directory, records, faults):
             conservation_checks=sum(bool(c and c.get('ok')) for c in checks),
             numa_region_errors=sum(region['errors'] for h in report.get('transitions',[])
                 for region in h.get('numa_guest',{}).get('receipt',{}).get('status',{}).get('regions',[])))
+    disk=report.get('disk_checks',[])
+    ept=[row for _,marker,row in records if marker=='METAL_EPT_HVA_CHECK_JSON']
+    mismatch=[row for _,marker,row in records if marker=='METAL_EPT_HVA_MISMATCH']
+    if disk or ept or mismatch:
+        ext4=sum(len(re.findall(r'EXT4-fs (?:error|warning)',p.read_text(errors='replace')))
+                 for p in directory.glob('*final-guest-log*'))
+        result.update(ext4_errors=max([ext4]+[x['receipt'].get('ext4_errors',0) for x in disk]),
+            disk_checks=len(disk),disk_equal=(all(x['receipt'].get('equal') is True and x['receipt'].get('first_ok') is True for x in disk) if disk else None),
+            ept_checks=len(ept),ept_hva_mismatches=len(mismatch),
+            ept_present=sum(x['present'] for x in ept),ept_absent=sum(x['absent'] for x in ept))
+        if result['ext4_errors'] or mismatch or (disk and not result['disk_equal']):
+            result.update(result='failed',error=result.get('error') or 'guest disk/EXT4/EPT proof failed')
     return result
 
 
@@ -253,7 +265,7 @@ def markdown(result):
             lines.append('| '+' | '.join(values)+' |')
     table('Correctness',[('Suite','suite'),('Case','case'),('Engine','engine'),('Lane','lane'),('Result','result'),('Hops','hops'),('N0 MiB','node0_mib'),('Pool checks','conservation_checks'),('NUMA errors','numa_region_errors'),
         ('Hashes','hash_records'),('Mismatch','hash_mismatches'),('Guest errors','guest_errors'),
-        ('Fault detection','fault_detection'),('SWE verifier','swe_verifier')],
+        ('EXT4','ext4_errors'),('Disk equal','disk_equal'),('EPT mismatch','ept_hva_mismatches'),('Fault detection','fault_detection'),('SWE verifier','swe_verifier')],
         [dict(r,suite=labels[r['suite']]) for r in result['correctness']])
     # A metric table stays readable as timing instrumentation grows in later versions.
     options={};timing=[]
