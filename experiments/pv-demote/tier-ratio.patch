@@ -1,0 +1,322 @@
+--- a/experiments/tier-ratio/tier.py
++++ b/experiments/tier-ratio/tier.py
+@@ -142,7 +142,7 @@
+     print(out, sum(e["cells"] for e in chosen), "cells from", len(chosen), "traces")
+
+
+-def make_job(entry, image, directory, gap_cap, timeout, mode, max_commands=None, turnend=0, heavy=()):
++def make_job(entry, image, directory, gap_cap, timeout, mode, max_commands=None, turnend=0, heavy=(), pv_condition=None, drop_clean=0):
+     trace = sb.replay.load_trace(str(trace_path(entry)))
+     environment = trace["environment"]
+     env = dict(item.split("=", 1) for item in image["env"])
+@@ -156,6 +156,8 @@
+     (job / "numa").write_text(f"{mode} {1 if mode == 2 else 0}\n")
+     if turnend:
+         (job / "turnend").write_text("h\n" if turnend < 0 else f"{turnend}\n")
++    if pv_condition:
++        (job / "pv-copy").write_text(f"{pv_condition} {drop_clean}\n")
+     commands = []
+     for b, batch in enumerate(trace["batches"]):
+         for a, action in enumerate(batch["actions"]):
+@@ -247,8 +249,14 @@
+                "-serial", "stdio", "-monitor", "none", "-cpu", "host", "-smp", str(vcpus), "-m", f"{total}M",
+                "-kernel", str(args.kernel or KERNEL), "-initrd", str(sb.overlay_initrd()),
+                "-append", "console=ttyS0 reboot=k panic=1 transparent_hugepage=madvise"]
++    if args.pv_condition:
++        command += ["-S", "-qmp", f"unix:{directory.resolve() / 'pv.qmp'},server=on,wait=off"]
++        # vCPUs stay stopped until shared maps and the listener are ready.
++        if args.pv_condition in ("C", "D"):
++            command += ["-device", f"vhost-vsock-pci,guest-cid={args.guest_cid}"]
++        command[command.index("-append") + 1] += " pv_copy.port=9407"
+     host1 = 0 if args.node1_dram else 2
+-    mem = "memory-backend-memfd,id=m{},size={}M,host-nodes={},policy=bind,prealloc=on,prealloc-threads=4"
++    mem = "memory-backend-memfd,id=m{},size={}M,host-nodes={},policy=bind,prealloc=on,prealloc-threads=4,share=on"
+     if n0 >= total:
+         command += ["-machine", "q35,accel=kvm", "-object", mem.format(0, total, 0),
+                     "-numa", f"node,nodeid=0,cpus=0-{vcpus - 1},memdev=m0"]
+@@ -271,14 +279,108 @@
+     return ["numactl", "--membind=0", "taskset", "-c", args.vmm_cpus, *command]
+
+
++def start_pv(args, directory, qemu):
++    """Called with the guest stopped and the lab locks already held."""
++    sys.path.insert(0, str(args.pv_dir.resolve()))
++    from pvmap import QMP, discover
++    qmp_path = directory.resolve() / "pv.qmp"
++    deadline = time.monotonic() + 30
++    while not qmp_path.exists():
++        if qemu.poll() is not None or time.monotonic() > deadline:
++            raise RuntimeError("QEMU QMP did not become ready; inspect serial.log")
++        time.sleep(.05)
++    qmp, daemon = QMP(qmp_path), None
++    try:
++        if args.pv_condition in ("C", "D"):
++            maps = discover(qmp, qemu.pid)  # includes qom-get share=true
++            sb.save_json(directory / "pv-maps.json", maps)
++            engine = "dsa" if args.pv_condition == "C" else "cpu"
++            command = ["nice", "-n", "19", "numactl", "--membind=0", "taskset", "-c", args.pv_cpus,
++                       str(args.pv_dir.resolve() / ".local/pvcopyd"), "--listen", "vsock:9407",
++                       "--cid", str(args.guest_cid), "--engine", engine, "--wait", args.pv_wait,
++                       "--log", str(directory.resolve() / "pvcopyd.jsonl")]
++            if engine == "dsa":
++                command += ["--wq", args.pv_wq]
++            for mapping in maps:
++                command += ["--map", mapping]
++            (directory / "pvcopyd.cmd").write_text(shlex.join(command) + "\n")
++            stderr_path = directory / "pvcopyd.stderr"
++            with stderr_path.open("w") as stderr:
++                daemon = subprocess.Popen(command, stdout=stderr, stderr=stderr)
++            deadline = time.monotonic() + 30
++            while "pvcopyd: ready" not in stderr_path.read_text():
++                if daemon.poll() is not None or time.monotonic() > deadline:
++                    raise RuntimeError("pvcopyd not ready: " + stderr_path.read_text())
++                time.sleep(.05)
++        qmp.call("cont")
++        return daemon
++    except BaseException:
++        stop_pv(daemon)
++        raise
++    finally:
++        qmp.close()
++
++
++def stop_pv(daemon):
++    if daemon is not None:
++        daemon.terminate()
++        # Wait for an in-flight batch and dedicated-WQ drain before releasing
++        # lab locks or letting the operator reset dsa0. Never force-kill it.
++        daemon.wait()
++
++
++def pv_result(directory):
++    path = directory / "pvcopyd.jsonl"
++    rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
++    return next((row for row in reversed(rows) if row.get("kind") == "total"), None)
++
++
++def parse_pv_stats(out):
++    path = out / "pv-stats.txt"
++    if not path.exists():
++        return None
++    keys = ["requests", "entries", "bytes", "host_wall_ns", "host_cpu_ns", "guest_wait_ns",
++            "fallback_batches", "fallback_pages"]
++    values = [int(value) for value in path.read_text().split()]
++    if len(values) != len(keys):
++        raise ValueError("unexpected pv_copy/stats field count")
++    return dict(zip(keys, values))
++
++
++def parse_demotions(out):
++    path = out / "demotions.tsv"
++    if not path.exists():
++        return []
++    keys = ["idx", "drop_clean", "scanned", "isolated", "migrated", "failed", "dropped", "kernel_ns",
++            "pv_requests", "pv_bytes", "pv_host_wall_ns", "pv_host_cpu_ns", "fallback_pages",
++            "guest_wall_ns", "node0_free_kib", "node0_used_kib"]
++    rows = []
++    for line in path.read_text().splitlines():
++        values = [int(value) for value in line.split()]
++        if len(values) != len(keys):
++            raise ValueError("unexpected demote_all field count")
++        rows.append(dict(zip(keys, values)))
++    return rows
++
++
+ def replay(args, directory):
++    if args.pv_condition:
++        if args.mode != 2 or args.turnend or args.node0_mib >= args.vm_mib:
++            raise ValueError("A-D require mode=2, two guest nodes, turnend=0")
++        if args.pv_condition != "A" and args.kernel is None:
++            raise ValueError("B-D require the explicit 39a --kernel")
++    elif args.drop_clean:
++        raise ValueError("--drop-clean requires --pv-condition")
++    if not 3 <= args.guest_cid < 0xffffffff:
++        raise ValueError("guest CID must be in 3..4294967294")
+     kvm = kvm_state()
+     entry = find_entry(args.name)
+     image = json.loads((image_dir(entry) / "image.json").read_text())
+     directory.mkdir(parents=True)
+     trace, commands, job_disk = make_job(entry, image, directory, args.gap_cap, args.timeout, args.mode,
+                                          args.max_commands, args.turnend,
+-                                         {int(x) for x in args.heavy_idx.split(",") if x} if args.heavy_idx else ())
++                                         {int(x) for x in args.heavy_idx.split(",") if x} if args.heavy_idx else (),
++                                         args.pv_condition, args.drop_clean)
+     upper = directory / "upper.ext4"
+     sb.run(["truncate", "-s", f"{args.upper_gib}G", upper])
+     sb.run(["mkfs.ext4", "-q", "-F", "-L", "swe-upper", upper])
+@@ -301,14 +403,17 @@
+             if line.startswith("SWE_"):
+                 markers.append((now, line.strip()))
+                 if line.startswith(("SWE_COMPLETE", "SWE_OVERLAY_FAILED", "SWE_JOB_MOUNT_FAILED", "SWE_NET_FAILED",
+-                                    "SWE_CWD_FAILED")):
++                                    "SWE_CWD_FAILED", "SWE_PV_FAILED")):
+                     complete.set()
+         complete.set()
+
+     reader = threading.Thread(target=read_serial, daemon=True)
+     reader.start()
+     pinned, node2 = {}, []
++    pv_daemon = None
+     try:
++        if args.pv_condition:
++            pv_daemon = start_pv(args, directory, process)
+         while not complete.is_set():
+             now = time.monotonic_ns()
+             if (now - started) / 1e9 > args.run_limit:
+@@ -332,6 +437,7 @@
+             complete.wait(1.0)
+         time.sleep(0.5)
+     finally:
++        stop_pv(pv_daemon)
+         if process.poll() is None:
+             try:
+                 process.wait(timeout=20)
+@@ -363,6 +469,18 @@
+               "ready_ns": next((t for t, m in markers if m.startswith("SWE_READY")), None),
+               "layout": (out / "layout.txt").read_text() if (out / "layout.txt").exists() else None,
+               "host": host, "kvm": kvm, "commands": rows, "markers": markers}
++    result.update(pv_condition=args.pv_condition, drop_clean=args.drop_clean, guest_cid=args.guest_cid,
++                  demotions=parse_demotions(out), pvcopyd=pv_result(directory),
++                  pv_stats=parse_pv_stats(out))
++    if args.pv_condition in ("C", "D"):
++        total = result["pvcopyd"] or {}
++        guest = result["pv_stats"] or {}
++        result["pv_valid"] = bool(total.get("requests", 0) and not total.get("fallback", 0)
++                                  and not total.get("errors", 0) and not total.get("rejected", 0)
++                                  and guest.get("bytes") == total.get("bytes")
++                                  and guest.get("requests") == total.get("requests")
++                                  and not guest.get("fallback_batches", 0) and not guest.get("fallback_pages", 0)
++                                  and result["completed"] and pv_daemon is not None and pv_daemon.returncode == 0)
+     sb.save_json(directory / "result.json", result)
+     return result
+
+@@ -411,7 +529,8 @@
+         return "dram"
+     tag = f"n0-{args.node0_mib}m-nb{args.mode}"
+     te = "-teh" if args.turnend < 0 else (f"-te{args.turnend}" if args.turnend else "")
+-    return tag + ("-n1dram" if args.node1_dram else "") + te
++    pv = f"-{args.pv_condition}-drop{args.drop_clean}" if args.pv_condition else ""
++    return tag + ("-n1dram" if args.node1_dram else "") + te + pv
+
+
+ def warm(args):
+@@ -548,6 +667,13 @@
+     p.add_argument("--max-commands", type=int)
+     p.add_argument("--keep-upper", action="store_true")
+     p.add_argument("--turnend", type=int, default=0, help="turn-end demotion: pages untouched for K turns (0 = off)")
++    p.add_argument("--pv-condition", choices=list("ABCD"), help="39: tiering / guest copy / host DSA / host CPU")
++    p.add_argument("--drop-clean", type=int, choices=(0, 1), default=0)
++    p.add_argument("--guest-cid", type=int, default=1939, help="unique live VM CID, >=3")
++    p.add_argument("--pv-dir", type=Path, default=HERE.parent / "pv-demote")
++    p.add_argument("--pv-cpus", default="30", help="host copy daemon affinity")
++    p.add_argument("--pv-wq", default="/dev/dsa/wq0.0", help="dedicated dsa0 queue configured by root")
++    p.add_argument("--pv-wait", choices=("sleep", "spin"), default="sleep")
+     p.add_argument("--kernel", type=Path, help="guest bzImage (default: the plain 6.12.119 build)")
+     p.add_argument("--heavy-idx", default="", help="turnend -1: demote only after these commands (heavy in the reference)")
+
+--- a/experiments/tier-ratio/tier-init2.sh
++++ b/experiments/tier-ratio/tier-init2.sh
+@@ -24,6 +24,24 @@
+     || { echo SWE_NET_FAILED; $B poweroff -f; }
+   $B rm -f /etc/resolv.conf
+   for d in $(echo "$DNS" | $B tr ',' ' '); do echo "nameserver $d"; done > /etc/resolv.conf
++fi
++pv_fail() { echo SWE_PV_FAILED; $B poweroff -f; exit 1; }
++PV_CONDITION=
++DROP_CLEAN=0
++if [ -f $J/pv-copy ]; then
++  read PV_CONDITION DROP_CLEAN < $J/pv-copy
++  PV=/sys/kernel/mm/pv_copy
++  if [ "$PV_CONDITION" != A ]; then
++    [ -f "$PV/enabled" ] && [ -f /sys/kernel/mm/page_idle/demote_all ] || pv_fail
++  fi
++  if [ -f "$PV/enabled" ]; then
++    case "$PV_CONDITION" in
++      C|D) echo 1 > "$PV/enabled" || pv_fail ;;
++      *) echo 0 > "$PV/enabled" || pv_fail ;;
++    esac
++    $B cat "$PV/stats" > $J/out/pv-stats-start.txt
++    $B cat "$PV/reasons" > $J/out/pv-reasons.txt
++  fi
+ fi
+ read MODE DEMOTE < $J/numa
+ echo "$MODE" > /proc/sys/kernel/numa_balancing
+@@ -61,7 +79,9 @@
+   wait=$($B awk -v g="$gap" -v t="$TE" 'BEGIN { w = g - t; if (w < 0) w = 0; printf "%.3f", w }')
+   [ "$wait" = "0.000" ] || $B sleep "$wait"
+   $J/trx run "$i" "$($B cat $J/cmd/$n.timeout)" "$J/cmd/$n.sh"
+-  if [ "$TURN" = h ]; then
++  if [ -n "$PV_CONDITION" ] && [ "$PV_CONDITION" != A ]; then
++    TE=$($J/trx demote "$i" "$DROP_CLEAN" $J/out/demotions.tsv) || pv_fail
++  elif [ "$TURN" = h ]; then
+     # only after heavy commands (cmd/NNN.heavy): the turn spans everything since the previous heavy command
+     TE=0
+     [ -f $J/cmd/$n.heavy ] && TE=$($J/trx turn "$i" 1 $J/out/turns.tsv)
+@@ -70,6 +90,7 @@
+ done
+ $B kill $SAMPLER
+ $J/trx snap $J/out/samples.tsv
++[ -f /sys/kernel/mm/pv_copy/stats ] && $B cat /sys/kernel/mm/pv_copy/stats > $J/out/pv-stats.txt
+ $B cat /proc/meminfo > $J/out/meminfo-end.txt
+ $B cat /proc/vmstat > $J/out/vmstat-end.txt
+ for n in /sys/devices/system/node/node*; do $B cat $n/meminfo; done > $J/out/nodes-end.txt
+--- a/experiments/tier-ratio/trx2.c
++++ b/experiments/tier-ratio/trx2.c
+@@ -117,8 +117,8 @@
+ static volatile sig_atomic_t timed_out;
+ static void on_alarm(int s) { (void)s; timed_out = 1; }
+
+-static int turn_op(const char *cmd, char *res, size_t len) {
+-  int fd = open("/sys/kernel/mm/page_idle/turn", O_RDWR);
++static int sysfs_op(const char *path, const char *cmd, char *res, size_t len) {
++  int fd = open(path, O_RDWR);
+   if (fd < 0) return -1;
+   if (write(fd, cmd, strlen(cmd)) < 0) { close(fd); return -1; }
+   lseek(fd, 0, SEEK_SET);
+@@ -137,9 +137,9 @@
+   long long t0 = now_ns();
+   if (k > 0 && idx >= 0) snprintf(cmd, sizeof(cmd), "0 1 %d", k);
+   else snprintf(cmd, sizeof(cmd), "0 -1 1");
+-  if (turn_op(cmd, r0, sizeof(r0)) < 0) snprintf(r0, sizeof(r0), "error\t%d", errno);
++  if (sysfs_op("/sys/kernel/mm/page_idle/turn", cmd, r0, sizeof(r0)) < 0) snprintf(r0, sizeof(r0), "error\t%d", errno);
+   long long t1 = now_ns();
+-  if (turn_op("1 -1 1", r1, sizeof(r1)) < 0) snprintf(r1, sizeof(r1), "error\t%d", errno);
++  if (sysfs_op("/sys/kernel/mm/page_idle/turn", "1 -1 1", r1, sizeof(r1)) < 0) snprintf(r1, sizeof(r1), "error\t%d", errno);
+   long long t2 = now_ns();
+   FILE *out = fopen(path, "a");
+   if (out) {
+@@ -150,7 +150,34 @@
+   return 0;
+ }
+
++/* idx drop_clean <11 demote_all result fields> guest_wall_ns node0_free_kib node0_used_kib.
++ * The original result line is retained verbatim except whitespace -> tabs. */
++static int demote_main(int idx, int drop_clean, const char *path) {
++  char cmd[32], result[512];
++  snprintf(cmd, sizeof(cmd), "0 1 %d", drop_clean);
++  long long t0 = now_ns();
++  if (sysfs_op("/sys/kernel/mm/page_idle/demote_all", cmd, result, sizeof(result)) < 0) {
++    perror("demote_all"); return 1;
++  }
++  long long wall = now_ns() - t0, mem[NM];
++  nodemem(0, mem);
++  long long total = -1;
++  if (slurp("/sys/devices/system/node/node0/meminfo") >= 0) {
++    char *field = strstr(buf, "MemTotal:");
++    if (field) sscanf(field, "MemTotal: %lld", &total);
++  }
++  long long used = total < 0 || mem[0] < 0 ? -1 : total - mem[0];
++  FILE *out = fopen(path, "a");
++  if (!out) return 1;
++  fprintf(out, "%d\t%d\t%s\t%lld\t%lld\t%lld\n", idx, drop_clean, result, wall, mem[0], used);
++  if (fclose(out)) return 1;
++  printf("%.3f\n", wall / 1e9);
++  return 0;
++}
++
+ int main(int argc, char **argv) {
++  if (argc == 5 && !strcmp(argv[1], "demote"))
++    return demote_main(atoi(argv[2]), atoi(argv[3]), argv[4]);
+   if (argc >= 5 && !strcmp(argv[1], "turn")) return turn_main(atoi(argv[2]), atoi(argv[3]), argv[4]);
+   if (argc >= 4 && !strcmp(argv[1], "sample")) {
+     int ms = atoi(argv[2]);
