@@ -36,6 +36,14 @@ if [ -f $J/pv-copy ]; then
   $B cat /sys/kernel/mm/pv_copy/stats > $J/out/pv-copy-stats-start.txt
   $B cat /sys/kernel/mm/pv_copy/reasons > $J/out/pv-copy-reasons.txt
 fi
+# 40 conditions keep automatic memory tiering on, and the 39d extension off.
+[ -f /sys/kernel/mm/numa/pagecache_promotion ] && { echo 0 > /sys/kernel/mm/numa/pagecache_promotion || pv_fail; }
+PROMOTE=none
+if [ -f $J/promote-back ]; then
+  read PROMOTE PROMOTE_FROM PROMOTE_TO PROMOTE_MAX < $J/promote-back
+  case "$PROMOTE" in sync|bg) ;; *) pv_fail ;; esac
+  echo 'idx from to max_pages scanned eligible migrated skipped_gone skipped_moved failed nospace kernel_ns pv_requests pv_bytes pv_host_wall_ns pv_host_cpu_ns fallback_pages guest_wall_ns' | $B tr ' ' '\t' > $J/out/promote-back.tsv
+fi
 ALL=0
 if [ -f $J/demote-all ]; then
   read ALL_FROM ALL_TO ALL_DROP < $J/demote-all
@@ -46,6 +54,7 @@ read MODE DEMOTE < $J/numa
 echo "$MODE" > /proc/sys/kernel/numa_balancing
 [ -f /sys/kernel/mm/numa/demotion_enabled ] && echo "$DEMOTE" > /sys/kernel/mm/numa/demotion_enabled
 {
+  echo "pagecache_promotion $($B cat /sys/kernel/mm/numa/pagecache_promotion 2>/dev/null)"
   echo "numa_balancing $($B cat /proc/sys/kernel/numa_balancing)"
   echo "demotion_enabled $($B cat /sys/kernel/mm/numa/demotion_enabled 2>/dev/null)"
   for f in /proc/sys/kernel/numa_balancing_promote_rate_limit_MBps /sys/kernel/debug/sched/numa_balancing/scan_delay_ms; do
@@ -63,38 +72,44 @@ echo "$MODE" > /proc/sys/kernel/numa_balancing
 $B cat /proc/meminfo > $J/out/meminfo-start.txt
 $B cat /proc/vmstat > $J/out/vmstat-start.txt
 read COUNT CAP < $J/meta
+$J/trx hz > $J/out/clock-ticks.txt
+$J/trx boundary -1 ready $J/out/boundaries.tsv
 $J/trx sample 500 $J/out/samples.tsv &
 SAMPLER=$!
 cd "$($B cat $J/cwd)" || { echo SWE_CWD_FAILED; $B poweroff -f; }
 echo "SWE_READY $($B cut -d' ' -f1 /proc/uptime)"
 TURN=0
 [ -f $J/turnend ] && TURN=$($B cat $J/turnend)
-TE=0
 [ "$ALL" = 0 ] && [ "$TURN" != 0 ] && $J/trx turn -1 0 $J/out/turns.tsv > /dev/null
 i=0
 while [ "$i" -lt "$COUNT" ]; do
   n=$($B printf '%03d' "$i")
   gap=$($B cat $J/cmd/$n.gap)
-  wait=$($B awk -v g="$gap" -v t="$TE" 'BEGIN { w = g - t; if (w < 0) w = 0; printf "%.3f", w }')
-  [ "$wait" = "0.000" ] || $B sleep "$wait"
-  $J/trx run "$i" "$($B cat $J/cmd/$n.timeout)" "$J/cmd/$n.sh"
+  $J/trx wait "$gap" || pv_fail
+  TRX_GAP_S="$gap" $J/trx run "$i" "$($B cat $J/cmd/$n.timeout)" "$J/cmd/$n.sh" || pv_fail
   if [ "$ALL" = 1 ]; then
-    TE=$($J/trx demote-all "$i" "$ALL_FROM" "$ALL_TO" "$ALL_DROP" $J/out/demote-all.tsv) || {
+    $J/trx demote-all "$i" "$ALL_FROM" "$ALL_TO" "$ALL_DROP" $J/out/demote-all.tsv > /dev/null || {
       echo SWE_DEMOTE_FAILED
       $B poweroff -f
       exit 1
     }
   elif [ "$TURN" = h ]; then
     # only after heavy commands (cmd/NNN.heavy): the turn spans everything since the previous heavy command
-    TE=0
-    [ -f $J/cmd/$n.heavy ] && TE=$($J/trx turn "$i" 1 $J/out/turns.tsv)
-  elif [ "$TURN" != 0 ]; then TE=$($J/trx turn "$i" "$TURN" $J/out/turns.tsv); fi
+    [ -f $J/cmd/$n.heavy ] && $J/trx turn "$i" 1 $J/out/turns.tsv > /dev/null
+  elif [ "$TURN" != 0 ]; then $J/trx turn "$i" "$TURN" $J/out/turns.tsv > /dev/null; fi
+  $J/trx boundary "$i" post-demote $J/out/boundaries.tsv
   # Record residual node-0 use after either whole-LRU or legacy turn demotion.
   $B awk -v i="$i" '/MemTotal:/ {t=$4} /MemFree:/ {f=$4} END {printf "%d\t%d\t%d\n",i,f,t-f}' \
     /sys/devices/system/node/node0/meminfo >> $J/out/post-demote.tsv
+  if [ "$PROMOTE" = sync ]; then
+    $J/trx promote-back "$i" "$PROMOTE_FROM" "$PROMOTE_TO" "$PROMOTE_MAX" $J/out/promote-back.tsv > /dev/null || pv_fail
+    $J/trx boundary "$i" post-promote $J/out/boundaries.tsv
+  fi
   echo "SWE_STEP_END $i"
   i=$((i + 1))
 done
+$J/trx boundary -1 complete $J/out/boundaries.tsv
+[ -f /sys/kernel/mm/page_idle/promote_back_records ] && $B cat /sys/kernel/mm/page_idle/promote_back_records > $J/out/promote-back-records.txt
 $B kill $SAMPLER
 $J/trx snap $J/out/samples.tsv
 $B cat /proc/meminfo > $J/out/meminfo-end.txt

@@ -1,162 +1,173 @@
-# Guest demotion + host copy: tier-ratio 인계
+# Guest demotion / explicit promote-back (40)
 
-39a guest kernel(a9fae81)과 39b host daemon(728c49a)을 합친 인계물이다. 기준 설계는 `/home/ijkim/agent-sandbox-cxl-latest/.codex-runs/39-PLAN.md`(11-25)다. guest가 page 선택·PTE·migration을 처리하고 host는 복사만 한다. promotion은 guest NUMA balancing이 담당한다.
+40은 39a–39d 위에 `promote_back`, P-sync/P-bg, 계측 및 독립 분석기를 추가한다. guest가 대상 선택·PTE·migration을 처리하고 host `pvcopyd`는 복사만 한다. **측정은 tier-ratio 소유 세션이 한다.** 40은 tier-ratio, 39c 및 39d 원본에 쓰지 않는다. 기존 설계/실측은 `/home/ijkim/agent-sandbox-cxl-latest/.codex-runs/39-PLAN.md`, 39a/39c/39d report를 참고한다.
 
-## 1. 빌드와 kernel
+## 빌드와 인계
 
 ```bash
-cd /home/ijkim/agent-sandbox-cxl-wt/39c
+cd /home/ijkim/agent-sandbox-cxl-wt/40
 PV=$PWD/experiments/pv-demote
-PV_KERNEL=/home/ijkim/agent-sandbox-cxl-wt/39a/.local/39a/out/bzImage
+PV_KERNEL=$PWD/.local/40/out/bzImage
 nice -n 19 taskset -c 24-31 numactl --membind=0 make -C "$PV" static check
 ```
 
-`.local/{pvcopyd,trx3,guest-check,guest-copy}`를 만든다. guest 도구는 **trx3 + tier-init3.sh 한 쌍**이다. `trx2`/`tier-init2.sh`를 수정하는 39b 안과 예전 `tier-init3.patch`는 대체했다. kernel tree를 복사하거나 새로 빌드할 필요가 없다.
+40의 `trx3.c` / `tier-init3.sh`와 `.local/{trx3,pvcopyd}`를 한 쌍으로 쓴다. 39c 원본 및 실행 중인 39c binary를 교체하지 않는다. `trx2`/`tier-init2.sh`도 적용 대상이 아니다. 이미지와 동일 config는 `.local/40/out/{bzImage,config}`, SHA256과 시험 결과는 `.codex-runs/40.report.md` 및 `out/manifest.json`에 있다.
 
-kernel SHA256은 `111cfad859b72beb53cfad3650e3f4624da6c9db5d2e1108448d9ed8578307a0`이다. config는 같은 `out/config`; 기존 NUMA_BALANCING/ACPI_HMAT/MIGRATION을 유지하고 VSOCKETS/VIRTIO_VSOCKETS 및 선택 의존성을 켰다. 다시 만들 때만 `kernel/0001-...patch` → `0002-...patch`를 **6.12.119 + 기존 turn patch** 위에 적용한다.
+kernel 적용 순서는 Linux 6.12.119 + 기존 turn patch → `kernel/0001-mm-pv-copy-batched-vsock.patch` → `0002-mm-page-idle-demote-all.patch` → `0003-mm-promote-unmapped-pagecache.patch` → `0004-mm-page-idle-promote-back.patch`다. 39d source와 O=를 **cp -a로 40에 복사**, `source` symlink/Makefile만 40 경로로 바꿔 `nice -n 19 taskset -c 24-31 numactl --membind=0 make ... -j4 bzImage`로 incremental build했다. config 변경은 없다. 모든 비교 조건에 같은 40 kernel을 사용한다.
 
-## 2. tier-ratio patch 적용
+## Kernel ABI와 정확성
 
-아래 변경은 **tier-ratio 소유 세션이** 수행한다. 39c는 원본을 읽기만 했다. patch는 `tier.py`만 바꾸고 `--pv-dir` 안의 canonical init와 `.local/trx3`를 job에 넣는다. 기본 경로는 sibling `pv-demote`, 또는 환경변수 `PV_DEMOTE_DIR`이다. 기존 `trx2.c`/`tier-init2.sh`는 적용 대상이 아니다.
+`demote_all` 쓰기 `<from> <to> [drop_clean]`, 읽기 11열은 그대로다:
 
-```bash
-cd /home/ijkim/agent-sandbox-cxl-latest
-PV=/home/ijkim/agent-sandbox-cxl-wt/39c/experiments/pv-demote
-export PV_DEMOTE_DIR="$PV"
-git apply --check "$PV/tier-ratio.patch"
-git apply "$PV/tier-ratio.patch"
-nice -n 19 taskset -c 24-31 numactl --membind=0 python3 -m py_compile experiments/tier-ratio/tier.py
-nice -n 19 taskset -c 24-31 numactl --membind=0 \
-  python3 "$PV/test_handoff.py" --tier experiments/tier-ratio/tier.py -v
+```
+scanned isolated migrated failed dropped kernel_ns pv_requests pv_bytes pv_host_wall_ns pv_host_cpu_ns fallback_pages
 ```
 
-patch preimage SHA256(tier.py): `ff54a9827df4c66d7eb103bf048816cb4a4764fb5c68fbe584a0f3aa11fbeddc`. 소유 세션에서 파일을 바꿨다면 먼저 diff를 검토한다. fixture는 실제 patched 함수로 A–E job 생성, trx3 16열/header, 짧은 행 거절, stats 8열, guest IO/공정 비교 표, mincore 무접촉, smoke 실패 정리를 검사한다.
+**새 demote_all마다 이전 반환 집합 전체를 지운다.** migration 성공 지점에서 실제 destination folio의 head PFN과 base-page 크기를 목적지 node별 목록에 넣는다. demote_all 호출 task가 성공시킨 folio만 들어가므로 동시 kswapd/turn의 MR_DEMOTION은 집합에 섞이지 않는다. 기록은 folio 참조를 보유하지 않아 LLM 대기 동안 해제/재사용을 막지 않는다.
 
-## 3. 현재 세션에서 허용되는 TCG 통합 검사
+`/sys/kernel/mm/page_idle/promote_back`:
 
-```bash
-cd /home/ijkim/agent-sandbox-cxl-wt/39c
-nice -n 19 taskset -c 24-31 numactl --membind=0 \
-  python3 "$PV/tcg-check.py" daemon --kernel "$PV_KERNEL" --out .local/39c/tcg-new
+- 쓰기 `<from_node> <to_node> [max_pages]`; 생략/0은 무제한, 단위는 base page다. 기록 순서로 후보를 선택하며 cap을 넘는 large folio 앞에서 중단한다. cap을 맞추려고 folio를 나누지 않는다.
+- 읽기는 다음 **13열**이다.
+
+```
+scanned eligible migrated skipped_gone skipped_moved failed nospace kernel_ns pv_requests pv_bytes pv_host_wall_ns pv_host_cpu_ns fallback_pages
 ```
 
-새 output 경로를 사용한다. `-accel tcg`, 두 shared memfd(384/256 MiB, **둘 다 host node 0**), HMAT 119/661 ns·116G/10G, distance 14, `vhost-vsock-pci`를 사용한다. `-S` 상태에서 `pvmap.py`로 실제 GPA/offset/share를 확인하고 `pvcopyd --engine cpu --wait sleep`가 준비되면 재개한다.
+`scanned`, `eligible`, `migrated`, skip/failed는 base page 단위다. eligible은 LRU에서 실제 격리에 성공한 수, migrated는 성공 callback의 **실제 destination** 수다(표준 migration이 해제된 source를 성공으로 계산하는 경우를 제외). `failed = eligible - migrated`. LRU 밖/잠금 경합 후보는 eligible이 아니며, 이 ABI의 합들이 scanned와 항상 같지는 않다. `nospace`는 이번 호출이 목적지 high watermark/할당 실패 때문에 중단됐으면 1이다. 그때 이미 성공한 batch는 유지하고, 남은 격리는 반환한다. 재호출로 아직 살아 있는 집합의 나머지를 시도할 수 있다.
 
-guest는 anon/shmem/ext4에 각 4 MiB 패턴을 쓰고 **trx3 demote-all**을 실행한다. 전 페이지 node 이동과 모든 byte를 검사한다. 반대 방향 `drop_clean=1`에서 clean ext4 cache eviction·재읽기를 검사하고, 기존 `turn K=1`도 실행해 offload 요청 증가와 내용 일치를 확인한다. 마지막 guest stats와 daemon total의 requests/entries/bytes/wall/CPU가 정확히 같고 fallback/오류/거절이 0이어야 PASS다. 전체 검사는 실제 `trx3 run/sample`으로 감싸 명령별 diskstats/pgpgin도 확인한다. 이것은 기능 시험이며 성능 측정값으로 쓰지 않는다.
+`/sys/kernel/mm/page_idle/promote_back_records`는 다음 6열을 보여 준다:
 
-`tcg-check.py disabled`는 동일 내용 검사에서 pv 요청 0을 확인한다. 기존 protocol 실패 모드(cpu/status2/absent/reconnect/disconnect)도 남아 있다. `tcg-test.py`는 작은 userspace wire/PCI-hole 검사다.
-
-## 4. Claude root용 KVM·DSA smoke
-
-**39c는 KVM/DSA를 실행하지 않았다.** 별도 root operator가 stock KVM 교체 작업을 마친 뒤 실행한다. 준비된 `/dev/kvm`, vhost-vsock와 dsa0 user WQ 지원이 필요하며, script가 module을 적재하지 않는다.
-
-```bash
-PV=/home/ijkim/agent-sandbox-cxl-wt/39c/experiments/pv-demote
-bash "$PV/kvm-dsa-smoke.sh" --out "$PV/.local/kvm-dsa-NEW"
+```
+records recorded_pages overflow_records overflow_pages slab_bytes cap_bytes
 ```
 
-script는 nice 19, CPU 24–31, membind 0으로 재실행한다. 공용 `/home/ijkim/agent-sandbox-cxl-latest/.codex-runs/{lab.lock,quiet.lock}`을 **lab → quiet** 순서로 잡고, 전체 구간에서 유지한다:
+slab object bytes의 상한은 **64 MiB**, hash head는 별도 128 KiB, node head는 `MAX_NUMNODES × sizeof(list_head)`다. 64-byte slab object이면 1,048,576 folio(모두 4 KiB이면 4 GiB)를 기록한다. 상한 또는 메타데이터 할당 실패에 도달하면 그 demote_all의 이후 기록을 멈추고, 누락된 folio/page를 overflow로 센다. metadata는 새 demote_all 때 반환하며 실제 node used에 포함된다. 따라서 `migrated`와 `recorded_pages` 및 overflow를 함께 확인한다.
 
-`node2/kmem·stock KVM·다른 VMM 없음 확인 → 31e configure.py setup --wqs 1 --engines 4 → DSA → CPU → off → daemon drain → reset → lock 해제`.
+안전성은 세 지점에 근거한다.
 
-QEMU는 한 번에 하나만 실행한다(세 모드를 새 guest로 순차 실행). 각 guest는 2 vCPU, node 0 2 GiB→host 0, node 1 2 GiB→**host 2**, shared/preallocated memfd, HMAT, vsock를 사용한다. anon/shmem/ext4 각각 384 MiB, 합계 1.125 GiB를 검사한다. DSA daemon은 `--wait sleep`이다. 내용 검사를 결정적으로 만들기 위해 smoke guest의 자동 balancing은 0이며, 아래 실제 replay는 mode 2다. node2에 online kmem와 2304 MiB 이상 free가 없으면 실패하며, memory online/sysfs 설정을 바꾸지 않는다. 일부 hotplug block이 offline이어도 이미 online인 용량이 충분하면 허용한다.
+1. `free_pages_prepare()`가 allocator 재사용 **전에** live record를 GONE으로 바꾼다. migration 성공 hook은 옛 PFN을 먼저 MOVED로 무효화하므로 이후 free가 이동 사실을 지우지 않는다. 기록용 PFN만 다시 읽어 같은 크기인지 추측하지 않는다.
+2. promote는 일시적 folio ref를 얻은 **뒤**, free hook과 같은 spinlock 아래 identity를 재검사한다. 이미 재사용됐다면 GONE으로 건너뛴다. ref와 LRU isolation이 동시 free를 막고, 실제 page table/address_space/refcount 처리는 기존 동기 migration에 맡긴다. 동시 unmap으로 참조가 사라지면 실제 destination hook이 없으므로 migrated로 세지 않는다.
+3. folio lock 아래 head PFN/크기/node를 검증한다. 다른 경로가 기록 뒤 split한 folio는 보수적으로 skip한다. MR_PROMOTE_BACK은 ENOMEM·deferred/unsupported THP 경로에서 자체 split 재시도를 하지 않아, 공간 부족 뒤 재호출할 때 원래 identity를 유지한다. 유지된 large folio는 전체 크기로 옮긴다. 목적지는 reclaim 없는 `__folio_alloc_node()`로 할당한다. 일반 `alloc_migration_target()`는 large folio에서 GFP_TRANSHUGE로 reclaim을 다시 켜므로 promote에는 사용하지 않는다. watermark/할당 실패 후 재시도·fallback node allocation을 하지 않는다.
 
-EXIT/INT/TERM trap은 실행 중 Python의 정리(daemon 종료·DSA drain)를 기다리고, snapshot이 있으면 reset을 시도한 뒤 두 lock을 해제하고 `result.json`을 쓴다. reset 실패는 실패 exit/`reset_ok=false`와 보존된 snapshot으로 기록한다. 강제 SIGKILL·전원 손실에는 trap을 보장할 수 없다. raw `dsa/cpu/off/result.json`, serial, map, daemon JSONL, setup/reset 명령과 결과가 남는다. DSA fallback이면 smoke는 실패다.
+migration reason은 끝에 추가한 **MR_PROMOTE_BACK=10**이다. `MR_DEMOTION=8`, `MR_NUMA_MISPLACED=5` 번호는 유지한다. tracepoint/page-owner 이름은 `promote_back`이다. NUMA balancing의 `pgpromote_success` accounting은 `migrate_misplaced_folio()` 경로에 있고 이 경로는 호출하지 않으므로 수동 promotion과 섞이지 않는다. `pgmigrate_success`는 원래처럼 모든 migration을 포함한다. pv reasons의 bit 10을 켜면 기존 batch offload가 수동 promotion에도 적용된다. `0x500 = BIT(8)|BIT(10)`이며 자동 NUMA promotion(bit 5)은 guest CPU 복사로 남는다. CXL→DRAM은 host DSA read/write 경로를 그대로 사용한다. 이 방향의 실제 성능은 소유 세션에서 측정한다.
 
-비특권 검증은 실제 장치·공용 lock·sysfs를 사용하지 않는다:
+## 조건과 대기/동시성
 
-```bash
-nice -n 19 taskset -c 24-31 numactl --membind=0 \
-  bash "$PV/kvm-dsa-smoke.sh" --stub --out "$PV/.local/stub-NEW"
-nice -n 19 taskset -c 24-31 numactl --membind=0 bash -n "$PV/kvm-dsa-smoke.sh"
+모든 조건은 `numa_balancing=2`, **`pagecache_promotion=0`**이다. A–E도 같은 40 도구/kernel을 사용한다.
+
+| --pv-condition | step 끝 | 다음 명령 시작 | pv enabled / reasons | 복사 |
+|---|---|---|---|---|
+| A | 추가 demotion 없음 | 자동 guest tiering | 0 / 0x100 | guest CPU |
+| B | demote_all 0 1 | 자동 guest tiering | 0 / 0x100 | guest CPU |
+| C | demote_all 0 1 | 자동 guest tiering | 1 / 0x100 | host DSA |
+| D | demote_all 0 1 | 자동 guest tiering | 1 / 0x100 | host CPU |
+| E | heavy 뒤 기존 turn K=1 | 자동 guest tiering | 1 / 0x100 | host DSA |
+| **P-sync** | demote_all → promote_back 1 0 | 위 작업 뒤 남은 LLM 대기 | **1 / 0x500** | **둘 다 host DSA** |
+| **P-sync-cpu** | P-sync와 같음 | 같음 | **0 / 0x500** | **둘 다 guest CPU** |
+| **P-bg** | demote_all 0 1 | **별도 guest process가 promote_back 1 0** | **1 / 0x500** | **둘 다 host DSA** |
+| **P-bg-cpu** | P-bg와 같음 | 같음 | **0 / 0x500** | **둘 다 guest CPU** |
+
+`/job/promote-back`은 `sync|bg 1 0 MAX`, `--promote-max-pages` 기본 0이다. `trx3 promote-back IDX FROM TO MAX OUT`은 **idx/from/to/max + kernel 13열 + guest_wall_ns = 18열**을 append한다. demote-all은 기존 16열이다. 둘의 정확한 시작/끝과 wrapper의 `RUSAGE_SELF.ru_stime` 차분은 `operations.tsv`에 함께 기록한다. `kernel_ns`는 CPU가 아닌 경과 시간이다.
+
+P-sync는 demote 직후 post-demote boundary를 찍고 같은 LLM 대기 안에서 동기 promotion한다. `trx wait`는 이전 명령의 실제 종료시각 + trace의 cap 적용 gap까지 absolute CLOCK_MONOTONIC으로 기다린다. 복사·계측이 gap보다 길면 sleep하지 않고 다음 명령이 늦어지며 `schedule.tsv`에 계획/실제 시작과 lateness가 남는다. 단순히 복사 시간만 gap에서 빼지 않으므로 계측·background tail도 정확히 대기 예산을 쓴다.
+
+P-bg는 `trx3 run`이 command boundary에서 promotion child와 workload child를 생성한다. 첫 명령에는 이전 demotion이 없어 promotion하지 않는다. command 종료는 workload 종료시각이고, promotion이 남았으면 **다음 demote_all 전에 fence**한다(이전 반환 집합을 실행 중에 reset하지 않는다). `bg-overlap.tsv`는 command/promote 시작·끝, 교집합 ns, command 이후 tail ns를 남긴다. promotion은 workload process group 밖이라 workload timeout이 복사 중 process를 죽이지 않는다. 마지막 명령 뒤에도 demotion을 수행하며, P-bg에는 다음 명령이 없어 마지막 반환은 하지 않는다. P-sync는 마지막 promotion까지 한다. 최종 maintenance는 replay 시간에 포함된다.
+
+## tier.py 제안 patch (소유 세션만 적용)
+
+`tier-ratio-40.patch`는 **39c `tier-ratio.patch`가 이미 적용된 tier.py + 소유 세션의 queue no-lock 수정** 위의 incremental patch다. 2026-11-25 08:03 preimage SHA256:
+
+```
+33867af30696600026e2bac4adb4298df34d4ffee25548d80b9e7c321db8db18
 ```
 
-fixture는 setup/각 모드/reset 실패와 SIGTERM을 주입해 reset 시도, snapshot 보존, JSON과 실제 lock 재획득까지 확인한다.
-
-## 5. A–E와 drop_clean 실측 순서
-
-모든 조건에서 같은 39a kernel, 총 RAM, node-0 크기, trace, gap, 반복 수를 맞춘다. 기존 turnend 격자는 bat **1024/512/204 MiB**, druid **2600/1300/563 MiB**다. 기준 결과는 `docs/results/tier-ratio-20261124/turnend/` 및 `next-step-memory.md`다.
-
-| 조건 | step 끝 정책 | pv_copy | 복사 |
-|---|---|---:|---|
-| A | 추가 demotion 없음 | 0 | 기존 guest tiering |
-| B | 명령마다 demote_all 0 1 | 0 | guest CPU |
-| C | B와 같음 | 1 | host DSA |
-| D | B와 같음 | 1 | host CPU |
-| E | 기존 heavy 명령 뒤 turn K=1 | 1 | host DSA |
-
-B/C/D는 `--drop-clean 0|1`. A-drop1은 demotion 없는 no-op 대조군이다. E는 `--heavy-idx`를 반드시 주며 자동으로 기존 `turnend=h`를 선택한다. 기존 turn ABI에 drop 옵션이 없어 **E-drop1은 거절**한다. 직접 `--turnend`와 A–E를 병용하지 않는다. 기존 turn은 `MIGRATE_ASYNC, MR_DEMOTION`, reasons는 `0x100`; TCG에서 이 경로의 실제 offload도 확인했다. E에서 남은 node 0을 넘기기 직전 host 자리 경로로 처리하는 일은 기존 hand-off 세션이 이어간다.
-
-소유 세션의 A/B/D 예시(각 변수는 기존 trace 설정 사용):
+현재 측정 파일에는 적용하지 않는다. 소유 세션은 별도 측정 작업을 준비할 때 다음을 검토한다. preimage가 달라졌다면 먼저 diff를 확인한다. 39c patch 자체는 역사적 인계용으로 그대로 보존한다.
 
 ```bash
-nice -n 19 taskset -c 24-31 numactl --membind=0 python3 experiments/tier-ratio/tier.py run "$NAME" \
-  --vm-mib "$VM_MIB" --node0-mib "$N0_MIB" --kernel "$PV_KERNEL" \
-  --vcpu-cpus 24-27 --vmm-cpus 28-29 --pv-cpus 30 --pv-dir "$PV" \
-  --pv-condition D --drop-clean 1 --guest-cid 1939
+# 소유 세션의 별도 checkout에서, 기존 39c patch가 적용된 상태
+PV=/home/ijkim/agent-sandbox-cxl-wt/40/experiments/pv-demote
+git apply --check "$PV/tier-ratio-40.patch"
+git apply "$PV/tier-ratio-40.patch"
+nice -n 19 taskset -c 24-31 numactl --membind=0 python3 "$PV/test_40.py" --tier experiments/tier-ratio/tier.py -v
 ```
 
-A/B/D는 harness가 공용 lock을 잡는다. C/E는 root operator가 공용 lock 둘을 **setup부터 측정·daemon drain·reset까지 계속 소유**해야 한다. dsa0 전체를 설정하므로 다른 WQ를 골라도 Claude의 다른 DSA 실측과 겹칠 수 없다. root terminal의 별도 세션에서:
+`--pv-dir "$PV" --kernel /home/ijkim/agent-sandbox-cxl-wt/40/.local/40/out/bzImage --pv-condition P-bg`를 쓴다. guest/vCPU affinity 24–27, VMM 28–29, daemon 30이 기본이다. P-sync/P-bg/C/E는 DSA engine, D는 host CPU, 나머지는 daemon을 띄우지 않는다. DSA 측정은 기존 소유 세션의 root setup/lock/drain/reset 절차를 그대로 쓴다. QEMU는 -S에서 memfd share/GPA mapping 및 listener 준비 뒤 재개한다. 모든 DSA 조건의 pv_valid는 guest/host 요청·바이트·시간 일치와 fallback/오류/거절 0을 요구한다.
 
-```bash
-LOCKS=/home/ijkim/agent-sandbox-cxl-latest/.codex-runs
-CONFIG=/home/ijkim/agent-sandbox-cxl-wt/31e/experiments/dsa-bench/configure.py
-STATE="$PV/.local/tier-dsa-state.json"
-exec 9>>"$LOCKS/lab.lock"; flock -x 9
-exec 8>>"$LOCKS/quiet.lock"; flock -x 8
-nice -n 19 taskset -c 24-31 numactl --membind=0 \
-  python3 "$CONFIG" setup --wqs 1 --engines 4 --state-file "$STATE"
-# 두 lock을 계속 유지한 채 사용자 세션의 C/E --no-lock 실측 종료를 기다린다.
-# daemon 정상 종료/drain 및 /sys/bus/dsa/devices/wq0.0/clients=0 확인 후:
-nice -n 19 taskset -c 24-31 numactl --membind=0 \
-  python3 "$CONFIG" reset --state-file "$STATE"
-flock -u 8; flock -u 9
+## 많은 trace를 위한 queue
+
+기존 `runs` 배열도 받으며 새 `grid`는 trace × node-0 비율 × 조건을 펼친 뒤, 기존 queue가 반복 round마다 조건 순서를 shuffle한다. DRAM reference는 trace당 한 번씩 각 round에 넣는다. 동일 총 RAM·image·trace hash·gap cap·kernel을 유지한다.
+
+```json
+{
+  "out": "/ABS/OWNED/NEW-RUNS",
+  "reps": 3,
+  "defaults": {
+    "mode": 2, "vcpu_cpus": "24-27", "vmm_cpus": "28-29", "pv_cpus": "30",
+    "gap_cap": 2, "timeout": 900, "drop_clean": 0,
+    "kernel": "/home/ijkim/agent-sandbox-cxl-wt/40/.local/40/out/bzImage",
+    "pv_dir": "/home/ijkim/agent-sandbox-cxl-wt/40/experiments/pv-demote"
+  },
+  "grid": {
+    "dram_reference": true, "granularity_mib": 8,
+    "node0_ratios": [0.5, 1.0],
+    "conditions": ["A", "B", "C", "P-sync", "P-sync-cpu", "P-bg", "P-bg-cpu"],
+    "traces": [{"name": "TRACE_FROM_EXISTING_CANDIDATES", "vm_mib": 4096,
+                "heavy_peak_mib": 1000, "heavy_idx": "3,8"}]
+  }
+}
 ```
 
-이 setup/reset도 지정 resource prefix 안에서 실행한다. 사용자 세션은 위 replay 명령의 조건을 `C --drop-clean 0 --pv-wq /dev/dsa/wq0.0 --no-lock`으로 바꾼다. E는 `--pv-condition E --drop-clean 0 --heavy-idx "$HEAVY_IDX" --no-lock`. root가 lock을 들고 있을 때만 `--no-lock`을 쓴다. spin 비교는 `--pv-wait spin`과 별도 `--out`을 사용한다.
+1000은 **형식 예시**다. 실제 node0는 `max(128, ceil(heavy_peak_mib × ratio / 8) × 8)` MiB다. 총 RAM 이상이 되면 CXL node가 없어지므로 거절한다. 중복 반올림 크기는 한 번만 실행한다. E를 넣으면 heavy_idx도 준다. ratio는 MemTotal−MemFree나 명령의 증가분이 아닌, **DRAM reference의 heavy 명령 중 동시 anon + file의 절대 peak**에 대한 비율이다. kernel/metadata 예산은 별도이며 ratio=1도 모든 promotion 성공을 보장하지 않는다.
 
-## 6. 결과와 공정 비교
+기존 footprint를 사용하는 방법:
 
-`result.json`과 `fairness.tsv`를 함께 본다. 한 step은 기존 replay **명령 하나**이며 demotion 시간을 다음 LLM wait에서 뺀다. 마지막 명령 뒤에도 demotion·계측한다.
+- `docs/results/tier-ratio-20261124/commands.csv`에서 `condition=dram`, `class=heavy`, `compared=True`를 고른다. 이 **기존 report.py의 n0_used_peak_mib는 anon+file**이다. 그 열의 trace별 최대를 heavy_peak_mib로 사용한다(전부 DRAM이므로 node1=0). `runs.csv`의 file 최대 + anon 최대를 더하면 서로 다른 시점의 최대가 섞이므로 쓰지 않는다. 기존 bat 1024/512/204, druid 2600/1300/563은 종전 격자 참고값이다.
+- 원시 reference result 폴더가 있으면 아래 pvreport 실행에서 나오는 `footprints.csv`를 사용한다. reference CPU ≥1 s heavy 구간의 **동시** node0+node1 anon+file 최대와 heavy_idx를 낸다. 0.5초 사이 peak는 놓칠 수 있으므로 sampled peak로 기록한다.
+- `experiments/footprint/.local/queue/20261118T2014`의 CI/RL 자료는 2초 간격이다. trace/image 일치와 heavy 구간을 먼저 확인하고 anon+cache의 절대 peak로 환산한다. `nextstep/footprint_rows.py`의 grow는 시작 대비 증가분이라 그대로 ratio 분모로 쓰지 않는다. 후보/image가 없는 trace는 기존 tier.py 후보 등록·image 준비 절차가 먼저다.
+- DSA queue에서 root가 setup부터 drain/reset까지 lab→quiet lock을 소유한다면 defaults에 `no_lock: true`를 사용한다. CPU/off 조건도 같은 round에 넣어 한 VM씩 순차 실행한다. 40은 이 queue를 실행하거나 장치를 설정하지 않았다.
 
-| 지표/열 | 위치와 의미 |
+## 수집 및 pvreport
+
+| 위치 | 값과 의미 |
 |---|---|
-| 무거운 명령 tax | commands wall, 같은 trace/크기의 A 및 기존 기준과 비교 |
-| demotion wall/kernel_ns/migrated/failed/dropped | demotions + out/demote-all.tsv; kernel 11열을 그대로 보존 |
-| 남은 guest node 0 | out/post-demote.tsv 및 commands/demotions node0_free/used_kib; kernel 메모리 포함 |
-| host 복사 CPU/wall/wait | pvcopyd total·요청 JSONL; 시작 mmap/transport/log 시간 제외 |
-| 다음 명령 promotion/hint fault | commands[].vmstat.pgpromote_success / numa_hint_faults |
-| guest disk read bytes·pgpgin | commands[].diskstats, guest_disk_read_bytes, vmstat.pgpgin(KiB); 전체 virtio disk만 합산, sector=512 B |
-| **guest 밖으로 옮겨 간 DRAM(host page cache 증가분)** | fairness.tsv 및 outside_guest_dram_increase_kib: 명령 START→STEP_END의 host node0 FilePages 증가분(음수는 0, signed 원값 별도 보존) |
-| overlay cache residency | commands[].host_cache의 START/END/STEP_END mincore pages와 overlay_cache_delta_kib; fault/read 없이 조사 |
-| 시간별 host 메모리 | host.samples_1s: node2 free와 node0 FilePages; cache_at_ready/cache_at_complete는 VM 생존 중 snapshot |
+| out/samples.tsv (500 ms) | node별 MemTotal, MemFree, **Used=Total−Free**, FilePages, AnonPages 및 vmstat/CPU 누적 tick |
+| out/cmds.tsv (header 포함) | monotonic 시작·끝, wall, child CPU, guest 전체 user(+nice)/sys/softirq/iowait/irq/steal 차분, 양 node used 시작·끝 |
+| out/boundaries.tsv | ready/complete, 명령 start/end, **post-demote(즉시)**, sync post-promote의 양 node used/file/anon와 CPU 누적 tick |
+| out/records.tsv | step별 recorded pages, overflow folio/pages, slab bytes와 cap |
+| out/operations.tsv | demote/promote t0/t1, 동기 sysfs 호출을 감싼 process의 system CPU ns(µs 해상도) |
+| out/{demote-all,promote-back}.tsv | 이동량, 실패/skip/공간 부족, kernel wall, host copy 통계 |
+| out/{schedule,bg-overlap}.tsv | 실제 command lateness, background 겹침과 종료·tail |
+| result.commands[].host_vcpu | START/END `/proc/QEMU/task/*/stat` utime/stime 차분. TID의 starttime도 맞아야 유효 |
+| result.commands[].host_pvcopyd | host monotonic 요청 t0/t1와 명령 marker 구간의 교집합 wall/CPU. 경계 요청 CPU는 wall 비례 추정, crossing 수 표시 |
+| result.host | ready/complete QEMU vCPU 누적 CPU; 1초 host node0 FilePages, node2 **used**, live cache snapshots |
 
-host FilePages는 시스템 전체이며 QEMU memfd(shmem)도 포함한다. 명령별 delta는 preallocation 완료 후 찍어 guest backing의 고정량을 상쇄하지만, 다른 host 작업·reclaim의 영향을 받는다. mincore는 overlay 파일에 한정되지만 NUMA 위치를 구분하지 않는다. **두 열을 더하면 중복 계상**이다. overlay 삭제 뒤의 after-teardown delta는 live cache 사용량으로 쓰지 않는다. 이미 host node 0에 preread된 base image의 기존 DRAM도 별도 예산으로 센다. 증가분이 0이라고 host DRAM 사용량이 0인 것은 아니다.
+`pvcopyd` 40 복사본은 wire 응답은 그대로 두고 요청 JSONL에 host CLOCK_MONOTONIC `t0_ns,t1_ns`를 더한다. CPU는 CLOCK_THREAD_CPUTIME_ID다. 시작 mmap/transport/log CPU는 request 합계 밖이다. guest와 host 시계는 직접 빼거나 섞지 않는다. 명령별 QEMU CPU는 serial marker 수신 지연과 USER_HZ 해상도를 가진다. CPU/FilePages는 marker 수신 직후 먼저 읽으며, overlay mincore는 별도 worker에서 수행하고 overlay_t0_ns/overlay_t1_ns를 남긴다. 따라서 overlay delta는 비동기 관측이며 exact boundary 값으로 간주하지 않는다.
 
-`drop_clean`은 unmapped clean page cache를 버려 다음 read가 node 0에 새로 할당되도록 한다. `read()` page cache는 hint fault로 자동 promotion되지 않는다. 이득이 virtio-blk/host cache로 비용·DRAM을 옮긴 결과일 수 있으므로 tax만으로 결론내리지 않는다.
-
-`pv_valid`는 C/D/E의 완료, 정상 daemon 종료, 작업 존재, guest/host requests·entries·bytes·wall·CPU 일치, fallback/거절/오류 0을 모두 요구한다. guest stats 8열, trx3 demote TSV는 header + **idx/from/to/drop_clean + kernel 11열 + wall = 16열**이다. `pv_copy` 통계는 global이어서 동시 MR_DEMOTION도 포함한다.
-
-## 7. 프로토콜·운영 주의
-
-- `pvcp.h` ABI는 LE 24/24/48 byte, CID 2 port 9407이다. guest CID는 동시에 살아 있는 VM마다 고유해야 한다. port에는 daemon 하나만 둔다.
-- `pvmap.py`: QMP/PID 확인 → share=true memfd → system FlatView GPA/offset → RAMBlock HVA → /proc/PID/maps inode → fd. PCI hole을 반영하며 모르는 배치는 거절한다. QEMU 재시작/hotplug마다 다시 만든다.
-- daemon은 MAP_SHARED|MAP_POPULATE, 전체 batch 범위/정렬/overflow/겹침 검사를 먼저 수행한다. CPU는 NT copy+sfence. DSA는 CC=0 batch, parent와 모든 leaf 완료 확인, 예상시간 80% sleep 후 50µs polling이다.
-- DSA 실패 시 dedicated WQ close/drain 뒤 CPU로 전체 batch를 다시 복사한다. 진행 중 daemon을 SIGKILL하거나 dsa0을 reset하지 않는다. guest는 응답 불명확 시 옛 destination을 격리한다. 무응답 host는 안전한 완료/연결 종료까지 기다린다.
-- 일반 사용자 39c 작업은 no_new_privs다. KVM·DAX·DSA device 접근, host sysfs 쓰기, module 적재, host NUMA 1, push를 하지 않는다. smoke script의 실제 KVM/DSA 실행은 Claude root 담당이다.
-
-## read()로 읽는 page cache의 guest promotion (39d)
-
-`kernel/0003-mm-promote-unmapped-pagecache.patch`를 0001·0002 뒤에 적용한다. config 변경은 없다. 이미지는 `/home/ijkim/agent-sandbox-cxl-wt/39d/.local/39d/out/bzImage`이고, 설계와 안전성 근거, TCG 결과는 `.codex-runs/39d.report.md`에 있다.
-
-guest NUMA balancing은 hint fault로 page를 찾는데, hint fault는 PTE로 mapping된 page에만 생긴다. 그래서 `read()`로만 읽는 page cache는 node 1에 내려가면 다시 올라오지 않는다. 이 patch는 `folio_mark_accessed()`에서 이미 active이면서 referenced인 mapping 없는 file folio를 재접근하면 후보로 모은다. 그런 다음 syscall이 끝나기 전에 task_work에서 node 0으로 옮긴다(`MR_NUMA_MISPLACED`, 기존 watermark와 promotion 속도 한도 공유). 참고한 것은 Gregory Price의 RFC v4 "Promotion of Unmapped Page Cache Folios"(2025-04)다.
-
-```sh
-echo 2 > /proc/sys/kernel/numa_balancing
-echo 1 > /sys/kernel/mm/numa/pagecache_promotion   # 기본 0
-grep pgpromote_pagecache /proc/vmstat              # candidate, success, fail (base page)
+```bash
+nice -n 19 taskset -c 24-31 numactl --membind=0   python3 "$PV/pvreport.py" /ABS/RUNS1 /ABS/RUNS2 --out /ABS/OWNED/REPORT40
 ```
 
-- 제외: dirty, writeback, locked, mapped, shmem/anon folio. 추가 참조는 folio lock 아래에서 다시 확인한다.
-- 측정 조건에서는 A–E 각각에 `pagecache_promotion=1` 변형을 둘 수 있다. 같은 0003 이미지를 off로 둔 것이 대조군이다.
-- TCG 확인 script는 39d 판을 `tcg-pagecache-check.py`로 남겼다(`pagecache-on`, `pagecache-off` mode, `--local` 아래 `out/`에 39d 이미지와 `guest-pagecache-check` 필요).
+`runs.csv`, trace×condition 반복 중앙값 `summary.csv`/`summary.md`, `commands.csv`, 모든 개별 step 값 `boundaries.csv`/`boundaries.md`, `footprints.csv`를 쓴다. summary의 step 값은 phase별 평균이며 개별 값은 boundaries에 보존한다. 동일 trace hash/image/총 RAM/gap cap/kernel SHA256(옛 결과는 kernel path)끼리만 reference와 반복을 묶는다.
+
+- heavy tax는 DRAM reference의 command별 CPU 중앙값 ≥1 core-s를 heavy로 정하고, CPU 가중 wall slowdown을 계산한다. RC/명령/개수 불일치, timeout, 미완료 또는 pv_valid=false(오류/fallback/카운터 불일치)는 NA로 보존한다. `heavy_tax_pct`는 percent다.
+- DRAM/CXL 사용량은 **실제 node MemTotal−MemFree**의 GiB·s 시간 적분, 명령 중/명령 종료→다음 시작(LLM 대기, migration과 overrun 포함) 평균, phase별 boundary 평균, sampled max다. ready→complete replay 적분은 마지막 maintenance도 포함한다. 보간은 piecewise linear이며 없는 구간을 extrapolate하지 않는다.
+- 옛 결과에 실제 MemTotal이 없으면 `nodes-end.txt`/layout에서 찾고, 그것도 없으면 NA다. nominal node 크기나 anon+file로 사용량을 대체하지 않는다. 옛 USER_HZ 파일이 없을 때만 x86 guest 관례 100을 사용하고 guest_hz_assumed를 표시한다.
+- manual demote/promote의 양·kernel wall·guest wall·wrapper system CPU와 pgpromote_success/hint fault 전체 replay 차분을 따로 낸다. 자동 promotion/hint fault의 개별 latency는 vmstat가 제공하지 않는다. pgmigrate_success를 자동 promotion 양으로 쓰지 않는다.
+- guest 전체 core-s는 user+nice+sys+irq+softirq이며 iowait/steal은 별도 열이다. kernel wall을 core-s로 더하지 않는다. host pvcopyd request CPU와 QEMU vCPU CPU도 각각 낸다. 둘과 guest CPU는 실행 주체가 겹칠 수 있어 더하지 않는다.
+- host page cache 증가는 **VM 생존 중** ready→complete node0 FilePages의 signed delta와 양수 증가분·sampled 최대다. FilePages에는 memfd와 다른 host 작업도 포함된다. overlay mincore와 더하면 중복 계상이며, teardown 이후 delta를 live DRAM 사용량으로 쓰지 않는다. preread된 base image의 기존 DRAM도 별도 예산이다.
+- missing metric은 NA다. `runs.csv` warnings, incomplete reps/tax_reps, fallback/overflow/nospace를 함께 확인한다. 많은 trace의 실패를 0 tax나 0 CPU로 만들지 않는다.
+
+## 기능 시험 (TCG만)
+
+```bash
+nice -n 19 taskset -c 24-31 numactl --membind=0   python3 "$PV/tcg-check.py" daemon --promote --kernel "$PV_KERNEL" --cid 4940 --out .local/40/NEW-CHECK
+nice -n 19 taskset -c 24-31 numactl --membind=0   python3 "$PV/tcg-check.py" daemon --replay-policy bg --kernel "$PV_KERNEL" --cid 4940 --out .local/40/NEW-BG
+nice -n 19 taskset -c 24-31 numactl --membind=0   python3 "$PV/test_40.py" --tier .local/40/tier40.py -v
+```
+
+`disabled --promote`는 guest CPU, `daemon --promote --huge`는 large folio, 옵션 없는 daemon은 기존 anon/shmem/ext4/drop_clean/turn 회귀다. `--replay-policy sync|bg`는 실제 40 init/trx 쌍을 부팅하며 daemon/disabled 각각 실행한다. `test_40.py --tier PRIVATE_TIER --tcg-out NEW_DIR --kernel BZIMAGE -v`는 patched tier.replay의 host 계측까지 TCG로 통합 검사한다. TCG offload 시험은 **host CPU engine**으로 reason/wire/내용을 검증한다. DSA 성능을 주장하지 않는다.
+
+TCG VM은 384/256 MiB, 2 vCPU, HMAT 119/661 ns·116G/10G, distance 14, shared memfd 두 개 모두 **host node0**, -accel tcg다. anon/shmem/ext4 각 4 MiB의 매 byte와 placement, 실제 PFN 재사용 1,024 page, untracked node1 불변, moved/gone skip, cap, 공간 부족 후 재시도, 집합 reset, P-bg overlap을 확인한다. 최종 raw evidence는 `.local/40/check40-*`, 분석 fixture는 `.local/40/fixtures*`에 있다. 실제 patched tier.replay도 개인 snapshot에서 TCG로 실행했다(`check40-tier/`). 이 기능 fixture는 QEMU 생성과 image/trace 입력만 작은 로컬 자료로 대체하고, production replay/CPU·mincore worker/daemon 수명/추출/parser/report를 그대로 실행한다. network는 쓰지 않고 offload engine만 host CPU로 강제해 DSA device를 열지 않는다.
+
+기존 wire LE 24/24/48 byte, CID 2/port 9407, share/GPA 검증, DSA close/drain 후 CPU fallback 및 불명확한 응답의 guest destination quarantine은 유지한다. daemon은 진행 중 강제 종료/reset하지 않는다. 기존 `kvm-dsa-smoke.sh`는 39 계열 root operator용이며 40 세션에서는 실행하지 않는다. 40에서 sudo/module/KVM/DAX/DSA device/host sysfs 쓰기/host NUMA1/push는 수행하지 않는다.

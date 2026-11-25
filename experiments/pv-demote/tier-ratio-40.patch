@@ -1,0 +1,427 @@
+--- a/experiments/tier-ratio/tier.py
++++ b/experiments/tier-ratio/tier.py
+@@ -19,11 +19,14 @@
+ 
+ import argparse
+ import contextlib
++import csv
+ import ctypes
+ import mmap
+ import fcntl
++import hashlib
+ import json
+ import os
++import queue
+ from pathlib import Path
+ import random
+ import shlex
+@@ -56,6 +59,9 @@
+ # bud05 measured 11-12 (memlat.c, 4 KiB pages): DRAM 119 ns / 116 GB/s, DCD 661 ns / 10.3 GB/s. SLIT 0->2 is 14.
+ HMAT = {0: (119, "116G"), 1: (661, "10G")}
+ SLIT_01 = 14
++PV_DSA = ("C", "E", "P-sync", "P-bg")
++PV_OFFLOAD = (*PV_DSA, "D")
++PV_PROMOTE = ("P-sync", "P-bg", "P-sync-cpu", "P-bg-cpu")
+ NET = "10.0.2.15/24 10.0.2.2 10.0.2.3"  # QEMU user networking (slirp)
+ 
+ 
+@@ -146,7 +152,7 @@
+     print(out, sum(e["cells"] for e in chosen), "cells from", len(chosen), "traces")
+ 
+ 
+-def make_job(entry, image, directory, gap_cap, timeout, mode, max_commands=None, turnend=0, heavy=(), pv_condition=None, drop_clean=0, pv_dir=None):
++def make_job(entry, image, directory, gap_cap, timeout, mode, max_commands=None, turnend=0, heavy=(), pv_condition=None, drop_clean=0, pv_dir=None, promote_max_pages=0):
+     trace = sb.replay.load_trace(str(trace_path(entry)))
+     environment = trace["environment"]
+     env = dict(item.split("=", 1) for item in image["env"])
+@@ -161,9 +167,13 @@
+     if turnend:
+         (job / "turnend").write_text("h\n" if turnend < 0 else f"{turnend}\n")
+     if pv_condition:
+-        (job / "pv-copy").write_text(f"{int(pv_condition in ('C', 'D', 'E'))} 0x100\n")
+-        if pv_condition in ("B", "C", "D"):
++        mask = "0x500" if pv_condition in PV_PROMOTE else "0x100"
++        (job / "pv-copy").write_text(f"{int(pv_condition in PV_OFFLOAD)} {mask}\n")
++        if pv_condition in ("B", "C", "D", *PV_PROMOTE):
+             (job / "demote-all").write_text(f"0 1 {drop_clean}\n")
++        if pv_condition in PV_PROMOTE:
++            timing = "sync" if pv_condition.startswith("P-sync") else "bg"
++            (job / "promote-back").write_text(f"{timing} 1 0 {promote_max_pages}\n")
+         if pv_condition == "E":
+             (job / "turnend").write_text("h\n")
+     commands = []
+@@ -260,7 +270,7 @@
+     if args.pv_condition:
+         command += ["-S", "-qmp", f"unix:{directory.resolve() / 'pv.qmp'},server=on,wait=off"]
+         # vCPUs stay stopped until shared maps and the listener are ready.
+-        if args.pv_condition in ("C", "D", "E"):
++        if args.pv_condition in PV_OFFLOAD:
+             command += ["-device", f"vhost-vsock-pci,guest-cid={args.guest_cid}"]
+         command[command.index("-append") + 1] += " pv_copy.port=9407"
+     host1 = 0 if args.node1_dram else 2
+@@ -299,10 +309,10 @@
+         time.sleep(.05)
+     qmp, daemon = QMP(qmp_path), None
+     try:
+-        if args.pv_condition in ("C", "D", "E"):
++        if args.pv_condition in PV_OFFLOAD:
+             maps = discover(qmp, qemu.pid)  # includes qom-get share=true
+             sb.save_json(directory / "pv-maps.json", maps)
+-            engine = "dsa" if args.pv_condition in ("C", "E") else "cpu"
++            engine = "dsa" if args.pv_condition in PV_DSA else "cpu"
+             command = ["nice", "-n", "19", "numactl", "--membind=0", "taskset", "-c", args.pv_cpus,
+                        str(args.pv_dir.resolve() / ".local/pvcopyd"), "--listen", "vsock:9407",
+                        "--cid", str(args.guest_cid), "--engine", engine, "--wait", args.pv_wait,
+@@ -375,12 +385,8 @@
+ 
+ 
+ def parse_post_demote(out):
+-    path = out / "post-demote.tsv"
+-    rows = {}
+-    for line in path.read_text().splitlines() if path.exists() else []:
+-        idx, free, used = map(int, line.split())
+-        rows[idx] = {"node0_free_kib": free, "node0_used_kib": used}
+-    return rows
++    return {row["idx"]: {"node0_used_kib": row["n0_used_kib"], "node1_used_kib": row["n1_used_kib"]}
++            for row in read_tsv(out / "boundaries.tsv") if row["phase"] == "post-demote"}
+ 
+ 
+ def cached_pages(path):
+@@ -402,14 +408,15 @@
+                 libc = ctypes.CDLL(None, use_errno=True)
+                 if libc.mincore(ctypes.c_void_p(address), ctypes.c_size_t(size), vector):
+                     raise OSError(ctypes.get_errno(), "mincore")
+-                return {"pages": sum(value & 1 for value in vector), "page_bytes": mmap.PAGESIZE}
++                return {"pages": bytes(vector).translate(bytes(v & 1 for v in range(256))).count(1),
++                        "page_bytes": mmap.PAGESIZE}
+     except OSError as error:
+         return {"error": str(error)}
+ 
+ 
+ def cache_snapshot(upper):
+     return {"t_ns": time.monotonic_ns(), "node0_file_kib": node_meminfo(0)["FilePages"],
+-            "overlay": cached_pages(upper)}
++            "overlay": {"pending": True}}
+ 
+ 
+ def add_fairness(rows, snapshots, post, directory):
+@@ -441,15 +448,20 @@
+ def replay(args, directory):
+     if args.pv_condition:
+         if args.mode != 2 or args.turnend or args.node0_mib >= args.vm_mib:
+-            raise ValueError("A-E require mode=2, two guest nodes, turnend=0; E selects heavy K=1 itself")
++            raise ValueError("PV conditions require mode=2, two guest nodes, turnend=0; E selects K=1")
+         if args.kernel is None:
+-            raise ValueError("A-E require the explicit 39a --kernel")
++            raise ValueError("PV conditions require an explicit --kernel; P requires 0001-0004")
+         if args.pv_condition == "E" and (args.drop_clean or not args.heavy_idx):
+             raise ValueError("E requires --heavy-idx and --drop-clean 0; legacy turn has no drop option")
++        if args.promote_max_pages and args.pv_condition not in PV_PROMOTE:
++            raise ValueError("--promote-max-pages requires a P condition")
+     elif args.drop_clean:
+         raise ValueError("--drop-clean requires --pv-condition")
++    if args.promote_max_pages < 0:
++        raise ValueError("promote_max_pages must be nonnegative")
+     if not 3 <= args.guest_cid < 0xffffffff:
+         raise ValueError("guest CID must be in 3..4294967294")
++    kernel_sha256 = hashlib.sha256(Path(args.kernel or KERNEL).read_bytes()).hexdigest()
+     kvm = kvm_state()
+     entry = find_entry(args.name)
+     image = json.loads((image_dir(entry) / "image.json").read_text())
+@@ -457,7 +469,7 @@
+     trace, commands, job_disk = make_job(entry, image, directory, args.gap_cap, args.timeout, args.mode,
+                                          args.max_commands, args.turnend,
+                                          {int(x) for x in args.heavy_idx.split(",") if x} if args.heavy_idx else (),
+-                                         args.pv_condition, args.drop_clean, args.pv_dir)
++                                         args.pv_condition, args.drop_clean, args.pv_dir, args.promote_max_pages)
+     upper = directory / "upper.ext4"
+     sb.run(["truncate", "-s", f"{args.upper_gib}G", upper])
+     sb.run(["mkfs.ext4", "-q", "-F", "-L", "swe-upper", upper])
+@@ -469,10 +481,24 @@
+             "affinity": sorted(os.sched_getaffinity(0))[:4] + ["..."]}
+     serial = (directory / "serial.log").open("w", buffering=1)
+     markers, complete = [], threading.Event()
+-    cache_events, host_samples = {}, []
++    cache_events, host_samples, vcpu_events = {}, [], {}
+     started = time.monotonic_ns()
+     process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, errors="replace")
++
++    # Serial reception must not wait for mincore of a multi-GiB overlay.
++    # FilePages/vCPU snapshots are immediate; overlay residency has its own
++    # endpoints and is allowed to lag the command boundary.
++    overlay_queue = queue.SimpleQueue()
++
++    def sample_overlay():
++        while (snapshot := overlay_queue.get()) is not None:
++            snapshot["overlay_t0_ns"] = time.monotonic_ns()
++            snapshot["overlay"] = cached_pages(upper)
++            snapshot["overlay_t1_ns"] = time.monotonic_ns()
++
++    overlay_reader = threading.Thread(target=sample_overlay, daemon=True)
++    overlay_reader.start()
+ 
+     def read_serial():
+         for line in process.stdout:
+@@ -481,9 +507,20 @@
+             if line.startswith(("SWE_CMD_START ", "SWE_CMD_END ", "SWE_STEP_END ")):
+                 fields = line.split()
+                 phase = fields[0].removeprefix("SWE_CMD_").removeprefix("SWE_")
+-                cache_events.setdefault(int(fields[1]), {})[phase] = cache_snapshot(upper)
++                idx = int(fields[1])
++                if phase in ("START", "END"):
++                    vcpu_events.setdefault(idx, {})[phase] = vcpu_snapshot(process.pid)
++                snapshot = cache_snapshot(upper)
++                cache_events.setdefault(idx, {})[phase] = snapshot
++                overlay_queue.put(snapshot)
++            if line.startswith("SWE_READY"):
++                host["vcpu_at_ready"] = vcpu_snapshot(process.pid)
++                host["cache_at_ready"] = cache_snapshot(upper)
++                overlay_queue.put(host["cache_at_ready"])
+             if line.startswith("SWE_COMPLETE"):
++                host["vcpu_at_complete"] = vcpu_snapshot(process.pid)
+                 host["cache_at_complete"] = cache_snapshot(upper)
++                overlay_queue.put(host["cache_at_complete"])
+             if line.startswith("SWE_"):
+                 markers.append((now, line.strip()))
+                 if line.startswith(("SWE_COMPLETE", "SWE_OVERLAY_FAILED", "SWE_JOB_MOUNT_FAILED", "SWE_NET_FAILED",
+@@ -508,16 +545,17 @@
+                         comm = (task / "comm").read_text().strip()
+                     except OSError:
+                         continue
+-                    if comm.startswith("CPU ") and comm.endswith("/KVM") and int(task.name) not in pinned:
++                    if comm.startswith("CPU ") and comm.endswith(("/KVM", "/TCG")) and int(task.name) not in pinned:
+                         cpu = vcpu_cpus[int(comm.split()[1].split("/")[0])]
+                         os.sched_setaffinity(int(task.name), {cpu})
+                         pinned[int(task.name)] = cpu
+             if "maps_ready" not in host and any(m.startswith("SWE_READY") for _, m in markers):
+                 host["maps_ready"] = numa_maps(process.pid)
+-                host["cache_at_ready"] = cache_snapshot(upper)
+             node2.append((now, node_meminfo(2)["MemFree"]))
+             host_samples.append({"t_ns": now, "node2_free_kib": node2[-1][1],
+-                                 "node0_file_kib": node_meminfo(0)["FilePages"]})
++                                 "node2_used_kib": node_meminfo(2)["MemTotal"] - node2[-1][1],
++                                 "node0_file_kib": node_meminfo(0)["FilePages"],
++                                 "vcpu": vcpu_snapshot(process.pid)})
+             others = [int(x) for x in subprocess.run(["pgrep", "-x", "firecracker|qemu-system-x86"], capture_output=True,
+                                                      text=True).stdout.split() if int(x) != process.pid]
+             host["other_vmms_max"] = max(host.get("other_vmms_max", 0), len(others))
+@@ -536,6 +574,9 @@
+                     process.kill()
+                     process.wait()
+         reader.join(timeout=10)
++        overlay_queue.put(None)
++        overlay_reader.join()
++        process.stdout.close()
+         serial.close()
+         if not args.keep_upper:
+             upper.unlink(missing_ok=True)
+@@ -548,6 +589,8 @@
+                    stderr=subprocess.DEVNULL)
+     job_disk.unlink(missing_ok=True)
+     rows = parse_cmds(out, commands)
++    attach_host_cpu(rows, vcpu_events, directory)
++    host["vcpu_events"] = vcpu_events
+     post = parse_post_demote(out)
+     add_fairness(rows, cache_events, post, directory)
+     result = {"name": args.name, "condition": condition(args), "vm_mib": args.vm_mib, "node0_mib": args.node0_mib,
+@@ -560,10 +603,15 @@
+               "ready_ns": next((t for t, m in markers if m.startswith("SWE_READY")), None),
+               "layout": (out / "layout.txt").read_text() if (out / "layout.txt").exists() else None,
+               "host": host, "kvm": kvm, "commands": rows, "markers": markers}
+-    result.update(pv_condition=args.pv_condition, drop_clean=args.drop_clean, guest_cid=args.guest_cid,
++    result.update(schema_version=40, kernel_sha256=kernel_sha256, guest_clock_hz=int((out / "clock-ticks.txt").read_text()) if (out / "clock-ticks.txt").exists() else None,
++                  promotions=read_tsv(out / "promote-back.tsv"), promote_records=read_tsv(out / "records.tsv"),
++                  boundaries=read_tsv(out / "boundaries.tsv"), operations=read_tsv(out / "operations.tsv"),
++                  schedule=read_tsv(out / "schedule.tsv"), bg_overlap=read_tsv(out / "bg-overlap.tsv"),
++                  promote_max_pages=args.promote_max_pages, heavy_idx=args.heavy_idx,
++                  pv_condition=args.pv_condition, drop_clean=args.drop_clean, guest_cid=args.guest_cid,
+                   demotions=[{**row, **post.get(row["idx"], {})} for row in parse_demotions(out)], pvcopyd=pv_result(directory),
+                   pv_stats=parse_pv_stats(out))
+-    if args.pv_condition in ("C", "D", "E"):
++    if args.pv_condition in PV_OFFLOAD:
+         total = result["pvcopyd"] or {}
+         guest = result["pv_stats"] or {}
+         result["pv_valid"] = bool(total.get("requests", 0) and not total.get("fallback", 0)
+@@ -579,25 +627,83 @@
+     return result
+ 
+ 
+-def parse_cmds(out, commands):
+-    path, head = out / "cmds.tsv", out / "samples.tsv"
++def read_tsv(path):
+     if not path.exists():
+         return []
+-    names = head.read_text().splitlines()[0].split("\t")[13:] if head.exists() else []
+-    base = ["idx", "rc", "t0_ns", "t1_ns", "wall_ns", "user_us", "sys_us", "busy_ticks",
+-            "n0_file_kib_0", "n0_anon_kib_0", "n0_file_kib_1", "n0_anon_kib_1",
+-            "n1_file_kib_0", "n1_anon_kib_0", "n1_file_kib_1", "n1_anon_kib_1", "n0_free_kib_0", "n0_free_kib_1"]
+-    rows = []
+-    for line in path.read_text().splitlines():
+-        values = [int(x) for x in line.split("\t")]
+-        if len(values) != len(base) + len(names):
+-            raise ValueError("unexpected trx3 command field count")
+-        row = dict(zip(base, values[:len(base)]))
+-        row["vmstat"] = dict(zip(names, values[len(base):]))
++    with path.open() as file:
++        reader = csv.DictReader(file, delimiter="\t")
++        if not reader.fieldnames or len(set(reader.fieldnames)) != len(reader.fieldnames):
++            raise ValueError(f"bad TSV header: {path}")
++        rows = []
++        for row in reader:
++            if None in row or None in row.values():
++                raise ValueError(f"short/long TSV row: {path}")
++            rows.append({key: int(value) if value.lstrip("-").isdigit() else value for key, value in row.items()})
++        return rows
++
++
++def parse_cmds(out, commands):
++    rows = read_tsv(out / "cmds.tsv")
++    for row in rows:
++        if not all(key in row for key in ("idx", "rc", "t0_ns", "t1_ns", "wall_ns", "n1_used_kib_1", "cpu_sys_ticks")):
++            raise ValueError("40 requires the trx3 command header and used/CPU fields")
+         meta = commands[row["idx"]]
++        row["vmstat"] = {key: value for key, value in row.items() if
++                         key.startswith(("pg", "numa_", "thp_", "nr_", "pswp", "disk_", "workingset_", "kswapd_", "allocstall_", "compact_"))}
+         row.update({"expected_rc": meta["expected_rc"], "gap_s": meta["gap_s"], "command": meta["command"]})
+-        rows.append(row)
+     return rows
++
++
++def vcpu_snapshot(pid):
++    """utime/stime are fields 14/15; parse comm with ')' before splitting."""
++    threads = {}
++    try:
++        tasks = list(Path(f"/proc/{pid}/task").iterdir())
++    except FileNotFoundError:
++        tasks = []
++    for task in tasks:
++        try:
++            text = (task / "stat").read_text()
++            left, right = text.index("("), text.rindex(")")
++            comm, fields = text[left + 1:right], text[right + 2:].split()
++            if comm.startswith("CPU ") and (comm.endswith("/KVM") or comm.endswith("/TCG")):
++                threads[task.name] = dict(comm=comm, user_ticks=int(fields[11]),
++                                          sys_ticks=int(fields[12]), start_ticks=int(fields[19]), nice=int(fields[16]))
++        except (FileNotFoundError, ProcessLookupError):
++            continue
++    return dict(t_ns=time.monotonic_ns(), hz=os.sysconf("SC_CLK_TCK"), threads=threads)
++
++
++def attach_host_cpu(rows, events, directory):
++    requests = []
++    path = directory / "pvcopyd.jsonl"
++    for line in path.read_text().splitlines() if path.exists() else []:
++        request = json.loads(line)
++        if request.get("kind") == "request":
++            requests.append(request)
++    for row in rows:
++        pair = events.get(row["idx"], {})
++        start, end = pair.get("START"), pair.get("END")
++        if not start or not end:
++            row["host_vcpu"] = {"complete": False}
++            continue
++        a, b = start["threads"], end["threads"]
++        valid = bool(a) and a.keys() == b.keys() and all(a[t]["start_ticks"] == b[t]["start_ticks"] for t in a)
++        row["host_vcpu"] = dict(complete=valid, hz=start["hz"],
++            user_s=sum(b[t]["user_ticks"] - a[t]["user_ticks"] for t in a) / start["hz"] if valid else None,
++            sys_s=sum(b[t]["sys_ticks"] - a[t]["sys_ticks"] for t in a) / start["hz"] if valid else None)
++        wall = cpu = 0.0
++        crossing = 0
++        for request in requests:
++            if "t0_ns" not in request or "t1_ns" not in request:
++                raise ValueError("40 needs timestamped pvcopyd logs")
++            overlap = max(0, min(end["t_ns"], request["t1_ns"]) - max(start["t_ns"], request["t0_ns"]))
++            if overlap:
++                wall += overlap
++                cpu += request["cpu_ns"] * overlap / max(1, request["t1_ns"] - request["t0_ns"])
++                crossing += overlap < request["t1_ns"] - request["t0_ns"]
++        row["host_pvcopyd"] = dict(wall_ns=wall, cpu_ns=cpu, crossing_requests=crossing,
++                                   attribution="host monotonic wall overlap; crossing CPU proportional")
+ 
+ 
+ def parse_turns(out):
+@@ -626,7 +732,8 @@
+     tag = f"n0-{args.node0_mib}m-nb{args.mode}"
+     te = "-teh" if args.turnend < 0 else (f"-te{args.turnend}" if args.turnend else "")
+     pv = f"-{args.pv_condition}-drop{args.drop_clean}" if args.pv_condition else ""
+-    return tag + ("-n1dram" if args.node1_dram else "") + te + pv
++    cap = f"-pb{args.promote_max_pages}" if args.promote_max_pages else ""
++    return tag + ("-n1dram" if args.node1_dram else "") + te + pv + cap
+ 
+ 
+ def warm(args):
+@@ -754,7 +861,7 @@
+     p.add_argument("--mode", type=int, default=2, help="guest kernel.numa_balancing (2 = tiering)")
+     p.add_argument("--node1-dram", action="store_true", help="back node 1 with host DRAM (control)")
+     p.add_argument("--rep", type=int, default=0)
+-    p.add_argument("--vcpu-cpus", default="20-27")
++    p.add_argument("--vcpu-cpus", default="24-27")
+     p.add_argument("--vmm-cpus", default="28-29")
+     p.add_argument("--gap-cap", type=float, default=2.0)
+     p.add_argument("--timeout", type=int, default=900)
+@@ -763,7 +870,8 @@
+     p.add_argument("--max-commands", type=int)
+     p.add_argument("--keep-upper", action="store_true")
+     p.add_argument("--turnend", type=int, default=0, help="turn-end demotion: pages untouched for K turns (0 = off)")
+-    p.add_argument("--pv-condition", choices=list("ABCDE"), help="39: A tiering / B guest / C DSA / D host CPU / E heavy turn K=1 + DSA")
++    p.add_argument("--pv-condition", choices=[*"ABCDE", *PV_PROMOTE], help="A-E or P-sync/P-bg (DSA), P-sync-cpu/P-bg-cpu (guest copy)")
++    p.add_argument("--promote-max-pages", type=int, default=0, help="P return cap in base pages, 0 = unlimited")
+     p.add_argument("--drop-clean", type=int, choices=(0, 1), default=0)
+     p.add_argument("--guest-cid", type=int, default=1939, help="unique live VM CID, >=3")
+     p.add_argument("--pv-dir", type=Path, default=PV_DIR)
+@@ -816,6 +924,36 @@
+         queue(args)
+ 
+ 
++def expand_grid(plan):
++    """Trace x peak-based node-0 ratio x condition; queue handles repeats."""
++    import math
++    grid = plan["grid"]
++    runs = []
++    unit = grid.get("granularity_mib", 8)
++    if not isinstance(unit, int) or unit <= 0:
++        raise ValueError("granularity_mib must be a positive integer")
++    for trace in grid["traces"]:
++        name, total, peak = trace["name"], trace["vm_mib"], trace["heavy_peak_mib"]
++        if not 0 < peak <= total:
++            raise ValueError(f"invalid measured peak for {name}")
++        if grid.get("dram_reference", True):
++            runs.append(dict(name=name, vm_mib=total, node0_mib=total))
++        sizes = set()
++        for ratio in grid["node0_ratios"]:
++            n0 = max(128, math.ceil(peak * ratio / unit) * unit)
++            if ratio <= 0 or n0 >= total:
++                raise ValueError(f"ratio {ratio} leaves no CXL node for {name}")
++            if n0 in sizes:
++                continue
++            sizes.add(n0)
++            for condition in grid["conditions"]:
++                spec = dict(name=name, vm_mib=total, node0_mib=n0, pv_condition=condition)
++                if "heavy_idx" in trace:
++                    spec["heavy_idx"] = trace["heavy_idx"]
++                runs.append(spec)
++    return runs
++
++
+ def queue(args):
+     """PLAN: {"out": dir, "reps": 3, "defaults": {...run args...}, "runs": [{"name", "vm_mib", "node0_mib", ...}]}.
+     Each rep round runs every condition once, in a random order; finished runs (result.json) are skipped."""
+@@ -825,7 +963,7 @@
+     rng = random.Random(args.seed)
+     log = (out / "queue.log").open("a")
+     for rep in range(plan.get("reps", 3)):
+-        order = list(plan["runs"])
++        order = expand_grid(plan) if "grid" in plan else list(plan["runs"])
+         rng.shuffle(order)
+         for spec in order:
+             p = argparse.ArgumentParser()
+@@ -850,7 +988,7 @@
+             log.write(f"{time.strftime('%H:%M:%S')} start {directory.relative_to(out)}\n")
+             log.flush()
+             try:
+-                # no_lock: the caller already holds lab.lock and quiet.lock (e.g. root around a dsa0 setup)
++                # Caller can hold lab/quiet locks across DSA setup, queue and drain.
+                 with (contextlib.nullcontext() if run_args.no_lock else Locks()):
+                     r = replay(run_args, directory)
+                 status = f"completed={r['completed']} commands={len(r['commands'])}"

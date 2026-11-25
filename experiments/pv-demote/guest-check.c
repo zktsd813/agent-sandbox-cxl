@@ -115,9 +115,189 @@ static int check(unsigned char *data, unsigned int seed, int node, const char *n
 	return wrong != 0;
 }
 
+/* 40 correctness checks reuse the byte-pattern and placement checks above. */
+static unsigned long long read_counter(const char *path, const char *key)
+{
+  FILE *file = fopen(path, "r");
+  char line[256], name[80]; unsigned long long value;
+  if (!file) die(path);
+  while (fgets(line, sizeof(line), file)) {
+    if (sscanf(line, "%79s %llu", name, &value) == 2 && !strcmp(name, key)) {
+      fclose(file); return value;
+    }
+  }
+  fclose(file); die(key); return 0;
+}
+
+static unsigned long pfn_at(void *address)
+{
+  unsigned long long entry;
+  int fd = open("/proc/self/pagemap", O_RDONLY);
+  if (fd < 0 || pread(fd, &entry, sizeof(entry), ((unsigned long)address >> 12) * 8) != 8)
+    die("pagemap");
+  close(fd);
+  if (!(entry & (1ULL << 63))) die("nonpresent pagemap");
+  return entry & ((1ULL << 55) - 1);
+}
+
+static unsigned char *allocate_node(size_t bytes, int node, int locked)
+{
+  unsigned char *data = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  unsigned long mask = 1UL << node;
+  if (data == MAP_FAILED || syscall(SYS_mbind, data, bytes, MPOL_BIND, &mask, 64, 0))
+    die("allocate_node");
+  madvise(data, bytes, MADV_NOHUGEPAGE);
+  /* Mark the VMA locked before population: otherwise kswapd can demote the
+     pressure fixture during its initial fault loop, before the later mlock. */
+  if (locked && mlock(data, bytes)) die("mlock before population");
+  for (size_t i = 0; i < bytes; i += 4096) data[i] = 123;
+  return data;
+}
+
+static unsigned long node0_free_pages(void)
+{
+  FILE *file = fopen("/sys/devices/system/node/node0/meminfo", "r");
+  char line[256]; unsigned long value;
+  if (!file) die("node0 free");
+  while (fgets(line, sizeof(line), file))
+    if (sscanf(line, "Node 0 MemFree: %lu", &value) == 1) { fclose(file); return value / 4; }
+  fclose(file); die("node0 free field"); return 0;
+}
+
+static int promote_call(int idx, unsigned long cap, unsigned long long *v)
+{
+  char command[160];
+  snprintf(command, sizeof(command), "/trx3 promote-back %d 1 0 %lu /tmp/promote.tsv", idx, cap);
+  if (system(command)) die("trx3 promote-back");
+  FILE *file = fopen("/sys/kernel/mm/page_idle/promote_back", "r");
+  if (!file) die("promote stats");
+  for (int i = 0; i < 13; i++) if (fscanf(file, "%llu", &v[i]) != 1) die("promote fields");
+  fclose(file);
+  show("/sys/kernel/mm/page_idle/promote_back");
+  return 0;
+}
+
+static int promote_checks(unsigned char *anon, unsigned char *cache, unsigned char *disk,
+                          unsigned char *victim, const char *enabled)
+{
+  int fail = 0;
+  unsigned long *old = malloc(PAGES * sizeof(*old));
+  unsigned long long v[13], auto_before = read_counter("/proc/vmstat", "pgpromote_success");
+  if (!old) die("PFN list");
+  for (int i = 0; i < PAGES; i++) old[i] = pfn_at(victim + i * 4096UL);
+  if (munmap(victim, SIZE)) die("free victim");
+  /* New node-1 allocations are outside the saved set. Demand actual PFN reuse,
+     so passing this test cannot be explained by a different allocator choice. */
+  size_t fresh_size = 64UL << 20;
+  unsigned char *fresh = allocate_node(fresh_size, 1, 0);
+  unsigned reused = 0;
+  for (size_t i = 0; i < fresh_size; i += 4096) {
+    unsigned long pfn = pfn_at(fresh + i);
+    for (int j = 0; j < PAGES; j++) if (old[j] == pfn) { reused++; break; }
+  }
+  printf("PFN_REUSE pages=%u\n", reused);
+  if (!reused) fail = 1;
+  free(old);
+  /* Explicitly move a recorded shmem folio by the ordinary syscall reason. */
+  void *one = cache; int node = 0, status;
+  if (syscall(SYS_move_pages, 0, 1, &one, &node, &status, MPOL_MF_MOVE) || status != 0)
+    die("manual move");
+  promote_call(0, 1, v);
+  if (v[2] > 1) fail = 1;
+  promote_call(1, 0, v);
+  printf("RETURN_SET gone=%llu moved=%llu migrated=%llu\n", v[3], v[4], v[2]);
+  if (v[3] < (unsigned)PAGES || !v[4] || !v[2] || v[6]) fail = 1;
+  fail |= check(anon, 11, 0, "promote-anon");
+  fail |= check(cache, 79, 0, "promote-shmem");
+  fail |= check(disk, 157, 0, "promote-ext4");
+  for (size_t i = 0; i < fresh_size; i += 4096) {
+    one = fresh + i;
+    if (syscall(SYS_move_pages, 0, 1, &one, NULL, &status, 0) || status != 1 || fresh[i] != 123) {
+      printf("FAIL untracked/reused page offset=%zu node=%d\n", i, status); fail = 1; break;
+    }
+  }
+  if (read_counter("/proc/vmstat", "pgpromote_success") != auto_before) fail = 1;
+  printf("UNTRACKED_STAYS_NODE1 %s\n", fail ? "FAIL" : "PASS");
+  munmap(fresh, fresh_size);
+
+  if (system("/trx3 demote-all 2 0 1 0 /tmp/demote-second.tsv")) die("second demote");
+  /* Fill node 0 just above its high watermark with locked, untracked pages.
+     No guest OOM or reclaim is needed to exercise the stopping condition. */
+  FILE *file = fopen("/proc/zoneinfo", "r");
+  char line[256]; int zone_node = -1, next_node;
+  unsigned long high = 0, zone_free = 0, zone_high = 0, usable_free = 0, value;
+  if (!file) die("zoneinfo");
+  while (fgets(line, sizeof(line), file)) {
+    if (sscanf(line, "Node %d,", &next_node) == 1) {
+      if (zone_node == 0 && zone_free) { usable_free = zone_free; high = zone_high; }
+      zone_node = next_node; zone_free = zone_high = 0; continue;
+    }
+    if (sscanf(line, " pages free %lu", &value) == 1) zone_free = value;
+    if (sscanf(line, " high %lu", &value) == 1) zone_high = value;
+  }
+  if (zone_node == 0 && zone_free) { usable_free = zone_free; high = zone_high; }
+  fclose(file);
+  if (usable_free <= high + 8192) die("not enough room for fixture");
+  unsigned long target_free = high + 2048;
+  size_t fill_size = (node0_free_pages() - target_free - 4096) * 4096UL;
+  printf("SPACE_FILL zone_free_pages=%lu high_pages=%lu target_free_pages=%lu fill_bytes=%zu\n",
+         usable_free, high, target_free, fill_size);
+  unsigned char *filler = allocate_node(fill_size, 0, 1), *extra[128];
+  unsigned extra_count = 0;
+  /* Free counters settle while large allocations drain PCP/LRU batches.
+     Re-read actual free space, then approach the safe target in small chunks. */
+  while (node0_free_pages() > target_free + 256 && extra_count < 128) {
+    extra[extra_count] = allocate_node(1UL << 20, 0, 1);
+    extra_count++;
+  }
+  printf("SPACE_FILLED free_pages=%lu extra_chunks=%u\n", node0_free_pages(), extra_count);
+  promote_call(2, 0, v);
+  printf("NOSPACE stop=%llu migrated=%llu\n", v[6], v[2]);
+  if (v[6] != 1) fail = 1;
+  munmap(filler, fill_size);
+  for (unsigned i = 0; i < extra_count; i++) munmap(extra[i], 1UL << 20);
+  promote_call(3, 0, v);
+  fail |= check(anon, 11, 0, "after-space-anon");
+  fail |= check(cache, 79, 0, "after-space-shmem");
+  fail |= check(disk, 157, 0, "after-space-ext4");
+
+  /* Run the actual trx3 run background path with memory tiering still on. */
+  write_text("/proc/sys/kernel/numa_balancing", "2");
+  if (system("/trx3 demote-all 3 0 1 0 /tmp/demote-bg.tsv")) die("bg demote");
+  file = fopen("/job/promote-back", "w");
+  if (!file) die("bg policy");
+  fputs("bg 1 0 0\n", file); fclose(file);
+  file = fopen("/job/bg.sh", "w");
+  fputs("/bin/busybox sleep 1\n", file); fclose(file);
+  if (system("/trx3 run 1 30 /job/bg.sh")) die("bg run");
+  unlink("/job/promote-back");
+  show("/job/out/bg-overlap.tsv");
+  file = fopen("/job/out/bg-overlap.tsv", "r");
+  if (!file || !fgets(line, sizeof(line), file)) die("bg header");
+  unsigned long long times[7];
+  for (int i = 0; i < 7; i++) if (fscanf(file, "%llu", &times[i]) != 1) die("bg row");
+  fclose(file);
+  if (!times[5] || times[3] < times[1] || times[4] <= times[3]) fail = 1;
+  fail |= check(anon, 11, 0, "bg-anon");
+  fail |= check(cache, 79, 0, "bg-shmem");
+  fail |= check(disk, 157, 0, "bg-ext4");
+  write_text("/proc/sys/kernel/numa_balancing", "0");
+  if (system("/trx3 demote-all 4 0 1 0 /tmp/demote-reset1.tsv") ||
+      system("/trx3 demote-all 5 0 1 0 /tmp/demote-reset2.tsv")) die("reset demote");
+  promote_call(5, 0, v);
+  fail |= check(anon, 11, 1, "reset-does-not-return-old-set");
+  show("/sys/kernel/mm/page_idle/promote_back_records");
+  show("/sys/kernel/mm/pv_copy/stats");
+  printf("PROMOTE_RESULT %s enabled=%s\n", fail ? "FAIL" : "PASS", enabled);
+  printf("GUEST_RESULT %s\n", fail ? "FAIL" : "PASS");
+  return fail;
+}
+
 int main(int argc, char **argv)
 {
-	unsigned char *anon, *cache, *disk;
+	unsigned char *anon, *cache, *disk, *victim = NULL;
+	int promote = argc > 4 && !strcmp(argv[4], "promote");
 	int fd, diskfd, fail = 0;
 	const char *enabled = argc > 1 ? argv[1] : "1";
 	int huge = argc > 2 && !strcmp(argv[2], "huge");
@@ -136,7 +316,7 @@ int main(int argc, char **argv)
 	reject("/sys/kernel/mm/page_idle/demote_all", "0 1 junk");
 	reject("/sys/kernel/mm/page_idle/demote_all", "0 1 0 extra");
 	reject("/sys/kernel/mm/pv_copy/enabled", "2");
-	reject("/sys/kernel/mm/pv_copy/reasons", "1024");
+	reject("/sys/kernel/mm/pv_copy/reasons", "2048");
 	show("/sys/kernel/mm/pv_copy/enabled");
 	show("/sys/kernel/mm/pv_copy/reasons");
 	/* Existing turn interface still accepts the count/mark operation. */
@@ -147,6 +327,18 @@ int main(int argc, char **argv)
 	write_text("/sys/kernel/mm/transparent_hugepage/enabled",
 		   huge ? "madvise" : "never");
 	write_text("/sys/kernel/mm/pv_copy/enabled", enabled);
+	if (promote) {
+		reject("/sys/kernel/mm/page_idle/promote_back", "0 0");
+		reject("/sys/kernel/mm/page_idle/promote_back", "-1 1");
+		reject("/sys/kernel/mm/page_idle/promote_back", "1 2");
+		reject("/sys/kernel/mm/page_idle/promote_back", "1 0 -1");
+		reject("/sys/kernel/mm/page_idle/promote_back", "1 0 junk");
+		reject("/sys/kernel/mm/page_idle/promote_back", "1 0 0 extra");
+		write_text("/sys/kernel/mm/page_idle/promote_back", "1 0");
+		write_text("/sys/kernel/mm/numa/pagecache_promotion", "0");
+		write_text("/sys/kernel/mm/pv_copy/reasons", "1280");
+		victim = allocate_node(SIZE, 0, 0);
+	}
 	anon = mmap(NULL, SIZE, PROT_READ | PROT_WRITE,
 		    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	fd = open("/tmp/cache-pattern", O_CREAT | O_RDWR, 0600);
@@ -183,6 +375,7 @@ int main(int argc, char **argv)
 	fail |= check(cache, 79, 1, "shmem-after");
 	fail |= check(disk, 157, 1, "ext4-after");
 	show("/proc/self/numa_maps");
+	if (promote) return fail | promote_checks(anon, cache, disk, victim, enabled);
 	/* Exercise trx3 and clean, unmapped file eviction, including data readback. */
 	if (munmap(disk, SIZE))
 		die("munmap disk");

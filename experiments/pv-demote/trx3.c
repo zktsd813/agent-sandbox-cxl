@@ -39,7 +39,7 @@ static const char *VMSTAT[] = {
     "kswapd_high_wmark_hit_quickly", "allocstall_normal", "allocstall_movable", "allocstall_dma32", "compact_stall",
     "numa_hit", "pgpgin", "pgpgout", "disk_reads", "disk_read_sectors", "disk_read_ms", NULL};
 #define NV ((int)(sizeof(VMSTAT) / sizeof(VMSTAT[0])) - 1)
-static const char *MEMF[] = {"MemFree:", "FilePages:", "AnonPages:", "Shmem:", "SUnreclaim:", "PageTables:", NULL};
+static const char *MEMF[] = {"MemFree:", "FilePages:", "AnonPages:", "Shmem:", "SUnreclaim:", "PageTables:", "MemTotal:", "Used:", NULL};
 #define NM ((int)(sizeof(MEMF) / sizeof(MEMF[0])) - 1)
 
 static long long now_ns(void) {
@@ -109,6 +109,7 @@ static void nodemem(int node, long long *m) {
         if (!strcmp(key, MEMF[i])) { m[i] = val; break; }
     line = nl ? nl + 1 : NULL;
   }
+  if (m[0] >= 0 && m[6] >= 0) m[7] = m[6] - m[0];
 }
 
 static long long busy_ticks(void) {
@@ -118,16 +119,50 @@ static long long busy_ticks(void) {
   return f[0] + f[1] + f[2] + f[5] + f[6] + f[7]; /* user nice system irq softirq steal */
 }
 
+/* /proc/stat is guest-wide; user includes nice, sys excludes irq/softirq. */
+static const char *CPUF[] = {"cpu_user_ticks", "cpu_sys_ticks", "cpu_softirq_ticks",
+                            "cpu_iowait_ticks", "cpu_irq_ticks", "cpu_steal_ticks"};
+#define NC 6
+static void cpu_ticks(long long *v) {
+  long long f[8] = {0};
+  for (int i = 0; i < NC; i++) v[i] = -1;
+  if (slurp("/proc/stat") < 0) return;
+  if (sscanf(buf, "cpu %lld %lld %lld %lld %lld %lld %lld %lld",
+             &f[0], &f[1], &f[2], &f[3], &f[4], &f[5], &f[6], &f[7]) != 8) return;
+  v[0] = f[0] + f[1]; v[1] = f[2]; v[2] = f[6];
+  v[3] = f[4]; v[4] = f[5]; v[5] = f[7];
+}
+
+static void boundary(int idx, const char *phase, const char *path) {
+  long long m[2][NM], cpu[NC], t = now_ns();
+  cpu_ticks(cpu);
+  nodemem(0, m[0]); nodemem(1, m[1]);
+  FILE *out = fopen(path, "a+");
+  if (!out) { perror(path); exit(1); }
+  if (fseek(out, 0, SEEK_END) == 0 && ftell(out) == 0) {
+    fprintf(out, "idx\tphase\tt_ns\tn0_used_kib\tn1_used_kib\tn0_file_kib\tn1_file_kib\tn0_anon_kib\tn1_anon_kib");
+    for (int i = 0; i < NC; i++) fprintf(out, "\t%s", CPUF[i]);
+    fprintf(out, "\n");
+  }
+  fprintf(out, "%d\t%s\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld",
+          idx, phase, t, m[0][7], m[1][7], m[0][1], m[1][1], m[0][2], m[1][2]);
+  for (int i = 0; i < NC; i++) fprintf(out, "\t%lld", cpu[i]);
+  fprintf(out, "\n");
+  fclose(out);
+}
+
 static void sample_line(FILE *out) {
-  long long m[2][NM], v[NV];
+  long long m[2][NM], v[NV], cpu[NC];
   long long t = now_ns();
   nodemem(0, m[0]);
   nodemem(1, m[1]);
   vmstat(v);
+  cpu_ticks(cpu);
   fprintf(out, "%lld", t);
   for (int n = 0; n < 2; n++)
     for (int i = 0; i < NM; i++) fprintf(out, "\t%lld", m[n][i]);
   for (int i = 0; i < NV; i++) fprintf(out, "\t%lld", v[i]);
+  for (int i = 0; i < NC; i++) fprintf(out, "\t%lld", cpu[i]);
   fprintf(out, "\n");
 }
 
@@ -169,40 +204,89 @@ static int turn_main(int idx, int k, const char *path) {
   return 0;
 }
 
-/* TSV: idx from to drop_clean, 11 kernel fields (39-PLAN.md), guest wall ns.
-   Prints seconds so tier-init can subtract demotion from the next LLM wait. */
-static int demote_all_main(int argc, char **argv) {
-  if (argc != 7) {
-    fprintf(stderr, "usage: trx demote-all IDX FROM TO DROP_CLEAN OUT\n");
-    return 2;
-  }
-  int values[4];
+/* demote: four inputs + 11 kernel fields + wall; promote: four + 13 + wall.
+   operations.tsv adds exact CLOCK_MONOTONIC endpoints and this process's
+   RUSAGE_SELF system CPU delta around the synchronous sysfs transaction. */
+static long long op_start, op_end;
+static long long system_ns(void) {
+  struct rusage ru;
+  getrusage(RUSAGE_SELF, &ru);
+  return ru.ru_stime.tv_sec * 1000000000LL + ru.ru_stime.tv_usec * 1000LL;
+}
+static int migrate_main(int argc, char **argv, int promote) {
+  if (argc != 7) return 2;
+  long long values[4];
   for (int i = 0; i < 4; i++) {
     char *end;
     errno = 0;
-    long value = strtol(argv[i + 2], &end, 10);
-    if (errno || !*argv[i + 2] || *end || value < -1 || value > 2147483647L) return 2;
-    values[i] = value;
+    values[i] = strtoll(argv[i + 2], &end, 10);
+    if (errno || !*argv[i + 2] || *end || values[i] < (i == 0 ? -1 : 0)) return 2;
   }
-  if (values[1] < 0 || values[2] < 0 || values[3] < 0 || values[3] > 1) return 2;
+  if (values[1] > 2147483647 || values[2] > 2147483647 || (!promote && values[3] > 1)) return 2;
   FILE *out = fopen(argv[6], "a");
   if (!out) { perror(argv[6]); return 1; }
-  char cmd[96], result[512];
-  snprintf(cmd, sizeof(cmd), "%d %d %d", values[1], values[2], values[3]);
-  long long start = now_ns();
-  if (sysfs_op("/sys/kernel/mm/page_idle/demote_all", cmd, result, sizeof(result)) < 0) {
-    perror("demote_all"); fclose(out); return 1;
+  char cmd[96], result[512], sysfs[128];
+  const char *operation = promote ? "promote_back" : "demote_all";
+  snprintf(sysfs, sizeof(sysfs), "/sys/kernel/mm/page_idle/%s", operation);
+  snprintf(cmd, sizeof(cmd), "%lld %lld %lld", values[1], values[2], values[3]);
+  long long cpu = system_ns();
+  op_start = now_ns();
+  if (sysfs_op(sysfs, cmd, result, sizeof(result)) < 0) {
+    perror(operation); fclose(out); return 1;
   }
-  long long elapsed = now_ns() - start;
-  int rc = fprintf(out, "%d\t%d\t%d\t%d\t%s\t%lld\n",
-                   values[0], values[1], values[2], values[3], result, elapsed) < 0;
+  op_end = now_ns();
+  cpu = system_ns() - cpu;
+  if (!promote) {
+    FILE *records = fopen("/sys/kernel/mm/page_idle/promote_back_records", "r");
+    if (records) {
+      unsigned long saved[6];
+      for (int i = 0; i < 6; i++)
+        if (fscanf(records, "%lu", &saved[i]) != 1) { fclose(records); fclose(out); return 1; }
+      fclose(records);
+      records = fopen("/job/out/records.tsv", "a+");
+      if (!records) { fclose(out); return 1; }
+      if (fseek(records, 0, SEEK_END) == 0 && ftell(records) == 0)
+        fprintf(records, "idx\trecords\trecorded_pages\toverflow_records\toverflow_pages\tslab_bytes\tcap_bytes\n");
+      fprintf(records, "%lld", values[0]);
+      for (int i = 0; i < 6; i++) fprintf(records, "\t%lu", saved[i]);
+      fprintf(records, "\n");
+      if (fclose(records)) { fclose(out); return 1; }
+    }
+  }
+  int rc = fprintf(out, "%lld\t%lld\t%lld\t%lld\t%s\t%lld\n",
+                   values[0], values[1], values[2], values[3], result, op_end - op_start) < 0;
   if (fclose(out)) rc = 1;
-  printf("%.3f\n", elapsed / 1e9);
+  out = fopen("/job/out/operations.tsv", "a+");
+  if (!out) return 1;
+  if (fseek(out, 0, SEEK_END) == 0 && ftell(out) == 0) fprintf(out, "idx\toperation\tt0_ns\tt1_ns\tguest_kernel_cpu_ns\n");
+  fprintf(out, "%lld\t%s\t%lld\t%lld\t%lld\n", values[0], operation, op_start, op_end, cpu);
+  if (fclose(out)) rc = 1;
+  printf("%.6f\n", (op_end - op_start) / 1e9);
   return rc;
 }
 
+/* LLM wait starts at the previous command's measured end, including the
+   background fence and all demotion/promotion/bookkeeping in that budget. */
+static int wait_gap(const char *text) {
+  char *end; errno = 0;
+  double seconds = strtod(text, &end);
+  if (errno || !*text || *end || !(seconds >= 0 && seconds < 1e8)) return 2;
+  long long previous = now_ns();
+  FILE *file = fopen("/job/out/last-end.txt", "r");
+  if (file) { if (fscanf(file, "%lld", &previous) != 1) { fclose(file); return 1; } fclose(file); }
+  long long target = previous + (long long)(seconds * 1e9);
+  struct timespec deadline = {target / 1000000000LL, target % 1000000000LL};
+  int result;
+  do { result = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, NULL); } while (result == EINTR);
+  return result ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
-  if (argc >= 2 && !strcmp(argv[1], "demote-all")) return demote_all_main(argc, argv);
+  if (argc == 3 && !strcmp(argv[1], "wait")) return wait_gap(argv[2]);
+  if (argc == 2 && !strcmp(argv[1], "hz")) { printf("%ld\n", sysconf(_SC_CLK_TCK)); return 0; }
+  if (argc >= 2 && !strcmp(argv[1], "demote-all")) return migrate_main(argc, argv, 0);
+  if (argc >= 2 && !strcmp(argv[1], "promote-back")) return migrate_main(argc, argv, 1);
+  if (argc == 5 && !strcmp(argv[1], "boundary")) { boundary(atoi(argv[2]), argv[3], argv[4]); return 0; }
   if (argc >= 5 && !strcmp(argv[1], "turn")) return turn_main(atoi(argv[2]), atoi(argv[3]), argv[4]);
   if (argc >= 4 && !strcmp(argv[1], "sample")) {
     int ms = atoi(argv[2]);
@@ -217,6 +301,7 @@ int main(int argc, char **argv) {
         fprintf(out, "\tn%d_%s", n, k);
       }
     for (int i = 0; i < NV; i++) fprintf(out, "\t%s", VMSTAT[i]);
+    for (int i = 0; i < NC; i++) fprintf(out, "\t%s", CPUF[i]);
     fprintf(out, "\n");
     for (;;) {
       sample_line(out);
@@ -237,17 +322,62 @@ int main(int argc, char **argv) {
   }
   int idx = atoi(argv[2]);
   int timeout = atoi(argv[3]);
-  long long v0[NV], v1[NV], m0[2][NM], m1[2][NM];
+  long long v0[NV], v1[NV], m0[2][NM], m1[2][NM], cpu0[NC], cpu1[NC];
+  cpu_ticks(cpu0);
   vmstat(v0);
   nodemem(0, m0[0]);
   nodemem(1, m0[1]);
   long long b0 = busy_ticks();
   char outpath[64];
   snprintf(outpath, sizeof(outpath), "/job/out/%03d.out", idx);
+  boundary(idx, "start", "/job/out/boundaries.tsv");
   printf("SWE_CMD_START %d\n", idx);
   fflush(stdout);
   long long t0 = now_ns();
+  /* P-bg starts at the command boundary, rather than in the preceding LLM
+     wait. The parent fences it before the next demotion/reset of the set. */
+  const char *gap_text = getenv("TRX_GAP_S");
+  long long previous_end = 0;
+  FILE *previous = fopen("/job/out/last-end.txt", "r");
+  if (previous) { if (fscanf(previous, "%lld", &previous_end) != 1) return 1; fclose(previous); }
+  if (previous_end && gap_text) {
+    long long planned = previous_end + (long long)(strtod(gap_text, NULL) * 1e9);
+    FILE *schedule = fopen("/job/out/schedule.tsv", "a+");
+    if (!schedule) return 1;
+    if (fseek(schedule, 0, SEEK_END) == 0 && ftell(schedule) == 0)
+      fprintf(schedule, "idx\tplanned_start_ns\tactual_start_ns\tlate_ns\n");
+    fprintf(schedule, "%d\t%lld\t%lld\t%lld\n", idx, planned, t0, t0 > planned ? t0 - planned : 0);
+    fclose(schedule);
+  }
+  pid_t bg = -1;
+  int channel[2] = {-1, -1};
+  char policy[16]; int from, to; long long max;
+  FILE *config = fopen("/job/promote-back", "r");
+  if (config) {
+    int fields = fscanf(config, "%15s %d %d %lld", policy, &from, &to, &max);
+    fclose(config);
+    if (fields != 4) return 1;
+    if (!strcmp(policy, "bg") && idx > 0) {
+      if (pipe(channel)) return 1;
+      bg = fork();
+      if (bg < 0) return 1;
+      if (!bg) {
+        close(channel[0]);
+        char si[32], sf[32], st[32], sm[32];
+        snprintf(si, sizeof(si), "%d", idx); snprintf(sf, sizeof(sf), "%d", from);
+        snprintf(st, sizeof(st), "%d", to); snprintf(sm, sizeof(sm), "%lld", max);
+        char *args[] = {argv[0], "promote-back", si, sf, st, sm, "/job/out/promote-back.tsv"};
+        int result = migrate_main(7, args, 1);
+        long long times[2] = {op_start, op_end};
+        if (write(channel[1], times, sizeof(times)) != sizeof(times)) result = 1;
+        close(channel[1]);
+        exit(result);
+      }
+      close(channel[1]);
+    }
+  }
   pid_t pid = fork();
+  if (pid < 0) return 1;
   if (pid == 0) {
     setsid();
     int fd = open(outpath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -275,11 +405,16 @@ int main(int argc, char **argv) {
   }
   long long t1 = now_ns();
   alarm(0);
+  FILE *last_end = fopen("/job/out/last-end.txt", "w");
+  if (!last_end) return 1;
+  fprintf(last_end, "%lld\n", t1); fclose(last_end);
   int rc = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
   if (timed_out) {
     kill(-pid, SIGKILL); /* like `timeout -s KILL`, but the whole session: no leftover compile in the next step */
     rc = 137;
   }
+  cpu_ticks(cpu1);
+  boundary(idx, "end", "/job/out/boundaries.tsv");
   long long b1 = busy_ticks();
   vmstat(v1);
   nodemem(0, m1[0]);
@@ -288,6 +423,14 @@ int main(int argc, char **argv) {
   fflush(stdout);
   FILE *out = fopen("/job/out/cmds.tsv", "a");
   if (!out) return 1;
+  if (fseek(out, 0, SEEK_END) == 0 && ftell(out) == 0) {
+    fprintf(out, "idx\trc\tt0_ns\tt1_ns\twall_ns\tuser_us\tsys_us\tbusy_ticks"
+                 "\tn0_file_kib_0\tn0_anon_kib_0\tn0_file_kib_1\tn0_anon_kib_1"
+                 "\tn1_file_kib_0\tn1_anon_kib_0\tn1_file_kib_1\tn1_anon_kib_1\tn0_free_kib_0\tn0_free_kib_1");
+    for (int i = 0; i < NV; i++) fprintf(out, "\t%s", VMSTAT[i]);
+    for (int i = 0; i < NC; i++) fprintf(out, "\t%s", CPUF[i]);
+    fprintf(out, "\tn0_used_kib_0\tn0_used_kib_1\tn1_used_kib_0\tn1_used_kib_1\n");
+  }
   fprintf(out, "%d\t%d\t%lld\t%lld\t%lld\t%ld\t%ld\t%lld", idx, rc, t0, t1, t1 - t0,
           ru.ru_utime.tv_sec * 1000000L + ru.ru_utime.tv_usec, ru.ru_stime.tv_sec * 1000000L + ru.ru_stime.tv_usec,
           b1 - b0);
@@ -295,7 +438,24 @@ int main(int argc, char **argv) {
     fprintf(out, "\t%lld\t%lld\t%lld\t%lld", m0[n][1], m0[n][2], m1[n][1], m1[n][2]);
   fprintf(out, "\t%lld\t%lld", m0[0][0], m1[0][0]);
   for (int i = 0; i < NV; i++) fprintf(out, "\t%lld", v1[i] - v0[i]);
+  for (int i = 0; i < NC; i++) fprintf(out, "\t%lld", cpu1[i] - cpu0[i]);
+  fprintf(out, "\t%lld\t%lld\t%lld\t%lld", m0[0][7], m1[0][7], m0[1][7], m1[1][7]);
   fprintf(out, "\n");
   fclose(out);
+  if (bg > 0) {
+    int bg_status; long long times[2];
+    ssize_t got;
+    do { got = read(channel[0], times, sizeof(times)); } while (got < 0 && errno == EINTR);
+    close(channel[0]);
+    while (waitpid(bg, &bg_status, 0) < 0) if (errno != EINTR) return 1;
+    if (got != sizeof(times) || !WIFEXITED(bg_status) || WEXITSTATUS(bg_status)) return 1;
+    out = fopen("/job/out/bg-overlap.tsv", "a+");
+    if (!out) return 1;
+    if (fseek(out, 0, SEEK_END) == 0 && ftell(out) == 0) fprintf(out, "idx\tcmd_start_ns\tcmd_end_ns\tpromote_start_ns\tpromote_end_ns\toverlap_ns\ttail_ns\n");
+    long long a = times[0] > t0 ? times[0] : t0, b = times[1] < t1 ? times[1] : t1;
+    fprintf(out, "%d\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\n", idx, t0, t1, times[0], times[1],
+            b > a ? b - a : 0, times[1] > t1 ? times[1] - t1 : 0);
+    fclose(out);
+  }
   return 0;
 }

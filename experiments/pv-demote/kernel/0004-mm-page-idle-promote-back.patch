@@ -1,0 +1,456 @@
+From: Codex <codex@openai.com>
+Subject: [PATCH 4/4] mm: record demote_all destinations and promote them back
+
+Keep a bounded per-node return set without pinning workload memory.
+Invalidate identity before allocator reuse and on successful migration.
+Revalidate after folio_try_get and under folio lock. MR_PROMOTE_BACK keeps
+manual return separate from NUMA accounting and has a pv_copy reason bit.
+Stop on destination watermarks or allocation failure without reclaim,
+including large folios. Expose copy statistics and record overflow.
+
+Base: Linux 6.12.119 + turn patch + pv-demote patches 0001-0003.
+---
+diff --git a/include/linux/migrate_mode.h b/include/linux/migrate_mode.h
+--- a/include/linux/migrate_mode.h
++++ b/include/linux/migrate_mode.h
+@@ -25,6 +25,7 @@
+ 	MR_LONGTERM_PIN,
+ 	MR_DEMOTION,
+ 	MR_DAMON,
++	MR_PROMOTE_BACK,		/* explicit return of demote_all destinations */
+ 	MR_TYPES
+ };
+ 
+diff --git a/include/linux/page_idle.h b/include/linux/page_idle.h
+--- a/include/linux/page_idle.h
++++ b/include/linux/page_idle.h
+@@ -5,6 +5,17 @@
+ #include <linux/bitops.h>
+ #include <linux/page-flags.h>
+ #include <linux/page_ext.h>
++#include <linux/migrate_mode.h>
++
++#if defined(CONFIG_IDLE_PAGE_TRACKING)
++void page_idle_record_migration(struct folio *src, struct folio *dst,
++			       enum migrate_reason reason);
++void page_idle_record_free(struct page *page);
++#else
++static inline void page_idle_record_migration(struct folio *src,
++		struct folio *dst, enum migrate_reason reason) { }
++static inline void page_idle_record_free(struct page *page) { }
++#endif
+ 
+ #if defined(CONFIG_PAGE_IDLE_FLAG) && !defined(CONFIG_64BIT)
+ /*
+diff --git a/include/trace/events/migrate.h b/include/trace/events/migrate.h
+--- a/include/trace/events/migrate.h
++++ b/include/trace/events/migrate.h
+@@ -23,7 +23,8 @@
+ 	EM( MR_CONTIG_RANGE,	"contig_range")			\
+ 	EM( MR_LONGTERM_PIN,	"longterm_pin")			\
+ 	EM( MR_DEMOTION,	"demotion")			\
+-	EMe(MR_DAMON,		"damon")
++	EM(MR_DAMON,		"damon")			\
++	EMe(MR_PROMOTE_BACK,	"promote_back")
+ 
+ /*
+  * First define the enums in the above macros to be exported to userspace
+diff --git a/mm/migrate.c b/mm/migrate.c
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -1426,6 +1426,8 @@
+ 		deferred_split_folio(dst, src_partially_mapped);
+ 
+ out_unlock_both:
++	/* Both folios are still locked and dst has its migration reference. */
++	page_idle_record_migration(src, dst, reason);
+ 	folio_unlock(dst);
+ 	set_page_owner_migrate_reason(&dst->page, reason);
+ 	/*
+@@ -1881,7 +1883,8 @@
+ 	int rc, rc_saved = 0, nr_pages;
+ 	LIST_HEAD(unmap_folios);
+ 	LIST_HEAD(dst_folios);
+-	bool nosplit = (reason == MR_NUMA_MISPLACED);
++	/* Explicit return must preserve recorded folio identity on ENOMEM. */
++	bool nosplit = (reason == MR_NUMA_MISPLACED || reason == MR_PROMOTE_BACK);
+ 	struct pv_copy_pair *copy_pairs = NULL;
+ 	unsigned int nr_copy = 0, next_copy;
+ 
+@@ -1923,7 +1926,7 @@
+ 			 * non-existent order-1 anonymous folios, and do not
+ 			 * use _deferred_list.
+ 			 */
+-			if (nr_pages > 2 &&
++			if (reason != MR_PROMOTE_BACK && nr_pages > 2 &&
+ 			   !list_empty(&folio->_deferred_list) &&
+ 			   folio_test_partially_mapped(folio)) {
+ 				if (!try_split_folio(folio, split_folios, mode)) {
+@@ -1948,7 +1951,8 @@
+ 			if (!thp_migration_supported() && is_thp) {
+ 				nr_failed++;
+ 				stats->nr_thp_failed++;
+-				if (!try_split_folio(folio, split_folios, mode)) {
++				if (reason != MR_PROMOTE_BACK &&
++				    !try_split_folio(folio, split_folios, mode)) {
+ 					stats->nr_thp_split++;
+ 					stats->nr_split++;
+ 					continue;
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -17,6 +17,7 @@
+ 
+ #include <linux/stddef.h>
+ #include <linux/mm.h>
++#include <linux/page_idle.h>
+ #include <linux/highmem.h>
+ #include <linux/interrupt.h>
+ #include <linux/jiffies.h>
+@@ -1095,6 +1096,8 @@
+ 	VM_BUG_ON_PAGE(PageTail(page), page);
+ 
+ 	trace_mm_page_free(page, order);
++	/* Invalidate before the allocator can hand this PFN to a new owner. */
++	page_idle_record_free(page);
+ 	kmsan_free_page(page, order);
+ 
+ 	if (memcg_kmem_online() && PageMemcgKmem(page))
+diff --git a/mm/page_idle.c b/mm/page_idle.c
+--- a/mm/page_idle.c
++++ b/mm/page_idle.c
+@@ -17,6 +17,7 @@
+ #include <linux/slab.h>
+ #include <linux/ktime.h>
+ #include <linux/pv_copy.h>
++#include <linux/hashtable.h>
+ 
+ #include "internal.h"
+ 
+@@ -218,6 +219,288 @@
+  * failed_folios elapsed_ns (overlap = touched in this turn and in the previous one).
+  */
+ static DEFINE_MUTEX(turn_lock);
++
++/*
++ * The return set owns NO folio references. Keeping a reference would pin freed
++ * workload memory throughout the LLM wait and hide PFN reuse. Instead, the
++ * allocator's free hook invalidates identity before reuse; the migration hook
++ * invalidates it as MOVED before the old source is freed. Both use pb_lock.
++ * The per-node lists retain tombstones until the next demote_all, so skips
++ * remain observable. Slab bytes are capped at 64 MiB (+128 KiB hash heads).
++ */
++enum pb_state { PB_LIVE, PB_GONE, PB_MOVED };
++struct pb_record {
++	struct hlist_node hash;
++	struct list_head node;
++	unsigned long pfn;
++	unsigned int nr_pages;
++	enum pb_state state;
++};
++
++#define PB_CAP_BYTES (64UL << 20)
++static DEFINE_HASHTABLE(pb_hash, 14);
++static DEFINE_SPINLOCK(pb_lock);
++static struct list_head pb_nodes[MAX_NUMNODES];
++static unsigned long pb_records, pb_pages, pb_bytes;
++static unsigned long pb_overflow_records, pb_overflow_pages;
++static struct task_struct *pb_collector, *pb_promoter;
++static unsigned long pb_promoted;
++
++static struct pb_record *pb_find(unsigned long pfn)
++{
++	struct pb_record *r;
++
++	hash_for_each_possible(pb_hash, r, hash, pfn)
++		if (r->pfn == pfn)
++			return r;
++	return NULL;
++}
++
++void page_idle_record_free(struct page *page)
++{
++	struct pb_record *r;
++	unsigned long flags;
++
++	if (!READ_ONCE(pb_records))
++		return;
++	spin_lock_irqsave(&pb_lock, flags);
++	r = pb_find(page_to_pfn(page));
++	if (r) {
++		r->state = PB_GONE;
++		hash_del(&r->hash);
++	}
++	spin_unlock_irqrestore(&pb_lock, flags);
++}
++
++void page_idle_record_migration(struct folio *src, struct folio *dst,
++			       enum migrate_reason reason)
++{
++	struct pb_record *r, *new = NULL;
++	unsigned long flags;
++	bool collect = current == READ_ONCE(pb_collector) && reason == MR_DEMOTION;
++
++	if (!READ_ONCE(pb_records) && !collect && current != READ_ONCE(pb_promoter))
++		return;
++	if (collect && !pb_overflow_records && pb_bytes < PB_CAP_BYTES)
++		new = kzalloc(sizeof(*new), GFP_NOWAIT | __GFP_NOWARN);
++	spin_lock_irqsave(&pb_lock, flags);
++	r = pb_find(folio_pfn(src));
++	if (r) {
++		r->state = PB_MOVED;
++		hash_del(&r->hash);
++	}
++	if (current == pb_promoter && reason == MR_PROMOTE_BACK)
++		pb_promoted += folio_nr_pages(dst);
++	if (collect) {
++		if (new && pb_bytes + ksize(new) <= PB_CAP_BYTES) {
++			new->pfn = folio_pfn(dst);
++			new->nr_pages = folio_nr_pages(dst);
++			hash_add(pb_hash, &new->hash, new->pfn);
++			list_add_tail(&new->node, &pb_nodes[folio_nid(dst)]);
++			pb_records++;
++			pb_pages += new->nr_pages;
++			pb_bytes += ksize(new);
++			new = NULL;
++		} else {
++			pb_overflow_records++;
++			pb_overflow_pages += folio_nr_pages(dst);
++		}
++	}
++	spin_unlock_irqrestore(&pb_lock, flags);
++	kfree(new);
++}
++
++/* turn_lock excludes both sysfs writers; hooks serialize against deletion. */
++static void pb_reset(void)
++{
++	struct pb_record *r, *next;
++	unsigned long flags;
++	int node;
++
++	for (node = 0; node < MAX_NUMNODES; node++) {
++		list_for_each_entry_safe(r, next, &pb_nodes[node], node) {
++			spin_lock_irqsave(&pb_lock, flags);
++			if (!hlist_unhashed(&r->hash))
++				hash_del(&r->hash);
++			list_del(&r->node);
++			spin_unlock_irqrestore(&pb_lock, flags);
++			kfree(r);
++			cond_resched();
++		}
++	}
++	pb_records = pb_pages = pb_bytes = 0;
++	pb_overflow_records = pb_overflow_pages = 0;
++}
++
++static ssize_t promote_back_records_show(struct kobject *kobj,
++		struct kobj_attribute *attr, char *buf)
++{
++	ssize_t n;
++
++	mutex_lock(&turn_lock);
++	n = sysfs_emit(buf, "%lu %lu %lu %lu %lu %lu\n", pb_records, pb_pages,
++		       pb_overflow_records, pb_overflow_pages, pb_bytes, PB_CAP_BYTES);
++	mutex_unlock(&turn_lock);
++	return n;
++}
++
++struct pb_target {
++	struct migration_target_control mtc;
++	bool nospace;
++};
++
++static struct folio *pb_alloc(struct folio *src, unsigned long private)
++{
++	struct pb_target *target = (void *)private;
++	pg_data_t *pgdat = NODE_DATA(target->mtc.nid);
++	struct folio *dst;
++	int z;
++
++	if (target->nospace)
++		return NULL;
++	for (z = pgdat->nr_zones - 1; z >= 0; z--) {
++		struct zone *zone = pgdat->node_zones + z;
++
++		if (managed_zone(zone) && zone_watermark_ok(zone, 0,
++				high_wmark_pages(zone) + folio_nr_pages(src),
++				ZONE_MOVABLE, 0))
++			break;
++	}
++	if (z < 0)
++		goto stop;
++	/*
++	 * alloc_migration_target() adds GFP_TRANSHUGE for large folios, which
++	 * re-enables reclaim. Explicit return must stop instead of reclaiming.
++	 */
++	dst = __folio_alloc_node(target->mtc.gfp_mask, folio_order(src), target->mtc.nid);
++	if (dst)
++		return dst;
++stop:
++	target->nospace = true;
++	return NULL;
++}
++
++static char promote_back_result[256] = "0 0 0 0 0 0 0 0 0 0 0 0 0";
++
++static ssize_t promote_back_show(struct kobject *kobj,
++		struct kobj_attribute *attr, char *buf)
++{
++	ssize_t n;
++
++	mutex_lock(&turn_lock);
++	n = sysfs_emit(buf, "%s\n", promote_back_result);
++	mutex_unlock(&turn_lock);
++	return n;
++}
++
++static ssize_t promote_back_store(struct kobject *kobj,
++		struct kobj_attribute *attr, const char *buf, size_t count)
++{
++	struct pb_target target = {
++		.mtc.gfp_mask = (GFP_HIGHUSER_MOVABLE & ~__GFP_RECLAIM) |
++			__GFP_THISNODE | __GFP_NOWARN | __GFP_NOMEMALLOC,
++		.mtc.reason = MR_PROMOTE_BACK,
++	};
++	struct pv_copy_stats before, after;
++	struct pb_record *r;
++	unsigned long scanned = 0, eligible = 0, gone = 0, moved = 0;
++	unsigned long max_pages = 0, batch = 0, flags;
++	unsigned int succeeded;
++	int from, to, fields, consumed = 0;
++	char extra;
++	u64 start;
++	LIST_HEAD(folios);
++
++	fields = sscanf(buf, "%d %d%n %lu %c", &from, &to, &consumed,
++			&max_pages, &extra);
++	if (fields < 2 || fields > 3 ||
++	    (fields == 2 && *skip_spaces(buf + consumed)) ||
++	    (fields == 3 && *skip_spaces(buf + consumed) == '-') ||
++	    from < 0 || from >= MAX_NUMNODES || to < 0 || to >= MAX_NUMNODES ||
++	    from == to || !node_state(from, N_MEMORY) || !node_state(to, N_MEMORY))
++		return -EINVAL;
++	target.mtc.nid = to;
++	mutex_lock(&turn_lock);
++	start = ktime_get_ns();
++	pv_copy_snapshot(&before);
++	pb_promoted = 0;
++	WRITE_ONCE(pb_promoter, current);
++	lru_add_drain_all();
++	list_for_each_entry(r, &pb_nodes[from], node) {
++		struct folio *folio = NULL;
++		enum pb_state state;
++		unsigned long nr = r->nr_pages;
++
++		if (max_pages && eligible + nr > max_pages)
++			break; /* Never split a recorded large folio to meet a cap. */
++		scanned += nr;
++		/*
++		 * Get first, THEN revalidate identity under the same lock as the
++		 * free hook. If the PFN was reused before try_get, PB_GONE wins.
++		 * Holding this temporary ref prevents free until isolation. The
++		 * folio lock protects the size check against concurrent splitting;
++		 * a split record is conservatively skipped, never reinterpreted.
++		 */
++		folio = page_idle_get_folio(r->pfn);
++		spin_lock_irqsave(&pb_lock, flags);
++		state = r->state;
++		spin_unlock_irqrestore(&pb_lock, flags);
++		if (state == PB_MOVED) {
++			moved += nr;
++			goto next;
++		}
++		if (state == PB_GONE || !folio) {
++			gone += nr;
++			goto next;
++		}
++		if (!folio_trylock(folio))
++			goto next;
++		if (folio_pfn(folio) != r->pfn || folio_nr_pages(folio) != nr) {
++			gone += nr;
++		} else if (folio_nid(folio) != from) {
++			moved += nr;
++		} else if (isolate_folio_to_list(folio, &folios)) {
++			eligible += nr;
++			batch += nr;
++		}
++		folio_unlock(folio);
++next:
++		if (folio)
++			folio_put(folio);
++		if (batch >= 512) {
++			migrate_pages(&folios, pb_alloc, NULL, (unsigned long)&target,
++				      MIGRATE_SYNC, MR_PROMOTE_BACK, &succeeded);
++			putback_movable_pages(&folios);
++			batch = 0;
++			if (target.nospace)
++				break;
++		}
++		cond_resched();
++	}
++	if (!list_empty(&folios)) {
++		migrate_pages(&folios, pb_alloc, NULL, (unsigned long)&target,
++			      MIGRATE_SYNC, MR_PROMOTE_BACK, &succeeded);
++		putback_movable_pages(&folios);
++	}
++	WRITE_ONCE(pb_promoter, NULL);
++	pv_copy_snapshot(&after);
++	snprintf(promote_back_result, sizeof(promote_back_result),
++		 "%lu %lu %lu %lu %lu %lu %u %llu %llu %llu %llu %llu %llu",
++		 scanned, eligible, pb_promoted, gone, moved, eligible - pb_promoted,
++		 target.nospace, ktime_get_ns() - start,
++		 after.requests - before.requests, after.bytes - before.bytes,
++		 after.host_wall_ns - before.host_wall_ns,
++		 after.host_cpu_ns - before.host_cpu_ns,
++		 after.fallback_pages - before.fallback_pages);
++	mutex_unlock(&turn_lock);
++	return count;
++}
++
++static struct kobj_attribute page_idle_promote_back_attr =
++	__ATTR(promote_back, 0600, promote_back_show, promote_back_store);
++static struct kobj_attribute page_idle_promote_back_records_attr =
++	__ATTR_RO(promote_back_records);
++
+ static u8 *turn_state[MAX_NUMNODES];	/* per pfn: bit 7 touched last turn, bits 0-3 untouched turns */
+ static char turn_result[160];
+ 
+@@ -387,6 +670,8 @@
+ 	mutex_lock(&turn_lock);
+ 	start = ktime_get_ns();
+ 	pv_copy_snapshot(&before);
++	pb_reset();
++	WRITE_ONCE(pb_collector, current);
+ 	/* Flush per-CPU additions so a just-written workload is visible. */
+ 	lru_add_drain_all();
+ 	end = node_end_pfn(from);
+@@ -427,6 +712,7 @@
+ 	}
+ 	if (!list_empty(&folios))
+ 		demote_all_batch(&folios, &mtc, &migrated);
++	WRITE_ONCE(pb_collector, NULL);
+ 	pv_copy_snapshot(&after);
+ 	snprintf(demote_all_result, sizeof(demote_all_result),
+ 		 "%lu %lu %lu %lu %lu %llu %llu %llu %llu %llu %llu",
+@@ -446,6 +732,8 @@
+ static struct attribute *page_idle_attrs[] = {
+ 	&page_idle_turn_attr.attr,
+ 	&page_idle_demote_all_attr.attr,
++	&page_idle_promote_back_attr.attr,
++	&page_idle_promote_back_records_attr.attr,
+ 	NULL,
+ };
+ 
+@@ -457,7 +745,10 @@
+ 
+ static int __init page_idle_init(void)
+ {
+-	int err;
++	int err, node;
++
++	for (node = 0; node < MAX_NUMNODES; node++)
++		INIT_LIST_HEAD(&pb_nodes[node]);
+ 
+ 	err = sysfs_create_group(mm_kobj, &page_idle_attr_group);
+ 	if (err) {

@@ -359,8 +359,9 @@ static struct pvcp_resp process_request(struct vm *vm, const unsigned char *data
     r.host_wall_ns = htole64(wall); r.host_cpu_ns = htole64(cpu);
     fprintf(logfile, "{\"kind\":\"request\",\"cid\":%u,\"seq\":%u,\"status\":%u,\"entries\":%u,"
             "\"bytes\":%" PRIu64 ",\"engine\":\"%s\",\"fallback\":%u,\"wall_ns\":%" PRIu64
-            ",\"cpu_ns\":%" PRIu64 ",\"wait_ns\":%" PRIu64 "}\n",
-            vm->cid, le32toh(h->seq), status, n, bytes, engine ? "dsa" : "cpu", fallback, wall, cpu, wait);
+            ",\"cpu_ns\":%" PRIu64 ",\"wait_ns\":%" PRIu64 ",\"t0_ns\":%" PRIu64
+            ",\"t1_ns\":%" PRIu64 "}\n",
+            vm->cid, le32toh(h->seq), status, n, bytes, engine ? "dsa" : "cpu", fallback, wall, cpu, wait, start, start + wall);
     totals.requests++; totals.rejected += status == 1; totals.errors += status == 2;
     totals.bytes += bytes; totals.entries += status ? 0 : n; totals.fallback += fallback;
     totals.wall += wall; totals.cpu += cpu; totals.wait += wait;

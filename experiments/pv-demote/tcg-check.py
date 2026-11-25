@@ -5,6 +5,7 @@ Run under: nice -n 19 taskset -c 24-31 numactl --membind=0 python3 ...
 Defaults to TCG/CPU on host node 0; --accel kvm is for the root smoke script only.
 """
 import argparse
+import csv
 import hashlib
 import json
 import mmap
@@ -122,7 +123,7 @@ def serve(listener, ready, state, mode, directory):
             state["error"] = repr(error)
 
 
-def make_initrd(directory, binaries, enabled, huge, workload_mib):
+def make_initrd(directory, binaries, enabled, huge, workload_mib, promote=False):
     root = directory / "initrd"
     for name in ("bin", "dev", "proc", "sys", "tmp", "disk"):
         (root / name).mkdir(parents=True, exist_ok=True)
@@ -135,7 +136,7 @@ def make_initrd(directory, binaries, enabled, huge, workload_mib):
     (root / "job/run").write_text('#!/bin/sh\nexec /bin/sh "$1"\n')
     (root / "job/run").chmod(0o755)
     (root / "job/check.sh").write_text(
-        f'/guest-check {enabled} {"huge" if huge else "base"} {workload_mib}\n'
+        f'/guest-check {enabled} {"huge" if huge else "base"} {workload_mib} {"promote" if promote else ""}\n'
         'rc=$?\necho TEST_EXIT=$rc\nexit "$rc"\n')
     (root / "init").write_text(f"""#!/bin/sh
 B=/bin/busybox
@@ -155,7 +156,8 @@ SAMPLER=$!
 $B kill $SAMPLER
 $B cat /job/out/000.out
 $B sed -n '1s/^/TRX_SAMPLE_HEADER /p' /job/out/samples.tsv
-echo "TRX_CMD_ROW $($B cat /job/out/cmds.tsv)"
+$B sed -n '1s/^/TRX_CMD_HEADER /p' /job/out/cmds.tsv
+$B sed -n '2,$s/^/TRX_CMD_ROW /p' /job/out/cmds.tsv
 $B dmesg | $B grep -E 'BUG:|WARNING:|pv_copy|migration|HMAT|NUMA'
 $B poweroff -f
 """)
@@ -163,6 +165,70 @@ $B poweroff -f
     with (directory / "initrd.cpio").open("wb") as out:
         subprocess.run(["bash", "-c", "find . -print0 | cpio --null -o --format=newc"],
                        cwd=root, stdout=out, check=True, stderr=subprocess.PIPE)
+
+
+def make_replay_initrd(directory, binaries, enabled, policy):
+    """Boot the actual 40 init/trx pair, with a tiny persistent job disk."""
+    root, job = directory / "initrd", directory / "job-source"
+    for name in ("bin", "dev", "proc", "sys", "tmp", "etc", "microvm", "job"):
+        (root / name).mkdir(parents=True)
+    shutil.copy2("/bin/busybox", root / "bin/busybox")
+    (root / "bin/sh").symlink_to("busybox")
+    (root / "microvm/busybox").symlink_to("/bin/busybox")
+    for name in ("cmd", "out", "data"):
+        (job / name).mkdir(parents=True)
+    shutil.copy2(Path(__file__).with_name("tier-init3.sh"), job / "init")
+    shutil.copy2(binaries / "trx3", job / "trx")
+    files = {"numa": "2 1\n", "meta": "2 0\n", "cwd": "/job/data\n",
+             "demote-all": "0 1 0\n", "pv-copy": f"{enabled} 0x500\n",
+             "promote-back": f"{policy} 1 0 0\n", "run": '#!/bin/sh\nexec /bin/sh "$1"\n',
+             "cmd/000.sh": "/bin/busybox dd if=/dev/zero of=/job/data/pattern bs=1M count=8\n/bin/busybox sync\n",
+             "cmd/001.sh": "/bin/busybox dd if=/job/data/pattern of=/dev/null bs=1M\n/bin/busybox sleep 1\n",
+             "cmd/000.gap": "0\n", "cmd/001.gap": "0.001\n", "cmd/000.timeout": "30\n", "cmd/001.timeout": "30\n"}
+    for name, value in files.items():
+        (job / name).write_text(value)
+    for name in ("init", "run"):
+        (job / name).chmod(0o755)
+    (root / "init").write_text("#!/bin/sh\n/bin/busybox mount -t devtmpfs devtmpfs /dev\n"
+                               "/bin/busybox mount -t ext4 /dev/vda /job || exit 1\n"
+                               "exec /bin/sh /job/init\n")
+    (root / "init").chmod(0o755)
+    with (directory / "initrd.cpio").open("wb") as output:
+        subprocess.run(["bash", "-c", "find . -print0 | cpio --null -o --format=newc"],
+                       cwd=root, stdout=output, check=True, stderr=subprocess.PIPE)
+
+
+def read_tsv(path):
+    with path.open() as file:
+        reader = csv.DictReader(file, delimiter="\t")
+        rows = []
+        for row in reader:
+            if None in row or None in row.values():
+                raise ValueError(f"invalid TSV row: {path}")
+            rows.append({k: int(v) if v.lstrip("-").isdigit() else v for k, v in row.items()})
+        return rows
+
+
+def qemu_command(args, directory, disk, initrd=None, qmp_name="qmp.sock"):
+    qmp_path = directory / qmp_name
+    command = ["qemu-system-x86_64", "-name", "pv-check,debug-threads=on", "-accel", args.accel, "-machine", "q35,hmat=on",
+               "-cpu", "max" if args.accel == "tcg" else "host", "-smp", "2", "-m",
+               f"{args.node0_mib + args.node1_mib}M", "-nodefaults", "-display", "none",
+               "-no-reboot", "-serial", "stdio", "-monitor", "none", "-S",
+               "-qmp", f"unix:{qmp_path},server=on,wait=off",
+               "-kernel", str(args.kernel.resolve()), "-initrd", str(initrd or directory / "initrd.cpio"),
+               "-append", "console=ttyS0 panic=-1 pv_copy.port=9407",
+               "-device", f"vhost-vsock-pci,guest-cid={args.cid}",
+               "-drive", f"file={disk},if=none,id=d0,format=raw,cache=writeback",
+               "-device", "virtio-blk-pci,drive=d0"]
+    for node, mib in enumerate((args.node0_mib, args.node1_mib)):
+        host_node = args.host_node1 if node else 0
+        command += ["-object", f"memory-backend-memfd,id=m{node},size={mib}M,share=on,host-nodes={host_node},policy=bind,prealloc=on,prealloc-threads=4",
+                    "-numa", f"node,nodeid={node},memdev=m{node},initiator=0" + (",cpus=0-1" if not node else ""),
+                    "-numa", f"hmat-lb,initiator=0,target={node},hierarchy=memory,data-type=access-latency,latency={119 if not node else 661}",
+                    "-numa", f"hmat-lb,initiator=0,target={node},hierarchy=memory,data-type=access-bandwidth,bandwidth={('116G' if not node else '10G')}"]
+    command += ["-numa", "dist,src=0,dst=1,val=14"]
+    return command
 
 
 def main():
@@ -180,6 +246,8 @@ def main():
     parser.add_argument("--cid", type=int, default=4939)
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--huge", action="store_true")
+    parser.add_argument("--promote", action="store_true", help="40 return-set, PFN reuse, space, background tests")
+    parser.add_argument("--replay-policy", choices=("sync", "bg"), help="40 actual tier-init3 replay integration")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--local", type=Path, default=Path(".local/39c"))
     args = parser.parse_args()
@@ -194,30 +262,19 @@ def main():
         parser.error("workload MiB must be 1..1024")
     directory = (args.out or args.local / (f"tcg-{args.mode}" + ("-huge" if args.huge else ""))).resolve()
     directory.mkdir(parents=True, exist_ok=False)
-    make_initrd(directory, args.binaries.resolve(), 0 if args.mode == "disabled" else 1,
-                args.huge, args.workload_mib)
+    if args.replay_policy:
+        if args.mode not in ("daemon", "disabled") or args.promote or args.huge:
+            parser.error("replay-policy requires daemon/disabled without promote/huge")
+        make_replay_initrd(directory, args.binaries.resolve(), int(args.mode != "disabled"), args.replay_policy)
+    else:
+        make_initrd(directory, args.binaries.resolve(), 0 if args.mode == "disabled" else 1,
+                    args.huge, args.workload_mib, args.promote)
     disk = directory / "disk.ext4"
     with disk.open("wb") as file:
         file.truncate(max(64, args.workload_mib + 128) << 20)
-    subprocess.run(["mkfs.ext4", "-q", "-F", str(disk)], check=True)
+    subprocess.run(["mkfs.ext4", "-q", "-F", *(["-d", str(directory / "job-source")] if args.replay_policy else []), str(disk)], check=True)
     qmp_path = directory / "qmp.sock"
-    command = ["qemu-system-x86_64", "-accel", args.accel, "-machine", "q35,hmat=on",
-               "-cpu", "max" if args.accel == "tcg" else "host", "-smp", "2", "-m",
-               f"{args.node0_mib + args.node1_mib}M", "-nodefaults", "-display", "none",
-               "-no-reboot", "-serial", "stdio", "-monitor", "none", "-S",
-               "-qmp", f"unix:{qmp_path},server=on,wait=off",
-               "-kernel", str(args.kernel.resolve()), "-initrd", str(directory / "initrd.cpio"),
-               "-append", "console=ttyS0 panic=-1 pv_copy.port=9407",
-               "-device", f"vhost-vsock-pci,guest-cid={args.cid}",
-               "-drive", f"file={disk},if=none,id=d0,format=raw,cache=writeback",
-               "-device", "virtio-blk-pci,drive=d0"]
-    for node, mib in enumerate((args.node0_mib, args.node1_mib)):
-        host_node = args.host_node1 if node else 0
-        command += ["-object", f"memory-backend-memfd,id=m{node},size={mib}M,share=on,host-nodes={host_node},policy=bind,prealloc=on,prealloc-threads=4",
-                    "-numa", f"node,nodeid={node},memdev=m{node},initiator=0" + (",cpus=0-1" if not node else ""),
-                    "-numa", f"hmat-lb,initiator=0,target={node},hierarchy=memory,data-type=access-latency,latency={119 if not node else 661}",
-                    "-numa", f"hmat-lb,initiator=0,target={node},hierarchy=memory,data-type=access-bandwidth,bandwidth={('116G' if not node else '10G')}"]
-    command += ["-numa", "dist,src=0,dst=1,val=14"]
+    command = qemu_command(args, directory, disk)
     (directory / "qemu.json").write_text(json.dumps(command, indent=2))
     listener, server, process, daemon, qmp = None, None, None, None, None
     ready = threading.Event()
@@ -283,19 +340,55 @@ def main():
         rows = [json.loads(line) for line in log_path.read_text().splitlines()] if log_path.exists() else []
         if state["error"]:
             raise RuntimeError(state["error"])
-        records = [list(map(int, line.split(": ", 1)[1].split())) for line in output.splitlines()
-                   if line.startswith("/sys/kernel/mm/page_idle/demote_all: ")]
-        stats = [list(map(int, line.split(": ", 1)[1].split())) for line in output.splitlines()
-                 if line.startswith("/sys/kernel/mm/pv_copy/stats: ")]
-        success = (process.returncode == 0 and "GUEST_RESULT PASS" in output and "TEST_EXIT=0" in output
-                   and "BUG:" not in output and "WARNING:" not in output and len(records) == 2)
-        header = next(line.split()[1:] for line in output.splitlines() if line.startswith("TRX_SAMPLE_HEADER "))
-        command = next(list(map(int, line.split()[1:])) for line in output.splitlines()
-                       if line.startswith("TRX_CMD_ROW "))
-        counters = dict(zip(header[13:], command[18:]))
-        success = (success and command[1] == 0 and len(command) == 18 + len(header[13:]) and
-                   counters.get("disk_read_sectors", 0) > 0 and counters.get("pgpgin", 0) > 0)
-        result["command_vmstat"] = counters
+        if args.replay_policy:
+            subprocess.run(["debugfs", "-R", f"rdump /out {directory}", str(disk)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            out = directory / "out"
+            command_rows = read_tsv(out / "cmds.tsv")
+            promotions = read_tsv(out / "promote-back.tsv")
+            demotions = read_tsv(out / "demote-all.tsv")
+            overlap = read_tsv(out / "bg-overlap.tsv") if (out / "bg-overlap.tsv").exists() else []
+            schedule = read_tsv(out / "schedule.tsv")
+            boundaries = read_tsv(out / "boundaries.tsv")
+            samples = read_tsv(out / "samples.tsv")
+            keys = "scanned isolated migrated failed dropped kernel_ns pv_requests pv_bytes pv_host_wall_ns pv_host_cpu_ns fallback_pages".split()
+            records = [[row[key] for key in keys] for row in demotions]
+            stats = [list(map(int, (out / "pv-copy-stats.txt").read_text().split()))]
+            for row in command_rows:
+                row.update(command="TCG fixture", expected_rc=0, vmstat={key: value for key, value in row.items() if key.startswith(("pg", "numa_"))})
+            success = (process.returncode == 0 and "SWE_COMPLETE" in output and
+                       "BUG:" not in (out / "dmesg.txt").read_text() and "WARNING:" not in (out / "dmesg.txt").read_text() and
+                       len(command_rows) == 2 and all(row["rc"] == 0 for row in command_rows) and
+                       len(demotions) == 2 and len(promotions) == (2 if args.replay_policy == "sync" else 1) and
+                       all(row["migrated"] > 0 for row in promotions) and
+                       "numa_balancing 2" in (out / "layout.txt").read_text() and
+                       "pagecache_promotion 0" in (out / "layout.txt").read_text() and
+                       all(key in samples[0] for key in ("n0_Used", "n1_Used", "n0_FilePages", "n1_AnonPages")))
+            if args.replay_policy == "sync":
+                success = success and schedule[0]["late_ns"] > 0
+            else:
+                success = success and len(overlap) == 1 and overlap[0]["overlap_ns"] > 0
+            result.update(name="tcg-functional", condition="P-" + args.replay_policy + ("-test-host-cpu" if daemon else "-cpu"),
+                          pv_condition="P-" + args.replay_policy, vm_mib=args.node0_mib+args.node1_mib,
+                          node0_mib=args.node0_mib, rep=0, completed="SWE_COMPLETE" in output,
+                          guest_clock_hz=int((out / "clock-ticks.txt").read_text()), commands=command_rows,
+                          demotions=demotions, promotions=promotions, boundaries=boundaries,
+                          bg_overlap=overlap, schedule=schedule, operations=read_tsv(out / "operations.tsv"))
+        else:
+            records = [list(map(int, line.split(": ", 1)[1].split())) for line in output.splitlines()
+                       if line.startswith("/sys/kernel/mm/page_idle/demote_all: ")]
+            stats = [list(map(int, line.split(": ", 1)[1].split())) for line in output.splitlines()
+                     if line.startswith("/sys/kernel/mm/pv_copy/stats: ")]
+            success = (process.returncode == 0 and "GUEST_RESULT PASS" in output and "TEST_EXIT=0" in output
+                       and "BUG:" not in output and "WARNING:" not in output and
+                       ("PROMOTE_RESULT PASS" in output if args.promote else len(records) == 2))
+            cmd_header = next(line.split()[1:] for line in output.splitlines() if line.startswith("TRX_CMD_HEADER "))
+            command_rows = [dict(zip(cmd_header, map(int, line.split()[1:]))) for line in output.splitlines()
+                            if line.startswith("TRX_CMD_ROW ")]
+            command = next(row for row in command_rows if row["idx"] == 0)
+            counters = {key: command[key] for key in ("disk_read_sectors", "pgpgin")}
+            success = success and command["rc"] == 0 and counters["disk_read_sectors"] > 0 and counters["pgpgin"] > 0
+            result["command_vmstat"] = counters
         if daemon:
             total = next((row for row in reversed(rows) if row.get("kind") == "total"), {})
             guest = dict(zip(("requests", "entries", "bytes", "host_wall_ns", "host_cpu_ns", "guest_wait_ns",
