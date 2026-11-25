@@ -28,10 +28,13 @@ if [ -f $J/net ]; then
   $B rm -f /etc/resolv.conf
   for d in $(echo "$DNS" | $B tr ',' ' '); do echo "nameserver $d"; done > /etc/resolv.conf
 fi
+pv_fail() { echo SWE_PV_FAILED; $B poweroff -f; exit 1; }
 if [ -f $J/pv-copy ]; then
   read PV_ENABLED PV_REASONS < $J/pv-copy
-  echo "$PV_REASONS" > /sys/kernel/mm/pv_copy/reasons || exit 1
-  echo "$PV_ENABLED" > /sys/kernel/mm/pv_copy/enabled || exit 1
+  echo "$PV_REASONS" > /sys/kernel/mm/pv_copy/reasons || pv_fail
+  echo "$PV_ENABLED" > /sys/kernel/mm/pv_copy/enabled || pv_fail
+  $B cat /sys/kernel/mm/pv_copy/stats > $J/out/pv-copy-stats-start.txt
+  $B cat /sys/kernel/mm/pv_copy/reasons > $J/out/pv-copy-reasons.txt
 fi
 ALL=0
 if [ -f $J/demote-all ]; then
@@ -86,13 +89,17 @@ while [ "$i" -lt "$COUNT" ]; do
     TE=0
     [ -f $J/cmd/$n.heavy ] && TE=$($J/trx turn "$i" 1 $J/out/turns.tsv)
   elif [ "$TURN" != 0 ]; then TE=$($J/trx turn "$i" "$TURN" $J/out/turns.tsv); fi
+  # Record residual node-0 use after either whole-LRU or legacy turn demotion.
+  $B awk -v i="$i" '/MemTotal:/ {t=$4} /MemFree:/ {f=$4} END {printf "%d\t%d\t%d\n",i,f,t-f}' \
+    /sys/devices/system/node/node0/meminfo >> $J/out/post-demote.tsv
+  echo "SWE_STEP_END $i"
   i=$((i + 1))
 done
 $B kill $SAMPLER
 $J/trx snap $J/out/samples.tsv
 $B cat /proc/meminfo > $J/out/meminfo-end.txt
 $B cat /proc/vmstat > $J/out/vmstat-end.txt
-$B cat /sys/kernel/mm/pv_copy/stats > $J/out/pv-copy-stats.txt
+[ -f /sys/kernel/mm/pv_copy/stats ] && $B cat /sys/kernel/mm/pv_copy/stats > $J/out/pv-copy-stats.txt
 for n in /sys/devices/system/node/node*; do $B cat $n/meminfo; done > $J/out/nodes-end.txt
 $B dmesg > $J/out/dmesg.txt
 echo done > $J/out/complete

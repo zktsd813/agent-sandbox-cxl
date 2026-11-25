@@ -37,7 +37,7 @@ static const char *VMSTAT[] = {
     "numa_foreign", "numa_miss", "numa_local", "numa_other", "pswpin", "pswpout", "thp_fault_alloc",
     "nr_promoted", "pgdemote_proactive", "pgsteal_proactive", "kswapd_low_wmark_hit_quickly",
     "kswapd_high_wmark_hit_quickly", "allocstall_normal", "allocstall_movable", "allocstall_dma32", "compact_stall",
-    "numa_hit", NULL};
+    "numa_hit", "pgpgin", "pgpgout", "disk_reads", "disk_read_sectors", "disk_read_ms", NULL};
 #define NV ((int)(sizeof(VMSTAT) / sizeof(VMSTAT[0])) - 1)
 static const char *MEMF[] = {"MemFree:", "FilePages:", "AnonPages:", "Shmem:", "SUnreclaim:", "PageTables:", NULL};
 #define NM ((int)(sizeof(MEMF) / sizeof(MEMF[0])) - 1)
@@ -71,6 +71,22 @@ static void vmstat(long long *v) {
       *sp = 0;
       for (int i = 0; VMSTAT[i]; i++)
         if (!strcmp(line, VMSTAT[i])) { v[i] = atoll(sp + 1); break; }
+    }
+    line = nl ? nl + 1 : NULL;
+  }
+  /* Whole virtio disks only, no partition double counting. Sectors are 512 B.
+     These three counters share the sample/run schema with the vmstat fields. */
+  if (slurp("/proc/diskstats") < 0) return;
+  for (char *line = buf; line && *line;) {
+    char *nl = strchr(line, '\n'), name[32];
+    long long reads, merged, sectors, ms;
+    if (nl) *nl = 0;
+    if (sscanf(line, "%*u %*u %31s %lld %lld %lld %lld", name,
+               &reads, &merged, &sectors, &ms) == 5 &&
+        strlen(name) == 3 && name[0] == 'v' && name[1] == 'd') {
+      v[NV - 3] += reads;
+      v[NV - 2] += sectors;
+      v[NV - 1] += ms;
     }
     line = nl ? nl + 1 : NULL;
   }

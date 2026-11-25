@@ -1,0 +1,22 @@
+CC ?= gcc
+CFLAGS ?= -O2 -g
+CFLAGS += -std=gnu11 -Wall -Wextra -Werror
+OUT = .local
+all: $(OUT)/pvcopyd $(OUT)/guest-copy $(OUT)/trx3 $(OUT)/guest-check
+$(OUT):
+	mkdir -p $@
+$(OUT)/pvcopyd: pvcopyd.c pvcp.h | $(OUT)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ pvcopyd.c
+$(OUT)/guest-copy: guest-copy.c pvcp.h | $(OUT)
+	$(CC) $(CFLAGS) -static -o $@ guest-copy.c
+$(OUT)/trx3: trx3.c | $(OUT)
+	$(CC) $(CFLAGS) -static -o $@ trx3.c
+$(OUT)/guest-check: guest-check.c | $(OUT)
+	$(CC) $(CFLAGS) -static -o $@ guest-check.c
+static: $(OUT)/guest-copy $(OUT)/trx3 $(OUT)/guest-check | $(OUT)
+	$(CC) $(CFLAGS) -static -o $(OUT)/pvcopyd pvcopyd.c
+check: all
+	$(CC) $(CFLAGS) -o $(OUT)/test-core test-core.c
+	$(OUT)/test-core
+	python3 -m unittest -v test_pv.py
+.PHONY: all static check

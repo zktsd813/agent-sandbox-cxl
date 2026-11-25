@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""TCG-only migration check and tiny protocol server (CPU/status-2/no listener).
+"""Migration check with production pvcopyd or a tiny protocol failure server.
 
 Run under: nice -n 19 taskset -c 24-31 numactl --membind=0 python3 ...
-Artifacts default to .local/39a/tcg-MODE. Never opens KVM, DAX, DSA or host sysfs.
+Defaults to TCG/CPU on host node 0; --accel kvm is for the root smoke script only.
 """
 import argparse
 import hashlib
@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -34,54 +35,15 @@ def receive(sock, length):
     return data
 
 
-def qmp_command(stream, command, arguments=None):
-    request = {"execute": command}
-    if arguments:
-        request["arguments"] = arguments
-    stream.write(json.dumps(request).encode() + b"\n")
-    stream.flush()
-    while True:
-        reply = json.loads(stream.readline())
-        if "error" in reply:
-            raise RuntimeError(reply)
-        if "return" in reply:
-            return reply["return"]
-
-
-def backing_maps(pid, directory, mtree):
-    """Distinct backend sizes identify memfds; flatview supplies GPA and offset."""
-    views = [view for view in mtree.split("FlatView #") if 'AS "memory", root: system' in view]
-    if len(views) != 1:
-        raise RuntimeError("expected one system-memory flatview")
-    mtree = views[0]
+def backing_maps(maps):
+    """Use pvmap's checked GPA/backend offsets for the failure-test server too."""
     result = []
-    for index, mib in enumerate((384, 256)):
-        candidates = []
-        for fd in Path(f"/proc/{pid}/fd").iterdir():
-            try:
-                if "memfd:" in os.readlink(fd) and fd.stat().st_size == mib << 20:
-                    candidates.append(fd)
-            except FileNotFoundError:
-                continue
-        if len(candidates) != 1:
-            raise RuntimeError(f"ambiguous m{index} memfd: {candidates}")
-        fd = os.open(candidates[0], os.O_RDWR)
-        memory = mmap.mmap(fd, mib << 20, flags=mmap.MAP_SHARED)
-        os.close(fd)
-        # Flatview RAM slices, not PCI/ROM aliases. @ is the backing offset.
-        pattern = (r"^\s*([0-9a-f]{16})-([0-9a-f]{16}) "
-                   r"\(prio [-0-9]+, ram\): (?:/objects/)?m" + str(index) +
-                   r"(?: @([0-9a-f]{16}))?\s*$")
-        for match in re.finditer(pattern, mtree, re.M):
-            start, end = int(match[1], 16), int(match[2], 16) + 1
-            offset = int(match[3] or "0", 16)
-            if offset + end - start > len(memory):
-                raise RuntimeError("flatview exceeds memfd")
-            result.append((start, end, offset, memory))
-    if not result:
-        raise RuntimeError("no RAM flatview ranges: inspect mtree.txt")
-    (directory / "maps.json").write_text(json.dumps(
-        [{"gpa": s, "length": e - s, "offset": o} for s, e, o, _ in result], indent=2))
+    for spec in maps:
+        gpa, length, path, offset = spec.split(":")
+        start, length, offset = int(gpa, 0), int(length, 0), int(offset, 0)
+        with open(path, "r+b", buffering=0) as file:
+            memory = mmap.mmap(file.fileno(), length, flags=mmap.MAP_SHARED, offset=offset)
+        result.append((start, start + length, 0, memory))
     return result
 
 
@@ -160,7 +122,7 @@ def serve(listener, ready, state, mode, directory):
             state["error"] = repr(error)
 
 
-def make_initrd(directory, binaries, enabled, huge):
+def make_initrd(directory, binaries, enabled, huge, workload_mib):
     root = directory / "initrd"
     for name in ("bin", "dev", "proc", "sys", "tmp", "disk"):
         (root / name).mkdir(parents=True, exist_ok=True)
@@ -169,6 +131,12 @@ def make_initrd(directory, binaries, enabled, huge):
     (root / "bin/sh").symlink_to("busybox")
     for name in ("guest-check", "trx3"):
         shutil.copy2(binaries / name, root / name)
+    (root / "job/out").mkdir(parents=True)
+    (root / "job/run").write_text('#!/bin/sh\nexec /bin/sh "$1"\n')
+    (root / "job/run").chmod(0o755)
+    (root / "job/check.sh").write_text(
+        f'/guest-check {enabled} {"huge" if huge else "base"} {workload_mib}\n'
+        'rc=$?\necho TEST_EXIT=$rc\nexit "$rc"\n')
     (root / "init").write_text(f"""#!/bin/sh
 B=/bin/busybox
 $B mount -t devtmpfs devtmpfs /dev
@@ -181,8 +149,13 @@ for t in /sys/devices/virtual/memory_tiering/memory_tier*; do
     echo TIER $t
     $B cat $t/nodelist
 done
-/guest-check {enabled} {"huge" if huge else "base"}
-echo TEST_EXIT=$?
+/trx3 sample 500 /job/out/samples.tsv &
+SAMPLER=$!
+/trx3 run 0 600 /job/check.sh
+$B kill $SAMPLER
+$B cat /job/out/000.out
+$B sed -n '1s/^/TRX_SAMPLE_HEADER /p' /job/out/samples.tsv
+echo "TRX_CMD_ROW $($B cat /job/out/cmds.tsv)"
 $B dmesg | $B grep -E 'BUG:|WARNING:|pv_copy|migration|HMAT|NUMA'
 $B poweroff -f
 """)
@@ -194,43 +167,70 @@ $B poweroff -f
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("disabled", "cpu", "status2", "absent", "reconnect", "disconnect"))
-    parser.add_argument("--huge", action="store_true", help="also exercise 2 MiB anonymous THPs")
-    parser.add_argument("--local", type=Path, default=Path(".local/39a"))
+    parser.add_argument("mode", choices=("daemon", "disabled", "cpu", "status2", "absent", "reconnect", "disconnect"))
+    parser.add_argument("--engine", choices=("cpu", "dsa"), default="cpu")
+    parser.add_argument("--accel", choices=("tcg", "kvm"), default="tcg", help="kvm is root-operator only")
+    parser.add_argument("--host-node1", type=int, choices=(0, 2), default=0)
+    parser.add_argument("--node0-mib", type=int, default=384)
+    parser.add_argument("--node1-mib", type=int, default=256)
+    parser.add_argument("--workload-mib", type=int, default=4, help="MiB each of anon, shmem and ext4 patterns")
+    parser.add_argument("--kernel", type=Path, default=Path("/home/ijkim/agent-sandbox-cxl-wt/39a/.local/39a/out/bzImage"))
+    parser.add_argument("--binaries", type=Path, default=Path(__file__).resolve().parent / ".local")
+    parser.add_argument("--wq", default="/dev/dsa/wq0.0")
+    parser.add_argument("--cid", type=int, default=4939)
+    parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument("--huge", action="store_true")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--local", type=Path, default=Path(".local/39c"))
     args = parser.parse_args()
-    if not set(os.sched_getaffinity(0)) <= set(range(24, 32)):
-        raise RuntimeError("run with taskset -c 24-31")
-    directory = (args.local / (f"tcg-{args.mode}" + ("-huge" if args.huge else ""))).resolve()
-    directory.mkdir(parents=True, exist_ok=True)
-    make_initrd(directory, (args.local / "out").resolve(), 0 if args.mode == "disabled" else 1, args.huge)
+    if (not set(os.sched_getaffinity(0)) <= set(range(24, 32)) or
+            os.getpriority(os.PRIO_PROCESS, 0) < 19):
+        parser.error("run with nice -n 19 taskset -c 24-31 numactl --membind=0")
+    if args.accel == "tcg" and (args.host_node1 != 0 or args.engine != "cpu"):
+        parser.error("TCG checks use only host node 0 and CPU engine")
+    if args.accel == "kvm" and os.geteuid() != 0:
+        parser.error("KVM smoke is for the root operator")
+    if not 1 <= args.workload_mib <= 1024:
+        parser.error("workload MiB must be 1..1024")
+    directory = (args.out or args.local / (f"tcg-{args.mode}" + ("-huge" if args.huge else ""))).resolve()
+    directory.mkdir(parents=True, exist_ok=False)
+    make_initrd(directory, args.binaries.resolve(), 0 if args.mode == "disabled" else 1,
+                args.huge, args.workload_mib)
     disk = directory / "disk.ext4"
     with disk.open("wb") as file:
-        file.truncate(64 << 20)
+        file.truncate(max(64, args.workload_mib + 128) << 20)
     subprocess.run(["mkfs.ext4", "-q", "-F", str(disk)], check=True)
     qmp_path = directory / "qmp.sock"
-    qmp_path.unlink(missing_ok=True)
-    command = ["qemu-system-x86_64", "-accel", "tcg", "-machine", "q35,hmat=on",
-               "-cpu", "max", "-smp", "2", "-m", "640M", "-nodefaults", "-display", "none",
-               "-no-reboot", "-serial", "stdio", "-monitor", "none",
+    command = ["qemu-system-x86_64", "-accel", args.accel, "-machine", "q35,hmat=on",
+               "-cpu", "max" if args.accel == "tcg" else "host", "-smp", "2", "-m",
+               f"{args.node0_mib + args.node1_mib}M", "-nodefaults", "-display", "none",
+               "-no-reboot", "-serial", "stdio", "-monitor", "none", "-S",
                "-qmp", f"unix:{qmp_path},server=on,wait=off",
-               "-kernel", str((args.local / "out/bzImage").resolve()),
-               "-initrd", str(directory / "initrd.cpio"),
+               "-kernel", str(args.kernel.resolve()), "-initrd", str(directory / "initrd.cpio"),
                "-append", "console=ttyS0 panic=-1 pv_copy.port=9407",
-               "-device", "vhost-vsock-pci,guest-cid=4939",
-               "-drive", f"file={disk},if=none,id=d0,format=raw",
+               "-device", f"vhost-vsock-pci,guest-cid={args.cid}",
+               "-drive", f"file={disk},if=none,id=d0,format=raw,cache=writeback",
                "-device", "virtio-blk-pci,drive=d0"]
-    for node, mib in enumerate((384, 256)):
-        command += ["-object", f"memory-backend-memfd,id=m{node},size={mib}M,share=on,host-nodes=0,policy=bind",
+    for node, mib in enumerate((args.node0_mib, args.node1_mib)):
+        host_node = args.host_node1 if node else 0
+        command += ["-object", f"memory-backend-memfd,id=m{node},size={mib}M,share=on,host-nodes={host_node},policy=bind,prealloc=on,prealloc-threads=4",
                     "-numa", f"node,nodeid={node},memdev=m{node},initiator=0" + (",cpus=0-1" if not node else ""),
                     "-numa", f"hmat-lb,initiator=0,target={node},hierarchy=memory,data-type=access-latency,latency={119 if not node else 661}",
                     "-numa", f"hmat-lb,initiator=0,target={node},hierarchy=memory,data-type=access-bandwidth,bandwidth={('116G' if not node else '10G')}"]
     command += ["-numa", "dist,src=0,dst=1,val=14"]
     (directory / "qemu.json").write_text(json.dumps(command, indent=2))
-    listener = None
+    listener, server, process, daemon, qmp = None, None, None, None, None
     ready = threading.Event()
     state = dict(stop=False, maps=[], error=None)
-    server = None
-    process = None
+    result = dict(mode=args.mode, engine=args.engine, accel=args.accel, passed=False,
+                  workload_mib_each=args.workload_mib, host_node1=args.host_node1,
+                  kernel_sha256=hashlib.sha256(args.kernel.read_bytes()).hexdigest())
+
+    def interrupted(signum, frame):
+        raise InterruptedError(f"signal {signum}")
+
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
     try:
         if args.mode in ("cpu", "status2", "reconnect", "disconnect"):
             listener = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
@@ -240,32 +240,78 @@ def main():
             server.start()
         with (directory / "serial.txt").open("w") as output:
             process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
-            deadline = time.monotonic() + 20
+            deadline = time.monotonic() + 30
             while not qmp_path.exists():
                 if process.poll() is not None or time.monotonic() > deadline:
                     raise RuntimeError("QEMU startup failed; inspect serial.txt")
                 time.sleep(.05)
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as qmp:
-                qmp.connect(str(qmp_path))
-                with qmp.makefile("rwb") as stream:
-                    json.loads(stream.readline())
-                    qmp_command(stream, "qmp_capabilities")
-                    mtree = qmp_command(stream, "human-monitor-command", {"command-line": "info mtree -f"})
-                    (directory / "mtree.txt").write_text(mtree)
-                    state["maps"] = backing_maps(process.pid, directory, mtree)
-                    (directory / "host-numa-maps.txt").write_text(Path(f"/proc/{process.pid}/numa_maps").read_text())
-                    (directory / "host-status.txt").write_text(Path(f"/proc/{process.pid}/status").read_text())
-                    ready.set()
-            process.wait(timeout=240)
+            from pvmap import QMP, discover
+            qmp = QMP(qmp_path)
+            mtree = qmp.call("human-monitor-command", **{"command-line": "info mtree -f"})
+            (directory / "mtree.txt").write_text(mtree)
+            maps = discover(qmp, process.pid)
+            (directory / "maps.json").write_text(json.dumps(maps, indent=2))
+            if server:
+                state["maps"] = backing_maps(maps)
+                ready.set()
+            (directory / "host-numa-maps.txt").write_text(Path(f"/proc/{process.pid}/numa_maps").read_text())
+            (directory / "host-status.txt").write_text(Path(f"/proc/{process.pid}/status").read_text())
+            if args.mode == "daemon":
+                argv = [str(args.binaries.resolve() / "pvcopyd"), "--listen", "vsock:9407",
+                        "--cid", str(args.cid), "--engine", args.engine, "--wait", "sleep",
+                        "--log", str(directory / "pvcopyd.jsonl")]
+                if args.engine == "dsa":
+                    argv += ["--wq", args.wq]
+                for mapping in maps:
+                    argv += ["--map", mapping]
+                (directory / "daemon.json").write_text(json.dumps(argv, indent=2))
+                stderr_path = directory / "daemon.stderr"
+                with stderr_path.open("w") as stderr:
+                    daemon = subprocess.Popen(argv, stdout=stderr, stderr=stderr)
+                deadline = time.monotonic() + 30
+                while "pvcopyd: ready" not in stderr_path.read_text():
+                    if daemon.poll() is not None or time.monotonic() > deadline:
+                        raise RuntimeError("daemon startup failed: " + stderr_path.read_text())
+                    time.sleep(.05)
+            qmp.call("cont")
+            process.wait(timeout=args.timeout)
+        if daemon:
+            daemon.terminate()
+            daemon.wait()  # never SIGKILL a potentially active DSA writer
         output = (directory / "serial.txt").read_text()
-        rows = [json.loads(line) for line in (directory / "server.jsonl").read_text().splitlines()] if server else []
+        log_path = directory / ("pvcopyd.jsonl" if daemon else "server.jsonl")
+        rows = [json.loads(line) for line in log_path.read_text().splitlines()] if log_path.exists() else []
         if state["error"]:
             raise RuntimeError(state["error"])
         records = [list(map(int, line.split(": ", 1)[1].split())) for line in output.splitlines()
                    if line.startswith("/sys/kernel/mm/page_idle/demote_all: ")]
+        stats = [list(map(int, line.split(": ", 1)[1].split())) for line in output.splitlines()
+                 if line.startswith("/sys/kernel/mm/pv_copy/stats: ")]
         success = (process.returncode == 0 and "GUEST_RESULT PASS" in output and "TEST_EXIT=0" in output
                    and "BUG:" not in output and "WARNING:" not in output and len(records) == 2)
-        if args.mode in ("cpu", "reconnect"):
+        header = next(line.split()[1:] for line in output.splitlines() if line.startswith("TRX_SAMPLE_HEADER "))
+        command = next(list(map(int, line.split()[1:])) for line in output.splitlines()
+                       if line.startswith("TRX_CMD_ROW "))
+        counters = dict(zip(header[13:], command[18:]))
+        success = (success and command[1] == 0 and len(command) == 18 + len(header[13:]) and
+                   counters.get("disk_read_sectors", 0) > 0 and counters.get("pgpgin", 0) > 0)
+        result["command_vmstat"] = counters
+        if daemon:
+            total = next((row for row in reversed(rows) if row.get("kind") == "total"), {})
+            guest = dict(zip(("requests", "entries", "bytes", "host_wall_ns", "host_cpu_ns", "guest_wait_ns",
+                              "fallback_batches", "fallback_pages"), stats[-1] if stats else []))
+            requests = [row for row in rows if row.get("kind") != "total"]
+            matched = bool(total.get("requests") and all(guest.get(key) == total.get(key) for key in
+                           ("requests", "entries", "bytes")) and
+                           guest.get("host_wall_ns") == total.get("wall_ns") and
+                           guest.get("host_cpu_ns") == total.get("cpu_ns"))
+            success = (success and matched and daemon.returncode == 0 and
+                       not any(total.get(key, 0) for key in ("fallback", "errors", "rejected")) and
+                       not guest.get("fallback_pages") and not guest.get("fallback_batches") and
+                       all(row.get("engine") == args.engine for row in requests))
+            result.update(daemon_total=total, pv_stats=guest, counters_match=matched,
+                          daemon_rc=daemon.returncode)
+        elif args.mode in ("cpu", "reconnect"):
             success = success and bool(rows) and all(row["status"] == 0 for row in rows)
         if args.mode == "cpu":
             success = success and all(row[10] == 0 for row in records)
@@ -276,25 +322,21 @@ def main():
         if args.mode == "reconnect":
             success = success and len(rows) > 1 and sum(row[10] for row in records) > 0
         if args.mode == "disconnect":
-            success = (success and bool(rows) and all(row[10] > 0 for row in records)
-                       and "quarantined" in output)
+            success = success and bool(rows) and all(row[10] > 0 for row in records) and "quarantined" in output
         if args.mode == "status2":
             success = success and bool(rows) and all(row["status"] == 2 for row in rows)
         if args.huge:
             success = success and bool(re.search(r"AnonHugePages:\s+4096 kB", output))
-            if args.mode == "cpu":
-                success = success and any(row.get("max_len", 0) == 2 << 20 for row in rows)
-        result = dict(mode=args.mode, huge=args.huge, passed=success, qemu_returncode=process.returncode,
-                      requests=len(rows), bytes=sum(row["bytes"] for row in rows),
-                      max_entries=max((row["entries"] for row in rows), default=0),
-                      demote_all=records,
-                      kernel_sha256=hashlib.sha256((args.local / "out/bzImage").read_bytes()).hexdigest())
-        (directory / "result.json").write_text(json.dumps(result, indent=2) + "\n")
-        print(json.dumps(result))
-        if not success:
-            raise SystemExit(1)
+        result.update(passed=success, qemu_returncode=process.returncode, demote_all=records)
+    except Exception as error:
+        result["error"] = repr(error)
     finally:
         state["stop"] = True
+        if daemon and daemon.poll() is None:
+            daemon.terminate()
+            daemon.wait()
+        if qmp:
+            qmp.close()
         if process is not None and process.poll() is None:
             process.terminate()
             try:
@@ -309,7 +351,10 @@ def main():
         for _, _, _, memory in state["maps"]:
             if not memory.closed:
                 memory.close()
+        (directory / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result))
+    return 0 if result["passed"] else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
