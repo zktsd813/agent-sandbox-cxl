@@ -53,7 +53,7 @@ def flat_ram(text):
     rows = []
     for line in selected[0].splitlines():
         match = re.fullmatch(r"\s*([0-9a-f]+)-([0-9a-f]+) \(prio -?\d+, ram\): "
-                             r"(\S+?)(?: @([0-9a-f]+))?\s*", line)
+                             r"(\S+?)(?: @([0-9a-f]+))?(?: KVM)?\s*", line)  # KVM rows end in " KVM"
         if match:
             lo, hi, name, offset = match.groups()
             lo, hi, offset = int(lo, 16), int(hi, 16), int(offset or "0", 16)
