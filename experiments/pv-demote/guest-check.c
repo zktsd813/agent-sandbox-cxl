@@ -165,6 +165,37 @@ static unsigned long node0_free_pages(void)
   fclose(file); die("node0 free field"); return 0;
 }
 
+static void read_records(unsigned long long *values)
+{
+  FILE *file = fopen("/sys/kernel/mm/page_idle/promote_back_records", "r");
+  if (!file) die("bitmap records");
+  for (int i = 0; i < 6; i++)
+    if (fscanf(file, "%llu", &values[i]) != 1) die("bitmap record fields");
+  fclose(file);
+}
+
+static int track_off_check(void)
+{
+  unsigned long long records[6];
+  read_records(records);
+  for (int i = 0; i < 6; i++) if (records[i]) return 1;
+  unsigned char *data = allocate_node(16UL << 20, 0, 0);
+  /* B: guest CPU demote_all with tracking left at its boot default, zero. */
+  write_text("/sys/kernel/mm/pv_copy/enabled", "0");
+  write_text("/proc/sys/kernel/numa_balancing", "2");
+  write_text("/sys/kernel/mm/numa/demotion_enabled", "1");
+  write_text("/sys/kernel/mm/numa/pagecache_promotion", "0");
+  write_text("/sys/kernel/mm/page_idle/demote_all", "0 1 0");
+  munmap(data, 16UL << 20);
+  read_records(records);
+  for (int i = 0; i < 6; i++) if (records[i]) return 1;
+  printf("TRACK_OFF PASS bitmap_bytes=%llu bitmap_nodes=%llu numa_balancing=2 demotion_enabled=1\n",
+         records[4], records[5]);
+  write_text("/proc/sys/kernel/numa_balancing", "0");
+  write_text("/sys/kernel/mm/numa/demotion_enabled", "0");
+  return 0;
+}
+
 static int promote_call(int idx, unsigned long cap, unsigned long long *v)
 {
   char command[160];
@@ -184,9 +215,27 @@ static int promote_checks(unsigned char *anon, unsigned char *cache, unsigned ch
   int fail = 0;
   unsigned long *old = malloc(PAGES * sizeof(*old));
   unsigned long long v[13], auto_before = read_counter("/proc/vmstat", "pgpromote_success");
+  unsigned long long before[6], after[6];
   if (!old) die("PFN list");
+  /* No migration runs here. Every bit removal would change gone/moved;
+     unchanged counters and record totals therefore imply an unchanged set. */
+  usleep(100000);
+  read_records(before);
+  for (int round = 0; round < 8; round++) {
+    unsigned char *untracked = allocate_node(64UL << 20, 0, 0);
+    if (munmap(untracked, 64UL << 20)) die("untracked node0 free");
+    read_records(after);
+    if (memcmp(before, after, sizeof(before))) fail = 1;
+  }
+  printf("NODE0_FREE %s pages=131072 bitmap_bytes=%llu bitmap_nodes=%llu\n",
+         fail ? "FAIL" : "PASS", after[4], after[5]);
   for (int i = 0; i < PAGES; i++) old[i] = pfn_at(victim + i * 4096UL);
+  read_records(before);
   if (munmap(victim, SIZE)) die("free victim");
+  read_records(after);
+  unsigned long long gone = after[2] - before[2];
+  if (gone < (unsigned)PAGES) fail = 1;
+  printf("NODE1_FREE %s gone_pages=%llu\n", gone >= (unsigned)PAGES ? "PASS" : "FAIL", gone);
   /* New node-1 allocations are outside the saved set. Demand actual PFN reuse,
      so passing this test cannot be explained by a different allocator choice. */
   size_t fresh_size = 64UL << 20;
@@ -288,6 +337,17 @@ static int promote_checks(unsigned char *anon, unsigned char *cache, unsigned ch
   promote_call(5, 0, v);
   fail |= check(anon, 11, 1, "reset-does-not-return-old-set");
   show("/sys/kernel/mm/page_idle/promote_back_records");
+  read_records(before);
+  write_text("/sys/kernel/mm/page_idle/promote_back_track", "0");
+  read_records(after);
+  for (int i = 0; i < 4; i++) if (after[i]) fail = 1;
+  if (before[4] != after[4] || before[5] != after[5]) fail = 1;
+  reject("/sys/kernel/mm/page_idle/promote_back", "1 0");
+  write_text("/sys/kernel/mm/page_idle/promote_back_track", "1");
+  read_records(after);
+  if (before[4] != after[4] || before[5] != after[5]) fail = 1;
+  printf("TRACK_TOGGLE %s bitmap_bytes=%llu bitmap_nodes=%llu\n",
+         fail ? "FAIL" : "PASS", after[4], after[5]);
   show("/sys/kernel/mm/pv_copy/stats");
   printf("PROMOTE_RESULT %s enabled=%s\n", fail ? "FAIL" : "PASS", enabled);
   printf("GUEST_RESULT %s\n", fail ? "FAIL" : "PASS");
@@ -328,6 +388,11 @@ int main(int argc, char **argv)
 		   huge ? "madvise" : "never");
 	write_text("/sys/kernel/mm/pv_copy/enabled", enabled);
 	if (promote) {
+		reject("/sys/kernel/mm/page_idle/promote_back_track", "2");
+		reject("/sys/kernel/mm/page_idle/promote_back", "1 0");
+		fail |= track_off_check();
+		write_text("/sys/kernel/mm/pv_copy/enabled", enabled);
+		write_text("/sys/kernel/mm/page_idle/promote_back_track", "1");
 		reject("/sys/kernel/mm/page_idle/promote_back", "0 0");
 		reject("/sys/kernel/mm/page_idle/promote_back", "-1 1");
 		reject("/sys/kernel/mm/page_idle/promote_back", "1 2");
@@ -376,6 +441,11 @@ int main(int argc, char **argv)
 	fail |= check(disk, 157, 1, "ext4-after");
 	show("/proc/self/numa_maps");
 	if (promote) return fail | promote_checks(anon, cache, disk, victim, enabled);
+	unsigned long long records[6];
+	read_records(records);
+	for (int i = 0; i < 6; i++) if (records[i]) fail = 1;
+	printf("TRACK_OFF %s bitmap_bytes=%llu bitmap_nodes=%llu\n",
+	       fail ? "FAIL" : "PASS", records[4], records[5]);
 	/* Exercise trx3 and clean, unmapped file eviction, including data readback. */
 	if (munmap(disk, SIZE))
 		die("munmap disk");

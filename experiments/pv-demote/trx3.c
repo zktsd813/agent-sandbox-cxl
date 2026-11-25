@@ -236,7 +236,7 @@ static int migrate_main(int argc, char **argv, int promote) {
   }
   op_end = now_ns();
   cpu = system_ns() - cpu;
-  if (!promote) {
+  if (!promote && access("/job/promote-back", F_OK) == 0) {
     FILE *records = fopen("/sys/kernel/mm/page_idle/promote_back_records", "r");
     if (records) {
       unsigned long saved[6];
@@ -246,7 +246,7 @@ static int migrate_main(int argc, char **argv, int promote) {
       records = fopen("/job/out/records.tsv", "a+");
       if (!records) { fclose(out); return 1; }
       if (fseek(records, 0, SEEK_END) == 0 && ftell(records) == 0)
-        fprintf(records, "idx\trecords\trecorded_pages\toverflow_records\toverflow_pages\tslab_bytes\tcap_bytes\n");
+        fprintf(records, "idx\trecorded_folios\trecorded_pages\tgone_pages\tmoved_pages\tbitmap_bytes\tbitmap_nodes\n");
       fprintf(records, "%lld", values[0]);
       for (int i = 0; i < 6; i++) fprintf(records, "\t%lu", saved[i]);
       fprintf(records, "\n");

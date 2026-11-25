@@ -67,7 +67,8 @@ def fixture(root, dram=False):
                demotions=[dict(idx=0, migrated=512, kernel_ns=200_000_000, guest_wall_ns=210_000_000)],
                promotions=[dict(idx=1, migrated=256, kernel_ns=100_000_000, guest_wall_ns=110_000_000,
                                  skipped_gone=4, skipped_moved=2, failed=0, nospace=0)],
-               promote_records=[dict(overflow_records=2, overflow_pages=8, slab_bytes=1024)],
+               promote_records=[dict(recorded_folios=512, recorded_pages=512, gone_pages=4,
+                                     moved_pages=2, bitmap_bytes=512*1024, bitmap_nodes=2)],
                bg_overlap=[dict(idx=1, overlap_ns=100_000_000, tail_ns=0)], schedule=[dict(late_ns=3_000_000)],
                pvcopyd=dict(cpu_ns=50_000_000, wall_ns=100_000_000),
                host=dict(cache_at_ready=dict(t_ns=100*S, node0_file_kib=100*1024),
@@ -108,10 +109,17 @@ class ReportTest(unittest.TestCase):
         self.assertAlmostEqual(row["host_vcpu_s"], .5)
         self.assertAlmostEqual(row["host_cache_delta_gib"], 20/1024)
         self.assertAlmostEqual(row["host_cache_max_increase_gib"], 30/1024)
-        self.assertEqual(row["record_overflow_pages"], 8)
+        self.assertEqual(row["record_overflow_pages"], 0)
+        self.assertEqual(row["record_max_bitmap_mib"], .5)
+        self.assertIsNone(row["record_max_slab_mib"])
         self.assertEqual(row["pgpromote_success"], 5)
         self.assertEqual(row["numa_hint_faults"], 7)
         self.assertEqual(len(commands), 2)
+        # Historical 40a results still retain their slab/overflow meaning.
+        run["promote_records"] = [dict(overflow_records=2, overflow_pages=8, slab_bytes=1024)]
+        legacy, _ = report.summarize(run, None)
+        self.assertEqual(legacy["record_overflow_pages"], 8)
+        self.assertIsNone(legacy["record_max_bitmap_mib"])
 
     def test_missing_totals_are_na_not_anon_plus_file(self):
         run = next(r for r in self.runs if not report.is_dram(r))
@@ -167,12 +175,12 @@ class TierTest(unittest.TestCase):
         tree = ast.parse(TIER.read_text())
         names = {"make_job", "read_tsv", "parse_cmds", "parse_post_demote", "expand_grid", "attach_host_cpu", "vcpu_snapshot",
                  "replay", "start_pv", "stop_pv", "parse_pv_stats", "parse_demotions", "pv_result", "parse_turns", "condition",
-                 "add_fairness", "cache_snapshot", "cached_pages", "preread", "node_meminfo", "numa_maps", "cpu_ids"}
+                 "add_fairness", "cache_snapshot", "cached_pages", "preread", "node_meminfo", "numa_maps", "cpu_ids", "add_run_args", "qmp_socket"}
         nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
         nodes += [n for n in tree.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id.startswith("PV_") and t.id != "PV_DIR" for t in n.targets)]
         cls.ns = dict(Path=Path, csv=csv, json=json, os=os, time=time, shutil=shutil, ctypes=ctypes,
                       mmap=mmap, queue=queue, subprocess=subprocess, threading=threading, sys=sys, hashlib=hashlib,
-                      NET="net", trace_path=lambda entry: "trace")
+                      NET="net", PV_DIR=HERE, trace_path=lambda entry: "trace")
         import shlex
         cls.ns["shlex"] = shlex
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(TIER), "exec"), cls.ns)
@@ -199,8 +207,10 @@ class TierTest(unittest.TestCase):
 
         def command(args, directory, base, job_disk, upper):
             config = SimpleNamespace(accel="tcg", node0_mib=384, node1_mib=256,
-                                     host_node1=0, kernel=KERNEL.resolve(), cid=args.guest_cid)
-            result = tcg.qemu_command(config, directory, job_disk, template / "initrd.cpio", "pv.qmp")
+                                     host_node1=0, kernel=KERNEL.resolve(), cid=args.guest_cid,
+                                     port=self.ns["PV_PORT"])
+            result = tcg.qemu_command(config, directory, job_disk, template / "initrd.cpio",
+                                      str(self.ns["qmp_socket"](directory)))
             return result
 
         def run(command):
@@ -218,7 +228,7 @@ class TierTest(unittest.TestCase):
                          sb=SimpleNamespace(replay=SimpleNamespace(load_trace=lambda path: trace), run=run, save_json=save),
                          # Test the real offload path with a host CPU daemon;
                          # this override prevents opening a DSA device.
-                         PV_DSA=())
+                         PV_DSA=(), PV_PORT=9448)
         previous = {key: self.ns.get(key) for key in overrides}
         self.ns.update(overrides)
         try:
@@ -236,6 +246,10 @@ class TierTest(unittest.TestCase):
                 self.assertIn("pages", result["host"]["cache_at_complete"]["overlay"])
                 self.assertIn("overlay_t0_ns", result["host"]["cache_at_complete"])
                 self.assertEqual(len(result["promote_records"]), 2)
+                self.assertTrue(result["promote_back_track"])
+                self.assertIn("promote_back_track 1", result["layout"])
+                self.assertTrue(all(r["bitmap_bytes"] > 0 and r["bitmap_nodes"] == 2
+                                    for r in result["promote_records"]))
                 if condition == "P-bg":
                     self.assertTrue(result["pv_valid"])
                     self.assertGreater(result["commands"][1]["host_pvcopyd"]["cpu_ns"], 0)
@@ -250,6 +264,22 @@ class TierTest(unittest.TestCase):
             self.ns.update(previous)
 
     def test_all_four_p_jobs_and_masks(self):
+        parser = argparse.ArgumentParser()
+        self.ns["add_run_args"](parser)
+        defaults = vars(parser.parse_args(["--vm-mib", "640", "--node0-mib", "384"]))
+        expected = dict(vcpu_cpus="20-27", vmm_cpus="28-29", pv_cpus="30", pv_wait="sleep",
+                        gap_cap=2.0, timeout=900, upper_gib=16, run_limit=7200, mode=2)
+        self.assertEqual({key: defaults[key] for key in expected}, expected)
+        # Module constants are resolved at import time, independently of --pv-dir.
+        module = ast.parse(TIER.read_text())
+        assignments = [n for n in module.body if isinstance(n, ast.Assign) and
+                       any(isinstance(t, ast.Name) and t.id in ("PV_DIR", "TRX", "INIT") for t in n.targets)]
+        namespace = dict(Path=Path, os=SimpleNamespace(environ={"PV_DEMOTE_DIR": str(HERE)}))
+        namespace["HERE"] = TIER.parent
+        exec(compile(ast.Module(body=assignments, type_ignores=[]), str(TIER), "exec"), namespace)
+        self.assertEqual(namespace["TRX"], HERE / ".local/trx3")
+        self.assertEqual(namespace["INIT"], HERE / "tier-init3.sh")
+        self.ns.update(TRX=namespace["TRX"], INIT=namespace["INIT"])
         trace = dict(environment=dict(env={}, interpreter=["/bin/sh", "-c"], cwd="/"),
                      batches=[dict(gap=0, actions=[dict(command="true")], observations=[])])
         for condition in self.ns["PV_PROMOTE"]:
@@ -269,6 +299,18 @@ class TierTest(unittest.TestCase):
                 self.assertEqual(captured["pv-copy"], ("0" if condition.endswith("cpu") else "1") + " 0x500")
                 self.assertEqual(captured["numa"], "2 1")
                 self.assertEqual(captured["demote-all"], "0 1 0")
+        for condition in (*"ABCDE", None):
+            with self.subTest(condition=condition), tempfile.TemporaryDirectory() as temp:
+                directory = Path(temp)
+                def run(command):
+                    if command[0] == "mkfs.ext4":
+                        self.assertFalse((directory / "job/promote-back").exists())
+                        self.assertEqual((directory / "job/numa").read_text().strip(), "2 1")
+                        self.assertEqual((directory / "job/trx").read_bytes(), namespace["TRX"].read_bytes())
+                        self.assertEqual((directory / "job/init").read_bytes(), namespace["INIT"].read_bytes())
+                self.ns["sb"] = SimpleNamespace(replay=SimpleNamespace(load_trace=lambda p: trace), run=run)
+                self.ns["make_job"]({}, dict(env=[]), directory, 2, 30, 2,
+                                    pv_condition=condition)
 
     def test_grid_expansion_and_space_rejection(self):
         plan = dict(grid=dict(traces=[dict(name="a", vm_mib=4096, heavy_peak_mib=1000)],

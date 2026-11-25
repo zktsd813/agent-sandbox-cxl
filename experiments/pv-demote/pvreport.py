@@ -287,11 +287,15 @@ def summarize(run, reference):
     row["turn_demote_pages"] = sum(s.get("n0_migrated", 0) for s in run.get("turns", []))
     row["turn_kernel_wall_s"] = sum(s.get("total_ns", 0) for s in run.get("turns", [])) / 1e9
     records = run.get("promote_records", [])
+    bitmaps = [s for s in records if "bitmap_bytes" in s]
     for key in ("overflow_records", "overflow_pages"):
-        row[f"record_{key}"] = sum(s[key] for s in records) if records else (0 if not run["demotions"] else None)
+        legacy = [s[key] for s in records if key in s]
+        row[f"record_{key}"] = sum(legacy) if legacy else (0 if bitmaps or not run["demotions"] else None)
     if row["record_overflow_pages"]:
         warnings.append("return-set record overflow")
-    row["record_max_slab_mib"] = max(s["slab_bytes"] for s in records) / (1 << 20) if records else None
+    slab = [s["slab_bytes"] for s in records if "slab_bytes" in s]
+    row["record_max_slab_mib"] = max(slab) / (1 << 20) if slab else None
+    row["record_max_bitmap_mib"] = max(s["bitmap_bytes"] for s in bitmaps) / (1 << 20) if bitmaps else None
     out = Path(run["path"]) / "out"
     start, end = counters(out / "vmstat-start.txt"), counters(out / "vmstat-end.txt")
     for key in VM_FIELDS:
@@ -401,7 +405,7 @@ def report(runs, destination, threshold=1.0):
         ["reps", "completed_reps", "tax_reps", "offload_invalid_reps", "heavy_tax_pct", "replay_s", "command_s", "llm_wait_s", "late_s", "bg_overlap_s", "bg_tail_s"],
         *[[f"n{n}_{key}" for key in ("integral_gib_s", "command_avg_gib", "llm_avg_gib", "start_avg_gib", "end_avg_gib", "post_demote_avg_gib", "post_promote_avg_gib", "max_gib")] for n in (0, 1)],
         [f"{op}_{key}" for op in ("demote", "promote") for key in ("pages", "kernel_wall_s", "guest_wall_s", "guest_kernel_s")],
-        [*VM_FIELDS, "demote_dropped_pages", "turn_demote_pages", "promote_skipped_gone", "promote_skipped_moved", "promote_failed", "promote_nospace", "record_overflow_pages", "record_max_slab_mib"],
+        [*VM_FIELDS, "demote_dropped_pages", "turn_demote_pages", "promote_skipped_gone", "promote_skipped_moved", "promote_failed", "promote_nospace", "record_overflow_pages", "record_max_bitmap_mib", "record_max_slab_mib"],
         ["guest_cpu_s", "cpu_user_s", "cpu_sys_s", "cpu_softirq_s", "cpu_iowait_s", "host_pvcopyd_cpu_s", "host_pvcopyd_wall_s", "host_vcpu_s", "host_cache_delta_gib", "host_cache_increase_gib", "host_cache_max_increase_gib", "host_node2_max_gib"],
     ]
     text = ("# Trace × condition (medians over repetitions)\n\n"

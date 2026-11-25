@@ -42,6 +42,7 @@ PROMOTE=none
 if [ -f $J/promote-back ]; then
   read PROMOTE PROMOTE_FROM PROMOTE_TO PROMOTE_MAX < $J/promote-back
   case "$PROMOTE" in sync|bg) ;; *) pv_fail ;; esac
+  echo 1 > /sys/kernel/mm/page_idle/promote_back_track || pv_fail
   echo 'idx from to max_pages scanned eligible migrated skipped_gone skipped_moved failed nospace kernel_ns pv_requests pv_bytes pv_host_wall_ns pv_host_cpu_ns fallback_pages guest_wall_ns' | $B tr ' ' '\t' > $J/out/promote-back.tsv
 fi
 ALL=0
@@ -55,6 +56,7 @@ echo "$MODE" > /proc/sys/kernel/numa_balancing
 [ -f /sys/kernel/mm/numa/demotion_enabled ] && echo "$DEMOTE" > /sys/kernel/mm/numa/demotion_enabled
 {
   echo "pagecache_promotion $($B cat /sys/kernel/mm/numa/pagecache_promotion 2>/dev/null)"
+  echo "promote_back_track $($B cat /sys/kernel/mm/page_idle/promote_back_track)"
   echo "numa_balancing $($B cat /proc/sys/kernel/numa_balancing)"
   echo "demotion_enabled $($B cat /sys/kernel/mm/numa/demotion_enabled 2>/dev/null)"
   for f in /proc/sys/kernel/numa_balancing_promote_rate_limit_MBps /sys/kernel/debug/sched/numa_balancing/scan_delay_ms; do
@@ -109,7 +111,7 @@ while [ "$i" -lt "$COUNT" ]; do
   i=$((i + 1))
 done
 $J/trx boundary -1 complete $J/out/boundaries.tsv
-[ -f /sys/kernel/mm/page_idle/promote_back_records ] && $B cat /sys/kernel/mm/page_idle/promote_back_records > $J/out/promote-back-records.txt
+[ "$PROMOTE" != none ] && $B cat /sys/kernel/mm/page_idle/promote_back_records > $J/out/promote-back-records.txt
 $B kill $SAMPLER
 $J/trx snap $J/out/samples.tsv
 $B cat /proc/meminfo > $J/out/meminfo-end.txt

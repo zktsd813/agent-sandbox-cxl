@@ -158,7 +158,7 @@ $B cat /job/out/000.out
 $B sed -n '1s/^/TRX_SAMPLE_HEADER /p' /job/out/samples.tsv
 $B sed -n '1s/^/TRX_CMD_HEADER /p' /job/out/cmds.tsv
 $B sed -n '2,$s/^/TRX_CMD_ROW /p' /job/out/cmds.tsv
-$B dmesg | $B grep -E 'BUG:|WARNING:|pv_copy|migration|HMAT|NUMA'
+$B dmesg | $B grep -E 'BUG:|WARNING:|pv_copy|migration|HMAT|NUMA|segfault|general protection'
 $B poweroff -f
 """)
     (root / "init").chmod(0o755)
@@ -217,7 +217,7 @@ def qemu_command(args, directory, disk, initrd=None, qmp_name="qmp.sock"):
                "-no-reboot", "-serial", "stdio", "-monitor", "none", "-S",
                "-qmp", f"unix:{qmp_path},server=on,wait=off",
                "-kernel", str(args.kernel.resolve()), "-initrd", str(initrd or directory / "initrd.cpio"),
-               "-append", "console=ttyS0 panic=-1 pv_copy.port=9407",
+               "-append", f"console=ttyS0 panic=-1 pv_copy.port={getattr(args, 'port', 9407)}",
                "-device", f"vhost-vsock-pci,guest-cid={args.cid}",
                "-drive", f"file={disk},if=none,id=d0,format=raw,cache=writeback",
                "-device", "virtio-blk-pci,drive=d0"]
@@ -244,6 +244,7 @@ def main():
     parser.add_argument("--binaries", type=Path, default=Path(__file__).resolve().parent / ".local")
     parser.add_argument("--wq", default="/dev/dsa/wq0.0")
     parser.add_argument("--cid", type=int, default=4939)
+    parser.add_argument("--port", type=int, default=9407, help="isolated host vsock listener port")
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--huge", action="store_true")
     parser.add_argument("--promote", action="store_true", help="40 return-set, PFN reuse, space, background tests")
@@ -251,6 +252,8 @@ def main():
     parser.add_argument("--out", type=Path)
     parser.add_argument("--local", type=Path, default=Path(".local/39c"))
     args = parser.parse_args()
+    if not 1 <= args.port < 0xffffffff:
+        parser.error("vsock port must be in 1..4294967294")
     if (not set(os.sched_getaffinity(0)) <= set(range(24, 32)) or
             os.getpriority(os.PRIO_PROCESS, 0) < 19):
         parser.error("run with nice -n 19 taskset -c 24-31 numactl --membind=0")
@@ -291,12 +294,12 @@ def main():
     try:
         if args.mode in ("cpu", "status2", "reconnect", "disconnect"):
             listener = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
-            listener.bind((socket.VMADDR_CID_HOST, 9407))
+            listener.bind((socket.VMADDR_CID_HOST, args.port))
             listener.listen(1)
             server = threading.Thread(target=serve, args=(listener, ready, state, args.mode, directory), daemon=True)
             server.start()
         with (directory / "serial.txt").open("w") as output:
-            process = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT)
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
             deadline = time.monotonic() + 30
             while not qmp_path.exists():
                 if process.poll() is not None or time.monotonic() > deadline:
@@ -314,7 +317,7 @@ def main():
             (directory / "host-numa-maps.txt").write_text(Path(f"/proc/{process.pid}/numa_maps").read_text())
             (directory / "host-status.txt").write_text(Path(f"/proc/{process.pid}/status").read_text())
             if args.mode == "daemon":
-                argv = [str(args.binaries.resolve() / "pvcopyd"), "--listen", "vsock:9407",
+                argv = [str(args.binaries.resolve() / "pvcopyd"), "--listen", f"vsock:{args.port}",
                         "--cid", str(args.cid), "--engine", args.engine, "--wait", "sleep",
                         "--log", str(directory / "pvcopyd.jsonl")]
                 if args.engine == "dsa":
@@ -362,6 +365,7 @@ def main():
                        len(demotions) == 2 and len(promotions) == (2 if args.replay_policy == "sync" else 1) and
                        all(row["migrated"] > 0 for row in promotions) and
                        "numa_balancing 2" in (out / "layout.txt").read_text() and
+                       "promote_back_track 1" in (out / "layout.txt").read_text() and
                        "pagecache_promotion 0" in (out / "layout.txt").read_text() and
                        all(key in samples[0] for key in ("n0_Used", "n1_Used", "n0_FilePages", "n1_AnonPages")))
             if args.replay_policy == "sync":
@@ -382,6 +386,9 @@ def main():
             success = (process.returncode == 0 and "GUEST_RESULT PASS" in output and "TEST_EXIT=0" in output
                        and "BUG:" not in output and "WARNING:" not in output and
                        ("PROMOTE_RESULT PASS" in output if args.promote else len(records) == 2))
+            success = success and "TRACK_OFF PASS bitmap_bytes=0 bitmap_nodes=0" in output
+            if args.promote:
+                success = success and "NODE0_FREE PASS" in output and "NODE1_FREE PASS" in output
             cmd_header = next(line.split()[1:] for line in output.splitlines() if line.startswith("TRX_CMD_HEADER "))
             command_rows = [dict(zip(cmd_header, map(int, line.split()[1:]))) for line in output.splitlines()
                             if line.startswith("TRX_CMD_ROW ")]
