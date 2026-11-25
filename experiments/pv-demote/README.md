@@ -144,3 +144,19 @@ host FilePages는 시스템 전체이며 QEMU memfd(shmem)도 포함한다. 명�
 - daemon은 MAP_SHARED|MAP_POPULATE, 전체 batch 범위/정렬/overflow/겹침 검사를 먼저 수행한다. CPU는 NT copy+sfence. DSA는 CC=0 batch, parent와 모든 leaf 완료 확인, 예상시간 80% sleep 후 50µs polling이다.
 - DSA 실패 시 dedicated WQ close/drain 뒤 CPU로 전체 batch를 다시 복사한다. 진행 중 daemon을 SIGKILL하거나 dsa0을 reset하지 않는다. guest는 응답 불명확 시 옛 destination을 격리한다. 무응답 host는 안전한 완료/연결 종료까지 기다린다.
 - 일반 사용자 39c 작업은 no_new_privs다. KVM·DAX·DSA device 접근, host sysfs 쓰기, module 적재, host NUMA 1, push를 하지 않는다. smoke script의 실제 KVM/DSA 실행은 Claude root 담당이다.
+
+## read()로 읽는 page cache의 guest promotion (39d)
+
+`kernel/0003-mm-promote-unmapped-pagecache.patch`를 0001·0002 뒤에 적용한다. config 변경은 없다. 이미지는 `/home/ijkim/agent-sandbox-cxl-wt/39d/.local/39d/out/bzImage`이고, 설계와 안전성 근거, TCG 결과는 `.codex-runs/39d.report.md`에 있다.
+
+guest NUMA balancing은 hint fault로 page를 찾는데, hint fault는 PTE로 mapping된 page에만 생긴다. 그래서 `read()`로만 읽는 page cache는 node 1에 내려가면 다시 올라오지 않는다. 이 patch는 `folio_mark_accessed()`에서 이미 active이면서 referenced인 mapping 없는 file folio를 재접근하면 후보로 모은다. 그런 다음 syscall이 끝나기 전에 task_work에서 node 0으로 옮긴다(`MR_NUMA_MISPLACED`, 기존 watermark와 promotion 속도 한도 공유). 참고한 것은 Gregory Price의 RFC v4 "Promotion of Unmapped Page Cache Folios"(2025-04)다.
+
+```sh
+echo 2 > /proc/sys/kernel/numa_balancing
+echo 1 > /sys/kernel/mm/numa/pagecache_promotion   # 기본 0
+grep pgpromote_pagecache /proc/vmstat              # candidate, success, fail (base page)
+```
+
+- 제외: dirty, writeback, locked, mapped, shmem/anon folio. 추가 참조는 folio lock 아래에서 다시 확인한다.
+- 측정 조건에서는 A–E 각각에 `pagecache_promotion=1` 변형을 둘 수 있다. 같은 0003 이미지를 off로 둔 것이 대조군이다.
+- TCG 확인 script는 39d 판을 `tcg-pagecache-check.py`로 남겼다(`pagecache-on`, `pagecache-off` mode, `--local` 아래 `out/`에 39d 이미지와 `guest-pagecache-check` 필요).
