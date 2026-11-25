@@ -1,0 +1,8 @@
+{
+  "int kvm_ept_tier_ioctl(": "157df12636da0f883112435660b8c9d61fb8c74b3c2676627be256015beaf62a",
+  "int kvm_tdp_mmu_map(": "f147a98b7a463d3ed934b32a85ef5b775b92832148b8cc43fb97103f105957a6",
+  "static int kvm_mmu_notifier_invalidate_range_start(": "5df1e9b537e5dc20eb5a0fcf6343c7e6e3a481dc101544bc4ce2ac773b1a6436",
+  "kvm_pfn_t __gfn_to_pfn_memslot(": "40c7d4a866f422157773433a1ce5cdd9063dfa2ed2f8b1ad41723e0d4d43d88b",
+  "dsa_unchanged": true,
+  "cxl_arena_lifetime_unchanged": true
+}

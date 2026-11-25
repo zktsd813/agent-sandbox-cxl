@@ -1,0 +1,7 @@
+{
+  "suites": 8,
+  "all_runner_exits": 9,
+  "attempted": 8,
+  "final_exit": 1,
+  "scope": "actual run_suite body and calls; no root/device operations"
+}

@@ -1,0 +1,66 @@
+{
+  "0002-pin-threads.txt": [
+    {
+      "tid": 256077,
+      "name": "firecracker",
+      "cpus": [
+        0,
+        1
+      ]
+    },
+    {
+      "tid": 256079,
+      "name": "fc_api",
+      "cpus": [
+        0,
+        1
+      ]
+    },
+    {
+      "tid": 256088,
+      "name": "fc_vcpu 0",
+      "cpus": [
+        2
+      ]
+    },
+    {
+      "tid": 256089,
+      "name": "fc_vcpu 1",
+      "cpus": [
+        3
+      ]
+    }
+  ],
+  "0007-pin-threads.txt": [
+    {
+      "tid": 1338642,
+      "name": "firecracker",
+      "cpus": [
+        0,
+        1
+      ]
+    },
+    {
+      "tid": 1338644,
+      "name": "fc_api",
+      "cpus": [
+        0,
+        1
+      ]
+    },
+    {
+      "tid": 1338858,
+      "name": "fc_vcpu 0",
+      "cpus": [
+        2
+      ]
+    },
+    {
+      "tid": 1338859,
+      "name": "fc_vcpu 1",
+      "cpus": [
+        3
+      ]
+    }
+  ]
+}
