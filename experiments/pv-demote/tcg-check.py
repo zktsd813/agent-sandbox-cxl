@@ -160,14 +160,14 @@ def serve(listener, ready, state, mode, directory):
             state["error"] = repr(error)
 
 
-def make_initrd(directory, binaries, enabled, huge):
+def make_initrd(directory, binaries, enabled, huge, pagecache=False):
     root = directory / "initrd"
     for name in ("bin", "dev", "proc", "sys", "tmp", "disk"):
         (root / name).mkdir(parents=True, exist_ok=True)
     shutil.copy2("/bin/busybox", root / "bin/busybox")
     (root / "bin/sh").unlink(missing_ok=True)
     (root / "bin/sh").symlink_to("busybox")
-    for name in ("guest-check", "trx3"):
+    for name in (("guest-pagecache-check",) if pagecache else ("guest-check", "trx3")):
         shutil.copy2(binaries / name, root / name)
     (root / "init").write_text(f"""#!/bin/sh
 B=/bin/busybox
@@ -181,7 +181,7 @@ for t in /sys/devices/virtual/memory_tiering/memory_tier*; do
     echo TIER $t
     $B cat $t/nodelist
 done
-/guest-check {enabled} {"huge" if huge else "base"}
+/{"guest-pagecache-check" if pagecache else "guest-check"} {enabled} {"huge" if huge else "base"}
 echo TEST_EXIT=$?
 $B dmesg | $B grep -E 'BUG:|WARNING:|pv_copy|migration|HMAT|NUMA'
 $B poweroff -f
@@ -194,15 +194,18 @@ $B poweroff -f
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("disabled", "cpu", "status2", "absent", "reconnect", "disconnect"))
+    parser.add_argument("mode", choices=("disabled", "cpu", "status2", "absent", "reconnect", "disconnect",
+                                         "pagecache-on", "pagecache-off"))
     parser.add_argument("--huge", action="store_true", help="also exercise 2 MiB anonymous THPs")
     parser.add_argument("--local", type=Path, default=Path(".local/39a"))
     args = parser.parse_args()
+    pagecache = args.mode.startswith("pagecache-")
     if not set(os.sched_getaffinity(0)) <= set(range(24, 32)):
         raise RuntimeError("run with taskset -c 24-31")
     directory = (args.local / (f"tcg-{args.mode}" + ("-huge" if args.huge else ""))).resolve()
     directory.mkdir(parents=True, exist_ok=True)
-    make_initrd(directory, (args.local / "out").resolve(), 0 if args.mode == "disabled" else 1, args.huge)
+    make_initrd(directory, (args.local / "out").resolve(),
+                0 if args.mode in ("disabled", "pagecache-off") else 1, args.huge, pagecache)
     disk = directory / "disk.ext4"
     with disk.open("wb") as file:
         file.truncate(64 << 20)
@@ -216,9 +219,10 @@ def main():
                "-kernel", str((args.local / "out/bzImage").resolve()),
                "-initrd", str(directory / "initrd.cpio"),
                "-append", "console=ttyS0 panic=-1 pv_copy.port=9407",
-               "-device", "vhost-vsock-pci,guest-cid=4939",
                "-drive", f"file={disk},if=none,id=d0,format=raw",
                "-device", "virtio-blk-pci,drive=d0"]
+    if not pagecache:
+        command += ["-device", "vhost-vsock-pci,guest-cid=4939"]
     for node, mib in enumerate((384, 256)):
         command += ["-object", f"memory-backend-memfd,id=m{node},size={mib}M,share=on,host-nodes=0,policy=bind",
                     "-numa", f"node,nodeid={node},memdev=m{node},initiator=0" + (",cpus=0-1" if not node else ""),
@@ -265,6 +269,9 @@ def main():
                    if line.startswith("/sys/kernel/mm/page_idle/demote_all: ")]
         success = (process.returncode == 0 and "GUEST_RESULT PASS" in output and "TEST_EXIT=0" in output
                    and "BUG:" not in output and "WARNING:" not in output and len(records) == 2)
+        if pagecache:
+            success = (process.returncode == 0 and "PAGECACHE_RESULT PASS" in output
+                       and "TEST_EXIT=0" in output and "BUG:" not in output and "WARNING:" not in output)
         if args.mode in ("cpu", "reconnect"):
             success = success and bool(rows) and all(row["status"] == 0 for row in rows)
         if args.mode == "cpu":
@@ -289,6 +296,9 @@ def main():
                       max_entries=max((row["entries"] for row in rows), default=0),
                       demote_all=records,
                       kernel_sha256=hashlib.sha256((args.local / "out/bzImage").read_bytes()).hexdigest())
+        if pagecache:
+            result["checks"] = [line for line in output.splitlines()
+                                if line.startswith(("NODES ", "COUNTERS ", "DEMOTE ", "FAIL "))]
         (directory / "result.json").write_text(json.dumps(result, indent=2) + "\n")
         print(json.dumps(result))
         if not success:

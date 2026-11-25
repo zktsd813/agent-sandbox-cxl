@@ -5,6 +5,12 @@ Apply `kernel/0001-mm-pv-copy-batched-vsock.patch`, then
 source **after its existing page_idle turn patch**. The existing `turn` API is
 preserved. The fixed ABI is `.codex-runs/39-PLAN.md` in the main worktree.
 
+For buffered page-cache promotion, apply
+`kernel/0003-mm-promote-unmapped-pagecache.patch` after those two patches.
+It requires no config changes from 39a. The 39d image and identical config are
+in `.local/39d/out/`; design, safety details and measured TCG results are in
+`.codex-runs/39d.report.md`.
+
 `migrate_pages_batch()` pre-copies after source unmapping and the batched TLB
 flush. Eligible folios use `migrate_folio`, `filemap_migrate_folio`, or
 `buffer_migrate_folio`; anonymous memory, shmem and ordinary ext4 page cache
@@ -54,6 +60,40 @@ echo '0 1 0' > /sys/kernel/mm/page_idle/demote_all
 cat /sys/kernel/mm/page_idle/demote_all
 cat /sys/kernel/mm/pv_copy/stats
 ```
+
+For clean, unmapped file cache accessed through `read()`:
+
+```sh
+echo 2 > /proc/sys/kernel/numa_balancing
+echo 1 > /sys/kernel/mm/numa/pagecache_promotion  # default 0
+grep pgpromote_pagecache /proc/vmstat
+```
+
+Repeated access while active and referenced queues at most 512 base pages per
+syscall for promotion to guest node 0. Task work migrates them before returning
+to userspace, using the normal NUMA watermarks and shared promotion rate budget.
+Dirty/writeback/locked/mapped/shmem folios are skipped; additional references are
+rechecked under the folio lock. The three new vmstat counters count queued,
+successful and failed base pages. Setting the control to 0 stops admission and
+pending task work returns its candidates to the LRU.
+
+The 39d on/off checks use the same TCG/HMAT layout as 39a, without a vsock device:
+
+```sh
+nice -n 19 taskset -c 24-31 numactl --membind=0 \
+  cc -static -O2 -Wall -Wextra -Werror \
+  experiments/pv-demote/guest-pagecache-check.c -o .local/39d/out/guest-pagecache-check
+nice -n 19 taskset -c 24-31 numactl --membind=0 \
+  python3 experiments/pv-demote/tcg-check.py pagecache-on --local .local/39d
+nice -n 19 taskset -c 24-31 numactl --membind=0 \
+  python3 experiments/pv-demote/tcg-check.py pagecache-off --local .local/39d
+```
+
+Each read pass reopens the file, modeling later build commands. This also resets
+`file_ra_state.prev_pos`: same-fd rereads within one folio can otherwise suppress
+`folio_mark_accessed()`. Node observations temporarily disable both promotion
+and balancing, fault a diagnostic mapping, query `move_pages`, and unmap before
+the next measured read. The cold file is observed only after its sole read.
 
 `demote_all` reads one line of base-page counts and nanoseconds:
 
