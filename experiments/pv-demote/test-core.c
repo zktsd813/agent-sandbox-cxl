@@ -128,7 +128,7 @@ static void test_validation(void)
                 (i != j && overlaps(le64toh(entries[i].dst_gpa), le64toh(entries[i].len),
                                    le64toh(entries[j].dst_gpa), le64toh(entries[j].len)))) expected = false;
         }
-        assert(validate(&vm, entries, n, work.src, work.dst, work.destinations, &bytes) == expected);
+        assert(validate_ranges(&vm, PVCP_COPY, entries, n, &bytes) == expected);
     }
     munmap(memory, 64 * PVCP_PAGE);
 }
@@ -140,7 +140,8 @@ static void test_status_two(const struct vm *vm, const unsigned char *wire)
     int pair[2];
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
     struct client c = {.fd = pair[0], .vm = 0, .used = 48, .wanted = 48,
-        .reply = {.magic = htole32(PVCP_MAGIC), .version = htole16(PVCP_VERSION), .status = htole16(2)},
+        .reply.header = {.magic = htole32(PVCP_MAGIC), .version = htole16(PVCP_VERSION), .status = htole16(2)},
+        .reply_len = sizeof(struct pvcp_resp),
         .data = malloc(48)};
     assert(c.data); vms[0] = *vm;
     assert(send(pair[1], wire, 48, 0) == 48);
@@ -150,19 +151,69 @@ static void test_status_two(const struct vm *vm, const unsigned char *wire)
     assert(recv(pair[1], &reply, sizeof(reply), 0) == sizeof(reply));
     assert(le16toh(reply.status) == 2);
     read_client(&c); read_client(&c);
-    assert(c.sent == 0 && !c.reply.status && !c.close_after_reply);
+    assert(c.sent == 0 && !c.reply.header.status && !c.close_after_reply);
     write_client(&c);
     assert(recv(pair[1], &reply, sizeof(reply), 0) == sizeof(reply));
     assert(!reply.status && le32toh(reply.n_done) == 1);
     disconnect_client(&c); close(pair[1]);
 }
 
+static void test_dsa_population_gate(void)
+{
+    int fd = memfd_create("pvcp-prefault", MFD_CLOEXEC);
+    assert(fd >= 0 && !ftruncate(fd, 3 * PVCP_PAGE));
+    struct vm vm = {.nmap = 1, .maps = {{.len = 3 * PVCP_PAGE, .fd = fd}}};
+    dsa = true; dsa_broken = false;
+    wq = "test-only-missing-queue";
+    populate_all = eager_dsa_ready = true;
+    map_range(&vm.maps[0]);
+    assert(eager_dsa_ready);
+    struct pvcp_entry pair[2] = {{0, htole64(PVCP_PAGE), htole64(PVCP_PAGE)},
+                                  {0, htole64(2 * PVCP_PAGE), htole64(PVCP_PAGE)}};
+    struct copy_stats eager = {0};
+    uint64_t bytes;
+    assert(validate_ranges(&vm, PVCP_COPY, pair, 2, &bytes));
+    assert(populate_copy(pair, 2, true, &eager) && !eager.dst.calls && !eager.src.calls);
+
+    struct { struct pvcp_req_hdr h; struct pvcp_entry entry; } punch = {
+        .h = {.magic = htole32(PVCP_MAGIC), .version = htole16(1), .op = htole16(PVCP_DISCARD), .n = htole32(1)},
+        .entry = {.src_gpa = htole64(PVCP_PAGE), .len = htole64(PVCP_PAGE)}};
+    struct wire_reply reply;
+    logfile = tmpfile(); assert(logfile);
+    assert(process_request(&vm, (const void *)&punch, &reply) == sizeof(reply.header));
+    assert(!reply.header.status && !eager_dsa_ready);
+    assert(validate_ranges(&vm, PVCP_COPY, pair, 2, &bytes));
+    assert(populate_copy(pair, 2, true, &eager));
+    assert(eager.dst.calls == 1 && eager.dst.bytes == 2 * PVCP_PAGE);
+    assert(eager.src.calls == 1 && eager.src.bytes == PVCP_PAGE); /* shared source */
+    fclose(logfile);
+
+    assert(!ftruncate(fd, 2 * PVCP_PAGE));
+    for (unsigned eager = 0; eager <= 1; eager++) {
+        populate_all = eager;
+        /* Both ranges validate in the registered map. The page past EOF makes
+         * the real madvise fail before queue opening or CPU fallback. */
+        for (unsigned bad_dst = 0; bad_dst <= 1; bad_dst++) {
+            struct pvcp_entry entry = {.src_gpa = htole64(bad_dst ? 0 : 2 * PVCP_PAGE),
+                .dst_gpa = htole64(bad_dst ? 2 * PVCP_PAGE : PVCP_PAGE), .len = htole64(PVCP_PAGE)};
+            struct copy_stats stats = {0};
+            assert(validate_ranges(&vm, PVCP_COPY, &entry, 1, &bytes));
+            assert(copy_request(&entry, 1, &stats) == 2);
+            assert(stats.dst.calls == 1 && (stats.dst.error != 0) == bad_dst);
+            assert(stats.src.calls == !bad_dst && (stats.src.error != 0) == !bad_dst);
+            assert(!stats.fallback && !stats.batches.batches && !dsa_broken && q.fd < 0);
+        }
+    }
+    populate_all = true; dsa = false; wq = NULL;
+    munmap(vm.maps[0].ptr, vm.maps[0].len); close(fd);
+}
+
 int main(void)
 {
     work.src = calloc(max_entries, sizeof(*work.src));
     work.dst = calloc(max_entries, sizeof(*work.dst));
-    work.destinations = calloc(max_entries, sizeof(*work.destinations));
-    assert(work.src && work.dst && work.destinations);
+    work.ranges = calloc(max_entries, sizeof(*work.ranges));
+    assert(work.src && work.dst && work.ranges);
     _Alignas(8) unsigned char wire[48] = {
         0x50,0x43,0x56,0x50, 1,0, 1,0, 0x78,0x56,0x34,0x12, 1,0,0,0,
         0,0,0,0,0,0,0,0,
@@ -188,14 +239,15 @@ int main(void)
     unsigned char *src = (unsigned char *)memory + PVCP_PAGE, *dst = src + PVCP_PAGE;
     for (unsigned i = 0; i < PVCP_PAGE; i++) src[i] = i ^ (i >> 8);
     logfile = tmpfile(); assert(logfile);
-    struct pvcp_resp reply = process_request(&vm, wire);
-    assert(!le16toh(reply.status) && le64toh(reply.bytes) == PVCP_PAGE);
+    struct wire_reply reply;
+    assert(process_request(&vm, wire, &reply) == sizeof(reply.header));
+    assert(!le16toh(reply.header.status) && le64toh(reply.header.bytes) == PVCP_PAGE);
     assert(!memcmp(src, dst, PVCP_PAGE));
     /* Simulate a previously drained failed WQ: no real WQ is ever opened. */
     dsa = true; dsa_broken = true;
     memset(dst, 0, PVCP_PAGE);
-    reply = process_request(&vm, wire);
-    assert(!reply.status && le32toh(reply.fallback) == 1 && !reply.engine);
+    assert(process_request(&vm, wire, &reply) == sizeof(reply.header));
+    assert(!reply.header.status && le32toh(reply.header.fallback) == 1 && !reply.header.engine);
     assert(!memcmp(src, dst, PVCP_PAGE));
     dsa = false;
     test_status_two(&vm, wire);
@@ -223,7 +275,10 @@ int main(void)
     b->done.r.status = DSA_COMP_BATCH_FAIL;
     assert(batch_state(b, q.completed) == -1);
     free_queue_storage(&q);
-    test_batches(); test_validation();
+    test_batches(); test_validation(); test_dsa_population_gate();
+    struct balloon_node node = {.free_pages = 12, .held_pages = UINT64_MAX - 2,
+        .rule_pages = 3, .mode = TARGET_HEADROOM};
+    assert(node_target(&node) == UINT64_MAX);
     assert(initial_sleep(1000000, 1000000000, UINT64_MAX) == 800000);
     assert(initial_sleep(1ULL << 30, 4ULL << 30, UINT64_MAX) == 200000000);
     assert(initial_sleep(1ULL << 30, 4ULL << 30, 1000) == 1000);
@@ -231,7 +286,8 @@ int main(void)
     uint64_t start = now(CLOCK_MONOTONIC);
     sleep_ns(1000000);
     assert(now(CLOCK_MONOTONIC) - start >= 1000000);
-    free(work.src); free(work.dst); free(work.destinations);
-    puts("core: wire, map, NT copy, drained fallback, overlap equivalence, DSA split/refill/records, sleep PASS");
+    free(work.src); free(work.dst); free(work.ranges);
+    puts("core: wire, map, NT copy, drained fallback, overlap equivalence, DSA split/refill/records, "
+         "prefault before submission, headroom, sleep PASS");
     return 0;
 }

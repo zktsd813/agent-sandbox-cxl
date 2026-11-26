@@ -7,6 +7,8 @@
  * lower this ceiling at runtime; clients using the old 1024 limit still work. */
 #define PVCP_MAX 65536
 #define PVCP_PAGE 4096
+#define PVCP_MAX_NODES 8
+enum pvcp_op { PVCP_COPY = 1, PVCP_DISCARD = 2, PVCP_SYNC = 3 };
 struct pvcp_req_hdr {
     uint32_t magic;
     uint16_t version, op;
@@ -14,6 +16,8 @@ struct pvcp_req_hdr {
     uint64_t flags;
 };
 struct pvcp_entry { uint64_t src_gpa, dst_gpa, len; };
+struct pvcp_sync_node { uint64_t free_pages, held_pages, total_pages; };
+struct pvcp_sync_target { uint64_t target_pages, flags, returned_pages_host_view; };
 struct pvcp_resp {
     uint32_t magic;
     uint16_t version, status;
@@ -22,5 +26,7 @@ struct pvcp_resp {
 };
 _Static_assert(sizeof(struct pvcp_req_hdr) == 24, "request ABI");
 _Static_assert(sizeof(struct pvcp_entry) == 24, "entry ABI");
+_Static_assert(sizeof(struct pvcp_sync_node) == 24, "sync entry ABI");
+_Static_assert(sizeof(struct pvcp_sync_target) == 24, "sync reply entry ABI");
 _Static_assert(sizeof(struct pvcp_resp) == 48, "response ABI");
 #endif
