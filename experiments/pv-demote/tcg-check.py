@@ -14,11 +14,13 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import select
 import socket
 import struct
 import subprocess
 import threading
 import time
+import traceback
 
 MAGIC = 0x50564350
 HEADER = struct.Struct("<IHHIIQ")
@@ -55,8 +57,62 @@ def locate(maps, gpa, length):
     raise ValueError(f"out of registered memory: {gpa:#x}+{length:#x}")
 
 
+class TCGNotifier:
+    """Notify TCG about external writes through its physical-memory debugger.
+
+    QEMU 8.2 can retain translated instructions when shared RAM changes outside
+    QEMU. Rewriting identical bytes through the GDB stub invalidates those TBs.
+    This is a test-only option; it changes neither guest code nor PVCP records.
+    """
+    def __init__(self, path, qmp):
+        self.qmp = qmp
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(30)
+        self.sock.connect(str(path))
+        if self.packet("Qqemu.PhyMemMode:1") != b"OK":
+            raise RuntimeError("QEMU physical-memory debugger unavailable")
+
+    def packet(self, command):
+        payload = command.encode()
+        self.sock.sendall(b"$" + payload + f"#{sum(payload) % 256:02x}".encode())
+        while receive(self.sock, 1) != b"$":
+            pass
+        response = bytearray()
+        while True:
+            byte = receive(self.sock, 1)
+            if byte == b"#":
+                break
+            response.extend(byte)
+        receive(self.sock, 2)
+        self.sock.sendall(b"+")
+        return bytes(response)
+
+    def notify(self, operations):
+        # The caller holds the VM stopped for the entire burst; resume only
+        # after all invalidations, then deliver replies without stop/cont races.
+        for _, _, memory, offset, length, gpa in operations:
+            for pos in range(0, length, 1024):
+                data = memory[offset + pos:offset + min(pos + 1024, length)]
+                if self.packet(f"M{gpa + pos:x},{len(data):x}:{data.hex()}") != b"OK":
+                    raise RuntimeError("QEMU physical-memory write failed")
+
+    def close(self):
+        self.sock.close()
+
+
 def serve(listener, ready, state, mode, directory):
-    with (directory / "server.jsonl").open("w") as log:
+    """Read ordered bursts on one stream, including all targets before EOF.
+
+    gate_requests delays replies until a burst is received (or the final short
+    burst stalls). It proves the guest sent several requests before any reply.
+    Disconnect poisons every unacknowledged target after closing the stream.
+    """
+    request_index = 0
+    with (directory / "server.jsonl").open("w") as log, (directory / "server.trace").open("w", buffering=1) as trace:
+        def record(row):
+            log.write(json.dumps(row) + "\n")
+            log.flush()
+
         try:
             listener.settimeout(1)
             while not state["stop"]:
@@ -67,63 +123,94 @@ def serve(listener, ready, state, mode, directory):
                 with connection:
                     connection.settimeout(90)
                     while not state["stop"]:
-                        try:
-                            magic, version, op, seq, n, flags = HEADER.unpack(receive(connection, HEADER.size))
-                        except (EOFError, ConnectionResetError):
+                        burst = []
+                        for index in range(state["gate_requests"]):
+                            if index and not select.select([connection], [], [], .05)[0]:
+                                break  # final burst may contain fewer requests
+                            try:
+                                magic, version, op, seq, n, flags = HEADER.unpack(receive(connection, HEADER.size))
+                            except (EOFError, ConnectionResetError):
+                                break
+                            if (magic, version, op, flags) != (MAGIC, 1, 1, 0) or not 1 <= n <= 65536:
+                                raise ValueError("invalid request header")
+                            trace.write(f"header seq={seq} n={n}\n")
+                            entries = [ENTRY.unpack(receive(connection, ENTRY.size)) for _ in range(n)]
+                            trace.write(f"body seq={seq}\n")
+                            if not ready.wait(30):
+                                raise TimeoutError("memory maps not ready")
+                            operations = []
+                            for src, dst, length in entries:
+                                if not length or length > 2 << 20 or (src | dst | length) & 4095:
+                                    raise ValueError("entry alignment/length")
+                                if src < dst + length and dst < src + length:
+                                    raise ValueError("overlapping entry")
+                                sm, so = locate(state["maps"], src, length)
+                                dm, do = locate(state["maps"], dst, length)
+                                operations.append((sm, so, dm, do, length, dst))
+                            request_index += 1
+                            burst.append(dict(seq=seq, entries=n, bytes=sum(e[2] for e in entries),
+                                              index=request_index, operations=operations,
+                                              max_len=max(e[2] for e in entries)))
+                        if not burst:
                             break
-                        if (magic, version, op, flags) != (MAGIC, 1, 1, 0) or not 1 <= n <= 1024:
-                            raise ValueError("invalid request header")
-                        entries = [ENTRY.unpack(receive(connection, ENTRY.size)) for _ in range(n)]
-                        if not ready.wait(30):
-                            raise TimeoutError("memory maps not ready")
-                        start, cpu_start = time.monotonic_ns(), time.thread_time_ns()
-                        operations = []
-                        for src, dst, length in entries:
-                            if not length or length > 2 << 20 or (src | dst | length) & 4095:
-                                raise ValueError("entry alignment/length")
-                            if src < dst + length and dst < src + length:
-                                raise ValueError("overlapping entry")
-                            sm, so = locate(state["maps"], src, length)
-                            dm, do = locate(state["maps"], dst, length)
-                            operations.append((sm, so, dm, do, length))
-                        if mode == "disconnect":
-                            # Model a crashed daemon whose outstanding writes outlive EOF.
-                            # Poison after closing, so reuse of the submitted dst is observable.
+                        state["max_received_burst"] = max(state["max_received_burst"], len(burst))
+                        close_after = (state["close_after"] if mode == "reconnect" else
+                                       state["reply_before_disconnect"] if mode == "disconnect" else len(burst))
+                        if mode == "disconnect" or mode == "reconnect" and state["gate_requests"] > 1:
+                            # Always leave an outstanding request so the client
+                            # observes EOF in this burst, including a short tail.
+                            close_after = min(close_after, len(burst) - 1)
+                        replies = []
+                        notifier = state.get("notifier")
+                        if notifier:
+                            notifier.qmp.call("stop")
+                        try:
+                            for row in burst[:close_after]:
+                                operations = row.pop("operations")
+                                start, cpu_start = time.monotonic_ns(), time.thread_time_ns()
+                                status = (2 if mode == "status2" and
+                                          (not state["status_request"] or row["index"] == state["status_request"]) else
+                                          1 if mode == "reject" and row["entries"] > 1024 else 0)
+                                # status2 partially overwrites before the guest recopy.
+                                selected = operations[:1] if status == 2 else [] if status else operations
+                                for sm, so, dm, do, length, _ in selected:
+                                    dm[do:do + length] = sm[so:so + length]
+                                    if dm[do:do + length] != sm[so:so + length]:
+                                        raise RuntimeError("host copy mismatch")
+                                if selected and state.get("notifier"):
+                                    trace.write(f"notify seq={row['seq']}\n")
+                                    state["notifier"].notify(selected)
+                                    trace.write(f"notified seq={row['seq']}\n")
+                                wall, cpu = time.monotonic_ns() - start, time.thread_time_ns() - cpu_start
+                                response = RESPONSE.pack(MAGIC, 1, status, row["seq"], row["entries"] if not status else 0,
+                                                         0, 0, wall, cpu, row["bytes"])
+                                replies.append((response, dict(row, status=status, wall_ns=wall, cpu_ns=cpu,
+                                                               copied=len(selected), burst=len(burst))))
+                        finally:
+                            if notifier:
+                                notifier.qmp.call("cont")
+                        for response, row in replies:
+                            connection.sendall(response[:7])
+                            connection.sendall(response[7:])
+                            record(row)
+                        if mode in ("disconnect", "reconnect"):
+                            abandoned = burst[close_after:]
                             connection.shutdown(socket.SHUT_RDWR)
                             connection.close()
+                            # Include *all* sent requests lacking replies in the late write.
                             time.sleep(.03)
-                            for _, _, dm, do, length in operations:
-                                dm[do:do + length] = b"\xa5" * length
-                            log.write(json.dumps(dict(seq=seq, entries=n,
-                                                      bytes=sum(e[2] for e in entries),
-                                                      status="disconnect", late_write=True)) + "\n")
-                            log.flush()
-                            break
-                        # status2 deliberately partially overwrites destination before failure.
-                        selected = operations if mode in ("cpu", "reconnect") else operations[:1]
-                        for sm, so, dm, do, length in selected:
-                            dm[do:do + length] = sm[so:so + length]
-                            if dm[do:do + length] != sm[so:so + length]:
-                                raise RuntimeError("host copy mismatch")
-                        wall, cpu = time.monotonic_ns() - start, time.thread_time_ns() - cpu_start
-                        total = sum(entry[2] for entry in entries)
-                        status = 0 if mode in ("cpu", "reconnect") else 2
-                        # Split response exercises the client's short-read loop.
-                        response = RESPONSE.pack(MAGIC, 1, status, seq, n if not status else 0,
-                                                 0, 0, wall, cpu, total)
-                        connection.sendall(response[:7])
-                        connection.sendall(response[7:])
-                        log.write(json.dumps(dict(seq=seq, entries=n, bytes=total, status=status,
-                                                  wall_ns=wall, cpu_ns=cpu, copied=len(selected),
-                                                  max_len=max(e[2] for e in entries))) + "\n")
-                        log.flush()
-                        if mode == "reconnect":
+                            for row in abandoned:
+                                for _, _, dm, do, length, _ in row.pop("operations"):
+                                    dm[do:do + length] = b"\xa5" * length
+                                state["quarantine_expected_pages"] += row["bytes"] // 4096
+                                record(dict(row, status="disconnect", late_write=True, burst=len(burst)))
                             break
         except Exception as error:
-            state["error"] = repr(error)
+            state["error"] = traceback.format_exc()
 
 
-def make_initrd(directory, binaries, enabled, huge, workload_mib, promote=False):
+def make_initrd(directory, binaries, enabled, huge, workload_mib, promote=False,
+                bulk_pages=0, max_entries=1024, inflight=1, kswapd=False):
     root = directory / "initrd"
     for name in ("bin", "dev", "proc", "sys", "tmp", "disk"):
         (root / name).mkdir(parents=True, exist_ok=True)
@@ -132,12 +219,15 @@ def make_initrd(directory, binaries, enabled, huge, workload_mib, promote=False)
     (root / "bin/sh").symlink_to("busybox")
     for name in ("guest-check", "trx3"):
         shutil.copy2(binaries / name, root / name)
+    if kswapd:
+        shutil.copy2(binaries / "guest-kswapd", root / "guest-kswapd")
     (root / "job/out").mkdir(parents=True)
     (root / "job/run").write_text('#!/bin/sh\nexec /bin/sh "$1"\n')
     (root / "job/run").chmod(0o755)
     (root / "job/check.sh").write_text(
         f'/guest-check {enabled} {"huge" if huge else "base"} {workload_mib} {"promote" if promote else ""}\n'
-        'rc=$?\necho TEST_EXIT=$rc\nexit "$rc"\n')
+        'rc=$?\n' + ('if [ "$rc" = 0 ]; then /guest-kswapd; rc=$?; fi\n' if kswapd else '') +
+        'echo TEST_EXIT=$rc\nexit "$rc"\n')
     (root / "init").write_text(f"""#!/bin/sh
 B=/bin/busybox
 $B mount -t devtmpfs devtmpfs /dev
@@ -150,6 +240,11 @@ for t in /sys/devices/virtual/memory_tiering/memory_tier*; do
     echo TIER $t
     $B cat $t/nodelist
 done
+if [ -e /sys/kernel/mm/pv_copy/bulk_pages ]; then
+    echo {bulk_pages} > /sys/kernel/mm/pv_copy/bulk_pages
+    echo {max_entries} > /sys/kernel/mm/pv_copy/max_entries
+    echo {inflight} > /sys/kernel/mm/pv_copy/inflight
+fi
 /trx3 sample 500 /job/out/samples.tsv &
 SAMPLER=$!
 /trx3 run 0 600 /job/check.sh
@@ -228,12 +323,14 @@ def qemu_command(args, directory, disk, initrd=None, qmp_name="qmp.sock"):
                     "-numa", f"hmat-lb,initiator=0,target={node},hierarchy=memory,data-type=access-latency,latency={119 if not node else 661}",
                     "-numa", f"hmat-lb,initiator=0,target={node},hierarchy=memory,data-type=access-bandwidth,bandwidth={('116G' if not node else '10G')}"]
     command += ["-numa", "dist,src=0,dst=1,val=14"]
+    if getattr(args, "tcg_notify", False):
+        command += ["-gdb", f"unix:{directory / 'gdb.sock'},server=on,wait=off"]
     return command
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("daemon", "disabled", "cpu", "status2", "absent", "reconnect", "disconnect"))
+    parser.add_argument("mode", choices=("daemon", "disabled", "cpu", "status2", "absent", "reconnect", "disconnect", "reject"))
     parser.add_argument("--engine", choices=("cpu", "dsa"), default="cpu")
     parser.add_argument("--accel", choices=("tcg", "kvm"), default="tcg", help="kvm is root-operator only")
     parser.add_argument("--host-node1", type=int, choices=(0, 2), default=0)
@@ -247,11 +344,37 @@ def main():
     parser.add_argument("--port", type=int, default=9407, help="isolated host vsock listener port")
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--huge", action="store_true")
+    parser.add_argument("--bulk-pages", type=int, default=0)
+    parser.add_argument("--max-entries", type=int, default=1024)
+    parser.add_argument("--inflight", type=int, default=1)
+    parser.add_argument("--gate-requests", type=int, default=1,
+                        help="failure server receives this many requests before replying")
+    parser.add_argument("--status-request", type=int, default=0,
+                        help="only this global request returns status 2; 0 means every request")
+    parser.add_argument("--close-after", type=int, default=1,
+                        help="reconnect: replies per received burst before close")
+    parser.add_argument("--reply-before-disconnect", type=int, default=0)
+    parser.add_argument("--tcg-notify", action="store_true",
+                        help="invalidate TCG code after Python shared-RAM writes via QEMU GDB")
+    parser.add_argument("--kswapd", action="store_true", help="run the actual guest-kswapd pressure binary")
     parser.add_argument("--promote", action="store_true", help="40 return-set, PFN reuse, space, background tests")
     parser.add_argument("--replay-policy", choices=("sync", "bg"), help="40 actual tier-init3 replay integration")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--local", type=Path, default=Path(".local/39c"))
     args = parser.parse_args()
+    if (args.bulk_pages != 0 and not 512 <= args.bulk_pages <= 262144 or
+            not 1 <= args.max_entries <= 65536 or not 1 <= args.inflight <= 64):
+        parser.error("bulk-pages=0|512..262144, max-entries=1..65536, inflight=1..64")
+    if (not 1 <= args.gate_requests <= args.inflight or args.status_request < 0 or
+            not 0 <= args.reply_before_disconnect < args.gate_requests or
+            not 1 <= args.close_after <= args.gate_requests):
+        parser.error("failure server gate/close settings must fit inflight")
+    if args.replay_policy and (args.bulk_pages or args.max_entries != 1024 or args.inflight != 1):
+        parser.error("bulk fixture uses guest-check; replay-policy tests default switches")
+    if args.tcg_notify and (args.accel != "tcg" or args.mode in ("daemon", "disabled", "absent")):
+        parser.error("tcg-notify requires the Python copy/failure server under TCG")
+    if args.kswapd and (args.mode != "cpu" or args.promote or args.huge or args.replay_policy):
+        parser.error("kswapd requires cpu without promote/huge/replay-policy")
     if not 1 <= args.port < 0xffffffff:
         parser.error("vsock port must be in 1..4294967294")
     if (not set(os.sched_getaffinity(0)) <= set(range(24, 32)) or
@@ -265,25 +388,40 @@ def main():
         parser.error("workload MiB must be 1..1024")
     directory = (args.out or args.local / (f"tcg-{args.mode}" + ("-huge" if args.huge else ""))).resolve()
     directory.mkdir(parents=True, exist_ok=False)
-    if args.replay_policy:
-        if args.mode not in ("daemon", "disabled") or args.promote or args.huge:
-            parser.error("replay-policy requires daemon/disabled without promote/huge")
-        make_replay_initrd(directory, args.binaries.resolve(), int(args.mode != "disabled"), args.replay_policy)
-    else:
-        make_initrd(directory, args.binaries.resolve(), 0 if args.mode == "disabled" else 1,
-                    args.huge, args.workload_mib, args.promote)
-    disk = directory / "disk.ext4"
-    with disk.open("wb") as file:
-        file.truncate(max(64, args.workload_mib + 128) << 20)
-    subprocess.run(["mkfs.ext4", "-q", "-F", *(["-d", str(directory / "job-source")] if args.replay_policy else []), str(disk)], check=True)
+    # Keep staging copies and filesystem preparation on the build CPUs;
+    # QEMU and its copy server retain the required TCG CPU24-31 affinity.
+    tcg_cpus = os.sched_getaffinity(0)
+    os.sched_setaffinity(0, range(8, 24))
+    try:
+        (directory / "preparation-status.json").write_text(json.dumps(dict(
+            cpus=sorted(os.sched_getaffinity(0)), nice=os.getpriority(os.PRIO_PROCESS, 0))))
+        if args.replay_policy:
+            if args.mode not in ("daemon", "disabled") or args.promote or args.huge:
+                parser.error("replay-policy requires daemon/disabled without promote/huge")
+            make_replay_initrd(directory, args.binaries.resolve(), int(args.mode != "disabled"), args.replay_policy)
+        else:
+            make_initrd(directory, args.binaries.resolve(), 0 if args.mode == "disabled" else 1,
+                        args.huge, args.workload_mib, args.promote, args.bulk_pages, args.max_entries, args.inflight,
+                        args.kswapd)
+        disk = directory / "disk.ext4"
+        with disk.open("wb") as file:
+            file.truncate(max(64, args.workload_mib + 128) << 20)
+        subprocess.run(["mkfs.ext4", "-q", "-F", *(["-d", str(directory / "job-source")] if args.replay_policy else []), str(disk)], check=True)
+    finally:
+        os.sched_setaffinity(0, tcg_cpus)
     qmp_path = directory / "qmp.sock"
     command = qemu_command(args, directory, disk)
     (directory / "qemu.json").write_text(json.dumps(command, indent=2))
     listener, server, process, daemon, qmp = None, None, None, None, None
     ready = threading.Event()
-    state = dict(stop=False, maps=[], error=None)
+    state = dict(stop=False, maps=[], error=None, gate_requests=args.gate_requests,
+                 status_request=args.status_request, close_after=args.close_after,
+                 reply_before_disconnect=args.reply_before_disconnect,
+                 max_received_burst=0, quarantine_expected_pages=0)
     result = dict(mode=args.mode, engine=args.engine, accel=args.accel, passed=False,
                   workload_mib_each=args.workload_mib, host_node1=args.host_node1,
+                  switches=dict(bulk_pages=args.bulk_pages, max_entries=args.max_entries, inflight=args.inflight),
+                  tcg_notify=args.tcg_notify,
                   kernel_sha256=hashlib.sha256(args.kernel.read_bytes()).hexdigest())
 
     def interrupted(signum, frame):
@@ -292,9 +430,9 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
     try:
-        if args.mode in ("cpu", "status2", "reconnect", "disconnect"):
+        if args.mode in ("cpu", "status2", "reconnect", "disconnect", "reject"):
             listener = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
-            listener.bind((socket.VMADDR_CID_HOST, args.port))
+            listener.bind((socket.VMADDR_CID_ANY, args.port))
             listener.listen(1)
             server = threading.Thread(target=serve, args=(listener, ready, state, args.mode, directory), daemon=True)
             server.start()
@@ -307,6 +445,8 @@ def main():
                 time.sleep(.05)
             from pvmap import QMP, discover
             qmp = QMP(qmp_path)
+            if args.tcg_notify:
+                state["notifier"] = TCGNotifier(directory / "gdb.sock", qmp)
             mtree = qmp.call("human-monitor-command", **{"command-line": "info mtree -f"})
             (directory / "mtree.txt").write_text(mtree)
             maps = discover(qmp, process.pid)
@@ -343,6 +483,10 @@ def main():
         rows = [json.loads(line) for line in log_path.read_text().splitlines()] if log_path.exists() else []
         if state["error"]:
             raise RuntimeError(state["error"])
+        bulk_records = [list(map(int, line.split(": ", 1)[1].split())) for line in output.splitlines()
+                        if line.startswith("/sys/kernel/mm/pv_copy/bulk_stats: ")]
+        result.update(bulk_stats=bulk_records, max_received_burst=state["max_received_burst"],
+                      quarantine_expected_pages=state["quarantine_expected_pages"])
         if args.replay_policy:
             subprocess.run(["debugfs", "-R", f"rdump /out {directory}", str(disk)],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
@@ -389,7 +533,9 @@ def main():
             success = success and "TRACK_OFF PASS bitmap_bytes=0 bitmap_nodes=0" in output
             if args.promote:
                 success = success and "NODE0_FREE PASS" in output and "NODE1_FREE PASS" in output
-            cmd_header = next(line.split()[1:] for line in output.splitlines() if line.startswith("TRX_CMD_HEADER "))
+            cmd_header = next((line.split()[1:] for line in output.splitlines() if line.startswith("TRX_CMD_HEADER ")), None)
+            if not cmd_header:
+                raise RuntimeError("guest command trace missing; inspect serial.txt")
             command_rows = [dict(zip(cmd_header, map(int, line.split()[1:]))) for line in output.splitlines()
                             if line.startswith("TRX_CMD_ROW ")]
             command = next(row for row in command_rows if row["idx"] == 0)
@@ -412,21 +558,79 @@ def main():
             result.update(daemon_total=total, pv_stats=guest, counters_match=matched,
                           daemon_rc=daemon.returncode)
         elif args.mode in ("cpu", "reconnect"):
-            success = success and bool(rows) and all(row["status"] == 0 for row in rows)
+            success = success and bool(rows) and all(row["status"] in (0, "disconnect") for row in rows)
         if args.mode == "cpu":
             success = success and all(row[10] == 0 for row in records)
-        if args.mode in ("status2", "absent"):
+        if args.mode == "absent" or args.mode == "status2" and not args.status_request:
             success = success and all(row[6] > 0 and row[10] > 0 for row in records)
         if args.mode == "disabled":
             success = success and all(row[6] == 0 for row in records)
         if args.mode == "reconnect":
             success = success and len(rows) > 1 and sum(row[10] for row in records) > 0
         if args.mode == "disconnect":
-            success = success and bool(rows) and all(row[10] > 0 for row in records) and "quarantined" in output
+            success = success and bool(rows) and any(row[10] > 0 for row in records) and "quarantined" in output
+        if args.mode in ("disconnect", "reconnect") and bulk_records:
+            success = success and bulk_records[-1][9] == state["quarantine_expected_pages"]
+            result["quarantine_matches"] = bulk_records[-1][9] == state["quarantine_expected_pages"]
         if args.mode == "status2":
-            success = success and bool(rows) and all(row["status"] == 2 for row in rows)
+            success = success and bool(rows) and any(row["status"] == 2 for row in rows)
+            if args.status_request:
+                success = success and sum(row["status"] == 2 for row in rows) == 1
+            else:
+                success = success and all(row["status"] == 2 for row in rows)
+        if args.mode == "reject":
+            success = success and any(row["status"] == 1 for row in rows) and bulk_records[-1][4] > 0
+        if args.mode in ("status2", "reject"):
+            expected_fallback = sum(row["bytes"] // 4096 for row in rows if row["status"] in (1, 2))
+            result["status_fallback_expected_pages"] = expected_fallback
+            success = success and stats[-1][7] == expected_fallback
+            if bulk_records:
+                success = success and bulk_records[-1][9] == 0
+        if args.mode == "cpu":
+            matched = (stats[-1][0] == len(rows) and
+                       stats[-1][1] == sum(row["entries"] for row in rows) and
+                       stats[-1][2] == sum(row["bytes"] for row in rows) and
+                       stats[-1][3] == sum(row["wall_ns"] for row in rows) and
+                       stats[-1][4] == sum(row["cpu_ns"] for row in rows))
+            result["counters_match"] = matched
+            success = success and matched
+        if args.gate_requests > 1:
+            success = success and state["max_received_burst"] == args.gate_requests
+        if args.kswapd:
+            match = re.search(r"KSWAPD_OFFLOAD requests_before=(\d+) requests_after=(\d+) demoted_pages=(\d+).*content=PASS", output)
+            if match:
+                before, after, pages = map(int, match.groups())
+                pressure = [row for row in rows if before < row["seq"] <= after]
+                result["kswapd_batch_512"] = bool(pressure) and all(row["bytes"] <= 512 * 4096 for row in pressure)
+                result["kswapd_demoted_pages"] = pages
+                success = success and result["kswapd_batch_512"] and pages > 0
+            else:
+                success = False
+        if bulk_records:
+            success = success and all(len(row) == 14 for row in bulk_records)
+            success = success and bulk_records[-1][3] == 0
+            if args.mode in ("cpu", "daemon", "disabled"):
+                success = success and bulk_records[-1][9] == 0
+            # Legacy turn is another MR_DEMOTION caller and must still use 512.
+            turn = re.search(r"TURN_OFFLOAD requests_before=(\d+) requests_after=(\d+)", output)
+            if turn and args.mode == "cpu":
+                before, after = map(int, turn.groups())
+                legacy = [row for row in rows if before < row["seq"] <= after]
+                # Upstream cuts after adding the last indivisible folio, so a
+                # 512-page THP may overshoot the 512-page target by 511 pages.
+                limit = (512 + 511 if args.huge else 512) * 4096
+                result["legacy_batch_512"] = bool(legacy) and all(
+                    row["bytes"] <= limit and (row["bytes"] <= 512 * 4096 or row["max_len"] == 2 << 20)
+                    for row in legacy)
+                success = success and result["legacy_batch_512"]
+        if args.bulk_pages or args.max_entries != 1024 or args.inflight != 1:
+            configured = bool(bulk_records) and all(
+                f"/sys/kernel/mm/pv_copy/{name}: {value}" in output
+                for name, value in result["switches"].items())
+            result["switches_match"] = configured
+            success = success and configured
         if args.huge:
-            success = success and bool(re.search(r"AnonHugePages:\s+4096 kB", output))
+            success = success and bool(re.search(rf"AnonHugePages:\s+{args.workload_mib * 1024} kB", output))
         result.update(passed=success, qemu_returncode=process.returncode, demote_all=records)
     except Exception as error:
         result["error"] = repr(error)
@@ -448,6 +652,8 @@ def main():
             server.join(timeout=2)
         if listener:
             listener.close()
+        if state.get("notifier"):
+            state["notifier"].close()
         for _, _, _, memory in state["maps"]:
             if not memory.closed:
                 memory.close()

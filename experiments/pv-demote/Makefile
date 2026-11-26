@@ -13,6 +13,8 @@ $(OUT)/trx3: trx3.c | $(OUT)
 	$(CC) $(CFLAGS) -static -o $@ trx3.c
 $(OUT)/guest-check: guest-check.c | $(OUT)
 	$(CC) $(CFLAGS) -static -o $@ guest-check.c
+$(OUT)/guest-kswapd: guest-kswapd.c | $(OUT)
+	$(CC) $(CFLAGS) -static -o $@ guest-kswapd.c
 static: $(OUT)/guest-copy $(OUT)/trx3 $(OUT)/guest-check | $(OUT)
 	$(CC) $(CFLAGS) -static -o $(OUT)/pvcopyd pvcopyd.c
 check: all

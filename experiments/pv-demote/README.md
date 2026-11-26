@@ -1,4 +1,139 @@
-# Guest demotion / explicit promote-back (40b)
+# Guest demotion / explicit promote-back (40b + 41a bulk)
+
+## 41a: step 끝 bulk demotion (기본 OFF)
+
+`0005-mm-pv-copy-bulk.patch`를 0001–0004 위에 적용한다. 기본값
+`bulk_pages=0`, `max_entries=1024`, `inflight=1`은 기존 512-page 절단,
+entry 순서·인접 범위 합치기, 요청별 worker/응답 대기 경로를 유지한다.
+`pv_copy/stats`의 8열과 `page_idle/demote_all`의 11열은 바뀌지 않는다.
+
+| `/sys/kernel/mm/pv_copy/` 파일 | 기본 | 허용 값 / 적용 시점 |
+|---|---:|---|
+| `bulk_pages` | 0 | 0 또는 512..262144 base pages. 0은 512. demote_all 시작 때 snapshot |
+| `max_entries` | 1024 | 1..65536. 각 pv_copy_batch 시작 때 snapshot |
+| `inflight` | 1 | 1..64. 각 pv_copy_batch 시작 때 snapshot |
+| `bulk_stats` | 모두 0 | 아래 14열, read-only. 누적값/최댓값이며 reset은 VM 재부팅 |
+
+`bulk_pages`는 demote_all의 isolation과 migration list 절단 양쪽에 적용된다.
+`migrate_pages_demote()`가 공통 구현에 호출별 한도를 명시적으로 넘긴다.
+다른 호출자의 `migrate_pages()`는 항상 `NR_MAX_BATCHED_MIGRATION=512`를
+넘기므로 kswapd, 기존 turn, NUMA balancing, compaction과 중첩 reclaim은
+bulk 값을 상속하지 않는다. reason은 **MR_DEMOTION=8** 그대로이며 vmstat
+집계 경로도 그대로다. 기존처럼 마지막 folio를 쪼개서 한도를 맞추지 않아
+THP 하나의 크기만큼 batch가 초과할 수 있다.
+
+bulk는 **더 많은 source folio를 복사 완료까지 lock·unmap 상태로 유지**한다.
+해당 folio를 읽거나 쓰는 다른 task는 기다릴 수 있다. workload가 LLM 응답을
+기다리는 step 끝에만 사용한다. 배열은 `kvcalloc`/`kvmalloc_array`의
+`GFP_KERNEL | __GFP_NOWARN`으로 확보하고, 잠긴 folio로 reclaim이 재진입하지
+않도록 `memalloc_noreclaim_save()` 범위에 둔다. contiguous 할당 실패는
+vmalloc으로 우회하며 최종 실패는 `array_alloc_failures`로 드러난다.
+그 경우 folio는 원래 CPU migration 경로로 간다. 배열 실패는 host 요청 전이므로
+기존 stats의 host-attempt fallback 수에는 포함되지 않는다.
+
+`max_entries>1024`는 41b의 새 pvcopyd와 사용한다. status 1 reject를 받으면
+해당 요청 전체를 CPU로 복사하며 기존 fallback 통계와 `rejects`가 증가한다.
+이전 daemon이 잘못된 header 뒤 연결까지 닫으면, 함께 보낸 미응답 요청은
+아래 transport 실패 규칙을 따른다.
+
+`inflight>=2`는 단일 worker·단일 연결에서 최대 inflight개의 요청을 보내고
+같은 순서로 응답을 받는 burst를 반복한다. host도 순서대로 처리·응답해야 한다.
+처음 2 이상을 쓸 때만 전용 `WQ_UNBOUND | WQ_MEM_RECLAIM` queue를 할당한다.
+kswapd가 pipeline 완료를 flush해도 reclaim 의존성 경고가 나지 않으며,
+기본 serial queue는 그대로다. queue 할당 실패는 sysfs 쓰기에 ENOMEM을 돌려준다.
+이미 snapshot한 batch 때문에 queue는 inflight를 다시 1로 바꿔도 해제하지 않는다.
+status 1/2는 host가 write를 drain했다는 증거이며 **그 요청만** CPU fallback한다.
+EOF, 미완성 응답, write 실패, 잘못된 응답이면 **이미 보내기 시작했지만 유효한
+응답이 없는 모든 요청**의 목적 folio를 VM 종료까지 quarantine한다. 새 목적지를
+얻어 CPU 복사하고, 새 목적지 확보도 실패하면 원본 mapping을 복원해 failed로
+반환한다. 아직 시도하지 않은 요청은 quarantine 없이 CPU 복사한다.
+진행 중인 host DMA는 취소할 수 없으므로 **reply timeout은 없다**.
+pipeline 전송 실패 뒤 미시도 요청의 CPU 복사도 기존 `fallback_batches/pages`에
+합산한다. `requests/entries/bytes`는 요청 시도만 세므로 이 실패 모드에서는
+fallback 수가 요청 수/전송량보다 클 수 있다. 미시도분은 아래 별도 열로 구별한다.
+
+`bulk_stats`의 열 순서:
+
+```text
+requests max_request_entries max_inflight array_alloc_failures rejects demote_calls demote_batch_calls last_demote_batch_calls max_demote_batch_calls quarantine_pages transport_failures status_errors pipeline_unsent_fallback_pages submitted_requests
+```
+
+- `requests`: 기존 stats와 같은 요청 시도 수(연결 실패 포함).
+- `max_request_entries`: 요청 시도의 최대 entry 수. `max_inflight`: 보내기 시작한 미응답 요청 수의 최댓값(부분 write 포함).
+- `array_alloc_failures`: pairs/entries/pending 배열의 최종 할당 실패 횟수. `rejects`: 유효한 status 1 응답 수.
+- `demote_calls`: 완료한 demote_all 수. `demote_batch_calls`: 그 실행들의 실제 migrate_pages_batch 호출 수 합계.
+  `last_demote_batch_calls`와 `max_demote_batch_calls`는 실행당 마지막/최댓값이다.
+  최초 async batch와 실패 folio의 sync 재시도 및 split 재시도를 모두 센다.
+- `quarantine_pages`: 실제 격리한 destination base pages. rate-limited dmesg가 생략한 page도 포함한다.
+- `transport_failures`: 연결/전송/응답 검증 실패 수. `status_errors`: 유효한 status 1/2 응답 수.
+- `pipeline_unsent_fallback_pages`: pipeline 전송 실패 뒤 남아 있어 요청 시도조차 하지 않은 eligible base pages.
+- `submitted_requests`: header 전송을 시작한 요청 수. write 실패 때 부분 header만 보냈을 수도 있다.
+
+guest 실행 예(같은 kernel에서 스위치만 바꾼다):
+
+```sh
+PV=/sys/kernel/mm/pv_copy
+echo 1 > "$PV/enabled"
+echo 0x100 > "$PV/reasons"
+# 기준
+echo 0 > "$PV/bulk_pages"
+echo 1024 > "$PV/max_entries"
+echo 1 > "$PV/inflight"
+echo '0 1' > /sys/kernel/mm/page_idle/demote_all
+# bulk: host는 41b의 새 daemon
+echo 8192 > "$PV/bulk_pages"
+echo 8192 > "$PV/max_entries"
+echo 4 > "$PV/inflight"
+echo '0 1' > /sys/kernel/mm/page_idle/demote_all
+cat "$PV/stats" "$PV/bulk_stats"
+```
+
+bud04 빌드/복사에는 `nice -n 19 taskset -c 8-23 numactl --membind=0`,
+kernel make에는 `-j16` 이하를 쓴다. TCG는 CPU24–31, nice19, membind0이다.
+`.local/41a/out/bzImage.base40b`는 같은 gcc 11.4로 빌드한 0004까지의 비교 이미지다.
+out의 `config.diff`는 두 로컬 이미지 사이 차이이며, `config.compiler.diff`는
+bud05 gcc 13.3 설정에서 바뀐 compiler capability/stack-init 등의 차이다.
+
+```bash
+PV=$PWD/experiments/pv-demote
+K=$PWD/.local/41a/out/bzImage
+B=$PWD/.local/41a/out
+nice -n 19 taskset -c 8-23 numactl --membind=0 make -C "$PV" OUT="$B" \
+  "$B/trx3" "$B/guest-check" "$B/guest-copy" "$B/guest-kswapd"
+nice -n 19 taskset -c 24-31 numactl --membind=0 python3 "$PV/tcg-check.py" cpu \
+  --kernel "$K" --binaries "$B" --port 9451 --cid 4951 --tcg-notify \
+  --bulk-pages 8192 --max-entries 8192 --inflight 4 --out .local/41a/NEW-BULK
+# entry cap을 작게 해 실제 4개 요청이 첫 응답 전에 도착했는지 검증
+nice -n 19 taskset -c 24-31 numactl --membind=0 python3 "$PV/tcg-check.py" status2 \
+  --kernel "$K" --binaries "$B" --port 9451 --cid 4951 --tcg-notify \
+  --bulk-pages 8192 --max-entries 64 --inflight 4 --gate-requests 4 \
+  --status-request 2 --out .local/41a/NEW-STATUS2
+# 중간 EOF: 첫 응답만 보낸 뒤 나머지 target 모두에 late poison
+nice -n 19 taskset -c 24-31 numactl --membind=0 python3 "$PV/tcg-check.py" disconnect \
+  --kernel "$K" --binaries "$B" --port 9451 --cid 4951 --tcg-notify \
+  --bulk-pages 8192 --max-entries 64 --inflight 4 --gate-requests 4 \
+  --reply-before-disconnect 1 --out .local/41a/NEW-EOF
+```
+
+Python server는 65536 entries, 같은 연결의 연속 header와 순서 보존을 지원한다.
+`--status-request N`은 전체 N번째 요청만 status 2(partial overwrite 후)로 만든다.
+`reconnect --close-after N`은 burst에서 N개까지 응답한 뒤 닫고,
+`reject`는 1024보다 큰 요청에만 status 1을 보낸다. gate의 마지막 짧은 burst도
+처리하며 disconnect는 미응답 target 전체에 late write를 가한다. `result.json`은
+실제 quarantine 합계와 서버가 확인한 미응답 page 수를 대조한다.
+
+`--tcg-notify`는 Python server의 외부 shared-RAM write 뒤 QEMU를 잠시 멈추고
+동일 byte를 QEMU GDB physical-memory 경로로 다시 써 TCG 번역을 무효화한다.
+40b에서 확인한 QEMU 8.2의 stale translated-code 문제를 피하기 위한 시험 옵션이다.
+guest kernel/binary와 PVCP wire는 그대로이며 **이 모드의 시간은 성능 수치가 아니다**.
+실제 compiled kernel과 static guest-check/trx3를 VM에서 끝까지 실행한다.
+번역 무효화는 burst 전체를 처리하는 한 정지 구간에서 끝낸 뒤 VM을 재개하고
+응답을 보낸다. 응답 사이에 VM을 정지·재개하지 않는다.
+
+`make -C "$PV" OUT="$B" "$B/guest-kswapd"`로 압박 binary를 추가로 빌드하고,
+위 cpu 시험에 `--kswapd --tcg-notify`를 주면 384/256 MiB 구성에서 node0에
+최대 336 MiB를 순차 할당한다. 실제 `pgdemote_kswapd` 증가와 모든 압박 byte를
+검사하고, 해당 구간의 host 요청이 512 page 이하인지 확인한다.
 
 40은 39a–39d 위에 `promote_back`, P-sync/P-bg, 계측 및 독립 분석기를 추가한다. guest가 대상 선택·PTE·migration을 처리하고 host `pvcopyd`는 복사만 한다. **측정은 tier-ratio 소유 세션이 한다.** 40은 tier-ratio, 39c 및 39d 원본에 쓰지 않는다. 기존 설계/실측은 `/home/ijkim/agent-sandbox-cxl-latest/.codex-runs/39-PLAN.md`, 39a/39c/39d report를 참고한다.
 

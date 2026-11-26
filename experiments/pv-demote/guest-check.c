@@ -54,6 +54,9 @@ static void show(const char *path)
 	while ((n = read(fd, buf, sizeof(buf))) > 0)
 		fwrite(buf, 1, n, stdout);
 	close(fd);
+	if (!strcmp(path, "/sys/kernel/mm/pv_copy/stats") &&
+	    !access("/sys/kernel/mm/pv_copy/bulk_stats", F_OK))
+		show("/sys/kernel/mm/pv_copy/bulk_stats");
 }
 
 static unsigned long long pv_requests(void)
@@ -65,6 +68,40 @@ static unsigned long long pv_requests(void)
 		die("pv stats read");
 	fclose(file);
 	return requests;
+}
+
+static void bulk_config_check(void)
+{
+	const char *names[] = { "bulk_pages", "max_entries", "inflight" };
+	const char *low[] = { "512", "1", "1" };
+	const char *high[] = { "262144", "65536", "64" };
+	const char *bad_low[] = { "511", "0", "0" };
+	const char *bad_high[] = { "262145", "65537", "65" };
+
+	/* The same test binary also boots the unmodified 40b comparison image. */
+	if (access("/sys/kernel/mm/pv_copy/bulk_pages", F_OK))
+		return;
+	for (int i = 0; i < 3; i++) {
+		char path[128], saved[32];
+		FILE *file;
+
+		snprintf(path, sizeof(path), "/sys/kernel/mm/pv_copy/%s", names[i]);
+		file = fopen(path, "r");
+		if (!file || !fgets(saved, sizeof(saved), file))
+			die(path);
+		fclose(file);
+		reject(path, bad_low[i]);
+		reject(path, bad_high[i]);
+		reject(path, "-1");
+		reject(path, "1 junk");
+		write_text(path, low[i]);
+		write_text(path, high[i]);
+		if (!i)
+			write_text(path, "0");
+		write_text(path, saved);
+		show(path);
+	}
+	printf("BULK_CONFIG PASS\n");
 }
 
 static void bind_zero(void *data)
@@ -369,6 +406,7 @@ int main(int argc, char **argv)
 	}
 
 	setvbuf(stdout, NULL, _IONBF, 0);
+	bulk_config_check();
 	reject("/sys/kernel/mm/page_idle/demote_all", "0 0");
 	reject("/sys/kernel/mm/page_idle/demote_all", "-1 1");
 	reject("/sys/kernel/mm/page_idle/demote_all", "0 2");
