@@ -44,30 +44,43 @@ struct client {
     struct pvcp_resp reply;
     size_t sent;
     bool close_after_reply;
-    _Alignas(8) unsigned char data[sizeof(struct pvcp_req_hdr) + PVCP_MAX * sizeof(struct pvcp_entry)];
+    unsigned char *data;
 };
-_Static_assert(offsetof(struct client, data) % 8 == 0, "wire buffer alignment");
+_Static_assert(sizeof(struct pvcp_req_hdr) % _Alignof(struct pvcp_entry) == 0, "wire buffer alignment");
 /* Same descriptor/completion ABI and dedicated-WQ submission as 31e dsa-bench. */
 struct completion {
     struct dsa_completion_record r;
     char pad[32];
 } __attribute__((aligned(64)));
+struct batch {
+    struct dsa_hw_desc top __attribute__((aligned(64)));
+    struct completion done;
+    unsigned first, entries, count;
+    uint64_t bytes;
+    bool active;
+};
 struct queue {
     int fd;
     void *portal;
-    struct dsa_hw_desc top __attribute__((aligned(64)));
-    struct completion done;
-    struct dsa_hw_desc leaf[PVCP_MAX] __attribute__((aligned(64)));
-    struct completion completed[PVCP_MAX];
+    struct dsa_hw_desc *leaf;
+    struct completion *completed;
+    struct batch *batches;
+    unsigned max_batch, slots, next_entry, inflight;
+    uint64_t inflight_bytes;
 };
+struct batch_stats { unsigned batches, max_inflight_batches; };
+struct interval { uint64_t start, end; };
+/* One copy thread: reuse validation storage across clients/requests. */
+static struct { void **src, **dst; struct interval *destinations; } work;
 _Static_assert(sizeof(struct dsa_hw_desc) == 64, "DSA descriptor ABI");
 _Static_assert(sizeof(struct dsa_completion_record) == 32, "DSA completion ABI");
+_Static_assert(offsetof(struct dsa_completion_record, bytes_completed) == 4, "DSA completed count ABI");
 _Static_assert(offsetof(struct dsa_hw_desc, dst_addr) == 24, "DSA destination ABI");
 static struct queue q = {.fd = -1};
 static struct vm vms[MAX_VMS];
 static struct listener listeners[MAX_LISTEN];
 static struct client clients[MAX_CLIENTS];
-static unsigned nvms, nlisten;
+static unsigned nvms, nlisten, max_entries = PVCP_MAX;
 static bool dsa, spin, dsa_broken;
 static const char *wq;
 static uint64_t bandwidth = 3972844748ULL, timeout_ns = 30000000000ULL;
@@ -108,7 +121,7 @@ static bool valid_header(const struct pvcp_req_hdr *h)
 {
     return le32toh(h->magic) == PVCP_MAGIC && le16toh(h->version) == PVCP_VERSION &&
            le16toh(h->op) == 1 && !le64toh(h->flags) &&
-           le32toh(h->n) >= 1 && le32toh(h->n) <= PVCP_MAX;
+           le32toh(h->n) >= 1 && le32toh(h->n) <= max_entries;
 }
 static void *translate(struct vm *vm, uint64_t gpa, uint64_t len)
 {
@@ -120,8 +133,13 @@ static void *translate(struct vm *vm, uint64_t gpa, uint64_t len)
     }
     return NULL;
 }
+static int interval_order(const void *a, const void *b)
+{
+    const struct interval *x = a, *y = b;
+    return (x->start > y->start) - (x->start < y->start);
+}
 static bool validate(struct vm *vm, const struct pvcp_entry *entries, unsigned n,
-                     void **src, void **dst, uint64_t *bytes)
+                     void **src, void **dst, struct interval *destinations, uint64_t *bytes)
 {
     *bytes = 0;
     for (unsigned i = 0; i < n; i++) {
@@ -131,16 +149,24 @@ static bool validate(struct vm *vm, const struct pvcp_entry *entries, unsigned n
             !(src[i] = translate(vm, s, len)) || !(dst[i] = translate(vm, d, len)))
             return false;
         *bytes += len;
+        destinations[i] = (struct interval){.start = d, .end = d + len};
     }
     /* Reject cross-entry source/destination overlap too: partial DSA work must
-     * never destroy any source before the full CPU fallback. */
+     * never destroy any source before the full CPU fallback. Sort only the
+     * scratch intervals, preserving wire/copy order. O(n log n), even at 64K. */
+    qsort(destinations, n, sizeof(*destinations), interval_order);
+    for (unsigned i = 1; i < n; i++)
+        if (destinations[i].start < destinations[i - 1].end) return false;
     for (unsigned i = 0; i < n; i++) {
-        for (unsigned j = 0; j < n; j++) {
-            if (overlaps(le64toh(entries[i].src_gpa), le64toh(entries[i].len),
-                         le64toh(entries[j].dst_gpa), le64toh(entries[j].len))) return false;
-            if (i != j && overlaps(le64toh(entries[i].dst_gpa), le64toh(entries[i].len),
-                                  le64toh(entries[j].dst_gpa), le64toh(entries[j].len))) return false;
+        uint64_t s = le64toh(entries[i].src_gpa), end = s + le64toh(entries[i].len);
+        unsigned lo = 0, hi = n;
+        /* Nonoverlapping sorted destinations also have increasing ends. */
+        while (lo < hi) {
+            unsigned mid = lo + (hi - lo) / 2;
+            if (destinations[mid].end <= s) lo = mid + 1;
+            else hi = mid;
         }
+        if (lo < n && destinations[lo].start < end) return false;
     }
     return true;
 }
@@ -236,13 +262,40 @@ static uint64_t attr_number(const char *base, const char *name)
     fclose(f);
     return ok ? strtoull(value, NULL, 0) : 0;
 }
+static void *aligned_zero(size_t bytes)
+{
+    void *p;
+    if (posix_memalign(&p, 64, bytes)) return NULL;
+    memset(p, 0, bytes); /* prefault before any submission */
+    return p;
+}
+static void free_queue_storage(struct queue *queue)
+{
+    free(queue->leaf); free(queue->completed); free(queue->batches);
+    queue->leaf = NULL; queue->completed = NULL; queue->batches = NULL;
+}
+static bool allocate_queue(struct queue *queue, uint64_t max_batch, uint64_t depth)
+{
+    if (max_batch < 2 || !depth) return false; /* singleton needs a NOOP */
+    unsigned limit = max_entries < 2 ? 2 : max_entries;
+    queue->max_batch = max_batch < limit ? max_batch : limit;
+    unsigned batches = (max_entries + queue->max_batch - 1) / queue->max_batch;
+    queue->slots = depth < batches ? depth : batches;
+    queue->leaf = aligned_zero((max_entries + 1) * sizeof(*queue->leaf));
+    queue->completed = aligned_zero((max_entries + 1) * sizeof(*queue->completed));
+    queue->batches = aligned_zero(queue->slots * sizeof(*queue->batches));
+    if (queue->leaf && queue->completed && queue->batches) return true;
+    free_queue_storage(queue);
+    return false;
+}
 static void close_queue(void)
 {
     /* idxd release drains a dedicated user WQ. Keep descriptors, completion
-     * records and guest mappings alive until close returns, then CPU fallback. */
+     * records and guest mappings alive through close/unmap, then CPU fallback. */
     if (q.fd >= 0) { close(q.fd); q.fd = -1; }
     if (q.portal && q.portal != MAP_FAILED) munmap(q.portal, 4096);
     q.portal = NULL;
+    free_queue_storage(&q);
 }
 static bool open_queue(void)
 {
@@ -255,10 +308,10 @@ static bool open_queue(void)
         !attr(device, "pasid_enabled", "1") || !attr(base, "mode", "dedicated") ||
         !attr(base, "type", "user") || !attr(base, "state", "enabled") ||
         !attr(base, "group_id", "0") || !attr(base, "clients", "0") ||
-        attr_number(base, "max_batch_size") < PVCP_MAX ||
         attr_number(base, "max_transfer_size") < CHUNK) return false;
+    if (!allocate_queue(&q, attr_number(base, "max_batch_size"), attr_number(base, "size"))) return false;
     q.fd = open(wq, O_RDWR | O_CLOEXEC);
-    if (q.fd < 0) return false;
+    if (q.fd < 0) { close_queue(); return false; }
     q.portal = mmap(NULL, 4096, PROT_WRITE, MAP_SHARED, q.fd, 0);
     if (q.portal == MAP_FAILED) { close_queue(); return false; }
     return true;
@@ -276,26 +329,75 @@ static void descriptor(struct dsa_hw_desc *desc, struct completion *completion,
 }
 static unsigned completion_status(const struct completion *c)
 {
-    return DSA_COMP_STATUS(__atomic_load_n(&c->r.status, __ATOMIC_ACQUIRE));
+    return __atomic_load_n(&c->r.status, __ATOMIC_ACQUIRE) & DSA_COMP_STATUS_MASK;
 }
 /* -1 = failure/partial, 0 = pending, 1 = complete. Read payload only after status. */
-static int batch_state(const struct queue *queue, unsigned count)
+static int batch_state(const struct batch *batch, const struct completion *completed)
 {
-    unsigned state = completion_status(&queue->done);
+    unsigned state = completion_status(&batch->done);
     if (!state) return 0;
-    if (state != DSA_COMP_SUCCESS || queue->done.r.descs_completed != count) return -1;
+    /* Batch descriptors completed occupies the bytes_completed field (offset
+     * 4); older idxd UAPI headers do not provide the descs_completed alias. */
+    if (state != DSA_COMP_SUCCESS || batch->done.r.bytes_completed != batch->count) return -1;
     bool pending = false;
-    for (unsigned i = 0; i < count; i++) {
-        state = completion_status(&queue->completed[i]);
+    for (unsigned i = batch->first; i < batch->first + batch->count; i++) {
+        state = completion_status(&completed[i]);
         if (!state) { pending = true; continue; }
         /* Successful MEMMOVE bytes_completed is zero, NOT the copy length. */
-        if (state != DSA_COMP_SUCCESS || queue->completed[i].r.bytes_completed != 0) return -1;
+        if (state != DSA_COMP_SUCCESS || completed[i].r.bytes_completed != 0) return -1;
     }
     return pending ? 0 : 1;
 }
+/* Pure descriptor/window operations: no portal, clock, sleep or device access.
+ * Every leaf has its own completion; only fully completed slots are reusable. */
+static void prepare_leaves(struct queue *queue, void **src, void **dst,
+                           const struct pvcp_entry *entries, unsigned n)
+{
+    queue->next_entry = queue->inflight = 0; queue->inflight_bytes = 0;
+    memset(queue->batches, 0, queue->slots * sizeof(*queue->batches));
+    for (unsigned i = 0; i < n; i++)
+        descriptor(&queue->leaf[i], &queue->completed[i], DSA_OPCODE_MEMMOVE,
+                   src[i], dst[i], le64toh(entries[i].len));
+    if (n % queue->max_batch == 1)
+        descriptor(&queue->leaf[n], &queue->completed[n], DSA_OPCODE_NOOP, NULL, NULL, 0);
+}
+static bool next_batch(struct queue *queue, unsigned slot, const struct pvcp_entry *entries,
+                       unsigned n, struct batch_stats *stats)
+{
+    if (slot >= queue->slots || queue->batches[slot].active || queue->next_entry == n ||
+        queue->inflight == queue->slots) return false;
+    struct batch *b = &queue->batches[slot];
+    b->first = queue->next_entry;
+    b->entries = n - b->first;
+    if (b->entries > queue->max_batch) b->entries = queue->max_batch;
+    b->count = b->entries < 2 ? 2 : b->entries;
+    b->bytes = 0;
+    for (unsigned i = b->first; i < b->first + b->entries; i++) b->bytes += le64toh(entries[i].len);
+    descriptor(&b->top, &b->done, DSA_OPCODE_BATCH, NULL, NULL, 0);
+    b->top.desc_list_addr = (uintptr_t)&queue->leaf[b->first]; b->top.desc_count = b->count;
+    b->active = true; queue->next_entry += b->entries;
+    queue->inflight++; queue->inflight_bytes += b->bytes;
+    stats->batches++;
+    if (queue->inflight > stats->max_inflight_batches) stats->max_inflight_batches = queue->inflight;
+    return true;
+}
+/* Check the whole window before refilling: a failure stops further submission. */
+static int reap_batches(struct queue *queue)
+{
+    for (unsigned i = 0; i < queue->slots; i++) {
+        struct batch *b = &queue->batches[i];
+        if (!b->active) continue;
+        int state = batch_state(b, queue->completed);
+        if (state < 0) return -1;
+        if (state > 0) {
+            b->active = false; queue->inflight--; queue->inflight_bytes -= b->bytes;
+        }
+    }
+    return 0;
+}
 static uint64_t initial_sleep(uint64_t bytes, uint64_t rate, uint64_t limit)
 {
-    uint64_t estimate = (uint64_t)((__uint128_t)bytes * 800000000 / rate);
+    __uint128_t estimate = (__uint128_t)bytes * 800000000 / rate;
     return estimate < limit ? estimate : limit;
 }
 static void sleep_ns(uint64_t ns)
@@ -304,7 +406,7 @@ static void sleep_ns(uint64_t ns)
     while (nanosleep(&t, &t) && errno == EINTR) {}
 }
 static bool run_dsa(void **src, void **dst, const struct pvcp_entry *entries,
-                    unsigned n, uint64_t bytes, uint64_t *wait_ns)
+                    unsigned n, uint64_t *wait_ns, struct batch_stats *stats)
 {
     if (dsa_broken) return false;
     if (q.fd < 0 && !open_queue()) {
@@ -312,26 +414,35 @@ static bool run_dsa(void **src, void **dst, const struct pvcp_entry *entries,
         dsa_broken = true;
         return false;
     }
-    unsigned count = n < 2 ? 2 : n;
-    for (unsigned i = 0; i < count; i++)
-        descriptor(&q.leaf[i], &q.completed[i], i < n ? DSA_OPCODE_MEMMOVE : DSA_OPCODE_NOOP,
-                   i < n ? src[i] : NULL, i < n ? dst[i] : NULL,
-                   i < n ? le64toh(entries[i].len) : 0);
-    descriptor(&q.top, &q.done, DSA_OPCODE_BATCH, NULL, NULL, 0);
-    q.top.desc_list_addr = (uintptr_t)q.leaf; q.top.desc_count = count;
+    prepare_leaves(&q, src, dst, entries, n);
     uint64_t start = now(CLOCK_MONOTONIC), deadline = start + timeout_ns;
-    _mm_sfence();
-    __asm__ volatile("movdir64b (%0), %1" :: "r"(&q.top), "r"(q.portal) : "memory");
-    if (!spin) sleep_ns(initial_sleep(bytes, bandwidth, timeout_ns));
-    int state;
-    while (!(state = batch_state(&q, count)) && now(CLOCK_MONOTONIC) < deadline) {
+    bool first = true;
+    int state = 0;
+    for (;;) {
+        if ((state = reap_batches(&q)) < 0) break;
+        if (q.next_entry == n && !q.inflight) { *wait_ns = now(CLOCK_MONOTONIC) - start; return true; }
+        if (now(CLOCK_MONOTONIC) >= deadline) break;
+        for (unsigned i = 0; i < q.slots; i++) if (next_batch(&q, i, entries, n, stats)) {
+            /* Dedicated WQs drop excess MOVDIR64B submissions. next_batch
+             * counts every parent until its parent AND leaves have completed. */
+            _mm_sfence();
+            __asm__ volatile("movdir64b (%0), %1" :: "r"(&q.batches[i].top), "r"(q.portal) : "memory");
+        }
+        if (first && !spin) {
+            /* Estimate only bytes currently in flight: sleeping for unsubmitted
+             * bytes would stall refill when the WQ is smaller than the request. */
+            uint64_t current = now(CLOCK_MONOTONIC);
+            if (current < deadline) sleep_ns(initial_sleep(q.inflight_bytes, bandwidth, deadline - current));
+            first = false;
+            continue;
+        }
         if (spin) _mm_pause();
         else sleep_ns(50000);
     }
-    *wait_ns = now(CLOCK_MONOTONIC) - start;
-    if (state == 1) return true;
-    fprintf(stderr, "pvcopyd: DSA %s, parent=0x%02x descs=%u; close/drain then CPU fallback\n",
-            state ? "failure/partial" : "timeout", q.done.r.status, q.done.r.descs_completed);
+    fprintf(stderr, "pvcopyd: DSA %s, inflight=%u; close/drain then CPU fallback\n",
+            state ? "failure/partial" : "timeout", q.inflight);
+    /* Some batches may already have finished. Validation forbids all source /
+     * destination overlap, so copying the whole request again is idempotent. */
     close_queue();
     *wait_ns = now(CLOCK_MONOTONIC) - start; /* include drain wall time */
     dsa_broken = true;
@@ -342,15 +453,15 @@ static struct pvcp_resp process_request(struct vm *vm, const unsigned char *data
     const struct pvcp_req_hdr *h = (const void *)data;
     const struct pvcp_entry *entries = (const void *)(data + sizeof(*h));
     struct pvcp_resp r = {.magic = htole32(PVCP_MAGIC), .version = htole16(PVCP_VERSION), .seq = h->seq};
-    void *src[PVCP_MAX], *dst[PVCP_MAX];
+    struct batch_stats stats = {0};
     uint64_t start = now(CLOCK_MONOTONIC), cpu_start = now(CLOCK_THREAD_CPUTIME_ID);
     uint64_t bytes = 0, wait = 0;
     unsigned n = le32toh(h->n), status = 1, engine = 0, fallback = 0;
-    if (valid_header(h) && validate(vm, entries, n, src, dst, &bytes)) {
-        if (dsa && run_dsa(src, dst, entries, n, bytes, &wait)) engine = 1;
+    if (valid_header(h) && validate(vm, entries, n, work.src, work.dst, work.destinations, &bytes)) {
+        if (dsa && run_dsa(work.src, work.dst, entries, n, &wait, &stats)) engine = 1;
         else {
             fallback = dsa;
-            for (unsigned i = 0; i < n; i++) nt_copy(src[i], dst[i], le64toh(entries[i].len));
+            for (unsigned i = 0; i < n; i++) nt_copy(work.src[i], work.dst[i], le64toh(entries[i].len));
         }
         status = 0; r.n_done = htole32(n); r.bytes = htole64(bytes);
     } else bytes = 0;
@@ -360,8 +471,9 @@ static struct pvcp_resp process_request(struct vm *vm, const unsigned char *data
     fprintf(logfile, "{\"kind\":\"request\",\"cid\":%u,\"seq\":%u,\"status\":%u,\"entries\":%u,"
             "\"bytes\":%" PRIu64 ",\"engine\":\"%s\",\"fallback\":%u,\"wall_ns\":%" PRIu64
             ",\"cpu_ns\":%" PRIu64 ",\"wait_ns\":%" PRIu64 ",\"t0_ns\":%" PRIu64
-            ",\"t1_ns\":%" PRIu64 "}\n",
-            vm->cid, le32toh(h->seq), status, n, bytes, engine ? "dsa" : "cpu", fallback, wall, cpu, wait, start, start + wall);
+            ",\"t1_ns\":%" PRIu64 ",\"batches\":%u,\"max_inflight_batches\":%u}\n",
+            vm->cid, le32toh(h->seq), status, n, bytes, engine ? "dsa" : "cpu", fallback, wall, cpu, wait,
+            start, start + wall, stats.batches, stats.max_inflight_batches);
     totals.requests++; totals.rejected += status == 1; totals.errors += status == 2;
     totals.bytes += bytes; totals.entries += status ? 0 : n; totals.fallback += fallback;
     totals.wall += wall; totals.cpu += cpu; totals.wait += wait;
@@ -375,10 +487,11 @@ static int vm_index(uint32_t cid)
 }
 static void parse(int argc, char **argv)
 {
-    enum { LISTEN = 1000, CID, VM, MAP, ENGINE, WQ, WAIT, LOG, BANDWIDTH, TIMEOUT };
+    enum { LISTEN = 1000, CID, VM, MAP, ENGINE, WQ, WAIT, LOG, BANDWIDTH, TIMEOUT, MAX_ENTRIES };
     const struct option opts[] = {{"listen",1,0,LISTEN},{"cid",1,0,CID},{"vm",1,0,VM},
         {"map",1,0,MAP},{"engine",1,0,ENGINE},{"wq",1,0,WQ},{"wait",1,0,WAIT},
         {"log",1,0,LOG},{"bandwidth",1,0,BANDWIDTH},{"timeout-ms",1,0,TIMEOUT},
+        {"max-entries",1,0,MAX_ENTRIES},
         {"help",0,0,'h'},{0,0,0,0}};
     int current = -1, c;
     logfile = stdout;
@@ -407,12 +520,18 @@ static void parse(int argc, char **argv)
             if (!logfile) die("open log: %s", strerror(errno));
             break;
         case BANDWIDTH: bandwidth = number(optarg); if (!bandwidth) die("zero bandwidth"); break;
+        case MAX_ENTRIES: {
+            uint64_t n = number(optarg);
+            if (!n || n > PVCP_MAX) die("max-entries must be 1..%u", PVCP_MAX);
+            max_entries = n; break;
+        }
         case TIMEOUT: timeout_ns = number(optarg); if (!timeout_ns || timeout_ns > 3600000) die("invalid timeout");
             timeout_ns *= 1000000; break;
         case 'h':
             puts("pvcopyd --listen vsock:9407 [--listen unix:PATH] --cid CID\n"
                  "  --map GPA:LEN:PATH:OFFSET ... --engine cpu|dsa [--wq /dev/dsa/wq0.0]\n"
-                 "  [--wait sleep|spin] [--bandwidth BYTES_PER_SECOND] [--timeout-ms 30000] [--log FILE]\n"
+                 "  [--max-entries 65536] [--wait sleep|spin] [--bandwidth BYTES_PER_SECOND]\n"
+                 "  [--timeout-ms 30000] [--log FILE]\n"
                  "Multiple VMs: repeat --vm CID --map ...; place each UNIX listener after its --vm.\n"
                  "Use pvmap.py (QMP share=on check) to generate QEMU memfd maps."); exit(0);
         default: die("invalid arguments");
@@ -459,6 +578,9 @@ static void accept_client(struct listener *l)
     int vm = l->vm;
     if (peer.ss_family == AF_VSOCK) vm = vm_index(((struct sockaddr_vm *)&peer)->svm_cid);
     if (vm >= 0) for (unsigned i = 0; i < MAX_CLIENTS; i++) if (clients[i].fd < 0) {
+        unsigned char *data = malloc(sizeof(struct pvcp_req_hdr) + max_entries * sizeof(struct pvcp_entry));
+        if (!data) break;
+        clients[i].data = data; /* malloc guarantees alignment for the wire structs */
         clients[i].fd = fd; clients[i].vm = vm;
         clients[i].used = 0; clients[i].wanted = sizeof(struct pvcp_req_hdr);
         clients[i].sent = sizeof(struct pvcp_resp);
@@ -466,8 +588,15 @@ static void accept_client(struct listener *l)
     }
     close(fd); /* includes unknown guest CIDs */
 }
+static void disconnect_client(struct client *c)
+{
+    close(c->fd); c->fd = -1;
+    free(c->data); c->data = NULL;
+}
 static void read_client(struct client *c)
 {
+    /* Consume exactly one header/body, never bytes from the next request.
+     * Pipelined requests stay in the socket while a reply is partially sent. */
     ssize_t got = recv(c->fd, c->data + c->used, c->wanted - c->used, 0);
     if (got < 0 && (errno == EAGAIN || errno == EINTR)) return;
     if (got <= 0) goto disconnect;
@@ -482,28 +611,30 @@ static void read_client(struct client *c)
     c->sent = 0; c->close_after_reply = bad;
     return;
  disconnect:
-    close(c->fd); c->fd = -1;
+    disconnect_client(c);
 }
 static void write_client(struct client *c)
 {
     ssize_t n = send(c->fd, (char *)&c->reply + c->sent, sizeof(c->reply) - c->sent, MSG_NOSIGNAL);
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
-    if (n <= 0) { close(c->fd); c->fd = -1; return; }
+    if (n <= 0) { disconnect_client(c); return; }
     c->sent += n;
     if (c->sent == sizeof(c->reply)) {
-        if (c->close_after_reply) { close(c->fd); c->fd = -1; return; }
+        if (c->close_after_reply) { disconnect_client(c); return; }
         c->used = 0; c->wanted = sizeof(struct pvcp_req_hdr);
     }
 }
 int main(int argc, char **argv)
 {
     parse(argc, argv);
+    work.src = calloc(max_entries, sizeof(*work.src));
+    work.dst = calloc(max_entries, sizeof(*work.dst));
+    work.destinations = calloc(max_entries, sizeof(*work.destinations));
+    if (!work.src || !work.dst || !work.destinations) die("allocate validation workspace");
     struct sigaction sa = {.sa_handler = stop};
     sigemptyset(&sa.sa_mask); sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
     for (unsigned i = 0; i < MAX_CLIENTS; i++) clients[i].fd = -1;
-    /* Prefault all DSA storage before submission; never reset it in flight. */
-    memset(q.leaf, 0, sizeof(q.leaf)); memset(q.completed, 0, sizeof(q.completed));
     listen_all();
     fprintf(stderr, "pvcopyd: ready (%u VM%s, engine=%s)\n", nvms, nvms == 1 ? "" : "s", dsa ? "dsa" : "cpu");
     while (!stopping) {
@@ -520,7 +651,8 @@ int main(int argc, char **argv)
             }
     }
     close_queue();
-    for (unsigned i = 0; i < MAX_CLIENTS; i++) if (clients[i].fd >= 0) close(clients[i].fd);
+    for (unsigned i = 0; i < MAX_CLIENTS; i++) if (clients[i].fd >= 0) disconnect_client(&clients[i]);
+    free(work.src); free(work.dst); free(work.destinations);
     for (unsigned i = 0; i < nlisten; i++) {
         close(listeners[i].fd);
         if (!strncmp(listeners[i].address, "unix:", 5)) unlink(listeners[i].address + 5);
