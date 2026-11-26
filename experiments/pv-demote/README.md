@@ -1,8 +1,8 @@
 # Guest demotion, explicit promote-back, bulk copy와 node balloon
 
-## 42a. 4 KiB node balloon
+## 42a–42e. 4 KiB node balloon
 
-0001–0005 다음에 `0006-mm-pv-balloon.patch`를 적용한다. 42d에서는 이어서 `0007-mm-pv-reclaim-workqueues.patch`를 적용한다. 단위는 4 KiB page다.
+0001–0005 다음에 `0006-mm-pv-balloon.patch`, `0007-mm-pv-reclaim-workqueues.patch`, `0008-mm-pv-balloon-pressure.patch`를 순서대로 적용한다. 단위는 4 KiB page다.
 
 | `/sys/kernel/mm/pv_balloon/` | 기본값 | 동작 |
 |---|---|---|
@@ -10,7 +10,8 @@
 | `mode_node<N>` | guest | `guest`는 로컬 target을 사용한다. `host`는 SYNC 응답의 flags bit 0이 설정된 경우에만 target을 갱신한다. |
 | `target_node<N>` | 0 | guest mode에서 쓸 수 있는 비동기 목표 크기. host mode에서도 현재 목표를 읽을 수 있다. |
 | `sync_ms` | 100 | host mode 주기 및 실패 후 재시도 간격(ms). 양의 정수. |
-| `node0_after_demote_floor` | -1 | 0→1 demote_all 직후 node 0에 남길 free pages. -1은 끔. |
+| `node0_after_demote_floor` | -1 | node 0의 zone high watermark 합 위에 추가로 남길 page 수. 0 이상이면 0→1 demote_all 직후 이 한도까지 inflate한다. −1이면 추가 floor와 경계 inflate를 끈다. |
+| `pressure_hold_ms` | 1000 | shrinker 또는 OOM notifier가 page를 해제한 node의 inflate 정지 시간(ms). 0이면 바로 재개할 수 있다. |
 | `stats` | 0 | 아래의 공백 구분 숫자 한 줄. 누적 카운터와 node별 현재 상태. |
 
 | E 조건 환경 스위치 (tier-init3 정책은 42c) | 값 | sysfs |
@@ -20,21 +21,27 @@
 | `PV_BALLOON_MODE0` | guest / host | `mode_node0` |
 | `PV_BALLOON_MODE1` | guest / host | `mode_node1` |
 
-`stats`의 처음 18열은 다음 순서다.
+`stats`의 전역 카운터는 42e에서 21열이다. 42a–42d는 처음 18열을 제공한다.
 
 ```text
-inflate_calls inflate_pages inflate_ns inflate_failures deflate_calls deflate_pages deflate_ns discard_requests discard_bytes discard_status1 discard_status2 discard_transport_errors discard_host_ns sync_requests sync_errors demote_pre_deflate_pages demote_post_inflate_pages promotion_nospace_pages
+inflate_calls inflate_pages inflate_ns inflate_failures deflate_calls deflate_pages deflate_ns discard_requests discard_bytes discard_status1 discard_status2 discard_transport_errors discard_host_ns sync_requests sync_errors demote_pre_deflate_pages demote_post_inflate_pages promotion_nospace_pages shrinker_deflate_pages oom_deflate_pages watermark_stops
 ```
 
 이후에는 nid 0부터 `nr_node_ids - 1`까지 **held, returned, pending, target, last_sync_target** 5열씩 이어진다. held = returned + pending이다. 마지막 값은 이 node에 실제 적용한 최근 host target이다. flags가 꺼진 응답은 기존 값을 유지한다. inflate/deflate 횟수는 최대 1024 page씩 처리한 batch 단위이고 inflate_ns는 할당과 DISCARD 응답·재시도에 worker가 쓴 경과 ns를, deflate_ns는 해제 경과 ns를 센다. 할당이 막히면 그 pass에서 멈추고 부분 할당분만 보고한다. DISCARD 요청·bytes에는 재시도가 포함된다. discard_host_ns는 유효한 응답에 실린 host wall ns 합이다. pre/post는 0→1 demote_all 경계에서 실제 해제/할당한 누적 page 수다. promotion_nospace_pages는 node 0이 balloon을 보유할 때 다른 node에서 0으로 NUMA migration을 시도하다 watermark 또는 목적 folio 할당에서 실패한 page 수다.
 
+`shrinker_deflate_pages`와 `oom_deflate_pages`는 각각 NUMA shrinker와 전역 OOM notifier가 실제로 해제한 누적 page 수다. 두 값은 `deflate_pages`에 포함된다. `watermark_stops`는 zone high 합과 floor 때문에 inflate batch가 짧아지거나 demote 직후 inflate가 한도에 도달해 멈춘 횟수다.
+
+42e bzImage로 replay할 때는 이 버전의 `tier-init3.sh`와 `trx3`를 함께 사용한다. 두 도구는 `pressure_hold_ms` 유무로 18열과 21열을 구분한다.
+
 `trx3 balloon-stat OUT`은 monotonic t_ns, stats 전체, guest_wall_ns를 탭으로 구분해 한 줄 append한다. `trx3 balloon-set NODE PAGES OUT`은 같은 행 앞에 요청한 node와 pages를 붙인다. 목표를 줄일 때에는 이미 ACK된 초과분이 풀릴 때까지 기다리며, 미응답 page가 남아 있으면 행의 pending에 표시한다. 목표를 키울 때의 행은 요청 직후 snapshot이다.
 
-**순서와 소유권.** 하나의 ordered workqueue가 node별 pending/returned 목록을 수정한다. 목록 링크는 별도 `struct page`에 있다. DISCARD는 한 node의 오름차순 GPA를 최대 2 MiB씩 합친다. PVCP COPY worker와 socket mutex가 한 스트림의 sequence, 헤더, 응답 및 SYNC 꼬리 전체를 보호한다. 완전한 status 0과 n_done·bytes가 맞을 때만 요청 전체를 returned로 옮긴다. status 1·2, EOF, 잘못된 응답에서는 같은 page 집합을 고정해 두고 다시 보낸다. 호스트가 같은 CID의 이전 처리를 마친 뒤 새 연결의 성공을 응답하므로 재시도한 hole도 안전하게 해제할 수 있다.
+**순서와 소유권.** ordered workqueue가 pending 목록을 소유하고, ACK를 마친 page를 잠금 아래 returned 목록에 추가한다. 목록 링크는 별도 `struct page`에 있다. DISCARD는 한 node의 오름차순 GPA를 최대 2 MiB씩 합친다. PVCP COPY worker와 socket mutex가 한 스트림의 sequence, 헤더, 응답 및 SYNC 꼬리 전체를 보호한다. 완전한 status 0과 n_done·bytes가 맞을 때만 요청 전체를 returned로 옮긴다. status 1·2, EOF, 잘못된 응답에서는 같은 page 집합을 고정해 두고 다시 보낸다. 호스트가 같은 CID의 이전 처리를 마친 뒤 새 연결의 성공을 응답하므로 재시도한 hole도 안전하게 해제할 수 있다.
 
 각 page는 order-0 allocator reference를 보유한다. `__GFP_MOVABLE`는 할당 위치의 migratetype을 정한다. balloon은 LRU나 movable_operations에 page를 등록하지 않으므로 compaction·kswapd·demote_all이 GPA를 바꿀 수 없다. memory hot-remove에서는 해당 block을 offline하기 전에 held page를 ACK와 deflate로 비워야 할 수 있다.
 
-**demote_all.** 0→1 스캔 전 node 0의 LRU page 수와 node 1 free의 차이만큼 node 1 returned를 해제한다. 스캔 중에는 일반 target 조정을 멈춘다. 스캔 뒤 node 0의 free를 batch마다 다시 읽어 floor까지 할당한다. allocator의 per-CPU free 목록을 buddy에 반영한 뒤 경계를 측정한다. host mode에서는 마지막 SYNC를 마치고 sysfs write가 반환한다. 11열의 kernel_ns 및 COPY 차분은 migration 구간이고 trx3의 guest_wall_ns에는 두 balloon 경계가 포함된다. 새 op는 pv_balloon/stats에 계측하며 기존 8열 pv_copy/stats와 14열 bulk_stats의 COPY·migration 계측을 유지한다.
+**Watermark와 reclaim.** 42e의 SYNC `free`는 `max(0, node free − node의 zone high watermark 합)`이다. host headroom은 이 값에서 차감한다. guest는 host와 guest target 양쪽에서 매 inflate batch를 이 여유량으로 제한하며, node 0에는 설정한 floor를 추가로 남긴다. shrinker는 요청받은 node에서 최대 `nr_to_scan`개의 returned page를 해제한다. OOM notifier는 모든 node의 returned page를 해제한다. 두 경로 모두 pending은 ACK까지 유지하고, 해제한 node의 새 할당은 마지막 해제 시점의 `pressure_hold_ms`가 지나야 재개한다.
+
+**demote_all.** 0→1 스캔 전 node 0의 LRU page 수와 node 1에서 high 위로 쓸 수 있는 page 수의 차이만큼 node 1 returned를 해제한다. 스캔 중에는 일반 target 조정을 멈춘다. 스캔 뒤 node 0의 여유량을 batch마다 다시 읽어 high 합 위에 floor를 남긴다. allocator의 per-CPU free 목록을 buddy에 반영한 뒤 경계를 측정한다. host mode에서는 마지막 SYNC를 마치고 sysfs write가 반환한다. 11열의 kernel_ns 및 COPY 차분은 migration 구간이고 trx3의 guest_wall_ns에는 두 balloon 경계가 포함된다. 새 op는 pv_balloon/stats에 계측하며 기존 8열 pv_copy/stats와 14열 bulk_stats의 COPY·migration 계측을 유지한다.
 
 **TCG 재현.** bud04의 42a worktree에서 아래 명령은 sparse memfd 두 개와 최종 static 도구를 사용한다. guest에서 compaction을 요청한 뒤 host가 두 node의 32,768개 held page에 대해 실제 memfd hole과 중복 여부를 확인한다. `checkpoints.json`은 guest가 응답을 기다리는 시점의 `st_blocks`이고, `server.jsonl`에는 이전 연결이 끊긴 뒤의 늦은 punch와 재시도의 PFN 집합 digest가 남는다. 마지막에는 node 0을 실제 할당 실패까지 채우고 lower-tier ext4의 buffered read로 NUMA promotion 공간 부족 카운터도 확인한다.
 
@@ -45,6 +52,8 @@ nice -n 19 taskset -c 24-27 numactl --membind=0 \
     --kernel "$OUT/bzImage" --binaries "$OUT" --bulk-pages 8192 \
     --max-entries 8192 --inflight 4 --out .local/42a/new-balloon-check
 ```
+
+42e fixture는 guest의 `/proc/zoneinfo`에서 zone high 합을 읽어 floor와 SYNC headroom을 확인한다. guest에서 slab reclaim을 호출해 미응답 DISCARD의 pending 유지, 고정 host target 아래의 shrinker 해제와 재할당 간격도 확인한다. bud04에서 42e fixture의 TCG CPU는 24–31, CID는 6400–6499, host port는 9900–9999다.
 
 ## 41a: step 끝 bulk demotion (기본 OFF)
 
@@ -231,7 +240,7 @@ nice -n 19 taskset -c 28-31 numactl --membind=0 experiments/pv-demote/.local/pvc
 |---|---|---|
 | 1 COPY | `{src_gpa,dst_gpa,len}`. 각 범위는 하나의 소속 map 안에 있고, GPA와 len은 4 KiB 정렬, len은 4 KiB..2 MiB. src↔src 공유 허용. dst↔dst, src↔dst 겹침은 전체 요청 거절 | 48 B, `n_done=n`, `bytes=복사 길이 합계` |
 | 2 DISCARD | `{gpa,0,len}`. 각 범위는 하나의 소속 map 안에 있고 4 KiB 정렬, len>0, entry 간 비중첩. 검증 후 파일 offset으로 바꾸어 같은 memfd의 연속 범위를 합쳐 `fallocate(PUNCH_HOLE \| KEEP_SIZE)` | punch가 모두 끝나면 48 B, `n_done=n`, `bytes=요청 길이 합계`. 기존 hole의 재반납도 성공 |
-| 3 SYNC | `n=1..8`. node 번호 순서의 `{free_pages,held_pages,total_pages}`. held는 returned와 pending의 합. VM별로 마지막 표본을 보존 | 48 B, `n_done=n`, `bytes=0`, 이어서 n × 24 B의 `{target_pages,flags,returned_pages_host_view}` |
+| 3 SYNC | `n=1..8`. node 번호 순서의 `{free_pages,held_pages,total_pages}`. 42e의 free_pages는 zone high 합을 뺀 가용 page 수. held는 returned와 pending의 합. VM별로 마지막 표본을 보존 | 48 B, `n_done=n`, `bytes=0`, 이어서 n × 24 B의 `{target_pages,flags,returned_pages_host_view}` |
 
 SYNC의 flags bit 0이 1이면 target을 적용한다. 0이면 guest가 기존 target을 유지한다. 세 번째 열은 host가 마지막으로 관측한 guest의 held 값이다. 반납의 확정은 guest가 DISCARD의 status 0으로 판단한다. deflate는 guest 안에서 일어나고 동일 GPA를 반복해서 punch할 수 있다.
 
@@ -343,7 +352,7 @@ P-bg는 `trx3 run`이 command boundary에서 promotion child와 workload child�
 |---|---|---|---|---|
 | 기존 A, B, C, D, E, P-* | 기존 설정. E는 heavy 명령 다음에만 legacy turn | prealloc on / all | 기존 정책 | 기존 정책 |
 | C + `--pv-42` | 매 step demote_all, DSA, 41 bulk | on / all | balloon off | balloon off |
-| E1 | 매 step demote_all, DSA, 41 bulk | off / none | guest mode. demote 후 free floor 4,096 pages (16 MiB), 다음 명령 직전 target 0 | host mode, free headroom 기본 8,192 pages (32 MiB) |
+| E1 | 매 step demote_all, DSA, 41 bulk | off / none | guest mode. demote 후 floor 4,096 pages (16 MiB), 다음 명령 직전 target 0 | host mode, headroom 기본 8,192 pages (32 MiB). 42e에서 floor와 headroom 모두 zone high 합 위에 남긴다 |
 | E2 | 매 step demote_all, DSA, 41 bulk | off / none | guest mode, floor −1, target 0 유지 | E1과 동일 |
 | 단일 DRAM + `--pv-42` | heavy 명령 tax의 기준 실행 | on, daemon 없음 | host sampler | 없음 |
 
@@ -381,7 +390,7 @@ python3 "$PV_DEMOTE_DIR/pvmem.py" "$RUNS" --out "$RUNS/analysis"
 `make_job`은 42 job에 `/job/pv-42`를 넣고 E1/E2에는 `/job/pv-balloon`도 넣는다. 후자의 열은 `PV_BALLOON PV_BALLOON_NODE0_FLOOR PV_BALLOON_MODE0 PV_BALLOON_MODE1 PV_BALLOON_SET` 순서다. init이 게스트의 `/sys/kernel/mm/pv_balloon/`에 두 mode, node0 target과 floor를 쓴 뒤 enabled를 켠다. E1은 trace gap 대기가 끝나면 `trx3 balloon-set 0 0 /job/out/balloon-set.tsv`를 수행하고 명령을 실행한다. `--balloon-set auto`는 예전 trx3의 미지원 종료 코드 2를 받으면 직접 sysfs 경로를 쓴다. `trx3`와 `sysfs`로 경로를 지정할 수도 있다. 직접 쓰기에서도 returned page의 deflate를 기다리며, pending page의 ack를 기다리느라 명령을 막지 않는다.
 
 - `out/bulk-knobs.txt`, `out/balloon-knobs.txt`, `out/balloon-set-method.txt`에 실제 설정과 E1에서 사용한 setter가 남는다.
-- `out/balloon.tsv`는 ready, pre-command(목표 재설정 직전), start(재설정 직후), end, post-demote, complete마다 한 행이다. `idx phase` 뒤에 커널 stats의 전역 18열, 각 node ID의 held/returned/pending/target/last_sync_target 5열이 따른다. 42 kernel에서는 C의 비활성 상태도 기록한다.
+- `out/balloon.tsv`는 ready, pre-command(목표 재설정 직전), start(재설정 직후), end, post-demote, complete마다 한 행이다. `idx phase` 뒤에 커널 stats의 전역 21열(42a–42d는 18열), 각 node ID의 held/returned/pending/target/last_sync_target 5열이 따른다. 42 kernel에서는 C의 비활성 상태도 기록한다.
 - `result.json.host_memory`에 `backends`, 독립 `samples`, 실제 경계 `boundaries`, daemon `account`, `discard`, `populate` 행이 들어간다. QMP RAMBlock m0/m1의 HVA와 QEMU VMA의 dev/inode를 대조해 `/proc/<qemu-pid>/fd`에서 backend를 찾는다. sampler는 fd마다 100 ms 간격으로 `st_blocks * 512`를 읽는다. PCI hole로 나뉜 복수 GPA map도 같은 inode의 할당을 한 번만 센다. `pv_42_configured`는 ready부터 complete까지 모든 명령의 경계 순서와 실제 bulk/balloon readback을 확인한 결과다. m0가 DRAM, m1이 CXL 역할이다.
 - 42 job에서는 guest 샘플 주기도 100 ms다. host ready·post-demote·complete는 guest 경계에서 내보낸 serial marker에 연결하고 명령 start·end는 trx3 marker에 연결한다. host와 guest의 monotonic 시각은 각각의 구간 안에서 사용한다.
 - 42의 COPY 검증에서는 guest shell이 마지막 stats를 읽고 `SWE_PV_STATS_END`를 보낸 뒤 ext4에 그 값을 쓴다. guest가 읽은 COPY 요청 수를 N이라 하면, 같은 CID의 순서가 보장된 host COPY 로그 중 처음 N건이 `pvcopyd_at_guest_stats`, 나머지가 `pvcopyd_after_guest_stats`다. 처음 N건의 requests/entries/bytes/wall/CPU가 guest와 같고 N번째 COPY의 host 완료 시각이 marker 수신 시각 이하여야 한다. 두 부분의 합과 daemon 전체 total을 대조하고 전체 error/reject/fallback도 검사한다.

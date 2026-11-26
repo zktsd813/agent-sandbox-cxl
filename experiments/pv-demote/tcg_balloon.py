@@ -144,7 +144,7 @@ class BalloonFixture:
             elif rule == "headroom":
                 target, flags = held + max(0, free - value), 1
             elif rule == "full":
-                target, flags = total + 1, 1  # exercise actual allocator exhaustion
+                target, flags = total + 1, 1  # force a short inflate at the guest limit
             elif rule == "fixed":
                 target, flags = value, 1
             else:
@@ -269,20 +269,37 @@ class BalloonFixture:
         set_rows = [list(map(int, line.split()[1:])) for line in output.splitlines()
                     if line.startswith("BAL_SET_ROW ")]
         final = stat_rows[-1][1:-1]
-        if (len(final) != 28 or any(len(r) != 30 for r in stat_rows) or
-                any(len(r) != 32 for r in set_rows) or len(set_rows) < 10):
+        globals_count = len(final) - 2 * 5
+        if (globals_count not in (18, 21) or any(len(r) != len(final) + 2 for r in stat_rows) or
+                any(len(r) != len(final) + 4 for r in set_rows) or len(set_rows) < 10):
             raise ValueError("incorrect trx3 balloon TSV schema")
         if not (final[7] == len(discards) and final[8] == sum(r["bytes"] for r in discards)
                 and final[9:12] == [1, 1, 1] and final[12] == sum(
                     r["wall_ns"] for r in discards if r["status"] != "disconnect")
-                and final[13] == len(syncs) and final[14] == 0 and min(final[15:18]) > 0):
+                and final[13] == len(syncs) and final[14] == 0 and min(final[15:17]) > 0):
             raise ValueError(f"guest and host balloon counters differ: {final}")
+        if globals_count == 21:
+            pages, elapsed_ms = self.markers["pressure-resume"]["args"]
+            if pages != 3072 or elapsed_ms < 990 or final[18] < pages or final[19] or not final[20]:
+                raise ValueError("incorrect shrinker release, hold or watermark accounting")
+        elif not final[17]:
+            raise ValueError("expected a node-0 promotion failure on the pre-watermark kernel")
         post0, post1 = phase_sync[0]["guest"]
-        before_free, before_held = self.markers["demote-start"]["args"]
-        if (abs(post0[0] - 8192) > 64 or before_held - post1[1] != final[15] or
-                post0[1] != final[16] or before_free >= d[2]):
+        before_free, before_held, *shrink_start = self.markers["demote-start"]["args"]
+        shrink_during = 0
+        if globals_count == 21:
+            shrink_during = self.markers["demote-done"]["args"][3] - shrink_start[0]
+        # The SYNC snapshot precedes demote-done. Reclaim can release pages
+        # on either node before SYNC, and can continue until the guest reads stats.
+        shrink0 = final[16] - post0[1]
+        shrink1 = before_held - final[15] - post1[1]
+        if (min(shrink0, shrink1) < 0 or shrink0 + shrink1 > shrink_during or
+                post0[0] + 64 < 8192 or (not shrink0 and post0[0] > 8192 + 64) or
+                before_free >= d[2]):
             raise ValueError("pre/post demote held, free or floor mismatch at the kernel boundary")
-        if any(final[i] for i in (18, 19, 20, 23, 24, 25)) or final[1] != final[5]:
+        node0 = final[globals_count:globals_count+5]
+        node1 = final[globals_count+5:]
+        if any(node0[:3] + node1[:3]) or final[1] != final[5]:
             raise ValueError("held pages survived final drain")
         return dict(st_blocks=blocks, counters=final, syncs=len(syncs), discards=len(discards),
                     copies=len(copies), idle_sync_ms=periods, after_demote_sync=phase_sync[0]["guest"],

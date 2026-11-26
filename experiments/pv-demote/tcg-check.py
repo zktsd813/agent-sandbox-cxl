@@ -439,13 +439,16 @@ def main():
     parser.add_argument("--out", type=Path)
     parser.add_argument("--local", type=Path, default=Path(".local/39c"))
     args = parser.parse_args()
+    pressure_fixture = (args.mode == "balloon" and 6400 <= args.cid <= 6499
+                        and 9900 <= args.port <= 9999)
     if args.mode == "balloon":
         if args.accel != "tcg" or args.gate_requests != 1 or args.replay_policy or args.huge or args.promote:
             parser.error("balloon uses its own TCG workload and synchronous control records")
-        if not (6100 <= args.cid <= 6199 and 9600 <= args.port <= 9699):
-            parser.error("balloon fixture requires CID 6100..6199 and port 9600..9699")
-        if not set(os.sched_getaffinity(0)) <= set(range(24, 28)):
-            parser.error("balloon fixture requires CPU24-27")
+        legacy_range = 6100 <= args.cid <= 6199 and 9600 <= args.port <= 9699
+        if not (legacy_range or pressure_fixture):
+            parser.error("use the 42a (6100..6199/9600..9699) or 42e (6400..6499/9900..9999) CID/port range")
+        if legacy_range and not set(os.sched_getaffinity(0)) <= set(range(24, 28)):
+            parser.error("the 42a balloon fixture requires CPU24-27")
         args.tcg_notify = True
     if (args.bulk_pages != 0 and not 512 <= args.bulk_pages <= 262144 or
             not 1 <= args.max_entries <= 65536 or not 1 <= args.inflight <= 64):
@@ -473,10 +476,11 @@ def main():
         parser.error("workload MiB must be 1..1024")
     directory = (args.out or args.local / (f"tcg-{args.mode}" + ("-huge" if args.huge else ""))).resolve()
     directory.mkdir(parents=True, exist_ok=False)
-    # Keep staging copies and filesystem preparation on the build CPUs;
-    # QEMU and its server retain the invoking TCG affinity (CPU24-27 for 42a).
+    # 42e stages and runs on the invoking TCG CPUs. Earlier fixtures stage
+    # on their build CPUs and then restore the TCG affinity.
     tcg_cpus = os.sched_getaffinity(0)
-    os.sched_setaffinity(0, range(8, 16))
+    if not pressure_fixture:
+        os.sched_setaffinity(0, range(8, 16))
     try:
         (directory / "preparation-status.json").write_text(json.dumps(dict(
             cpus=sorted(os.sched_getaffinity(0)), nice=os.getpriority(os.PRIO_PROCESS, 0))))

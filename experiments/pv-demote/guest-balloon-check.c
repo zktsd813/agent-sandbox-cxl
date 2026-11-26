@@ -2,6 +2,7 @@
 /* Boots as part of guest-check with anon/shmem/ext4 patterns live throughout. */
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/mempolicy.h>
 #include <stdarg.h>
 #include <string.h>
@@ -97,6 +98,31 @@ static unsigned long free_pages(int node)
 	return 0;
 }
 
+/* Match the SYNC ABI using the guest's independently exported watermarks. */
+static unsigned long sync_free_pages(int node)
+{
+	unsigned long free = free_pages(node), high = 0, pages;
+	char line[160];
+	int nid = -1;
+	FILE *file;
+
+	if (snap.nr_counters < BAL_COUNTERS)
+		return free;
+	file = fopen("/proc/zoneinfo", "r");
+	if (!file)
+		fail("zoneinfo");
+	while (fgets(line, sizeof(line), file)) {
+		if (sscanf(line, "Node %d, zone", &nid) == 1)
+			continue;
+		if (nid == node && sscanf(line, " high %lu", &pages) == 1)
+			high += pages;
+	}
+	fclose(file);
+	if (!high)
+		fail("missing zone high watermarks");
+	return free > high ? free - high : 0;
+}
+
 static void touch_free_memory(int node)
 {
 	unsigned long free = free_pages(node), mask = 1UL << node;
@@ -135,6 +161,55 @@ static void wait_counter(enum balloon_counter counter, unsigned long long min)
 	fail("counter deadline");
 }
 
+/* A slab drop in this guest runs the registered shrinkers on each node.
+ * Node 1 is the only one with returned pages, and its host target stays set.
+ */
+static void check_pressure_hold(void)
+{
+	unsigned long long pages = snap.nodes[1].returned;
+	unsigned long long before = snap.counters[BAL_SHRINKER_DEFLATE];
+	unsigned long long alloc = snap.counters[BAL_INFLATE_PAGES];
+	unsigned long long syncs = snap.counters[BAL_SYNC_REQUESTS];
+	struct timespec start, end;
+	long elapsed_ms;
+
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	setting("/proc/sys/vm/drop_caches", "2");
+	read_stats();
+	if (snap.nodes[1].held || snap.nodes[1].target != pages ||
+	    snap.counters[BAL_SHRINKER_DEFLATE] - before != pages)
+		fail("shrinker release under fixed host target");
+	wait_counter(BAL_INFLATE_PAGES, alloc + 1);
+	clock_gettime(CLOCK_MONOTONIC, &end);
+	elapsed_ms = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
+	if (elapsed_ms < 990 || snap.counters[BAL_SYNC_REQUESTS] == syncs)
+		fail("host target regrew during pressure hold");
+	wait_state(1, pages);
+	mark("pressure-resume %llu %ld", pages, elapsed_ms);
+}
+
+static void check_target_floor(void)
+{
+	unsigned long long allocated, stops;
+	char floor[32];
+
+	/* Isolate node 0 and reserve more than its capacity. A regular target
+	 * increase must now stop without allocating even a single page.
+	 */
+	setting("mode_node1", "guest");
+	target(1, 0);
+	wait_state(1, 0);
+	snprintf(floor, sizeof(floor), "%ld", LONG_MAX);
+	setting("node0_after_demote_floor", floor);
+	read_stats();
+	allocated = snap.counters[BAL_INFLATE_PAGES];
+	stops = snap.counters[BAL_WATERMARK_STOPS];
+	target(0, snap.nodes[0].held + 1024);
+	wait_counter(BAL_WATERMARK_STOPS, stops + 1);
+	if (snap.counters[BAL_INFLATE_PAGES] != allocated)
+		fail("target consumed the node-0 reserve");
+}
+
 static void fault(const char *kind, enum balloon_counter counter)
 {
 	read_stats();
@@ -155,6 +230,8 @@ static void fault(const char *kind, enum balloon_counter counter)
 	/* The host receives the retry, withholds its ACK, and acknowledges this
 	 * marker. Inspect the guest again while the transport is blocked. */
 	mark("%s-held %llu %llu %llu %llu", kind, n->held, n->returned, n->pending, n->target);
+	if (snap.nr_counters == BAL_COUNTERS && !strcmp(kind, "partial"))
+		setting("/proc/sys/vm/drop_caches", "2");
 	read_stats();
 	if (snap.nodes[0].held != 1024 || snap.nodes[0].pending != 1024)
 		fail("pending deflated during retry");
@@ -251,19 +328,21 @@ int balloon_checks(int diskfd, unsigned char *disk, size_t bytes)
 	wait_state(1, 3072);
 	if (snap.nodes[0].target || snap.nodes[1].last_sync_target != 3072)
 		fail("fixed target or guest-mode isolation");
+	if (snap.nr_counters == BAL_COUNTERS)
+		check_pressure_hold();
 	mark("host-clear");
 	wait_counter(BAL_SYNC_REQUESTS, snap.counters[BAL_SYNC_REQUESTS] + 3);
 	if (snap.nodes[1].target != 3072 || snap.nodes[1].held != 3072)
 		fail("clear flags bit changed guest target");
 
-	headroom = free_pages(1) - 4096;
+	headroom = sync_free_pages(1) - 4096;
 	mark("host-headroom %lu", headroom);
 	for (i = 0; i < 3000; i++) {
 		read_stats();
 		struct balloon_node_stats *n = &snap.nodes[1];
 		if (n->held == n->target && n->returned == n->held &&
 		    n->target == n->last_sync_target && n->target > 3072 &&
-		    labs((long)free_pages(1) - (long)headroom) < 256)
+		    labs((long)sync_free_pages(1) - (long)headroom) < 256)
 			break;
 		usleep(10000);
 	}
@@ -275,7 +354,7 @@ int balloon_checks(int diskfd, unsigned char *disk, size_t bytes)
 	mark("host-full");
 	setting("sync_ms", "60000");
 	wait_counter(BAL_INFLATE_FAILURES, failures + 1);
-	free1 = free_pages(1);
+	free1 = sync_free_pages(1);
 	if (free1 >= 4096 || snap.nodes[1].held < 32768)
 		fail("destination not under balloon pressure");
 	/* Settle the final (possibly short) allocated batch before demote. */
@@ -286,22 +365,27 @@ int balloon_checks(int diskfd, unsigned char *disk, size_t bytes)
 	if (snap.nodes[1].pending)
 		fail("final allocation not acknowledged");
 	setting("node0_after_demote_floor", "8192");
+	read_stats();
 	requests = snap.counters[BAL_SYNC_REQUESTS];
-	mark("demote-start %lu %llu", free1, snap.nodes[1].held);
+	mark("demote-start %lu %llu %llu", free1, snap.nodes[1].held,
+	     snap.counters[BAL_SHRINKER_DEFLATE]);
 	if (system("/trx3 demote-all 0 0 1 0 /tmp/demote-balloon.tsv"))
 		fail("trx3 demote-all");
 	read_stats();
-	free0 = free_pages(0);
+	free0 = sync_free_pages(0);
 	printf("BAL_FLOOR free=%lu target=%lu sync_before=%llu sync_after=%llu\n",
 	       free0, floor, requests, snap.counters[BAL_SYNC_REQUESTS]);
 	if (!snap.counters[BAL_PRE_DEFLATE] || !snap.counters[BAL_POST_INFLATE] ||
 	    snap.counters[BAL_SYNC_REQUESTS] != requests + 1 || snap.nodes[0].pending ||
 	    !snap.nodes[0].returned)
 		fail("demote boundaries or post-demote free floor");
-	mark("demote-done %lu %llu %llu", free0, snap.counters[BAL_PRE_DEFLATE],
-	     snap.counters[BAL_POST_INFLATE]);
+	mark("demote-done %lu %llu %llu %llu", free0, snap.counters[BAL_PRE_DEFLATE],
+	     snap.counters[BAL_POST_INFLATE], snap.counters[BAL_SHRINKER_DEFLATE]);
 	log_stats();
-	promotion_pressure(diskfd, disk, bytes);
+	if (snap.nr_counters < BAL_COUNTERS)
+		promotion_pressure(diskfd, disk, bytes);
+	else
+		check_target_floor();
 	target(0, 0);
 	wait_state(0, 0);
 	setting("enabled", "0");

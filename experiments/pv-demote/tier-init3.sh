@@ -31,6 +31,8 @@ fi
 pv_fail() { echo SWE_PV_FAILED; $B poweroff -f; exit 1; }
 PV=/sys/kernel/mm/pv_copy
 BAL=/sys/kernel/mm/pv_balloon
+BAL_GLOBALS=18
+[ ! -f "$BAL/pressure_hold_ms" ] || BAL_GLOBALS=21
 SAMPLE_MS=500
 if [ -f $J/pv-42 ]; then
   SAMPLE_MS=100
@@ -64,7 +66,7 @@ if [ "$PV_BALLOON" = 1 ]; then
   echo 1 > "$BAL/enabled" || pv_fail
 fi
 if [ -f $J/pv-42 ] && [ -r "$BAL/enabled" ]; then
-  for knob in enabled mode_node0 mode_node1 node0_after_demote_floor sync_ms; do
+  for knob in enabled mode_node0 mode_node1 node0_after_demote_floor sync_ms pressure_hold_ms; do
     [ -f "$BAL/$knob" ] || continue
     read actual < "$BAL/$knob" || pv_fail
     echo "$knob $actual" >> $J/out/balloon-knobs.txt
@@ -86,7 +88,8 @@ balloon_zero() {
   echo 0 > "$BAL/target_node0" || pv_fail
   # Match trx3's fence. Only acknowledged pages can return to the allocator.
   while :; do
-    $B awk 'NF<23 || $22!=0 {exit 1} $19>0 && $20>0 {exit 3} END {if (NR!=1) exit 1}' "$BAL/stats" && break
+    $B awk -v g="$BAL_GLOBALS" 'NF<g+5 || (NF-g)%5 || $(g+4)!=0 {exit 1}
+      $(g+1)>0 && $(g+2)>0 {exit 3} END {if (NR!=1) exit 1}' "$BAL/stats" && break
     [ "$?" = 3 ] || pv_fail
     $B sleep 0.001
   done
@@ -95,16 +98,16 @@ balloon_zero() {
 
 balloon_snap() {
   [ -r "$BAL/stats" ] || { [ "$PV_BALLOON" = 0 ] || pv_fail; return; }
-  # 42a stats is one snapshot: 18 global counters, then five gauges per node ID.
-  $B awk -v idx="$1" -v phase="$2" -v header="$3" '
+  $B awk -v idx="$1" -v phase="$2" -v header="$3" -v g="$BAL_GLOBALS" '
     NF {
-      if (NR != 1 || NF < 23 || (NF-18)%5) exit 1
+      if (NR != 1 || NF < g+5 || (NF-g)%5) exit 1
       for (i=1; i<=NF; i++) if ($i !~ /^[0-9]+$/) exit 1
       if (header) {
         printf "idx\tphase\tinflate_calls\tinflate_pages\tinflate_ns\tinflate_failures\tdeflate_calls\tdeflate_pages\tdeflate_ns"
         printf "\tdiscard_requests\tdiscard_bytes\tdiscard_status1\tdiscard_status2\tdiscard_transport_errors\tdiscard_host_ns"
         printf "\tsync_requests\tsync_errors\tdemote_pre_deflate_pages\tdemote_post_inflate_pages\tpromotion_nospace"
-        for (n=0; n<(NF-18)/5; n++)
+        if (g==21) printf "\tshrinker_deflate_pages\toom_deflate_pages\twatermark_stops"
+        for (n=0; n<(NF-g)/5; n++)
           printf "\tn%d_held\tn%d_returned\tn%d_pending\tn%d_target\tn%d_last_sync_target",n,n,n,n,n
         printf "\n"
       }

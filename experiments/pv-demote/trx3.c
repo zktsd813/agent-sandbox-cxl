@@ -304,7 +304,7 @@ static int balloon_main(int argc, char **argv, int set) {
   long long finish = now_ns();
   if (set) fprintf(out, "%lu\t%lu\t", node, pages);
   fprintf(out, "%lld", start);
-  for (int i = 0; i < BAL_COUNTERS; i++) fprintf(out, "\t%llu", snap.counters[i]);
+  for (int i = 0; i < snap.nr_counters; i++) fprintf(out, "\t%llu", snap.counters[i]);
   for (size_t i = 0; i < snap.count; i++) {
     struct balloon_node_stats *n = &snap.nodes[i];
     fprintf(out, "\t%llu\t%llu\t%llu\t%llu\t%llu",

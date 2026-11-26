@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 #define BALLOON_DIR "/sys/kernel/mm/pv_balloon/"
 
@@ -13,7 +14,8 @@ enum balloon_counter {
 	BAL_DEFLATE_CALLS, BAL_DEFLATE_PAGES, BAL_DEFLATE_NS, BAL_DISCARD_REQUESTS,
 	BAL_DISCARD_BYTES, BAL_STATUS1, BAL_STATUS2, BAL_DISCARD_TRANSPORT_ERRORS,
 	BAL_DISCARD_HOST_NS, BAL_SYNC_REQUESTS, BAL_SYNC_ERRORS, BAL_PRE_DEFLATE,
-	BAL_POST_INFLATE, BAL_PROMOTION_NOSPACE, BAL_COUNTERS
+	BAL_POST_INFLATE, BAL_PROMOTION_NOSPACE, BAL_SHRINKER_DEFLATE, BAL_OOM_DEFLATE,
+	BAL_WATERMARK_STOPS, BAL_COUNTERS
 };
 
 struct balloon_node_stats {
@@ -22,6 +24,7 @@ struct balloon_node_stats {
 
 struct balloon_snapshot {
 	unsigned long long counters[BAL_COUNTERS];
+	int nr_counters;
 	struct balloon_node_stats *nodes;
 	size_t count;
 };
@@ -36,7 +39,11 @@ static int read_balloon_stats(struct balloon_snapshot *s)
 
 	if (!file)
 		return -1;
-	for (int i = 0; i < BAL_COUNTERS; i++)
+	/* The pressure knob and the three additional counters arrived together. */
+	if (!s->nr_counters)
+		s->nr_counters = access(BALLOON_DIR "pressure_hold_ms", F_OK) == 0 ?
+				 BAL_COUNTERS : BAL_PROMOTION_NOSPACE + 1;
+	for (int i = 0; i < s->nr_counters; i++)
 		if (fscanf(file, "%llu", &s->counters[i]) != 1)
 			goto invalid;
 	while ((fields = fscanf(file, "%llu%llu%llu%llu%llu", &node.held, &node.returned,
