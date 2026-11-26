@@ -336,6 +336,90 @@ P-sync는 demote 직후 post-demote boundary를 찍고 같은 LLM 대기 안에�
 
 P-bg는 `trx3 run`이 command boundary에서 promotion child와 workload child를 생성한다. 첫 명령에는 이전 demotion이 없어 promotion하지 않는다. command 종료는 workload 종료시각이고, promotion이 남았으면 **다음 demote_all 전에 fence**한다(이전 반환 집합을 실행 중에 reset하지 않는다). `bg-overlap.tsv`는 command/promote 시작·끝, 교집합 ns, command 이후 tail ns를 남긴다. promotion은 workload process group 밖이라 workload timeout이 복사 중 process를 죽이지 않는다. 마지막 명령 뒤에도 demotion을 수행하며, P-bg에는 다음 명령이 없어 마지막 반환은 하지 않는다. P-sync는 마지막 promotion까지 한다. 최종 maintenance는 replay 시간에 포함된다.
 
+## 42. 탄력 조건과 tier별 host 실제 메모리
+
+소유 세션의 `experiments/tier-ratio/tier.py` 개인 복사본에 `tier-ratio-42.patch`를 적용한다. 기준 SHA256은 `dfeeed06a0f9f6579a6bc9d3e2a4a78eee9e62f98ec8fae414bb66daaa0b8b70`이다. 이 파일에는 40 이후의 queue, pagecache 및 mapfile 변경이 들어 있다.
+
+| tier.py 조건 | demote와 host 복사 | memfd / daemon populate | node 0 | node 1 |
+|---|---|---|---|---|
+| 기존 A, B, C, D, E, P-* | 기존 설정. E는 heavy 명령 다음에만 legacy turn | prealloc on / all | 기존 정책 | 기존 정책 |
+| C + `--pv-42` | 매 step demote_all, DSA, 41 bulk | on / all | balloon off | balloon off |
+| E1 | 매 step demote_all, DSA, 41 bulk | off / none | guest mode. demote 후 free floor 4,096 pages (16 MiB), 다음 명령 직전 target 0 | host mode, free headroom 기본 8,192 pages (32 MiB) |
+| E2 | 매 step demote_all, DSA, 41 bulk | off / none | guest mode, floor −1, target 0 유지 | E1과 동일 |
+| 단일 DRAM + `--pv-42` | heavy 명령 tax의 기준 실행 | on, daemon 없음 | host sampler | 없음 |
+
+42 비교의 C·E1·E2는 모두 `bulk_pages=65536 max_entries=65536 inflight=1`이다. E1/E2는 42 설정을 자동 선택한다. `grid.conditions`나 명시적 `runs` 목록에 E1/E2가 있으면 같은 계획의 C와 단일 DRAM 기준에도 `--pv-42`가 적용된다. 기존 C를 단독 실행하거나 기존 grid를 다시 돌리면 종전 설정을 쓴다. 결과 디렉터리 이름에는 42 기준, node1-full, E headroom 및 E1 setter 설정이 구별된다.
+
+`--node1-full`을 주면 node 1에 `vm_mib` 전체를 배정한다. 예를 들어 `--vm-mib 2048 --node0-mib 256`은 기본 256+1792 MiB, full은 256+2048 MiB다. `result.json`의 `vm_mib`는 trace 데이터 기준 크기이고 `gpa_ram_mib`는 두 RAM 객체 크기의 합이다. grid가 만드는 단일 DRAM 기준은 원래 데이터 크기를 쓴다.
+
+**병합 후 실행 예.** Claude가 결정할 42 병합 worktree를 아래에서는 `42m`으로 가정한다. `PV_DEMOTE_DIR`과 각 실행의 `--pv-dir`은 모두 그 worktree의 `experiments/pv-demote`를 가리킨다. 병합본의 `.local/{trx3,pvcopyd}`, `tier-init3.sh`, `pvmap.py`를 함께 사용한다. `KERNEL42`는 같은 병합의 0001–0006을 적용한 bzImage 위치로 지정한다. 다음은 tier-ratio 소유 세션의 별도 checkout 루트에서 실행하는 예다.
+
+```sh
+MERGE=/home/ijkim/agent-sandbox-cxl-wt/42m
+export PV_DEMOTE_DIR="$MERGE/experiments/pv-demote"
+KERNEL42="$MERGE/.local/42a/out/bzImage"
+PATCH42="$PV_DEMOTE_DIR/tier-ratio-42.patch"
+sha256sum experiments/tier-ratio/tier.py
+git apply --check "$PATCH42" && git apply "$PATCH42"
+
+TIER=experiments/tier-ratio/tier.py
+RUNS="$PWD/.local/pv42-gson"
+TRACE=google__gson-1100
+python3 "$TIER" run "$TRACE" --kernel "$KERNEL42" --pv-dir "$PV_DEMOTE_DIR" \
+  --vm-mib 2048 --node0-mib 2048 --pv-42 --out "$RUNS/DRAM"
+for condition in C E1 E2; do
+  python3 "$TIER" run "$TRACE" --kernel "$KERNEL42" --pv-dir "$PV_DEMOTE_DIR" \
+    --vm-mib 2048 --node0-mib 256 --node1-full --pv-condition "$condition" --pv-42 \
+    --headroom-mib 32 --guest-cid 6220 --pv-port 9720 --out "$RUNS/$condition"
+done
+python3 "$PV_DEMOTE_DIR/pvmem.py" "$RUNS" --out "$RUNS/analysis"
+```
+
+실기 기본값은 vCPU 20–27, VMM 28–29, pvcopyd 30, `--pv-wait sleep`, `--gap-cap 2.0`, `--timeout 900`이다. E에서는 daemon 준비 뒤 `headroom CID 1 PAGES`를 보내고 마지막 `ok`를 받아야 QMP `cont`를 보낸다. `--headroom-mib` 1 MiB는 256개의 4 KiB page다.
+
+### guest 경계와 결과 파일
+
+`make_job`은 42 job에 `/job/pv-42`를 넣고 E1/E2에는 `/job/pv-balloon`도 넣는다. 후자의 열은 `PV_BALLOON PV_BALLOON_NODE0_FLOOR PV_BALLOON_MODE0 PV_BALLOON_MODE1 PV_BALLOON_SET` 순서다. init이 게스트의 `/sys/kernel/mm/pv_balloon/`에 두 mode, node0 target과 floor를 쓴 뒤 enabled를 켠다. E1은 trace gap 대기가 끝나면 `trx3 balloon-set 0 0 /job/out/balloon-set.tsv`를 수행하고 명령을 실행한다. `--balloon-set auto`는 예전 trx3의 미지원 종료 코드 2를 받으면 직접 sysfs 경로를 쓴다. `trx3`와 `sysfs`로 경로를 지정할 수도 있다. 직접 쓰기에서도 returned page의 deflate를 기다리며, pending page의 ack를 기다리느라 명령을 막지 않는다.
+
+- `out/bulk-knobs.txt`, `out/balloon-knobs.txt`, `out/balloon-set-method.txt`에 실제 설정과 E1에서 사용한 setter가 남는다.
+- `out/balloon.tsv`는 ready, pre-command(목표 재설정 직전), start(재설정 직후), end, post-demote, complete마다 한 행이다. `idx phase` 뒤에 커널 stats의 전역 18열, 각 node ID의 held/returned/pending/target/last_sync_target 5열이 따른다. 42 kernel에서는 C의 비활성 상태도 기록한다.
+- `result.json.host_memory`에 `backends`, 독립 `samples`, 실제 경계 `boundaries`, daemon `account`, `discard`, `populate` 행이 들어간다. QMP RAMBlock m0/m1의 HVA와 QEMU VMA의 dev/inode를 대조해 `/proc/<qemu-pid>/fd`에서 backend를 찾는다. sampler는 fd마다 100 ms 간격으로 `st_blocks * 512`를 읽는다. PCI hole로 나뉜 복수 GPA map도 같은 inode의 할당을 한 번만 센다. `pv_42_configured`는 ready부터 complete까지 모든 명령의 경계 순서와 실제 bulk/balloon readback을 확인한 결과다. m0가 DRAM, m1이 CXL 역할이다.
+- 42 job에서는 guest 샘플 주기도 100 ms다. host ready·post-demote·complete는 guest 경계에서 내보낸 serial marker에 연결하고 명령 start·end는 trx3 marker에 연결한다. host와 guest의 monotonic 시각은 각각의 구간 안에서 사용한다.
+- 42의 COPY 검증에서는 guest shell이 마지막 stats 한 줄을 읽고 즉시 `SWE_PV_STATS_END`를 보낸 뒤 ext4에 그 값을 쓴다. host가 이 marker를 받은 후 **시작**한 COPY는 `pvcopyd_after_guest_stats`에 기록한다. 그 밖의 요청 합계인 `pvcopyd_at_guest_stats`와 guest의 requests/entries/bytes/wall/CPU를 일치시킨다. 두 부분의 합은 daemon 전체 total과 같아야 하며 daemon 전체의 error/reject/fallback 검사도 적용한다. 이 구분은 guest 파일 쓰기나 sync 중 추가 kswapd COPY가 생길 때 필요하다.
+
+### pvmem 결과 읽기
+
+| 파일 | 값과 단위 |
+|---|---|
+| `summary.csv`, `summary.md` | trace × 조건별 유효 반복 중앙값. tier별 host 할당과 guest used의 GiB·s, 평균·최대 GiB, 주소 용량 및 용량−할당. 두 sampler의 평균도 비교 가능 |
+| `runs.csv` | 개별 반복과 경로, 유효성, DRAM 기준 heavy tax, 전체 replay 초, guest kernel·daemon·vCPU CPU 초, balloon과 host 작업 비용 |
+| `boundaries.csv`, `boundaries.md` | step별 host account 보간값, marker에서 직접 읽은 memfd 할당, guest used, balloon의 held/returned/pending/target, guest used−held, 반납 후 용량(주소 용량−returned)과 그 용량에서 host 실제 할당을 뺀 값 |
+| `commands.csv`, `commands.md` | 명령의 RC, heavy 여부, DRAM 대비 wall tax, 명령 시작 후 최대 100 ms의 guest pgfault와 tier별 host 순할당 변화율(MiB/s) |
+
+host 적분은 ready부터 complete까지 선형 보간하고 최대는 그 구간의 관측 최대다. daemon account가 양 끝을 덮으면 그 값을 쓰고, 그렇지 않으면 독립 fd sampler를 쓴다. 각 tier의 `source`에 선택이 남는다. guest used는 기존 `MemTotal − MemFree`라서 guest가 쥔 balloon page도 포함한다. 주소 용량은 backend 크기다. C에서는 prealloc으로 이 크기만큼 실제 할당이 관측된다. 결측치는 CSV의 빈칸과 Markdown의 NA로 표시한다.
+
+`runs.csv`는 실패한 실행도 보존한다. 종료 코드가 trace와 다르거나, guest serial/dmesg에서 kernel panic·BUG·general protection fault, trx/PID 1의 SIGSEGV, `pv_copy_workfn` reclaim 경고가 확인되면 `replay_issue`에 근거를 기록하고 집계에서 제외한다. 경계와 명령 상세에는 원래 실행 경로와 `valid`가 있어 같은 rep 번호를 쓴 실행을 찾을 수 있다.
+
+비용 기본 열은 replay 구간이다. `vm_` 열은 guest 누적 카운터의 부팅~complete 또는 daemon 전체 로그를 사용해 초기 inflate 비용도 보인다. DISCARD는 완료 시각 기준 요청 수, 처리한 bytes, host 요청 wall 및 punch 시간이다. populate는 COPY 직전 dst 시간이며 src 시간도 별도 열에 있다. 명령 시작 시점의 refault 지표는 명령 첫 100 ms 또는 더 짧은 명령 전체를 쓴다. 긴 명령의 guest pgfault는 누적 vmstat 보간, 짧은 명령은 trx3의 명령 delta다. 이 값은 guest 전체 fault이고 host 순할당 변화율에는 동시 DISCARD도 반영된다. EPT fault 자체를 세려면 KVM에서 추가 계측해야 한다.
+
+guest kernel CPU는 guest 전체 system ticks, pvcopyd CPU는 해당 PID의 user+system ticks, vCPU CPU는 동일 thread의 user+system ticks 차분이다. 각각 실제 clock tick 주파수를 사용한다. COPY 요청 CPU 합도 별도 제공한다. heavy tax는 기존 pvreport의 동일 trace/image/kernel/VM 기준 및 DRAM CPU 가중치를 쓴다. 동일 trace에 42와 종전 DRAM 실행이 모두 있으면 해당 측정 설정의 기준을 우선한다. 사용한 기준은 `tax_reference_source`에 남는다.
+
+**bud04 기능 시험 재현.** 42c worktree에서 아래처럼 새 출력 디렉터리를 지정한다. 시험이 preimage와 binary를 복사하고 패치를 적용한 모듈 전체를 import한다. TCG fixture는 host NUMA 0의 두 memfd와 CPU copy engine을 사용한다.
+
+```sh
+PV=experiments/pv-demote
+nice -n 19 taskset -c 16-23 numactl --membind=0 python3 "$PV/test_tier42.py" \
+  --out .local/42c/new-tcg --kernel ../42a/.local/42a/out/bzImage \
+  --trx ../42a/.local/42a/out/trx3 --daemon ../42b/.local/42b/out/pvcopyd \
+  --tcg C E1 E2 DRAM --heavy -v
+nice -n 19 taskset -c 16-23 numactl --membind=0 python3 "$PV/test_pvmem.py" \
+  --fixtures .local/42c/new-fixtures -v
+nice -n 19 taskset -c 16-23 numactl --membind=0 python3 "$PV/pvmem.py" \
+  .local/42c/new-fixtures --out .local/42c/new-analysis
+```
+
+`--heavy`는 guest가 demote된 파일의 SHA256을 64회 검증하는 명령을 실행한다. DRAM 기준과 함께 돌리면 원래 기준인 CPU 1초로 heavy tax가 실제 집계되는지 검사하고 같은 출력 디렉터리 아래 `analysis/`를 만든다. 기본 기능 trace는 파일 복사와 전 바이트 비교를 수행한다.
+
 ## tier.py 제안 patch (소유 세션만 적용)
 
 `tier-ratio-40.patch`는 **39c `tier-ratio.patch`가 이미 적용된 tier.py + 소유 세션의 queue no-lock 수정** 위의 incremental patch다. 최초 요청의 preimage는 `33867af30696600026e2bac4adb4298df34d4ffee25548d80b9e7c321db8db18`이었다. 작업 중 소유 세션이 QMP socket을 짧은 /tmp 경로로 바꿨으므로 그 변경을 보존해 다시 만들었다. **40b 최종 preimage SHA256** (2026-11-25 09:36 확인):

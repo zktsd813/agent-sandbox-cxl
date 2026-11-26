@@ -1,0 +1,609 @@
+--- a/experiments/tier-ratio/tier.py
++++ b/experiments/tier-ratio/tier.py
+@@ -29,10 +29,13 @@
+ import queue as queue_mod  # the module; queue() below is the plan runner
+ from pathlib import Path
+ import random
++import re
+ import shlex
+ import shutil
++import socket
+ import subprocess
+ import sys
++import tempfile
+ import threading
+ import time
+ 
+@@ -60,7 +63,8 @@
+ HMAT = {0: (119, "116G"), 1: (661, "10G")}
+ SLIT_01 = 14
+ PV_PORT = 9407
+-PV_DSA = ("C", "E", "P-sync", "P-bg")
++PV_ELASTIC = ("E1", "E2")
++PV_DSA = ("C", "E", "P-sync", "P-bg", *PV_ELASTIC)
+ PV_OFFLOAD = (*PV_DSA, "D")
+ PV_PROMOTE = ("P-sync", "P-bg", "P-sync-cpu", "P-bg-cpu")
+ NET = "10.0.2.15/24 10.0.2.2 10.0.2.3"  # QEMU user networking (slirp)
+@@ -158,7 +162,7 @@
+ PAGECACHE_LAYOUT = '  echo "pagecache_promotion $($B cat /sys/kernel/mm/numa/pagecache_promotion 2>/dev/null)"'
+ 
+ 
+-def make_job(entry, image, directory, gap_cap, timeout, mode, max_commands=None, turnend=0, heavy=(), pv_condition=None, drop_clean=0, pv_dir=None, promote_max_pages=0, pagecache_promotion=0, mapfile_promotion=0):
++def make_job(entry, image, directory, gap_cap, timeout, mode, max_commands=None, turnend=0, heavy=(), pv_condition=None, drop_clean=0, pv_dir=None, promote_max_pages=0, pagecache_promotion=0, mapfile_promotion=0, pv_42=False, balloon_set="auto"):
+     trace = sb.replay.load_trace(str(trace_path(entry)))
+     environment = trace["environment"]
+     env = dict(item.split("=", 1) for item in image["env"])
+@@ -191,13 +195,18 @@
+     if pv_condition:
+         mask = "0x500" if pv_condition in PV_PROMOTE else "0x100"
+         (job / "pv-copy").write_text(f"{int(pv_condition in PV_OFFLOAD)} {mask}\n")
+-        if pv_condition in ("B", "C", "D", *PV_PROMOTE):
++        if pv_condition in ("B", "C", "D", *PV_PROMOTE, *PV_ELASTIC):
+             (job / "demote-all").write_text(f"0 1 {drop_clean}\n")
+         if pv_condition in PV_PROMOTE:
+             timing = "sync" if pv_condition.startswith("P-sync") else "bg"
+             (job / "promote-back").write_text(f"{timing} 1 0 {promote_max_pages}\n")
+         if pv_condition == "E":
+             (job / "turnend").write_text("h\n")
++    if pv_42 or pv_condition in PV_ELASTIC:
++        (job / "pv-42").touch()
++    if pv_condition in PV_ELASTIC:
++        floor_pages = 4096 if pv_condition == "E1" else -1  # 16 MiB in 4 KiB pages
++        (job / "pv-balloon").write_text(f"1 {floor_pages} guest host {balloon_set}\n")
+     commands = []
+     for b, batch in enumerate(trace["batches"]):
+         for a, action in enumerate(batch["actions"]):
+@@ -289,27 +298,49 @@
+     return Path(f"/tmp/tier-qmp-{tag}.sock")
+ 
+ 
++def measure_memory(args):
++    return args.pv_42 or args.pv_condition in PV_ELASTIC
++
++
++def serial_marker(line):
++    # printk can start in the middle of a console line. Keep complete fields only.
++    marker = line.partition("[")[0].strip()
++    if marker.startswith(("SWE_CMD_", "SWE_STEP_END", "SWE_MEM_BOUNDARY")):
++        if not re.fullmatch(r"SWE_(CMD_START \d+|CMD_END \d+ -?\d+|STEP_END \d+|"
++                            r"MEM_BOUNDARY (-1 (ready|complete)|\d+ post-demote))", marker):
++            return ""
++    return marker
++
++
++def node_sizes(args):
++    n0 = min(args.vm_mib, args.node0_mib)
++    return n0, args.vm_mib if args.node1_full else args.vm_mib - n0
++
++
+ def qemu_command(args, directory, base, job_disk, upper):
+-    total, n0 = args.vm_mib, args.node0_mib
++    n0, n1 = node_sizes(args)
++    total = n0 + n1
+     vcpus = len(cpu_ids(args.vcpu_cpus))
+     command = [QEMU, "-name", "tier,debug-threads=on", "-nodefaults", "-display", "none", "-no-reboot",
+                "-serial", "stdio", "-monitor", "none", "-cpu", "host", "-smp", str(vcpus), "-m", f"{total}M",
+                "-kernel", str(args.kernel or KERNEL), "-initrd", str(sb.overlay_initrd()),
+                "-append", "console=ttyS0 reboot=k panic=1 transparent_hugepage=madvise"]
+-    if args.pv_condition:
++    if args.pv_condition or measure_memory(args):
+         command += ["-S", "-qmp", f"unix:{qmp_socket(directory)},server=on,wait=off"]
+         # vCPUs stay stopped until shared maps and the listener are ready.
+         if args.pv_condition in PV_OFFLOAD:
+             command += ["-device", f"vhost-vsock-pci,guest-cid={args.guest_cid}"]
+-        command[command.index("-append") + 1] += f" pv_copy.port={PV_PORT}"
++        if args.pv_condition:
++            command[command.index("-append") + 1] += f" pv_copy.port={args.pv_port}"
+     host1 = 0 if args.node1_dram else 2
+-    mem = "memory-backend-memfd,id=m{},size={}M,host-nodes={},policy=bind,prealloc=on,prealloc-threads=4,share=on"
+-    if n0 >= total:
++    prealloc = "off" if args.pv_condition in PV_ELASTIC else "on"
++    mem = "memory-backend-memfd,id=m{},size={}M,host-nodes={},policy=bind," + f"prealloc={prealloc},prealloc-threads=4,share=on"
++    if not n1:
+         command += ["-machine", "q35,accel=kvm", "-object", mem.format(0, total, 0),
+                     "-numa", f"node,nodeid=0,cpus=0-{vcpus - 1},memdev=m0"]
+     else:
+         command += ["-machine", "q35,accel=kvm,hmat=on",
+-                    "-object", mem.format(0, n0, 0), "-object", mem.format(1, total - n0, host1),
++                    "-object", mem.format(0, n0, 0), "-object", mem.format(1, n1, host1),
+                     "-numa", f"node,nodeid=0,cpus=0-{vcpus - 1},memdev=m0,initiator=0",
+                     "-numa", "node,nodeid=1,memdev=m1,initiator=0",
+                     "-numa", f"dist,src=0,dst=1,val={SLIT_01}"]
+@@ -326,7 +357,105 @@
+     return ["numactl", "--membind=0", "taskset", "-c", args.vmm_cpus, *command]
+ 
+ 
+-def start_pv(args, directory, qemu):
++class MemfdSampler:
++    """One open fd per QEMU memory object, including when PCI holes split its GPA maps."""
++
++    def __init__(self):
++        self.files = {}
++        self.backends = []
++        self.samples = []
++        self.boundaries = []
++        self.done = threading.Event()
++        self.thread = None
++        self.daemon_pid = None
++
++    def start(self, qmp, pid, maps, sizes):
++        from pvmap import backend_fd, process_maps, ramblocks
++        blocks = ramblocks(qmp.call("human-monitor-command", **{"command-line": "info ramblock"}))
++        vmas = process_maps(Path(f"/proc/{pid}/maps").read_text())
++        for node, mib in enumerate(sizes):
++            if not mib:
++                continue
++            name = f"m{node}"
++            aliases = [b for b in (name, f"/objects/{name}") if b in blocks]
++            if len(aliases) != 1:
++                raise ValueError(f"cannot identify RAMBlock {name}")
++            path, _ = backend_fd(pid, blocks[aliases[0]], mib << 20, vmas)
++            file = open(path, "rb", buffering=0)
++            self.files[node] = file
++            st = os.fstat(file.fileno())
++            indices = [i for i, mapping in enumerate(maps) if os.path.samefile(mapping.split(":")[2], path)]
++            if not indices:
++                raise ValueError(f"{name} has no matching GPA map")
++            self.backends.append(dict(node=node, object=name, fd=path, dev=st.st_dev, ino=st.st_ino,
++                                      size_bytes=st.st_size, maps=indices))
++        self.samples.append(self.snapshot())
++        self.thread = threading.Thread(target=self.sample, name="memfd-account")
++        self.thread.start()
++
++    def snapshot(self):
++        return dict(t_ns=time.monotonic_ns(), **{f"n{n}_bytes": os.fstat(f.fileno()).st_blocks * 512
++                                                 for n, f in self.files.items()})
++
++    def sample(self):
++        while not self.done.wait(.1):
++            self.samples.append(self.snapshot())
++
++    def boundary(self, idx, phase, marker_ns, qemu_pid):
++        row = dict(idx=idx, phase=phase, marker_ns=marker_ns, **self.snapshot())
++        if phase in ("ready", "complete"):
++            row["vcpu"] = vcpu_snapshot(qemu_pid)
++            if self.daemon_pid is not None:
++                try:
++                    fields = Path(f"/proc/{self.daemon_pid}/stat").read_text().rsplit(")", 1)[1].split()
++                    row["daemon_ticks"] = int(fields[11]) + int(fields[12])
++                except FileNotFoundError:
++                    pass
++        self.boundaries.append(row)
++
++    def close(self):
++        self.done.set()
++        if self.thread:
++            self.thread.join()
++        for file in self.files.values():
++            file.close()
++
++
++def daemon_command(args, directory, maps, control_path=None):
++    engine = "dsa" if args.pv_condition in PV_DSA else "cpu"
++    command = ["nice", "-n", "19", "numactl", "--membind=0", "taskset", "-c", args.pv_cpus,
++               str(args.pv_dir.resolve() / ".local/pvcopyd"), "--listen", f"vsock:{args.pv_port}",
++               "--cid", str(args.guest_cid), "--engine", engine, "--wait", args.pv_wait,
++               "--log", str(directory.resolve() / "pvcopyd.jsonl")]
++    if engine == "dsa":
++        command += ["--wq", args.pv_wq]
++    if measure_memory(args):
++        command += ["--account-ms", "100"]
++    if args.pv_condition in PV_ELASTIC:
++        if control_path is None:
++            raise ValueError("elastic daemon requires a control socket")
++        command += ["--populate", "none", "--control", f"unix:{control_path}"]
++    for mapping in maps:
++        command += ["--map", mapping]
++    return command
++
++
++def set_headroom(args, control_path):
++    request = f"headroom {args.guest_cid} 1 {args.headroom_mib * 256}"
++    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
++        client.settimeout(5)
++        client.connect(str(control_path))
++        client.sendall((request + "\n").encode("ascii"))
++        with client.makefile("r", encoding="ascii") as reply:
++            for line in reply:
++                if line.rstrip() == "ok":
++                    return
++                if line.startswith("err"):
++                    raise RuntimeError(f"{request}: {line.strip()}")
++    raise RuntimeError(f"control disconnected before acknowledging {request}")
++
++
++def start_pv(args, directory, qemu, sampler=None, control_path=None):
+     """Called with the guest stopped and the lab locks already held."""
+     sys.path.insert(0, str(args.pv_dir.resolve()))
+     from pvmap import QMP, discover
+@@ -338,18 +467,13 @@
+         time.sleep(.05)
+     qmp, daemon = QMP(qmp_path), None
+     try:
+-        if args.pv_condition in PV_OFFLOAD:
++        if args.pv_condition in PV_OFFLOAD or sampler is not None:
+             maps = discover(qmp, qemu.pid)  # includes qom-get share=true
+             sb.save_json(directory / "pv-maps.json", maps)
+-            engine = "dsa" if args.pv_condition in PV_DSA else "cpu"
+-            command = ["nice", "-n", "19", "numactl", "--membind=0", "taskset", "-c", args.pv_cpus,
+-                       str(args.pv_dir.resolve() / ".local/pvcopyd"), "--listen", f"vsock:{PV_PORT}",
+-                       "--cid", str(args.guest_cid), "--engine", engine, "--wait", args.pv_wait,
+-                       "--log", str(directory.resolve() / "pvcopyd.jsonl")]
+-            if engine == "dsa":
+-                command += ["--wq", args.pv_wq]
+-            for mapping in maps:
+-                command += ["--map", mapping]
++            if sampler is not None:
++                sampler.start(qmp, qemu.pid, maps, node_sizes(args))
++        if args.pv_condition in PV_OFFLOAD:
++            command = daemon_command(args, directory, maps, control_path)
+             (directory / "pvcopyd.cmd").write_text(shlex.join(command) + "\n")
+             stderr_path = directory / "pvcopyd.stderr"
+             with stderr_path.open("w") as stderr:
+@@ -359,6 +483,10 @@
+                 if daemon.poll() is not None or time.monotonic() > deadline:
+                     raise RuntimeError("pvcopyd not ready: " + stderr_path.read_text())
+                 time.sleep(.05)
++            if sampler is not None:
++                sampler.daemon_pid = daemon.pid
++            if args.pv_condition in PV_ELASTIC:
++                set_headroom(args, control_path)
+         qmp.call("cont")
+         return daemon
+     except BaseException:
+@@ -376,10 +504,19 @@
+         daemon.wait()
+ 
+ 
+-def pv_result(directory):
++def pv_result(directory, memory=None):
+     path = directory / "pvcopyd.jsonl"
+-    rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+-    return next((row for row in reversed(rows) if row.get("kind") == "total"), None)
++    total = None
++    if path.exists():
++        with path.open() as file:
++            for line in file:
++                row = json.loads(line)
++                kind = row.get("kind")
++                if kind == "total":
++                    total = row
++                elif memory is not None and kind in ("account", "discard", "populate"):
++                    memory[kind].append(row)
++    return total
+ 
+ 
+ def parse_pv_stats(out):
+@@ -475,8 +612,15 @@
+ 
+ 
+ def replay(args, directory):
++    measured = measure_memory(args)
++    if args.pv_42 and args.pv_condition not in (None, "C", *PV_ELASTIC):
++        raise ValueError("--pv-42 is for the DRAM reference, C, E1 and E2")
++    if not 0 <= args.headroom_mib < 1 << 56 or not 0 < args.pv_port < 0xffffffff:
++        raise ValueError("invalid node 1 headroom or vsock port")
++    if args.node1_full and not 0 < args.node0_mib <= args.vm_mib:
++        raise ValueError("--node1-full requires 0 < node0_mib <= vm_mib")
+     if args.pv_condition:
+-        if args.mode != 2 or args.turnend or args.node0_mib >= args.vm_mib:
++        if args.mode != 2 or args.turnend or not node_sizes(args)[1]:
+             raise ValueError("PV conditions require mode=2, two guest nodes, turnend=0; E selects K=1")
+         if args.kernel is None:
+             raise ValueError("PV conditions require an explicit --kernel; P requires 0001-0004")
+@@ -503,7 +647,7 @@
+                                          args.max_commands, args.turnend,
+                                          {int(x) for x in args.heavy_idx.split(",") if x} if args.heavy_idx else (),
+                                          args.pv_condition, args.drop_clean, args.pv_dir, args.promote_max_pages,
+-                                         args.pagecache_promotion, args.mapfile_promotion)
++                                         args.pagecache_promotion, args.mapfile_promotion, measured, args.balloon_set)
+     upper = directory / "upper.ext4"
+     sb.run(["truncate", "-s", f"{args.upper_gib}G", upper])
+     sb.run(["mkfs.ext4", "-q", "-F", "-L", "swe-upper", upper])
+@@ -531,7 +675,8 @@
+ 
+     overlay_reader = threading.Thread(target=sample_overlay, daemon=True)
+     overlay_reader.start()
+-    if args.pv_condition:
++    sampler = MemfdSampler() if measured else None
++    if args.pv_condition or measured:
+         qmp_socket(directory).unlink(missing_ok=True)
+     process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, errors="replace")
+@@ -541,6 +686,15 @@
+         for line in process.stdout:
+             now = time.monotonic_ns()
+             serial.write(f"{now}\t{line}")
++            if sampler is not None:
++                if line.startswith("SWE_"):
++                    line = serial_marker(line)
++                if line.startswith("SWE_MEM_BOUNDARY "):
++                    _, idx, phase = line.split()
++                    sampler.boundary(int(idx), phase, now, process.pid)
++                elif line.startswith(("SWE_CMD_START ", "SWE_CMD_END ")):
++                    phase, idx, *_ = line.split()
++                    sampler.boundary(int(idx), phase.removeprefix("SWE_CMD_").lower(), now, process.pid)
+             if line.startswith(("SWE_CMD_START ", "SWE_CMD_END ", "SWE_STEP_END ")):
+                 fields = line.split()
+                 phase = fields[0].removeprefix("SWE_CMD_").removeprefix("SWE_")
+@@ -569,11 +723,17 @@
+     reader.start()
+     pinned, node2 = {}, []
+     pv_daemon = None
++    control_dir = None
+     try:
+-        if args.pv_condition:
+-            pv_daemon = start_pv(args, directory, process)
++        if args.pv_condition in PV_ELASTIC:
++            control_dir = tempfile.TemporaryDirectory(prefix="tier-pv-", dir="/tmp")
++        if args.pv_condition or measured:
++            control_path = Path(control_dir.name) / "control" if control_dir else None
++            pv_daemon = start_pv(args, directory, process, sampler, control_path)
+         while not complete.is_set():
+             now = time.monotonic_ns()
++            if not reader.is_alive() and not complete.is_set():
++                raise RuntimeError("guest serial reader exited before completion")
+             if (now - started) / 1e9 > args.run_limit:
+                 raise TimeoutError(f"run exceeded {args.run_limit}s")
+             if len(pinned) < len(vcpu_cpus) and process.poll() is None:
+@@ -600,6 +760,8 @@
+         time.sleep(0.5)
+     finally:
+         stop_pv(pv_daemon)
++        if control_dir is not None:
++            control_dir.cleanup()
+         if process.poll() is None:
+             try:
+                 process.wait(timeout=20)
+@@ -611,6 +773,8 @@
+                     process.kill()
+                     process.wait()
+         reader.join(timeout=10)
++        if sampler is not None:
++            sampler.close()
+         overlay_queue.put(None)
+         overlay_reader.join()
+         process.stdout.close()
+@@ -626,7 +790,7 @@
+                    stderr=subprocess.DEVNULL)
+     job_disk.unlink(missing_ok=True)
+     rows = parse_cmds(out, commands)
+-    attach_host_cpu(rows, vcpu_events, directory)
++    copy_requests = attach_host_cpu(rows, vcpu_events, directory)
+     host["vcpu_events"] = vcpu_events
+     post = parse_post_demote(out)
+     add_fairness(rows, cache_events, post, directory)
+@@ -640,7 +804,39 @@
+               "ready_ns": next((t for t, m in markers if m.startswith("SWE_READY")), None),
+               "layout": (out / "layout.txt").read_text() if (out / "layout.txt").exists() else None,
+               "host": host, "kvm": kvm, "commands": rows, "markers": markers}
+-    result.update(schema_version=40, kernel_sha256=kernel_sha256, guest_clock_hz=int((out / "clock-ticks.txt").read_text()) if (out / "clock-ticks.txt").exists() else None,
++    memory = None
++    if sampler is not None:
++        memory = dict(backends=sampler.backends, interval_ms=100, samples=sampler.samples,
++                      boundaries=sampler.boundaries, account=[], discard=[], populate=[],
++                      host_clock_hz=os.sysconf("SC_CLK_TCK"))
++        def knobs(name):
++            path = out / name
++            return dict(line.split() for line in path.read_text().splitlines()) if path.exists() else {}
++
++        bulk = knobs("bulk-knobs.txt")
++        policy = knobs("balloon-knobs.txt")
++        floor = 4096 if args.pv_condition == "E1" else -1
++        expected = [(-1, "ready")]
++        for command in commands:
++            expected.extend((command["index"], phase) for phase in ("start", "end", "post-demote"))
++        expected.append((-1, "complete"))
++        configured = [(b["idx"], b["phase"]) for b in sampler.boundaries] == expected
++        if args.pv_condition:
++            configured = configured and bulk == dict(bulk_pages="65536", max_entries="65536", inflight="1")
++        if args.pv_condition in PV_ELASTIC:
++            configured = (configured and policy.get("enabled") == "1" and policy.get("mode_node0") == "guest"
++                          and policy.get("mode_node1") == "host" and policy.get("node0_after_demote_floor") == str(floor))
++        else:
++            configured = configured and policy.get("enabled", "0") == "0"
++        result.update(host_memory=memory, balloon=read_tsv(out / "balloon.tsv"),
++                      pv_42_configured=configured, bulk_knobs=bulk, balloon_knobs=policy,
++                      balloon_set_methods=knobs("balloon-set-method.txt"),
++                      node1_headroom_pages=args.headroom_mib * 256 if args.pv_condition in PV_ELASTIC else None,
++                      node0_after_demote_floor=floor,
++                      balloon_set=args.balloon_set if args.pv_condition == "E1" else None)
++    result.update(schema_version=42 if measured else 40, pv_42=measured, node1_full=args.node1_full,
++                  node1_mib=node_sizes(args)[1], gpa_ram_mib=sum(node_sizes(args)),
++                  kernel_sha256=kernel_sha256, guest_clock_hz=int((out / "clock-ticks.txt").read_text()) if (out / "clock-ticks.txt").exists() else None,
+                   promotions=read_tsv(out / "promote-back.tsv"), promote_records=read_tsv(out / "records.tsv"),
+                   boundaries=read_tsv(out / "boundaries.tsv"), operations=read_tsv(out / "operations.tsv"),
+                   schedule=read_tsv(out / "schedule.tsv"), bg_overlap=read_tsv(out / "bg-overlap.tsv"),
+@@ -648,18 +844,27 @@
+                   pagecache_promotion=args.pagecache_promotion, mapfile_promotion=args.mapfile_promotion,
+                   heavy_idx=args.heavy_idx,
+                   pv_condition=args.pv_condition, drop_clean=args.drop_clean, guest_cid=args.guest_cid,
+-                  demotions=[{**row, **post.get(row["idx"], {})} for row in parse_demotions(out)], pvcopyd=pv_result(directory),
++                  demotions=[{**row, **post.get(row["idx"], {})} for row in parse_demotions(out)], pvcopyd=pv_result(directory, memory),
+                   pv_stats=parse_pv_stats(out))
+     if args.pv_condition in PV_OFFLOAD:
+         total = result["pvcopyd"] or {}
+         guest = result["pv_stats"] or {}
+-        result["pv_valid"] = bool(total.get("requests", 0) and not total.get("fallback", 0)
++        comparable = total
++        all_logged = True
++        if measured and total:
++            stamp = next((t for t, line in markers if line == "SWE_PV_STATS_END"), None)
++            comparable, after = copy_at_guest_snapshot(copy_requests, stamp)
++            result["pvcopyd_at_guest_stats"] = comparable
++            result["pvcopyd_after_guest_stats"] = after
++            all_logged = (stamp is not None and all(r["cid"] == args.guest_cid for r in copy_requests)
++                          and all(comparable[k] + after[k] == total.get(k) for k in comparable))
++        result["pv_valid"] = bool(comparable.get("requests", 0) and all_logged and not total.get("fallback", 0)
+                                   and not total.get("errors", 0) and not total.get("rejected", 0)
+-                                  and guest.get("bytes") == total.get("bytes")
+-                                  and guest.get("requests") == total.get("requests")
+-                                  and guest.get("entries") == total.get("entries")
+-                                  and guest.get("host_wall_ns") == total.get("wall_ns")
+-                                  and guest.get("host_cpu_ns") == total.get("cpu_ns")
++                                  and guest.get("bytes") == comparable.get("bytes")
++                                  and guest.get("requests") == comparable.get("requests")
++                                  and guest.get("entries") == comparable.get("entries")
++                                  and guest.get("host_wall_ns") == comparable.get("wall_ns")
++                                  and guest.get("host_cpu_ns") == comparable.get("cpu_ns")
+                                   and not guest.get("fallback_batches", 0) and not guest.get("fallback_pages", 0)
+                                   and result["completed"] and pv_daemon is not None and pv_daemon.returncode == 0)
+     sb.save_json(directory / "result.json", result)
+@@ -716,10 +921,12 @@
+ def attach_host_cpu(rows, events, directory):
+     requests = []
+     path = directory / "pvcopyd.jsonl"
+-    for line in path.read_text().splitlines() if path.exists() else []:
+-        request = json.loads(line)
+-        if request.get("kind") == "request":
+-            requests.append(request)
++    if path.exists():
++        with path.open() as file:
++            for line in file:
++                request = json.loads(line)
++                if request.get("kind") == "request":
++                    requests.append(request)
+     for row in rows:
+         pair = events.get(row["idx"], {})
+         start, end = pair.get("START"), pair.get("END")
+@@ -743,6 +950,21 @@
+                 crossing += overlap < request["t1_ns"] - request["t0_ns"]
+         row["host_pvcopyd"] = dict(wall_ns=wall, cpu_ns=cpu, crossing_requests=crossing,
+                                    attribution="host monotonic wall overlap; crossing CPU proportional")
++    return requests
++
++
++def copy_at_guest_snapshot(requests, marker_ns):
++    """A COPY *started* after receipt of this marker cannot be in the guest's saved stats."""
++    before = dict(requests=0, bytes=0, entries=0, wall_ns=0, cpu_ns=0)
++    after = before.copy()
++    for r in requests:
++        target = after if marker_ns is not None and r["t0_ns"] >= marker_ns else before
++        target["requests"] += 1
++        if r["status"] == 0:
++            target["entries"] += r["entries"]
++        for k in ("bytes", "wall_ns", "cpu_ns"):
++            target[k] += r[k]
++    return before, after
+ 
+ 
+ def parse_turns(out):
+@@ -766,15 +988,22 @@
+ 
+ 
+ def condition(args):
+-    if args.node0_mib >= args.vm_mib:
+-        return "dram"
++    if not node_sizes(args)[1]:
++        return "dram-42" if args.pv_42 else "dram"
+     tag = f"n0-{args.node0_mib}m-nb{args.mode}"
+     te = "-teh" if args.turnend < 0 else (f"-te{args.turnend}" if args.turnend else "")
+     pv = f"-{args.pv_condition}-drop{args.drop_clean}" if args.pv_condition else ""
+     cap = f"-pb{args.promote_max_pages}" if args.promote_max_pages else ""
+     pc = "-pc1" if getattr(args, "pagecache_promotion", 0) else ""
+     pc += "-mf1" if getattr(args, "mapfile_promotion", 0) else ""
+-    return tag + ("-n1dram" if args.node1_dram else "") + te + pv + cap + pc
++    suffix = "-n1full" if args.node1_full else ""
++    if args.pv_42 and args.pv_condition not in PV_ELASTIC:
++        suffix += "-42"
++    if args.pv_condition in PV_ELASTIC:
++        suffix += f"-hr{args.headroom_mib}m"
++        if args.pv_condition == "E1" and args.balloon_set != "auto":
++            suffix += f"-{args.balloon_set}"
++    return tag + ("-n1dram" if args.node1_dram else "") + te + pv + cap + pc + suffix
+ 
+ 
+ def warm(args):
+@@ -901,6 +1130,7 @@
+     p.add_argument("--node0-mib", type=int, required=True)
+     p.add_argument("--mode", type=int, default=2, help="guest kernel.numa_balancing (2 = tiering)")
+     p.add_argument("--node1-dram", action="store_true", help="back node 1 with host DRAM (control)")
++    p.add_argument("--node1-full", action="store_true", help="give node 1 vm_mib of address space in addition to node 0")
+     p.add_argument("--rep", type=int, default=0)
+     p.add_argument("--vcpu-cpus", default="20-27")
+     p.add_argument("--vmm-cpus", default="28-29")
+@@ -911,7 +1141,12 @@
+     p.add_argument("--max-commands", type=int)
+     p.add_argument("--keep-upper", action="store_true")
+     p.add_argument("--turnend", type=int, default=0, help="turn-end demotion: pages untouched for K turns (0 = off)")
+-    p.add_argument("--pv-condition", choices=[*"ABCDE", *PV_PROMOTE], help="A-E or P-sync/P-bg (DSA), P-sync-cpu/P-bg-cpu (guest copy)")
++    p.add_argument("--pv-condition", choices=[*"ABCDE", *PV_PROMOTE, *PV_ELASTIC], help="A-E, P variants, or elastic E1/E2")
++    p.add_argument("--pv-42", action="store_true", help="42 measurements and bulk C (automatic for E1/E2)")
++    p.add_argument("--headroom-mib", type=int, default=32, help="node 1 free headroom for E1/E2, in MiB")
++    p.add_argument("--balloon-set", choices=("auto", "trx3", "sysfs"), default="auto",
++                   help="how E1 resets target_node0 just before each command")
++    p.add_argument("--pv-port", type=int, default=PV_PORT, help="pvcopyd vsock port and guest pv_copy.port")
+     p.add_argument("--promote-max-pages", type=int, default=0, help="P return cap in base pages, 0 = unlimited")
+     p.add_argument("--drop-clean", type=int, choices=(0, 1), default=0)
+     p.add_argument("--pagecache-promotion", type=int, choices=(0, 1), default=0,
+@@ -982,6 +1217,7 @@
+     """Trace x peak-based node-0 ratio x condition; queue handles repeats."""
+     import math
+     grid = plan["grid"]
++    full_node1 = plan.get("defaults", {}).get("node1_full", False)
+     runs = []
+     unit = grid.get("granularity_mib", 8)
+     if not isinstance(unit, int) or unit <= 0:
+@@ -991,11 +1227,14 @@
+         if not 0 < peak <= total:
+             raise ValueError(f"invalid measured peak for {name}")
+         if grid.get("dram_reference", True):
+-            runs.append(dict(name=name, vm_mib=total, node0_mib=total))
++            ref = dict(name=name, vm_mib=total, node0_mib=total)
++            if full_node1:
++                ref["node1_full"] = False
++            runs.append(ref)
+         sizes = set()
+         for ratio in grid["node0_ratios"]:
+             n0 = max(128, math.ceil(peak * ratio / unit) * unit)
+-            if ratio <= 0 or n0 >= total:
++            if ratio <= 0 or n0 > total or (n0 == total and not full_node1):
+                 raise ValueError(f"ratio {ratio} leaves no CXL node for {name}")
+             if n0 in sizes:
+                 continue
+@@ -1008,6 +1247,19 @@
+     return runs
+ 
+ 
++def plan_runs(plan):
++    runs = expand_grid(plan) if "grid" in plan else list(plan["runs"])
++    defaults = plan.get("defaults", {})
++    if any(s.get("pv_condition", defaults.get("pv_condition")) in PV_ELASTIC for s in runs):
++        for i, spec in enumerate(runs):
++            options = {**defaults, **spec}
++            baseline = (not options.get("pv_condition") and not options.get("node1_full")
++                        and options["node0_mib"] == options["vm_mib"])
++            if options.get("pv_condition") == "C" or baseline:
++                runs[i] = {**spec, "pv_42": True}
++    return runs
++
++
+ def queue(args):
+     """PLAN: {"out": dir, "reps": 3, "defaults": {...run args...}, "runs": [{"name", "vm_mib", "node0_mib", ...}]}.
+     Each rep round runs every condition once, in a random order; finished runs (result.json) are skipped."""
+@@ -1018,7 +1270,7 @@
+     log = (out / "queue.log").open("a")
+     began = time.time()
+     for rep in range(plan.get("reps", 3)):
+-        order = expand_grid(plan) if "grid" in plan else list(plan["runs"])
++        order = plan_runs(plan)
+         rng.shuffle(order)
+         for spec in order:
+             p = argparse.ArgumentParser()
+@@ -1049,7 +1301,7 @@
+             if args.stop_after_s and time.time() - began > args.stop_after_s:
+                 # time budget spent: the caller releases the locks for a while and runs the queue again
+                 log.write(f"{time.strftime('%H:%M:%S')} stop: {args.stop_after_s:.0f} s budget used\n")
+-                log.flush()
++                log.close()
+                 return 3
+             if directory.exists():
+                 shutil.rmtree(directory)
+@@ -1065,6 +1317,7 @@
+                 status = f"FAILED {error!r}"
+             log.write(f"{time.strftime('%H:%M:%S')} end {directory.relative_to(out)} {status} {time.time() - t:.0f}s\n")
+             log.flush()
++    log.close()
+ 
+ 
+ if __name__ == "__main__":

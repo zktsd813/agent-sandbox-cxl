@@ -29,6 +29,20 @@ if [ -f $J/net ]; then
   for d in $(echo "$DNS" | $B tr ',' ' '); do echo "nameserver $d"; done > /etc/resolv.conf
 fi
 pv_fail() { echo SWE_PV_FAILED; $B poweroff -f; exit 1; }
+PV=/sys/kernel/mm/pv_copy
+BAL=/sys/kernel/mm/pv_balloon
+SAMPLE_MS=500
+if [ -f $J/pv-42 ]; then
+  SAMPLE_MS=100
+  if [ -f $J/pv-copy ]; then
+    for knob in bulk_pages max_entries inflight; do
+      case "$knob" in inflight) value=1 ;; *) value=65536 ;; esac
+      echo "$value" > "$PV/$knob" || pv_fail
+      read actual < "$PV/$knob" && [ "$actual" = "$value" ] || pv_fail
+      echo "$knob $actual" >> $J/out/bulk-knobs.txt
+    done
+  fi
+fi
 if [ -f $J/pv-copy ]; then
   read PV_ENABLED PV_REASONS < $J/pv-copy
   echo "$PV_REASONS" > /sys/kernel/mm/pv_copy/reasons || pv_fail
@@ -36,6 +50,71 @@ if [ -f $J/pv-copy ]; then
   $B cat /sys/kernel/mm/pv_copy/stats > $J/out/pv-copy-stats-start.txt
   $B cat /sys/kernel/mm/pv_copy/reasons > $J/out/pv-copy-reasons.txt
 fi
+# Configure both modes and the floor before starting the guest balloon worker.
+: "${PV_BALLOON:=0}" "${PV_BALLOON_NODE0_FLOOR:=-1}" "${PV_BALLOON_MODE0:=guest}"
+: "${PV_BALLOON_MODE1:=host}" "${PV_BALLOON_SET:=auto}"
+if [ -f $J/pv-balloon ]; then
+  read PV_BALLOON PV_BALLOON_NODE0_FLOOR PV_BALLOON_MODE0 PV_BALLOON_MODE1 PV_BALLOON_SET < $J/pv-balloon || pv_fail
+fi
+if [ "$PV_BALLOON" = 1 ]; then
+  echo "$PV_BALLOON_MODE0" > "$BAL/mode_node0" || pv_fail
+  echo "$PV_BALLOON_MODE1" > "$BAL/mode_node1" || pv_fail
+  echo 0 > "$BAL/target_node0" || pv_fail
+  echo "$PV_BALLOON_NODE0_FLOOR" > "$BAL/node0_after_demote_floor" || pv_fail
+  echo 1 > "$BAL/enabled" || pv_fail
+fi
+if [ -f $J/pv-42 ] && [ -r "$BAL/enabled" ]; then
+  for knob in enabled mode_node0 mode_node1 node0_after_demote_floor sync_ms; do
+    [ -f "$BAL/$knob" ] || continue
+    read actual < "$BAL/$knob" || pv_fail
+    echo "$knob $actual" >> $J/out/balloon-knobs.txt
+  done
+fi
+
+balloon_zero() {
+  if [ "$PV_BALLOON_SET" != sysfs ]; then
+    if $J/trx balloon-set 0 0 $J/out/balloon-set.tsv; then
+      echo "$i trx3" >> $J/out/balloon-set-method.txt
+      return
+    else
+      rc=$?
+      # Old trx3 returns usage status 2 for an unknown subcommand.
+      [ "$PV_BALLOON_SET" = auto ] && [ "$rc" = 2 ] || pv_fail
+      PV_BALLOON_SET=sysfs
+    fi
+  fi
+  echo 0 > "$BAL/target_node0" || pv_fail
+  # Match trx3's fence. Only acknowledged pages can return to the allocator.
+  while :; do
+    $B awk 'NF<23 || $22!=0 {exit 1} $19>0 && $20>0 {exit 3} END {if (NR!=1) exit 1}' "$BAL/stats" && break
+    [ "$?" = 3 ] || pv_fail
+    $B sleep 0.001
+  done
+  echo "$i sysfs" >> $J/out/balloon-set-method.txt
+}
+
+balloon_snap() {
+  [ -r "$BAL/stats" ] || { [ "$PV_BALLOON" = 0 ] || pv_fail; return; }
+  # 42a stats is one snapshot: 18 global counters, then five gauges per node ID.
+  $B awk -v idx="$1" -v phase="$2" -v header="$3" '
+    NF {
+      if (NR != 1 || NF < 23 || (NF-18)%5) exit 1
+      for (i=1; i<=NF; i++) if ($i !~ /^[0-9]+$/) exit 1
+      if (header) {
+        printf "idx\tphase\tinflate_calls\tinflate_pages\tinflate_ns\tinflate_failures\tdeflate_calls\tdeflate_pages\tdeflate_ns"
+        printf "\tdiscard_requests\tdiscard_bytes\tdiscard_status1\tdiscard_status2\tdiscard_transport_errors\tdiscard_host_ns"
+        printf "\tsync_requests\tsync_errors\tdemote_pre_deflate_pages\tdemote_post_inflate_pages\tpromotion_nospace"
+        for (n=0; n<(NF-18)/5; n++)
+          printf "\tn%d_held\tn%d_returned\tn%d_pending\tn%d_target\tn%d_last_sync_target",n,n,n,n,n
+        printf "\n"
+      }
+      printf "%d\t%s",idx,phase
+      for (i=1; i<=NF; i++) printf "\t%s",$i
+      printf "\n"
+    }
+    END {if (NR!=1) exit 1}
+  ' "$BAL/stats" >> $J/out/balloon.tsv || pv_fail
+}
 # 40 conditions keep automatic memory tiering on, and the 39d extension off.
 [ -f /sys/kernel/mm/numa/pagecache_promotion ] && { echo 0 > /sys/kernel/mm/numa/pagecache_promotion || pv_fail; }
 PROMOTE=none
@@ -76,7 +155,11 @@ $B cat /proc/vmstat > $J/out/vmstat-start.txt
 read COUNT CAP < $J/meta
 $J/trx hz > $J/out/clock-ticks.txt
 $J/trx boundary -1 ready $J/out/boundaries.tsv
-$J/trx sample 500 $J/out/samples.tsv &
+if [ -f $J/pv-42 ]; then
+  echo 'SWE_MEM_BOUNDARY -1 ready'
+  balloon_snap -1 ready 1
+fi
+$J/trx sample "$SAMPLE_MS" $J/out/samples.tsv &
 SAMPLER=$!
 cd "$($B cat $J/cwd)" || { echo SWE_CWD_FAILED; $B poweroff -f; }
 echo "SWE_READY $($B cut -d' ' -f1 /proc/uptime)"
@@ -88,7 +171,15 @@ while [ "$i" -lt "$COUNT" ]; do
   n=$($B printf '%03d' "$i")
   gap=$($B cat $J/cmd/$n.gap)
   $J/trx wait "$gap" || pv_fail
+  if [ -f $J/pv-42 ]; then
+    balloon_snap "$i" pre-command 0
+    if [ "$PV_BALLOON" = 1 ] && [ "$PV_BALLOON_NODE0_FLOOR" -ge 0 ]; then
+      balloon_zero
+    fi
+    balloon_snap "$i" start 0
+  fi
   TRX_GAP_S="$gap" $J/trx run "$i" "$($B cat $J/cmd/$n.timeout)" "$J/cmd/$n.sh" || pv_fail
+  [ ! -f $J/pv-42 ] || balloon_snap "$i" end 0
   if [ "$ALL" = 1 ]; then
     $J/trx demote-all "$i" "$ALL_FROM" "$ALL_TO" "$ALL_DROP" $J/out/demote-all.tsv > /dev/null || {
       echo SWE_DEMOTE_FAILED
@@ -100,6 +191,10 @@ while [ "$i" -lt "$COUNT" ]; do
     [ -f $J/cmd/$n.heavy ] && $J/trx turn "$i" 1 $J/out/turns.tsv > /dev/null
   elif [ "$TURN" != 0 ]; then $J/trx turn "$i" "$TURN" $J/out/turns.tsv > /dev/null; fi
   $J/trx boundary "$i" post-demote $J/out/boundaries.tsv
+  if [ -f $J/pv-42 ]; then
+    echo "SWE_MEM_BOUNDARY $i post-demote"
+    balloon_snap "$i" post-demote 0
+  fi
   # Record residual node-0 use after either whole-LRU or legacy turn demotion.
   $B awk -v i="$i" '/MemTotal:/ {t=$4} /MemFree:/ {f=$4} END {printf "%d\t%d\t%d\n",i,f,t-f}' \
     /sys/devices/system/node/node0/meminfo >> $J/out/post-demote.tsv
@@ -111,12 +206,23 @@ while [ "$i" -lt "$COUNT" ]; do
   i=$((i + 1))
 done
 $J/trx boundary -1 complete $J/out/boundaries.tsv
+if [ -f $J/pv-42 ]; then
+  echo 'SWE_MEM_BOUNDARY -1 complete'
+  balloon_snap -1 complete 0
+fi
 [ "$PROMOTE" != none ] && $B cat /sys/kernel/mm/page_idle/promote_back_records > $J/out/promote-back-records.txt
 $B kill $SAMPLER
 $J/trx snap $J/out/samples.tsv
 $B cat /proc/meminfo > $J/out/meminfo-end.txt
 $B cat /proc/vmstat > $J/out/vmstat-end.txt
-[ -f /sys/kernel/mm/pv_copy/stats ] && $B cat /sys/kernel/mm/pv_copy/stats > $J/out/pv-copy-stats.txt
+if [ -f $J/pv-42 ] && [ -r "$PV/stats" ]; then
+  # Read in this shell. Creating the ext4 output can itself trigger reclaim/COPY.
+  IFS= read -r final_pv_stats < "$PV/stats" || pv_fail
+  echo SWE_PV_STATS_END
+  echo "$final_pv_stats" > $J/out/pv-copy-stats.txt || pv_fail
+elif [ -f "$PV/stats" ]; then
+  $B cat "$PV/stats" > $J/out/pv-copy-stats.txt
+fi
 for n in /sys/devices/system/node/node*; do $B cat $n/meminfo; done > $J/out/nodes-end.txt
 $B dmesg > $J/out/dmesg.txt
 echo done > $J/out/complete

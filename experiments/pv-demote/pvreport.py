@@ -8,7 +8,7 @@ interpolation integrates samples plus measured command/step boundaries. NA is
 preserved when actual node totals, coverage, CPU or a DRAM reference are absent.
 """
 import argparse
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 import csv
 import json
@@ -55,6 +55,8 @@ def median(values):
 
 
 def is_dram(run):
+    if "node1_mib" in run:
+        return run["node1_mib"] == 0 and not run.get("pv_condition")
     return run.get("condition") == "dram" or (run.get("node0_mib") == run.get("vm_mib") and not run.get("pv_condition"))
 
 
@@ -154,8 +156,10 @@ def integral(points, windows):
         x, y = interpolate(points, a), interpolate(points, b)
         if x is None or y is None:
             return None
-        inside = [(a, x), *[(t, v) for t, v in points if a < t < b], (b, y)]
-        total += sum((t1 - t0) / 1e9 * (v0 + v1) / 2 for (t0, v0), (t1, v1) in zip(inside, inside[1:]))
+        left = bisect_right(points, (a, math.inf))
+        right = bisect_left(points, (b, -math.inf))
+        inside = [(a, x), *points[left:right], (b, y)]
+        total += math.fsum((t1 - t0) * (v0 + v1) / 2 for (t0, v0), (t1, v1) in zip(inside, inside[1:])) / 1e9
     return total
 
 
