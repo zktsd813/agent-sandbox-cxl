@@ -10,10 +10,10 @@ $(OUT)/pvcopyd: pvcopyd.c pvcp.h | $(OUT)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ pvcopyd.c
 $(OUT)/guest-copy: guest-copy.c pvcp.h | $(OUT)
 	$(CC) $(CFLAGS) -static -o $@ guest-copy.c
-$(OUT)/trx3: trx3.c | $(OUT)
+$(OUT)/trx3: trx3.c balloon-stats.h | $(OUT)
 	$(CC) $(CFLAGS) -static -o $@ trx3.c
-$(OUT)/guest-check: guest-check.c | $(OUT)
-	$(CC) $(CFLAGS) -static -o $@ guest-check.c
+$(OUT)/guest-check: guest-check.c guest-balloon-check.c balloon-stats.h | $(OUT)
+	$(CC) $(CFLAGS) -static -o $@ guest-check.c guest-balloon-check.c
 $(OUT)/guest-kswapd: guest-kswapd.c | $(OUT)
 	$(CC) $(CFLAGS) -static -o $@ guest-kswapd.c
 static: $(OUT)/guest-copy $(OUT)/trx3 $(OUT)/guest-check | $(OUT)

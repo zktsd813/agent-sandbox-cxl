@@ -29,6 +29,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "balloon-stats.h"
+
 static const char *VMSTAT[] = {
     "pgpromote_success", "pgpromote_candidate", "pgdemote_kswapd", "pgdemote_direct", "pgdemote_khugepaged",
     "numa_hint_faults", "numa_hint_faults_local", "numa_pages_migrated", "numa_pte_updates", "pgmigrate_success",
@@ -265,6 +267,56 @@ static int migrate_main(int argc, char **argv, int promote) {
   return rc;
 }
 
+/* One headerless TSV row per operation, like demote-all. During a decrease
+   the E workload can start as soon as all releasable excess pages are free.
+   An outstanding DISCARD can only become releasable after a full ACK. */
+static int balloon_main(int argc, char **argv, int set) {
+  struct balloon_snapshot snap = {0};
+  unsigned long node = 0, pages = 0;
+  char path[128], result[32], number[32], *end;
+  long long start = now_ns();
+  if (argc != (set ? 5 : 3)) return 2;
+  if (set) {
+    errno = 0;
+    node = strtoul(argv[2], &end, 10);
+    if (errno || argv[2][0] < '0' || argv[2][0] > '9' || *end) return 2;
+    pages = strtoul(argv[3], &end, 10);
+    if (errno || argv[3][0] < '0' || argv[3][0] > '9' || *end) return 2;
+  }
+  FILE *out = fopen(argv[argc - 1], "a");
+  if (!out) { perror(argv[argc - 1]); return 1; }
+  int rc = 1;
+  if (set) {
+    snprintf(path, sizeof(path), BALLOON_DIR "target_node%lu", node);
+    snprintf(number, sizeof(number), "%lu", pages);
+    if (sysfs_op(path, number, result, sizeof(result)) < 0) { perror(path); goto done; }
+  }
+  for (;;) {
+    if (read_balloon_stats(&snap)) { perror(BALLOON_DIR "stats"); goto done; }
+    if (!set) break;
+    if (node >= snap.count || snap.nodes[node].target != pages) {
+      fprintf(stderr, "balloon target changed during set\n");
+      goto done;
+    }
+    if (snap.nodes[node].held <= pages || !snap.nodes[node].returned) break;
+    usleep(1000);
+  }
+  long long finish = now_ns();
+  if (set) fprintf(out, "%lu\t%lu\t", node, pages);
+  fprintf(out, "%lld", start);
+  for (int i = 0; i < BAL_COUNTERS; i++) fprintf(out, "\t%llu", snap.counters[i]);
+  for (size_t i = 0; i < snap.count; i++) {
+    struct balloon_node_stats *n = &snap.nodes[i];
+    fprintf(out, "\t%llu\t%llu\t%llu\t%llu\t%llu",
+            n->held, n->returned, n->pending, n->target, n->last_sync_target);
+  }
+  fprintf(out, "\t%lld\n", finish - start);
+  rc = ferror(out) != 0;
+done:
+  free(snap.nodes);
+  return fclose(out) || rc;
+}
+
 /* LLM wait starts at the previous command's measured end, including the
    background fence and all demotion/promotion/bookkeeping in that budget. */
 static int wait_gap(const char *text) {
@@ -282,6 +334,8 @@ static int wait_gap(const char *text) {
 }
 
 int main(int argc, char **argv) {
+  if (argc >= 2 && !strcmp(argv[1], "balloon-set")) return balloon_main(argc, argv, 1);
+  if (argc >= 2 && !strcmp(argv[1], "balloon-stat")) return balloon_main(argc, argv, 0);
   if (argc == 3 && !strcmp(argv[1], "wait")) return wait_gap(argv[2]);
   if (argc == 2 && !strcmp(argv[1], "hz")) { printf("%ld\n", sysconf(_SC_CLK_TCK)); return 0; }
   if (argc >= 2 && !strcmp(argv[1], "demote-all")) return migrate_main(argc, argv, 0);

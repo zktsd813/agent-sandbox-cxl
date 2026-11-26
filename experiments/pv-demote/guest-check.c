@@ -11,6 +11,8 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+int balloon_checks(int diskfd, unsigned char *disk, size_t bytes);
+
 static int PAGES = 1024;
 #define SIZE (PAGES * 4096UL)
 
@@ -135,8 +137,30 @@ static int check(unsigned char *data, unsigned int seed, int node, const char *n
 		pages[i] = data + 4096UL * i;
 	if (syscall(SYS_move_pages, 0, PAGES, pages, NULL, status, 0))
 		die("move_pages query");
+	/* Under balloon pressure a clean ext4 PTE can legitimately be evicted.
+	 * Verify the refaulted byte and query residency again. Keep the 41
+	 * fixed-node checks on the original, pre-touch placement snapshot. */
+	if (node < 0) {
+		int refaults = 0;
+		for (int i = 0; i < PAGES; i++) {
+			unsigned long off = i * 4096UL;
+			if (status[i] == -ENOENT) {
+				if (data[off] != pattern(off, seed)) {
+					printf("FAIL refault %s offset=%lu expected=%u actual=%u\n",
+					       name, off, pattern(off, seed), data[off]);
+					free(pages);
+					free(status);
+					return 1;
+				}
+				refaults++;
+			}
+		}
+		if (refaults && syscall(SYS_move_pages, 0, PAGES, pages, NULL, status, 0))
+			die("post-refault query");
+		printf("REFAULT %s pages=%d\n", name, refaults);
+	}
 	for (int i = 0; i < PAGES; i++)
-		if (status[i] != node)
+		if (status[i] < 0 || (node >= 0 && status[i] != node))
 			wrong++;
 	for (unsigned long i = 0; i < SIZE; i++) {
 		if (data[i] != pattern(i, seed)) {
@@ -307,6 +331,11 @@ static int promote_checks(unsigned char *anon, unsigned char *cache, unsigned ch
   printf("UNTRACKED_STAYS_NODE1 %s\n", fail ? "FAIL" : "PASS");
   munmap(fresh, fresh_size);
 
+  /* Include more returnable pages than the high-watermark margin plus
+     both vCPUs' PCP caches. Otherwise a 4 MiB THP fixture can return its
+     entire small record set without ever exercising the nospace branch. */
+  size_t return_bytes = 16UL << 20;
+  unsigned char *returnable = allocate_node(return_bytes, 0, 0);
   if (system("/trx3 demote-all 2 0 1 0 /tmp/demote-second.tsv")) die("second demote");
   /* Fill node 0 just above its high watermark with locked, untracked pages.
      No guest OOM or reclaim is needed to exercise the stopping condition. */
@@ -344,6 +373,9 @@ static int promote_checks(unsigned char *anon, unsigned char *cache, unsigned ch
   munmap(filler, fill_size);
   for (unsigned i = 0; i < extra_count; i++) munmap(extra[i], 1UL << 20);
   promote_call(3, 0, v);
+  for (size_t i = 0; i < return_bytes; i += 4096)
+    if (returnable[i] != 123) { fail = 1; break; }
+  munmap(returnable, return_bytes);
   fail |= check(anon, 11, 0, "after-space-anon");
   fail |= check(cache, 79, 0, "after-space-shmem");
   fail |= check(disk, 157, 0, "after-space-ext4");
@@ -469,6 +501,16 @@ int main(int argc, char **argv)
 	fail |= check(cache, 79, 0, "shmem-before");
 	fail |= check(disk, 157, 0, "ext4-before");
 	show("/proc/self/numa_maps");
+	if (argc > 4 && !strcmp(argv[4], "balloon")) {
+		fail |= balloon_checks(diskfd, disk, SIZE);
+		show("/sys/kernel/mm/page_idle/demote_all");
+		show("/sys/kernel/mm/pv_copy/stats");
+		fail |= check(anon, 11, -1, "balloon-anon");
+		fail |= check(cache, 79, -1, "balloon-shmem");
+		fail |= check(disk, 157, -1, "balloon-ext4");
+		printf("GUEST_RESULT %s\n", fail ? "FAIL" : "PASS");
+		return fail;
+	}
 	if (system("/trx3 demote-all 0 0 1 0 /tmp/demote-first.tsv"))
 		die("trx3 first demote-all");
 	show("/tmp/demote-first.tsv");

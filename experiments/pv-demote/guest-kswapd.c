@@ -10,7 +10,9 @@
 #include <unistd.h>
 
 #define CHUNK (8UL << 20)
-#define CHUNKS 42
+/* Kernel placement varies at boot. Leave room for two further chunks if
+ * node 0 still has headroom after the original 336 MiB of pressure. */
+#define CHUNKS 44
 
 static void die(const char *name)
 {

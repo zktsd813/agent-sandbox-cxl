@@ -1,4 +1,50 @@
-# Guest demotion / explicit promote-back (40b + 41a bulk)
+# Guest demotion, explicit promote-back, bulk copy와 node balloon
+
+## 42a. 4 KiB node balloon
+
+0001–0005 다음에 `0006-mm-pv-balloon.patch`를 적용한다. 단위는 4 KiB page다.
+
+| `/sys/kernel/mm/pv_balloon/` | 기본값 | 동작 |
+|---|---|---|
+| `enabled` | 0 | 1이면 policy worker를 시작한다. 0으로 되돌리면 새 inflate와 SYNC를 멈추고, returned를 해제하며 pending은 ACK까지 재시도한다. |
+| `mode_node<N>` | guest | `guest`는 로컬 target을 사용한다. `host`는 SYNC 응답의 flags bit 0이 설정된 경우에만 target을 갱신한다. |
+| `target_node<N>` | 0 | guest mode에서 쓸 수 있는 비동기 목표 크기. host mode에서도 현재 목표를 읽을 수 있다. |
+| `sync_ms` | 100 | host mode 주기 및 실패 후 재시도 간격(ms). 양의 정수. |
+| `node0_after_demote_floor` | -1 | 0→1 demote_all 직후 node 0에 남길 free pages. -1은 끔. |
+| `stats` | 0 | 아래의 공백 구분 숫자 한 줄. 누적 카운터와 node별 현재 상태. |
+
+| E 조건 환경 스위치 (tier-init3 정책은 42c) | 값 | sysfs |
+|---|---|---|
+| `PV_BALLOON` | 0 / 1 | `enabled` |
+| `PV_BALLOON_NODE0_FLOOR` | -1 또는 page 수 | `node0_after_demote_floor` |
+| `PV_BALLOON_MODE0` | guest / host | `mode_node0` |
+| `PV_BALLOON_MODE1` | guest / host | `mode_node1` |
+
+`stats`의 처음 18열은 다음 순서다.
+
+```text
+inflate_calls inflate_pages inflate_ns inflate_failures deflate_calls deflate_pages deflate_ns discard_requests discard_bytes discard_status1 discard_status2 discard_transport_errors discard_host_ns sync_requests sync_errors demote_pre_deflate_pages demote_post_inflate_pages promotion_nospace_pages
+```
+
+이후에는 nid 0부터 `nr_node_ids - 1`까지 **held, returned, pending, target, last_sync_target** 5열씩 이어진다. held = returned + pending이다. 마지막 값은 이 node에 실제 적용한 최근 host target이다. flags가 꺼진 응답은 기존 값을 유지한다. inflate/deflate 횟수는 최대 1024 page씩 처리한 batch 단위이고 inflate_ns는 할당과 DISCARD 응답·재시도에 worker가 쓴 경과 ns를, deflate_ns는 해제 경과 ns를 센다. 할당이 막히면 그 pass에서 멈추고 부분 할당분만 보고한다. DISCARD 요청·bytes에는 재시도가 포함된다. discard_host_ns는 유효한 응답에 실린 host wall ns 합이다. pre/post는 0→1 demote_all 경계에서 실제 해제/할당한 누적 page 수다. promotion_nospace_pages는 node 0이 balloon을 보유할 때 다른 node에서 0으로 NUMA migration을 시도하다 watermark 또는 목적 folio 할당에서 실패한 page 수다.
+
+`trx3 balloon-stat OUT`은 monotonic t_ns, stats 전체, guest_wall_ns를 탭으로 구분해 한 줄 append한다. `trx3 balloon-set NODE PAGES OUT`은 같은 행 앞에 요청한 node와 pages를 붙인다. 목표를 줄일 때에는 이미 ACK된 초과분이 풀릴 때까지 기다리며, 미응답 page가 남아 있으면 행의 pending에 표시한다. 목표를 키울 때의 행은 요청 직후 snapshot이다.
+
+**순서와 소유권.** 하나의 ordered workqueue가 node별 pending/returned 목록을 수정한다. 목록 링크는 별도 `struct page`에 있다. DISCARD는 한 node의 오름차순 GPA를 최대 2 MiB씩 합친다. PVCP COPY worker와 socket mutex가 한 스트림의 sequence, 헤더, 응답 및 SYNC 꼬리 전체를 보호한다. 완전한 status 0과 n_done·bytes가 맞을 때만 요청 전체를 returned로 옮긴다. status 1·2, EOF, 잘못된 응답에서는 같은 page 집합을 고정해 두고 다시 보낸다. 호스트가 같은 CID의 이전 처리를 마친 뒤 새 연결의 성공을 응답하므로 재시도한 hole도 안전하게 해제할 수 있다.
+
+각 page는 order-0 allocator reference를 보유한다. `__GFP_MOVABLE`는 할당 위치의 migratetype을 정한다. balloon은 LRU나 movable_operations에 page를 등록하지 않으므로 compaction·kswapd·demote_all이 GPA를 바꿀 수 없다. memory hot-remove에서는 해당 block을 offline하기 전에 held page를 ACK와 deflate로 비워야 할 수 있다.
+
+**demote_all.** 0→1 스캔 전 node 0의 LRU page 수와 node 1 free의 차이만큼 node 1 returned를 해제한다. 스캔 중에는 일반 target 조정을 멈춘다. 스캔 뒤 node 0의 free를 batch마다 다시 읽어 floor까지 할당한다. allocator의 per-CPU free 목록을 buddy에 반영한 뒤 경계를 측정한다. host mode에서는 마지막 SYNC를 마치고 sysfs write가 반환한다. 11열의 kernel_ns 및 COPY 차분은 migration 구간이고 trx3의 guest_wall_ns에는 두 balloon 경계가 포함된다. 새 op는 pv_balloon/stats에 계측하며 기존 8열 pv_copy/stats와 14열 bulk_stats의 COPY·migration 계측을 유지한다.
+
+**TCG 재현.** bud04의 42a worktree에서 아래 명령은 sparse memfd 두 개와 최종 static 도구를 사용한다. guest에서 compaction을 요청한 뒤 host가 두 node의 32,768개 held page에 대해 실제 memfd hole과 중복 여부를 확인한다. `checkpoints.json`은 guest가 응답을 기다리는 시점의 `st_blocks`이고, `server.jsonl`에는 이전 연결이 끊긴 뒤의 늦은 punch와 재시도의 PFN 집합 digest가 남는다. 마지막에는 node 0을 실제 할당 실패까지 채우고 lower-tier ext4의 buffered read로 NUMA promotion 공간 부족 카운터도 확인한다.
+
+```sh
+OUT="$PWD/.local/42a/out"
+nice -n 19 taskset -c 24-27 numactl --membind=0 \
+  python3 experiments/pv-demote/tcg-check.py balloon --cid 6113 --port 9613 \
+    --kernel "$OUT/bzImage" --binaries "$OUT" --bulk-pages 8192 \
+    --max-entries 8192 --inflight 4 --out .local/42a/new-balloon-check
+```
 
 ## 41a: step 끝 bulk demotion (기본 OFF)
 

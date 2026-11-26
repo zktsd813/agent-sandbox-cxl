@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Migration check with production pvcopyd or a tiny protocol failure server.
 
-Run under: nice -n 19 taskset -c 24-31 numactl --membind=0 python3 ...
+Run under nice -n 19 taskset -c 24-27 numactl --membind=0 python3 ...
 Defaults to TCG/CPU on host node 0; --accel kvm is for the root smoke script only.
 """
 import argparse
@@ -21,6 +21,7 @@ import subprocess
 import threading
 import time
 import traceback
+from typing import BinaryIO, NamedTuple
 
 MAGIC = 0x50564350
 HEADER = struct.Struct("<IHHIIQ")
@@ -38,22 +39,39 @@ def receive(sock, length):
     return data
 
 
+class BackingMap(NamedTuple):
+    start: int
+    end: int
+    offset: int
+    file: BinaryIO
+    memory: mmap.mmap
+
+
 def backing_maps(maps):
-    """Use pvmap's checked GPA/backend offsets for the failure-test server too."""
-    result = []
-    for spec in maps:
-        gpa, length, path, offset = spec.split(":")
-        start, length, offset = int(gpa, 0), int(length, 0), int(offset, 0)
-        with open(path, "r+b", buffering=0) as file:
+    """Keep pvmap's QEMU fd and offset for both shared copies and hole punches."""
+    result, files = [], {}
+    try:
+        for spec in maps:
+            gpa, length, path, offset = spec.split(":")
+            start, length, offset = int(gpa, 0), int(length, 0), int(offset, 0)
+            if path not in files:
+                files[path] = open(path, "r+b", buffering=0)
+            file = files[path]
             memory = mmap.mmap(file.fileno(), length, flags=mmap.MAP_SHARED, offset=offset)
-        result.append((start, start + length, 0, memory))
-    return result
+            result.append(BackingMap(start, start + length, offset, file, memory))
+        return result
+    except Exception:
+        for m in result:
+            m.memory.close()
+        for file in files.values():
+            file.close()
+        raise
 
 
 def locate(maps, gpa, length):
-    for start, end, offset, memory in maps:
-        if start <= gpa and gpa + length <= end:
-            return memory, offset + gpa - start
+    for m in maps:
+        if m.start <= gpa and gpa + length <= m.end:
+            return m.memory, gpa - m.start
     raise ValueError(f"out of registered memory: {gpa:#x}+{length:#x}")
 
 
@@ -100,6 +118,34 @@ class TCGNotifier:
         self.sock.close()
 
 
+def serve_control(connection, fixture, op, seq, entries, connection_id, record):
+    """Finish one DISCARD or SYNC, including a deliberately lost ACK."""
+    start = time.monotonic_ns()
+    tail = b""
+    if op == 2:
+        status, done, amount, detail = fixture.discard(entries)
+    else:
+        targets, detail = fixture.sync(entries)
+        tail = b"".join(ENTRY.pack(*target) for target in targets)
+        status, done, amount = 0, len(entries), 0
+    wall = time.monotonic_ns() - start
+    close_control = status == "disconnect"
+    if close_control:
+        connection.shutdown(socket.SHUT_RDWR)
+        detail["late_punch"] = fixture.finish_disconnected()
+    record(dict(op=op, seq=seq, entries=len(entries), done=done, status=status,
+                bytes=sum(e[2] for e in entries) if op == 2 else 0,
+                max_len=max(e[2] for e in entries), connection=connection_id,
+                start_ns=start, wall_ns=wall, **detail))
+    if not close_control:
+        reply = RESPONSE.pack(MAGIC, 1, status, seq, done, 0, 0, wall, 0, amount)
+        connection.sendall(reply[:7])
+        connection.sendall(reply[7:] + tail[:5])
+        if tail:
+            connection.sendall(tail[5:])
+    return close_control
+
+
 def serve(listener, ready, state, mode, directory):
     """Read ordered bursts on one stream, including all targets before EOF.
 
@@ -107,7 +153,7 @@ def serve(listener, ready, state, mode, directory):
     burst stalls). It proves the guest sent several requests before any reply.
     Disconnect poisons every unacknowledged target after closing the stream.
     """
-    request_index = 0
+    request_index = connection_id = 0
     with (directory / "server.jsonl").open("w") as log, (directory / "server.trace").open("w", buffering=1) as trace:
         def record(row):
             log.write(json.dumps(row) + "\n")
@@ -117,13 +163,17 @@ def serve(listener, ready, state, mode, directory):
             listener.settimeout(1)
             while not state["stop"]:
                 try:
-                    connection, _ = listener.accept()
+                    connection, peer = listener.accept()
                 except socket.timeout:
                     continue
                 with connection:
+                    if peer[0] != state["cid"]:
+                        continue
+                    connection_id += 1
                     connection.settimeout(90)
                     while not state["stop"]:
                         burst = []
+                        close_control = None
                         for index in range(state["gate_requests"]):
                             if index and not select.select([connection], [], [], .05)[0]:
                                 break  # final burst may contain fewer requests
@@ -131,13 +181,18 @@ def serve(listener, ready, state, mode, directory):
                                 magic, version, op, seq, n, flags = HEADER.unpack(receive(connection, HEADER.size))
                             except (EOFError, ConnectionResetError):
                                 break
-                            if (magic, version, op, flags) != (MAGIC, 1, 1, 0) or not 1 <= n <= 65536:
+                            if ((magic, version, flags) != (MAGIC, 1, 0) or not 1 <= n <= 65536 or
+                                    op != 1 and (mode != "balloon" or op not in (2, 3) or burst)):
                                 raise ValueError("invalid request header")
                             trace.write(f"header seq={seq} n={n}\n")
                             entries = [ENTRY.unpack(receive(connection, ENTRY.size)) for _ in range(n)]
                             trace.write(f"body seq={seq}\n")
                             if not ready.wait(30):
                                 raise TimeoutError("memory maps not ready")
+                            if op != 1:
+                                close_control = serve_control(connection, state["balloon"], op, seq, entries,
+                                                              connection_id, record)
+                                break
                             operations = []
                             for src, dst, length in entries:
                                 if not length or length > 2 << 20 or (src | dst | length) & 4095:
@@ -148,9 +203,15 @@ def serve(listener, ready, state, mode, directory):
                                 dm, do = locate(state["maps"], dst, length)
                                 operations.append((sm, so, dm, do, length, dst))
                             request_index += 1
-                            burst.append(dict(seq=seq, entries=n, bytes=sum(e[2] for e in entries),
+                            burst.append(dict(op=1, connection=connection_id, seq=seq, entries=n, bytes=sum(e[2] for e in entries),
                                               index=request_index, operations=operations,
                                               max_len=max(e[2] for e in entries)))
+                            if mode == "balloon":
+                                burst[-1]["phase"] = state["balloon"].phase
+                        if close_control is not None:
+                            if close_control:
+                                break
+                            continue
                         if not burst:
                             break
                         state["max_received_burst"] = max(state["max_received_burst"], len(burst))
@@ -210,7 +271,7 @@ def serve(listener, ready, state, mode, directory):
 
 
 def make_initrd(directory, binaries, enabled, huge, workload_mib, promote=False,
-                bulk_pages=0, max_entries=1024, inflight=1, kswapd=False):
+                bulk_pages=0, max_entries=1024, inflight=1, kswapd=False, balloon=False):
     root = directory / "initrd"
     for name in ("bin", "dev", "proc", "sys", "tmp", "disk"):
         (root / name).mkdir(parents=True, exist_ok=True)
@@ -225,7 +286,7 @@ def make_initrd(directory, binaries, enabled, huge, workload_mib, promote=False,
     (root / "job/run").write_text('#!/bin/sh\nexec /bin/sh "$1"\n')
     (root / "job/run").chmod(0o755)
     (root / "job/check.sh").write_text(
-        f'/guest-check {enabled} {"huge" if huge else "base"} {workload_mib} {"promote" if promote else ""}\n'
+        f'/guest-check {enabled} {"huge" if huge else "base"} {workload_mib} {"promote" if promote else "balloon" if balloon else ""}\n'
         'rc=$?\n' + ('if [ "$rc" = 0 ]; then /guest-kswapd; rc=$?; fi\n' if kswapd else '') +
         'echo TEST_EXIT=$rc\nexit "$rc"\n')
     (root / "init").write_text(f"""#!/bin/sh
@@ -234,6 +295,9 @@ $B mount -t devtmpfs devtmpfs /dev
 $B mount -t proc proc /proc
 $B mount -t sysfs sysfs /sys
 $B mount -t tmpfs tmpfs /tmp
+for port in /sys/class/virtio-ports/*; do
+    [ -r "$port/name" ] && [ "$($B cat "$port/name")" = pv-phase ] && $B ln -s "/dev/${{port##*/}}" /tmp/pv-phase
+done
 $B mount -t ext4 /dev/vda /disk || exit 1
 $B cat /sys/devices/system/node/online
 for t in /sys/devices/virtual/memory_tiering/memory_tier*; do
@@ -245,11 +309,19 @@ if [ -e /sys/kernel/mm/pv_copy/bulk_pages ]; then
     echo {max_entries} > /sys/kernel/mm/pv_copy/max_entries
     echo {inflight} > /sys/kernel/mm/pv_copy/inflight
 fi
+if [ -e /sys/kernel/mm/pv_balloon/enabled ]; then
+    echo BALLOON_BOOT $($B cat /sys/kernel/mm/pv_balloon/enabled)
+fi
 /trx3 sample 500 /job/out/samples.tsv &
 SAMPLER=$!
 /trx3 run 0 600 /job/check.sh
 $B kill $SAMPLER
 $B cat /job/out/000.out
+if [ -e /sys/kernel/mm/pv_balloon/stats ]; then
+    echo BALLOON_END $($B cat /sys/kernel/mm/pv_balloon/stats)
+fi
+[ ! -e /tmp/balloon-stat.tsv ] || $B sed 's/^/BAL_STAT_ROW /' /tmp/balloon-stat.tsv
+[ ! -e /tmp/balloon-set.tsv ] || $B sed 's/^/BAL_SET_ROW /' /tmp/balloon-set.tsv
 $B sed -n '1s/^/TRX_SAMPLE_HEADER /p' /job/out/samples.tsv
 $B sed -n '1s/^/TRX_CMD_HEADER /p' /job/out/cmds.tsv
 $B sed -n '2,$s/^/TRX_CMD_ROW /p' /job/out/cmds.tsv
@@ -316,9 +388,14 @@ def qemu_command(args, directory, disk, initrd=None, qmp_name="qmp.sock"):
                "-device", f"vhost-vsock-pci,guest-cid={args.cid}",
                "-drive", f"file={disk},if=none,id=d0,format=raw,cache=writeback",
                "-device", "virtio-blk-pci,drive=d0"]
+    balloon = getattr(args, "mode", None) == "balloon"
+    if balloon:
+        command += ["-chardev", f"socket,id=phase,path={directory / 'phase.sock'},server=on,wait=off",
+                    "-device", "virtio-serial-pci", "-device", "virtserialport,chardev=phase,nr=1,name=pv-phase"]
+    prealloc = "off" if balloon else "on,prealloc-threads=4"
     for node, mib in enumerate((args.node0_mib, args.node1_mib)):
         host_node = args.host_node1 if node else 0
-        command += ["-object", f"memory-backend-memfd,id=m{node},size={mib}M,share=on,host-nodes={host_node},policy=bind,prealloc=on,prealloc-threads=4",
+        command += ["-object", f"memory-backend-memfd,id=m{node},size={mib}M,share=on,host-nodes={host_node},policy=bind,prealloc={prealloc}",
                     "-numa", f"node,nodeid={node},memdev=m{node},initiator=0" + (",cpus=0-1" if not node else ""),
                     "-numa", f"hmat-lb,initiator=0,target={node},hierarchy=memory,data-type=access-latency,latency={119 if not node else 661}",
                     "-numa", f"hmat-lb,initiator=0,target={node},hierarchy=memory,data-type=access-bandwidth,bandwidth={('116G' if not node else '10G')}"]
@@ -330,7 +407,7 @@ def qemu_command(args, directory, disk, initrd=None, qmp_name="qmp.sock"):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("daemon", "disabled", "cpu", "status2", "absent", "reconnect", "disconnect", "reject"))
+    parser.add_argument("mode", choices=("balloon", "daemon", "disabled", "cpu", "status2", "absent", "reconnect", "disconnect", "reject"))
     parser.add_argument("--engine", choices=("cpu", "dsa"), default="cpu")
     parser.add_argument("--accel", choices=("tcg", "kvm"), default="tcg", help="kvm is root-operator only")
     parser.add_argument("--host-node1", type=int, choices=(0, 2), default=0)
@@ -362,6 +439,14 @@ def main():
     parser.add_argument("--out", type=Path)
     parser.add_argument("--local", type=Path, default=Path(".local/39c"))
     args = parser.parse_args()
+    if args.mode == "balloon":
+        if args.accel != "tcg" or args.gate_requests != 1 or args.replay_policy or args.huge or args.promote:
+            parser.error("balloon uses its own TCG workload and synchronous control records")
+        if not (6100 <= args.cid <= 6199 and 9600 <= args.port <= 9699):
+            parser.error("balloon fixture requires CID 6100..6199 and port 9600..9699")
+        if not set(os.sched_getaffinity(0)) <= set(range(24, 28)):
+            parser.error("balloon fixture requires CPU24-27")
+        args.tcg_notify = True
     if (args.bulk_pages != 0 and not 512 <= args.bulk_pages <= 262144 or
             not 1 <= args.max_entries <= 65536 or not 1 <= args.inflight <= 64):
         parser.error("bulk-pages=0|512..262144, max-entries=1..65536, inflight=1..64")
@@ -389,9 +474,9 @@ def main():
     directory = (args.out or args.local / (f"tcg-{args.mode}" + ("-huge" if args.huge else ""))).resolve()
     directory.mkdir(parents=True, exist_ok=False)
     # Keep staging copies and filesystem preparation on the build CPUs;
-    # QEMU and its copy server retain the required TCG CPU24-31 affinity.
+    # QEMU and its server retain the invoking TCG affinity (CPU24-27 for 42a).
     tcg_cpus = os.sched_getaffinity(0)
-    os.sched_setaffinity(0, range(8, 24))
+    os.sched_setaffinity(0, range(8, 16))
     try:
         (directory / "preparation-status.json").write_text(json.dumps(dict(
             cpus=sorted(os.sched_getaffinity(0)), nice=os.getpriority(os.PRIO_PROCESS, 0))))
@@ -402,7 +487,7 @@ def main():
         else:
             make_initrd(directory, args.binaries.resolve(), 0 if args.mode == "disabled" else 1,
                         args.huge, args.workload_mib, args.promote, args.bulk_pages, args.max_entries, args.inflight,
-                        args.kswapd)
+                        args.kswapd, args.mode == "balloon")
         disk = directory / "disk.ext4"
         with disk.open("wb") as file:
             file.truncate(max(64, args.workload_mib + 128) << 20)
@@ -414,7 +499,7 @@ def main():
     (directory / "qemu.json").write_text(json.dumps(command, indent=2))
     listener, server, process, daemon, qmp = None, None, None, None, None
     ready = threading.Event()
-    state = dict(stop=False, maps=[], error=None, gate_requests=args.gate_requests,
+    state = dict(cid=args.cid, stop=False, maps=[], error=None, gate_requests=args.gate_requests,
                  status_request=args.status_request, close_after=args.close_after,
                  reply_before_disconnect=args.reply_before_disconnect,
                  max_received_burst=0, quarantine_expected_pages=0)
@@ -430,7 +515,7 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
     try:
-        if args.mode in ("cpu", "status2", "reconnect", "disconnect", "reject"):
+        if args.mode in ("balloon", "cpu", "status2", "reconnect", "disconnect", "reject"):
             listener = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
             listener.bind((socket.VMADDR_CID_ANY, args.port))
             listener.listen(1)
@@ -453,9 +538,16 @@ def main():
             (directory / "maps.json").write_text(json.dumps(maps, indent=2))
             if server:
                 state["maps"] = backing_maps(maps)
+                if args.mode == "balloon":
+                    from tcg_balloon import BalloonFixture
+                    state["balloon"] = BalloonFixture(state["maps"], directory)
                 ready.set()
             (directory / "host-numa-maps.txt").write_text(Path(f"/proc/{process.pid}/numa_maps").read_text())
             (directory / "host-status.txt").write_text(Path(f"/proc/{process.pid}/status").read_text())
+            threads = {t.name: dict(cpus=sorted(os.sched_getaffinity(int(t.name))),
+                                    nice=os.getpriority(os.PRIO_PROCESS, int(t.name)))
+                       for t in Path(f"/proc/{process.pid}/task").iterdir()}
+            (directory / "host-affinity.json").write_text(json.dumps(threads, indent=2))
             if args.mode == "daemon":
                 argv = [str(args.binaries.resolve() / "pvcopyd"), "--listen", f"vsock:{args.port}",
                         "--cid", str(args.cid), "--engine", args.engine, "--wait", "sleep",
@@ -529,8 +621,19 @@ def main():
                      if line.startswith("/sys/kernel/mm/pv_copy/stats: ")]
             success = (process.returncode == 0 and "GUEST_RESULT PASS" in output and "TEST_EXIT=0" in output
                        and "BUG:" not in output and "WARNING:" not in output and
-                       ("PROMOTE_RESULT PASS" in output if args.promote else len(records) == 2))
-            success = success and "TRACK_OFF PASS bitmap_bytes=0 bitmap_nodes=0" in output
+                       ("PROMOTE_RESULT PASS" in output if args.promote else
+                        len(records) == (1 if args.mode == "balloon" else 2)))
+            if args.mode == "balloon":
+                if "BALLOON_RESULT PASS" not in output or "GUEST_RESULT PASS" not in output:
+                    raise ValueError("balloon workload failed; inspect serial.txt")
+                result["balloon"] = state["balloon"].verify(rows, output, records, stats)
+                success = success and "BALLOON_RESULT PASS" in output and len(records[0]) == 11
+            else:
+                success = success and "TRACK_OFF PASS bitmap_bytes=0 bitmap_nodes=0" in output
+                if "BALLOON_BOOT" in output:
+                    end = next(line for line in output.splitlines() if line.startswith("BALLOON_END "))
+                    result["balloon_default_idle"] = "BALLOON_BOOT 0" in output and not any(map(int, end.split()[1:]))
+                    success = success and result["balloon_default_idle"]
             if args.promote:
                 success = success and "NODE0_FREE PASS" in output and "NODE1_FREE PASS" in output
             cmd_header = next((line.split()[1:] for line in output.splitlines() if line.startswith("TRX_CMD_HEADER ")), None)
@@ -654,9 +757,11 @@ def main():
             listener.close()
         if state.get("notifier"):
             state["notifier"].close()
-        for _, _, _, memory in state["maps"]:
-            if not memory.closed:
-                memory.close()
+        if state.get("balloon"):
+            state["balloon"].close()
+        for m in state["maps"]:
+            m.memory.close()
+            m.file.close()
         (directory / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result))
     return 0 if result["passed"] else 1
