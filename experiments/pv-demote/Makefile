@@ -2,6 +2,7 @@ CC ?= gcc
 CFLAGS ?= -O2 -g
 CFLAGS += -std=gnu11 -Wall -Wextra -Werror
 OUT = .local
+STATIC_OUT ?= ../../.local/41b/out
 all: $(OUT)/pvcopyd $(OUT)/guest-copy $(OUT)/trx3 $(OUT)/guest-check
 $(OUT):
 	mkdir -p $@
@@ -17,6 +18,7 @@ $(OUT)/guest-kswapd: guest-kswapd.c | $(OUT)
 	$(CC) $(CFLAGS) -static -o $@ guest-kswapd.c
 static: $(OUT)/guest-copy $(OUT)/trx3 $(OUT)/guest-check | $(OUT)
 	$(CC) $(CFLAGS) -static -o $(OUT)/pvcopyd pvcopyd.c
+	install -D -m 755 $(OUT)/pvcopyd $(STATIC_OUT)/pvcopyd
 check: all
 	$(CC) $(CFLAGS) -o $(OUT)/test-core test-core.c
 	$(OUT)/test-core

@@ -3,7 +3,9 @@
 #include <stdint.h>
 #define PVCP_MAGIC 0x50564350u
 #define PVCP_VERSION 1
-#define PVCP_MAX 1024
+/* Protocol v1 has no fixed entry count in its wire layout. Daemon policy may
+ * lower this ceiling at runtime; clients using the old 1024 limit still work. */
+#define PVCP_MAX 65536
 #define PVCP_PAGE 4096
 struct pvcp_req_hdr {
     uint32_t magic;
