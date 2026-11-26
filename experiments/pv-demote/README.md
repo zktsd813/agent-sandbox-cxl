@@ -152,50 +152,74 @@ nice -n 19 taskset -c 24-31 numactl --membind=0 make -C "$PV" static check
 
 kernel 적용 순서는 Linux 6.12.119 + 기존 turn patch → `kernel/0001-mm-pv-copy-batched-vsock.patch` → `0002-mm-page-idle-demote-all.patch` → `0003-mm-promote-unmapped-pagecache.patch` → `0004-mm-page-idle-promote-back.patch`다. 39d source와 O=를 **nice/taskset/membind 제한 아래 cp -a로 40에 복사**, `source` symlink/Makefile만 40 경로로 바꿔 `nice -n 19 taskset -c 24-31 numactl --membind=0 make ... -j4 bzImage`로 incremental build했다. config 변경은 없다. 모든 비교 조건에 같은 40 kernel을 사용한다.
 
-## pvcopyd: 큰 요청과 연속 요청 (41b)
+## pvcopyd의 복사, 메모리 반납과 host target (41b·42b)
 
-41b host daemon은 wire v1의 LE header/entry/response **24/24/48 byte**를 유지하며 요청당 기본 **65,536 entry**를 받는다. 기존 ≤1,024 entry guest도 그대로 쓴다. guest kernel 변경은 별도 41a 산출물이다.
+공유 memfd를 쓰는 QEMU에서 `pvmap.py`로 GPA, 길이, fd 경로와 파일 offset을 얻는다. QEMU를 `prealloc=off,share=on,host-nodes=N,policy=bind`로 설정하고 daemon에 `--populate none`을 주면 목적지 page를 COPY 직전에 할당한다. 일반 shmem memfd의 bind 정책은 inode의 파일 페이지 범위에 저장되므로 pvcopyd의 별도 mapping에서 생기는 fault에도 적용된다.
 
 ```bash
-cd /home/ijkim/agent-sandbox-cxl-wt/41b
-nice -n 19 taskset -c 24-31 numactl --membind=0 make -C experiments/pv-demote static check
-# 같은 정적 binary: experiments/pv-demote/.local/pvcopyd, .local/41b/out/pvcopyd
-# CPU 기준 실행 예 (MAP은 pvmap.py가 만든 실제 GPA:LEN:PATH:OFFSET)
-nice -n 19 taskset -c 24-31 numactl --membind=0 experiments/pv-demote/.local/pvcopyd \
-  --cid 4941 --map "$MAP" --listen unix:/tmp/pvcopyd-41b.sock \
-  --engine cpu --max-entries 65536 --log /tmp/pvcopyd-41b.jsonl
+cd /home/ijkim/agent-sandbox-cxl-wt/42b
+nice -n 19 taskset -c 28-31 numactl --membind=0 make -C experiments/pv-demote static check
+# 정적 바이너리 사본은 .local/42b/out/pvcopyd
+nice -n 19 taskset -c 28-31 numactl --membind=0 experiments/pv-demote/.local/pvcopyd \
+  --cid 4942 --map "$MAP0" --map "$MAP1" --listen unix:/tmp/pvcopyd-42b.sock \
+  --engine cpu --populate none --control unix:/tmp/pvcopyd-42b.ctl \
+  --account-ms 100 --log /tmp/pvcopyd-42b.jsonl
 ```
 
-| 옵션 | 의미 / 기본값 |
+| 옵션 | 동작과 기본값 |
 |---|---|
-| `--max-entries N` | 요청당 상한, **1..65536**, 기본 **65536**. 초과 header는 status 1 응답 뒤 연결 종료 |
-| `--cid CID`, `--vm CID` | VM 등록; 해당 VM의 `--map`보다 먼저 지정. 복수 VM은 반복 |
-| `--map GPA:LEN:PATH:OFFSET` | 공유 writable backing과 실제 GPA 범위. 정렬·overflow·alias 및 `/proc/PID/fd/N`의 shared VMA 검사 유지 |
-| `--listen vsock:PORT`, `--listen unix:PATH` | 복수 listener 가능. guest는 host CID 2, 통상 port 9407. UNIX listener는 소속 `--vm` 뒤 지정 |
-| `--engine cpu\|dsa` | 기본 cpu; CPU는 같은 검증 뒤 한 thread의 NT copy. DSA는 명시적인 `--wq /dev/dsa/wq0.0..7` 필요 |
-| `--wait sleep\|spin` | 기본 sleep. 두 방식 모두 완료한 batch slot을 재충전 |
-| `--bandwidth BYTES_PER_SECOND` | 기본 3972844748. 최초 sleep = **현재 제출되어 남아 있는 bytes / bandwidth × 0.8**. 아직 제출하지 못한 bytes는 sleep 계산에서 제외 |
-| `--timeout-ms N` | 요청 전체 DSA deadline, 기본 30000, 1..3600000 |
-| `--log FILE` | append JSONL, 기본 stdout. SIGTERM/SIGINT로 진행 중 복사를 마치고 drain한 뒤 total 출력 |
+| `--cid CID`, `--vm CID` | 이후의 map을 소유하는 VM 등록. 여러 VM은 반복 지정 |
+| `--map GPA:LEN:PATH:OFFSET` | 4 KiB 정렬된 shared writable 영역. GPA와 동일 파일 offset의 alias, 범위 overflow를 검사한다. `/proc/PID/fd/N`은 원래 프로세스의 shared VMA와 대조한다 |
+| `--listen vsock:PORT`, `--listen unix:PATH` | vsock은 peer CID로 VM 선택(guest가 접속하는 host CID 2, 통상 port 9407). 여러 VM의 UNIX listener는 소속 `--vm` 뒤에 둔다 |
+| `--max-entries N` | COPY·DISCARD 요청당 상한 1..65536, 기본 65536 |
+| `--populate all\|none` | 기본 `all`은 시작 시 모든 map에 MAP_POPULATE. `none`은 시작 시 sparse mapping을 열고, 검증에 성공한 COPY마다 모든 dst에 MADV_POPULATE_WRITE를 마친 뒤 복사한다. 옵션 위치는 자유롭다 |
+| `--engine cpu\|dsa` | 기본 cpu. CPU는 한 thread에서 NT copy. DSA는 `--wq /dev/dsa/wq0.0..7` 지정 |
+| `--wait sleep\|spin`, `--bandwidth BYTES_PER_SECOND` | 기본 sleep과 3972844748 B/s. 첫 sleep은 제출 후 남아 있는 bytes / bandwidth × 0.8 |
+| `--timeout-ms N` | DSA 요청 deadline, 기본 30000, 범위 1..3600000 |
+| `--control unix:PATH` | 선택. 모드 0600인 UNIX stream에서 줄 단위 명령 수신 |
+| `--account-ms N` | 0이면 끔(기본). 양수이면 준비 시점과 이후 N ms마다 backend별 할당량 기록 |
+| `--log FILE` | append JSONL, 기본 stdout. SIGTERM/SIGINT에서 진행 중 요청과 WQ drain을 마친 뒤 total 출력 |
 
-client 수신 버퍼는 연결 시 `24 + 24 × max_entries` byte를 할당하고 연결 종료 시 해제한다. 기본값에서 연결당 **1,572,888 byte**, 최대 64 client에서 **100,664,832 byte (96 MiB + 1,536 byte)**다. 복사 thread의 src/dst 및 overlap scratch는 모든 client가 재사용하는 heap 공간이다. overlap 검사는 destination 구간을 정렬해 O(n log n)으로 수행하며, src↔dst 및 dst↔dst overlap 거절과 모든 복사 전 검증 규칙을 유지한다. src↔src 공유는 허용한다.
+**데이터 연결.** wire v1은 모두 little-endian이다. 24 B header의 flags는 0이고, 뒤에 24 B entry가 `n`개 온다. op가 entry의 의미와 응답 길이를 결정한다.
 
-한 연결은 요청을 받은 순서대로 복사하고 응답한다. header/body의 남은 길이만 recv하므로 다음 요청 byte는 socket에 남으며, **48-byte 응답을 모두 send할 때까지** 다음 요청을 읽지 않는다. 부분 send/EAGAIN/EINTR에서는 used/wanted/reply/sent를 보존한다. entry 범위 오류(status 1)와 status 2는 연결을 유지한다. 잘못된 header(상한 초과 포함)는 status 1 응답 후 닫고 아직 읽지 않은 body/후속 요청을 버린다. 수신 오류나 불완전 요청의 EOF에는 연결을 닫고 그 부분 요청을 실행하지 않는다. 응답 전송 오류에도 닫으며, 앞서 완료한 복사는 취소하지 않고 다음 요청을 추가로 처리하지 않는다. 종료 신호 시에도 진행 중 요청만 마친 뒤 나머지 부분 요청/socket 대기 요청을 버린다.
+| op | entry와 검증 | 성공 응답 |
+|---|---|---|
+| 1 COPY | `{src_gpa,dst_gpa,len}`. 각 범위는 하나의 소속 map 안에 있고, GPA와 len은 4 KiB 정렬, len은 4 KiB..2 MiB. src↔src 공유 허용. dst↔dst, src↔dst 겹침은 전체 요청 거절 | 48 B, `n_done=n`, `bytes=복사 길이 합계` |
+| 2 DISCARD | `{gpa,0,len}`. 각 범위는 하나의 소속 map 안에 있고 4 KiB 정렬, len>0, entry 간 비중첩. 검증 후 파일 offset으로 바꾸어 같은 memfd의 연속 범위를 합쳐 `fallocate(PUNCH_HOLE \| KEEP_SIZE)` | punch가 모두 끝나면 48 B, `n_done=n`, `bytes=요청 길이 합계`. 기존 hole의 재반납도 성공 |
+| 3 SYNC | `n=1..8`. node 번호 순서의 `{free_pages,held_pages,total_pages}`. held는 returned와 pending의 합. VM별로 마지막 표본을 보존 | 48 B, `n_done=n`, `bytes=0`, 이어서 n × 24 B의 `{target_pages,flags,returned_pages_host_view}` |
 
-DSA는 WQ sysfs `max_batch_size` 이하로 leaf를 나눈다(마지막 singleton은 NOOP으로 2개). 동시에 제출한 parent는 sysfs `size` 이하이고, **parent 및 모든 leaf**의 성공을 확인한 slot만 다시 쓴다. 최초 예상 sleep 뒤에는 50 µs 간격으로 확인·재충전한다. spin도 같은 분할·재충전 경로다. failure/partial/timeout이면 descriptor/completion/map을 유지한 채 close·unmap/drain한 후 **요청 전체**를 CPU로 다시 복사하고 `dsa_broken`을 켠다. 요청 내 src/dst overlap이 없으므로 먼저 완료한 batch를 재복사해도 결과가 같다. 이후 요청은 재시작까지 CPU fallback이다.
+SYNC의 flags bit 0이 1이면 target을 적용한다. 0이면 guest가 기존 target을 유지한다. 세 번째 열은 host가 마지막으로 관측한 guest의 held 값이다. 반납의 확정은 guest가 DISCARD의 status 0으로 판단한다. deflate는 guest 안에서 일어나고 동일 GPA를 반복해서 punch할 수 있다.
 
-요청 JSONL의 기존 열과 total 형식은 유지하고 두 열을 추가한다.
+모든 op에서 n=0 또는 해당 op 상한을 넘는 header는 status 1(48 B)을 보낸 뒤 연결을 닫는다. 데이터 범위 오류도 status 1이며 실행량은 0이다. 실행 중 실패는 status 2다. populate 실패 시 이미 fault한 page가 남을 수 있고 COPY의 `n_done=0, bytes=0`이다. DISCARD 실패 시 `n_done,bytes`는 성공한 syscall들이 포함한 원래 entry 수와 바이트 합계다. 파일 offset 정렬 때문에 이는 wire 순서의 prefix를 뜻하지 않는다. guest는 요청 전체를 pending에 두고 재시도한다. 실제 바이너리의 시험 옵션 `--test-discard-fail-after K`는 entry가 K개보다 많은 유효한 DISCARD에서 K개 성공 직후 EIO를 한 번 주입한다.
 
-| 요청 열 | 의미 |
+한 연결의 COPY·DISCARD·SYNC는 도착 순서대로 실행한다. header와 body는 남은 길이만 읽는다. SYNC의 마지막 응답 entry까지 전송한 후 다음 header를 읽는다. 부분 송신에서 현재 응답 위치를 보존하며, entry 거절과 실행 오류 뒤에도 같은 연결을 쓸 수 있다. 불완전한 요청은 EOF에서 폐기하고, 전송 오류는 연결을 닫는다. 종료 신호는 진행 중인 요청을 마친 뒤 대기 중인 요청을 버린다.
+
+데이터 client의 heap 수신 버퍼는 연결당 `24 + 24 × max(max_entries, 8)` B다. 기본값에서 1,572,888 B이며 동시에 최대 64개다. SYNC 포함 응답은 연결당 최대 240 B다. 요청 thread는 src/dst 포인터와 정렬용 구간 배열을 재사용한다. 겹침 검증은 O(n log n)이다.
+
+**DSA.** 기본 `all`에서 MAP_POPULATE는 best effort이므로 DSA 모드일 때는 시작 시 모든 map에 MADV_POPULATE_WRITE가 성공하는지도 확인한다. 확인된 eager map은 기존 COPY 경로로 바로 제출한다. `none`일 때, eager 확인이 실패했을 때, 또는 이 daemon이 한 번이라도 punch syscall을 했을 때는 제출 직전에 병합한 dst에 MADV_POPULATE_WRITE, src에 MADV_POPULATE_READ를 수행한다. punch는 동일 inode를 공유하는 모든 mapping의 PTE를 지울 수 있고, guest에 이미 있는 src도 daemon 주소 공간에 read PTE가 필요하다. 해당 준비가 성공한 뒤에만 WQ로 제출한다. DSA는 WQ의 `max_batch_size` 이하로 leaf를 나누고 마지막 singleton은 NOOP으로 2개를 채운다. inflight parent 수를 WQ `size`로 제한하고 parent와 모든 leaf가 완료된 slot을 재사용한다. sleep 모드는 최초 sleep 후 50 µs 간격으로 확인한다. DSA failure/partial/timeout이면 descriptor와 mapping을 유지한 채 WQ를 close·unmap/drain하고 요청 전체를 CPU로 재복사한다. 이후 요청은 재시작까지 CPU fallback이다.
+
+**Control.** 여러 client가 독립적으로 접속할 수 있다. 한 줄에 한 명령이고 숫자는 부호 없는 10진수다. 응답 마지막 줄은 `ok` 또는 `err 이유`다. 각 명령은 지정한 CID에만 적용된다. 첫 SYNC 전에 node 0..7의 규칙을 설정할 수 있다.
+
+| 명령 | 다음 SYNC에 쓸 규칙 |
 |---|---|
-| `kind,cid,seq,status,entries,bytes` | 요청 식별자, 결과, 요청 entry 수 및 성공한 byte 수 |
-| `engine,fallback` | 실제 사용 engine (`cpu`/`dsa`), DSA 요청을 CPU로 마쳤으면 fallback=1 |
-| `wall_ns,cpu_ns,wait_ns` | 검증·복사 wall, thread CPU, DSA 제출/완료 확인/대기/재충전/drain 구간 wall. CPU engine의 wait는 0 |
-| `t0_ns,t1_ns` | host CLOCK_MONOTONIC 요청 시작/끝. transport·로그 출력·시작 mmap은 요청 시간 밖 |
-| `batches` | 실제 제출한 DSA parent 수. CPU/거절/제출 전 fallback은 0, DSA 중간 실패는 실패 전 제출 수 |
-| `max_inflight_batches` | 그 요청의 동시 미회수 parent 최대 수. 항상 WQ size 이하 |
+| `set CID NODE PAGES` | 고정 target, flags=1. PAGES=0도 고정값 |
+| `headroom CID NODE PAGES` | `held + max(0, free − PAGES)`, flags=1. wire 정수 범위를 넘으면 UINT64_MAX |
+| `clear CID NODE` | target=0, flags=0 |
+| `get CID` | 마지막 SYNC에 나온 node마다 `node free held total target mode`를 한 줄씩 반환. target은 현재 규칙과 마지막 표본으로 계산하고 mode는 `none`, `set`, `headroom`. 첫 SYNC 전에는 `ok` 한 줄 |
 
-장치 없이 `make check`는 기존 core/map 시험과 실제 daemon UNIX+memfd 시험을 실행한다. 최대 요청의 256 MiB 전체 byte 비교, 1023/1024/1025, 65537 거절, runtime 상한, 8개 연속 요청과 중간 범위 오류, EOF 및 1-byte I/O를 검사한다. Linux x86-64의 자기 자식 ptrace로 **실제 정적 daemon syscall**의 send/recv 길이를 1로 제한해 부분 응답 중 후속 요청도 확인한다(mock daemon 없음). core는 같은 descriptor/window 함수로 2049/1024/WQ2의 역순 완료·재충전, NOOP과 partial/error를 검사한다. 실제 DSA 실행·drain과 41a KVM 통합/성능 확인 항목은 `.codex-runs/41b.report.md`를 따른다.
+**JSONL.** 시간 단위는 ns다. CLOCK_MONOTONIC의 `t0_ns,t1_ns`는 요청 처리 구간이고 CPU는 CLOCK_THREAD_CPUTIME_ID다. transport, 로그 출력, 시작 mmap은 요청 시간 밖이다.
+
+| kind | 주요 열과 단위 |
+|---|---|
+| `request` | COPY의 cid, seq, status, entries, bytes, engine, fallback, wall_ns, cpu_ns, wait_ns, t0_ns, t1_ns, batches, max_inflight_batches. `populate_ns`는 dst 준비 wall 시간이고 생략 시 0 |
+| `populate` | COPY가 dst 준비를 시도할 때 한 줄. cid/seq, `ranges`(syscall 횟수), n_done/bytes(성공 구간), populate_ns, t0_ns/t1_ns, errno. DSA src 준비는 `src_ranges,src_populate_ns` |
+| `discard` | cid/seq, status, entries, n_done, bytes, ranges, discard_ns(punch 구간), wall_ns, cpu_ns, t0_ns/t1_ns, errno |
+| `sync` | cid/seq, status, entries, n_done, wall_ns, cpu_ns, t0_ns/t1_ns, node별 free/held/total/target/flags |
+| `control` | t_ns, command, cid, node, pages, status(`ok` 또는 `err`) |
+| `account` | `cid,map,bytes,t_ns`. `bytes=fstat(fd).st_blocks × 512`은 파일 전체의 실제 할당량이다. 같은 inode의 여러 GPA slice는 첫 `--map` index(0부터)로 한 번 기록한다. `backend`는 고유 memfd 등록 순번, `dev,inode`는 QEMU fd와 대조할 값이다. 전용 sampler가 긴 COPY 중에도 측정하며, 스케줄링 지연 시 실제 관측 시각을 기록한다 |
+| `total` | 기존 pv_copy 대조용 COPY 집계. requests, rejected, errors, entries, bytes, fallback, wall_ns, cpu_ns, wait_ns |
+
+`make check`는 C core와 실제 daemon의 UNIX/memfd 시험을 실행한다. 65,536-entry COPY, WQ 분할·재충전, 1바이트 부분 I/O, 혼합 op 순서, sparse 할당·NUMA 배치, punch 재시도, CID별 control과 account를 검사한다. 정적 바이너리 해시, sanitizer 결과와 실기 확인 항목은 `.codex-runs/42b.report.md`에 있다.
 
 ## Kernel ABI와 정확성
 
