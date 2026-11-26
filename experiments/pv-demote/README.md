@@ -2,7 +2,7 @@
 
 ## 42a. 4 KiB node balloon
 
-0001–0005 다음에 `0006-mm-pv-balloon.patch`를 적용한다. 단위는 4 KiB page다.
+0001–0005 다음에 `0006-mm-pv-balloon.patch`를 적용한다. 42d에서는 이어서 `0007-mm-pv-reclaim-workqueues.patch`를 적용한다. 단위는 4 KiB page다.
 
 | `/sys/kernel/mm/pv_balloon/` | 기본값 | 동작 |
 |---|---|---|
@@ -84,10 +84,9 @@ vmalloc으로 우회하며 최종 실패는 `array_alloc_failures`로 드러난�
 
 `inflight>=2`는 단일 worker·단일 연결에서 최대 inflight개의 요청을 보내고
 같은 순서로 응답을 받는 burst를 반복한다. host도 순서대로 처리·응답해야 한다.
-처음 2 이상을 쓸 때만 전용 `WQ_UNBOUND | WQ_MEM_RECLAIM` queue를 할당한다.
-kswapd가 pipeline 완료를 flush해도 reclaim 의존성 경고가 나지 않으며,
-기본 serial queue는 그대로다. queue 할당 실패는 sysfs 쓰기에 ENOMEM을 돌려준다.
-이미 snapshot한 batch 때문에 queue는 inflight를 다시 1로 바꿔도 해제하지 않는다.
+0005에서는 inflight를 처음 2 이상으로 설정할 때 pipeline 전용 reclaim queue를 할당한다.
+0007에서는 초기화 때 `WQ_UNBOUND | WQ_MEM_RECLAIM` queue를 만들어 serial COPY, pipeline,
+DISCARD/SYNC가 공유한다. 이 요청의 완료를 기다리는 balloon worker에는 별도의 ordered reclaim queue가 있다.
 status 1/2는 host가 write를 drain했다는 증거이며 **그 요청만** CPU fallback한다.
 EOF, 미완성 응답, write 실패, 잘못된 응답이면 **이미 보내기 시작했지만 유효한
 응답이 없는 모든 요청**의 목적 folio를 VM 종료까지 quarantine한다. 새 목적지를
@@ -385,7 +384,7 @@ python3 "$PV_DEMOTE_DIR/pvmem.py" "$RUNS" --out "$RUNS/analysis"
 - `out/balloon.tsv`는 ready, pre-command(목표 재설정 직전), start(재설정 직후), end, post-demote, complete마다 한 행이다. `idx phase` 뒤에 커널 stats의 전역 18열, 각 node ID의 held/returned/pending/target/last_sync_target 5열이 따른다. 42 kernel에서는 C의 비활성 상태도 기록한다.
 - `result.json.host_memory`에 `backends`, 독립 `samples`, 실제 경계 `boundaries`, daemon `account`, `discard`, `populate` 행이 들어간다. QMP RAMBlock m0/m1의 HVA와 QEMU VMA의 dev/inode를 대조해 `/proc/<qemu-pid>/fd`에서 backend를 찾는다. sampler는 fd마다 100 ms 간격으로 `st_blocks * 512`를 읽는다. PCI hole로 나뉜 복수 GPA map도 같은 inode의 할당을 한 번만 센다. `pv_42_configured`는 ready부터 complete까지 모든 명령의 경계 순서와 실제 bulk/balloon readback을 확인한 결과다. m0가 DRAM, m1이 CXL 역할이다.
 - 42 job에서는 guest 샘플 주기도 100 ms다. host ready·post-demote·complete는 guest 경계에서 내보낸 serial marker에 연결하고 명령 start·end는 trx3 marker에 연결한다. host와 guest의 monotonic 시각은 각각의 구간 안에서 사용한다.
-- 42의 COPY 검증에서는 guest shell이 마지막 stats 한 줄을 읽고 즉시 `SWE_PV_STATS_END`를 보낸 뒤 ext4에 그 값을 쓴다. host가 이 marker를 받은 후 **시작**한 COPY는 `pvcopyd_after_guest_stats`에 기록한다. 그 밖의 요청 합계인 `pvcopyd_at_guest_stats`와 guest의 requests/entries/bytes/wall/CPU를 일치시킨다. 두 부분의 합은 daemon 전체 total과 같아야 하며 daemon 전체의 error/reject/fallback 검사도 적용한다. 이 구분은 guest 파일 쓰기나 sync 중 추가 kswapd COPY가 생길 때 필요하다.
+- 42의 COPY 검증에서는 guest shell이 마지막 stats를 읽고 `SWE_PV_STATS_END`를 보낸 뒤 ext4에 그 값을 쓴다. guest가 읽은 COPY 요청 수를 N이라 하면, 같은 CID의 순서가 보장된 host COPY 로그 중 처음 N건이 `pvcopyd_at_guest_stats`, 나머지가 `pvcopyd_after_guest_stats`다. 처음 N건의 requests/entries/bytes/wall/CPU가 guest와 같고 N번째 COPY의 host 완료 시각이 marker 수신 시각 이하여야 한다. 두 부분의 합과 daemon 전체 total을 대조하고 전체 error/reject/fallback도 검사한다.
 
 ### pvmem 결과 읽기
 

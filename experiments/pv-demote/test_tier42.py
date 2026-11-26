@@ -188,12 +188,14 @@ class TierTest(unittest.TestCase):
             self.assertEqual(command[command.index("-m") + 1], f"{sum(sizes)}M")
             self.assertIn("-E2-", tier.condition(args))
 
-    def test_copy_snapshot_keeps_crossing_requests(self):
+    def test_copy_snapshot_excludes_copy_between_read_and_marker(self):
         req = dict(status=0, entries=3, bytes=12288, wall_ns=20, cpu_ns=9)
-        records = [dict(req, t0_ns=t, t1_ns=t+20) for t in (50, 99, 123)]
-        before, after = self.tier.copy_at_guest_snapshot(records, 100)
+        # The guest read stats after two replies. A third finished before the marker arrived.
+        records = [dict(req, t0_ns=t, t1_ns=t+20) for t in (10, 35)]
+        records.append(dict(status=0, entries=1, bytes=4096, wall_ns=5, cpu_ns=3, t0_ns=65, t1_ns=70))
+        before, after = self.tier.copy_at_guest_snapshot(records, 2)
         self.assertEqual(before, dict(requests=2, entries=6, bytes=24576, wall_ns=40, cpu_ns=18))
-        self.assertEqual(after, dict(requests=1, entries=3, bytes=12288, wall_ns=20, cpu_ns=9))
+        self.assertEqual(after, dict(requests=1, entries=1, bytes=4096, wall_ns=5, cpu_ns=3))
 
     def test_kernel_printk_interleaved_with_markers(self):
         marker = self.tier.serial_marker

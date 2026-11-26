@@ -414,7 +414,7 @@
                    promotions=read_tsv(out / "promote-back.tsv"), promote_records=read_tsv(out / "records.tsv"),
                    boundaries=read_tsv(out / "boundaries.tsv"), operations=read_tsv(out / "operations.tsv"),
                    schedule=read_tsv(out / "schedule.tsv"), bg_overlap=read_tsv(out / "bg-overlap.tsv"),
-@@ -648,18 +844,27 @@
+@@ -648,18 +844,30 @@
                    pagecache_promotion=args.pagecache_promotion, mapfile_promotion=args.mapfile_promotion,
                    heavy_idx=args.heavy_idx,
                    pv_condition=args.pv_condition, drop_clean=args.drop_clean, guest_cid=args.guest_cid,
@@ -429,10 +429,13 @@
 +        all_logged = True
 +        if measured and total:
 +            stamp = next((t for t, line in markers if line == "SWE_PV_STATS_END"), None)
-+            comparable, after = copy_at_guest_snapshot(copy_requests, stamp)
++            count = guest.get("requests", 0)
++            comparable, after = copy_at_guest_snapshot(copy_requests, count)
 +            result["pvcopyd_at_guest_stats"] = comparable
 +            result["pvcopyd_after_guest_stats"] = after
-+            all_logged = (stamp is not None and all(r["cid"] == args.guest_cid for r in copy_requests)
++            all_logged = (stamp is not None and 0 < count <= len(copy_requests)
++                          and copy_requests[count - 1]["t1_ns"] <= stamp
++                          and all(r["cid"] == args.guest_cid for r in copy_requests)
 +                          and all(comparable[k] + after[k] == total.get(k) for k in comparable))
 +        result["pv_valid"] = bool(comparable.get("requests", 0) and all_logged and not total.get("fallback", 0)
                                    and not total.get("errors", 0) and not total.get("rejected", 0)
@@ -449,7 +452,7 @@
                                    and not guest.get("fallback_batches", 0) and not guest.get("fallback_pages", 0)
                                    and result["completed"] and pv_daemon is not None and pv_daemon.returncode == 0)
      sb.save_json(directory / "result.json", result)
-@@ -716,10 +921,12 @@
+@@ -716,10 +924,12 @@
  def attach_host_cpu(rows, events, directory):
      requests = []
      path = directory / "pvcopyd.jsonl"
@@ -466,19 +469,19 @@
      for row in rows:
          pair = events.get(row["idx"], {})
          start, end = pair.get("START"), pair.get("END")
-@@ -743,6 +950,21 @@
+@@ -743,6 +953,21 @@
                  crossing += overlap < request["t1_ns"] - request["t0_ns"]
          row["host_pvcopyd"] = dict(wall_ns=wall, cpu_ns=cpu, crossing_requests=crossing,
                                     attribution="host monotonic wall overlap; crossing CPU proportional")
 +    return requests
 +
 +
-+def copy_at_guest_snapshot(requests, marker_ns):
-+    """A COPY *started* after receipt of this marker cannot be in the guest's saved stats."""
++def copy_at_guest_snapshot(requests, guest_count):
++    """pv_copy_lock serializes the guest stats read with replies on the single PVCP stream."""
 +    before = dict(requests=0, bytes=0, entries=0, wall_ns=0, cpu_ns=0)
 +    after = before.copy()
-+    for r in requests:
-+        target = after if marker_ns is not None and r["t0_ns"] >= marker_ns else before
++    for index, r in enumerate(requests):
++        target = before if index < guest_count else after
 +        target["requests"] += 1
 +        if r["status"] == 0:
 +            target["entries"] += r["entries"]
@@ -488,7 +491,7 @@
  
  
  def parse_turns(out):
-@@ -766,15 +988,22 @@
+@@ -766,15 +991,22 @@
  
  
  def condition(args):
@@ -514,7 +517,7 @@
  
  
  def warm(args):
-@@ -901,6 +1130,7 @@
+@@ -901,6 +1133,7 @@
      p.add_argument("--node0-mib", type=int, required=True)
      p.add_argument("--mode", type=int, default=2, help="guest kernel.numa_balancing (2 = tiering)")
      p.add_argument("--node1-dram", action="store_true", help="back node 1 with host DRAM (control)")
@@ -522,7 +525,7 @@
      p.add_argument("--rep", type=int, default=0)
      p.add_argument("--vcpu-cpus", default="20-27")
      p.add_argument("--vmm-cpus", default="28-29")
-@@ -911,7 +1141,12 @@
+@@ -911,7 +1144,12 @@
      p.add_argument("--max-commands", type=int)
      p.add_argument("--keep-upper", action="store_true")
      p.add_argument("--turnend", type=int, default=0, help="turn-end demotion: pages untouched for K turns (0 = off)")
@@ -536,7 +539,7 @@
      p.add_argument("--promote-max-pages", type=int, default=0, help="P return cap in base pages, 0 = unlimited")
      p.add_argument("--drop-clean", type=int, choices=(0, 1), default=0)
      p.add_argument("--pagecache-promotion", type=int, choices=(0, 1), default=0,
-@@ -982,6 +1217,7 @@
+@@ -982,6 +1220,7 @@
      """Trace x peak-based node-0 ratio x condition; queue handles repeats."""
      import math
      grid = plan["grid"]
@@ -544,7 +547,7 @@
      runs = []
      unit = grid.get("granularity_mib", 8)
      if not isinstance(unit, int) or unit <= 0:
-@@ -991,11 +1227,14 @@
+@@ -991,11 +1230,14 @@
          if not 0 < peak <= total:
              raise ValueError(f"invalid measured peak for {name}")
          if grid.get("dram_reference", True):
@@ -561,7 +564,7 @@
                  raise ValueError(f"ratio {ratio} leaves no CXL node for {name}")
              if n0 in sizes:
                  continue
-@@ -1008,6 +1247,19 @@
+@@ -1008,6 +1250,19 @@
      return runs
  
  
@@ -581,7 +584,7 @@
  def queue(args):
      """PLAN: {"out": dir, "reps": 3, "defaults": {...run args...}, "runs": [{"name", "vm_mib", "node0_mib", ...}]}.
      Each rep round runs every condition once, in a random order; finished runs (result.json) are skipped."""
-@@ -1018,7 +1270,7 @@
+@@ -1018,7 +1273,7 @@
      log = (out / "queue.log").open("a")
      began = time.time()
      for rep in range(plan.get("reps", 3)):
@@ -590,7 +593,7 @@
          rng.shuffle(order)
          for spec in order:
              p = argparse.ArgumentParser()
-@@ -1049,7 +1301,7 @@
+@@ -1049,7 +1304,7 @@
              if args.stop_after_s and time.time() - began > args.stop_after_s:
                  # time budget spent: the caller releases the locks for a while and runs the queue again
                  log.write(f"{time.strftime('%H:%M:%S')} stop: {args.stop_after_s:.0f} s budget used\n")
@@ -599,7 +602,7 @@
                  return 3
              if directory.exists():
                  shutil.rmtree(directory)
-@@ -1065,6 +1317,7 @@
+@@ -1065,6 +1320,7 @@
                  status = f"FAILED {error!r}"
              log.write(f"{time.strftime('%H:%M:%S')} end {directory.relative_to(out)} {status} {time.time() - t:.0f}s\n")
              log.flush()
