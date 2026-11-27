@@ -20,10 +20,11 @@ GUEST_FAILURE = re.compile(r"^(?:\d+\t)?(?:SWE_[^\[]*)?\[\s*\d+\.\d+\]\s+"
                            r"busybox\[1\]: segfault at|workqueue: .*flushing !WQ_MEM_RECLAIM .*:pv_copy_workfn)")
 
 
-def replay_issue(run):
-    for cmd in run["commands"]:
-        if cmd["rc"] == 137 or cmd.get("expected_rc") not in (None, cmd["rc"]):
-            return f"command {cmd['idx']} returned {cmd['rc']} (expected {cmd.get('expected_rc')})"
+def replay_issue(run, *, check_rc=True):
+    if check_rc:
+        for cmd in run["commands"]:
+            if cmd["rc"] == 137 or cmd.get("expected_rc") not in (None, cmd["rc"]):
+                return f"command {cmd['idx']} returned {cmd['rc']} (expected {cmd.get('expected_rc')})"
     directory = Path(run["path"])
     for name in ("serial.log", "out/dmesg.txt"):
         path = directory / name

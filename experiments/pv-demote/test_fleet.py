@@ -12,6 +12,7 @@ import time
 import unittest
 
 from fleetvm import HERE, control
+import fleetreport
 
 PAGE = 4096
 SPAN = 16 << 20
@@ -36,6 +37,23 @@ def read_bytes(sock, n):
 
 
 class FleetTest(unittest.TestCase):
+    def test_final_vcpu_exit_keeps_in_window_steps_and_exposes_full_coverage(self):
+        edges = [dict(idx=idx, phase=phase, marker_ns=t, vcpu_run_ns={"7": ns})
+                 for idx, phase, t, ns in [(-1, "ready", 10, 100), (0, "end", 20, 200),
+                                          (0, "post-demote", 30, 230), (1, "end", 40, 400),
+                                          (1, "post-demote", 50, None), (-1, "complete", 60, None)]]
+        run = dict(vcpus=1, commands=[{"idx": 0}, {"idx": 1}], demotions=[{"idx": 0}, {"idx": 1}],
+                   host_memory={"boundaries": edges})
+        bounds = {(b["idx"], b["phase"]): b for b in edges}
+        self.assertAlmostEqual(fleetreport.replay_cpu(run, bounds)["vcpu_replay_core_s"], 300e-9)
+        windows, cost = fleetreport.step_cpu(run, end_at_last_command=True)
+        self.assertEqual(windows, [(20, 30)])
+        self.assertAlmostEqual(cost["vcpu_step_core_s"], 30e-9)
+        self.assertIsNone(cost["vcpu_step_all_core_s"])
+        self.assertEqual((cost["vcpu_step_sampled_intervals"], cost["demote_steps"]), (1, 2))
+        bounds[1, "end"]["vcpu_run_ns"] = {}
+        self.assertIsNone(fleetreport.replay_cpu(run, bounds)["vcpu_replay_core_s"])
+
     def test_mixed_regions_and_drain(self):
         with contextlib.ExitStack() as stack:
             root = Path(stack.enter_context(tempfile.TemporaryDirectory()))

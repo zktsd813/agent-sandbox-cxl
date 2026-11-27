@@ -296,9 +296,7 @@ def select_handoffs(args, manifest):
         raise ValueError("one matching completed DRAM fleet is required; specify --dram-reference DIRECTORY")
     for vm in manifest["vms"]:
         run, = pvreport.load([matches[0].parent / vm["directory"] / "result.json"])
-        issue = replay_issue(run)
-        if issue and " returned " in issue:
-            issue = None  # open-loop exit-code divergence; heavy selection uses DRAM CPU, not rc
+        issue = replay_issue(run, check_rc=False)
         if (issue or not run["completed"] or run["qemu_rc"] or not run["pv_42_configured"] or
                 not pvreport.is_dram(run) or run["trace_sha256"] != vm["trace_sha256"] or run["image"] != vm["image_digest"]):
             raise ValueError(f"{vm['directory']}: invalid DRAM reference: {issue}")
