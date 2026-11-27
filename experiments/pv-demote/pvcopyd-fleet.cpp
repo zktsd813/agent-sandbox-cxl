@@ -376,6 +376,15 @@ class Server {
                     reply["nodes"] = std::move(nodes);
                 } else if (op == "deadline") {
                     g.deadline = integer(o,"at_ns");
+                } else if (op == "tcg-drop-ptes") {
+                    // A stopped TCG VM needs a singly mapped m0 for unprivileged MOVE.
+                    check(!use_dsa && !g.stats.pending, "requires an idle CPU-copy VM", "EBUSY");
+                    for (unsigned i = 0; i < g.memory.nmap; ++i) {
+                        if (g.regions[i].node != 0) continue;
+                        check(!g.regions[i].dax, "requires a memfd");
+                        const auto &m = g.memory.maps[i];
+                        syscheck(madvise(m.ptr, m.len, MADV_DONTNEED) == 0, "drop CPU mapping PTEs");
+                    }
                 } else {
                     check(op=="set" || op=="headroom" || op=="clear","unknown op");
                     auto node = integer(o,"node");

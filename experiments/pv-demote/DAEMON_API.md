@@ -38,5 +38,7 @@ Errors use `{"ok":false,"error":"EINVAL","message":"..."}`. Codes include EINVAL
 
 ## Change history
 
+The TCG harness can send `{"op":"tcg-drop-ptes","vm":"ID"}` after stopping that VM. The CPU engine releases its node 0 memfd PTEs with MADV_DONTNEED so unprivileged move_pages can migrate the shared backing. The VM's memory contents and registration survive. An unfinished request for this VM returns EBUSY.
+
 * 2026-11-27 — v1 published for 47c/47d, before implementation.
 * 2026-11-27 — Additive implementation update. Added the optional deadline hint, queue, mixed-batch and populate/punch counters and specified the devdax scrub engine. The v1 register and drain messages are unchanged.

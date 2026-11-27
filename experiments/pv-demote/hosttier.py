@@ -265,10 +265,11 @@ class HostTier(MemfdPages):
 
 class Handoff(MemfdPages):
     """One frozen move and one transient return thread per selected boundary."""
-    def __init__(self, qemu, qmp, sampler, maps, single, cpus, out, verify_data, drop_ptes):
+    def __init__(self, qemu, qmp, sampler, maps, single, cpus, out, verify_data, drop_ptes, align=None):
         super().__init__(qemu, sampler, single)
         self.qmp, self.cpus, self.out = qmp, cpus, out
         self.verify_data, self.drop_ptes = verify_data, drop_ptes
+        self.align = align
         shmem = Path("/sys/kernel/mm/transparent_hugepage/shmem_enabled")
         if shmem.exists() and "[never]" not in shmem.read_text():
             raise ValueError("4 KiB hand-off requires shmem THP disabled on this host")
@@ -419,6 +420,9 @@ class Handoff(MemfdPages):
                         row["ro_index"] = index
                         row["ro_sha256"] = self.digest(np.array([index]))
                 digest_ns = time.monotonic_ns() - t
+            if self.align:
+                self.align()
+                self.align = None
             move, returned = self.transfer(indices, 2)
             if self.verify_data:
                 t = time.monotonic_ns()

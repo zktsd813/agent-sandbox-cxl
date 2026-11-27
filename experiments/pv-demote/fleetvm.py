@@ -21,18 +21,20 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-BIG = Path("/Serverless/agent-sandbox-cxl/wt47/47c")
+BIG = Path("/Serverless/agent-sandbox-cxl/wt47/47m")
 LATEST = Path("/home/ijkim/agent-sandbox-cxl-latest")
 LOCKS = LATEST / ".codex-runs"
 SOURCE = ROOT.parent / "44/.local/tier44-live/experiments/tier-ratio"
-TIER = ROOT / ".local/tier47c/experiments/tier-ratio/tier.py"
+TIER = BIG / "stage/experiments/tier-ratio/tier.py"
 INVENTORY = LATEST / "experiments/tier-ratio/plans/pv40-traces.json"
 PV40 = LATEST / "experiments/tier-ratio/.local/runs/pv40"
 # These core-trace SWE images survived the host cleanup; their measured Docker sessions
 # used 3.8--14 core-seconds across 38--44 commands. The paired tax uses fresh fleet DRAM runs.
 LIGHT = ("laravel__framework-52680", "fluent__fluentd-4655",
          "jordansissel__fpm-1850", "phpoffice__phpspreadsheet-3659")
-KERNEL = Path("/Serverless/agent-sandbox-cxl/kbuild/base42e/out/bzImage")
+KERNEL = BIG / "out/bzImage"
+CONDITIONS = ("DRAM", "E2", "E2-mov", "E2-hm1", "E2-hm1s", "E2-scan", "E2-bp", "E2-opt")
+HANDOFF = ("E2-hm1", "E2-hm1s")
 sys.dont_write_bytecode = True
 
 
@@ -95,9 +97,8 @@ class SharedRegistration:
         raise RuntimeError(f"missing drained COPY totals for {self.vm}")
 
 
-def release_guest(args, directory, process, demote=False):
-    phase = "demote" if demote else "fleet"
-    barrier = args.fleet_epoch.with_name("epoch-demote") if demote else args.fleet_epoch
+def wait_epoch(args, directory, process, phase):
+    barrier = args.fleet_epoch if phase == "fleet" else args.fleet_epoch.with_name(f"epoch-{phase}")
     ready = time.monotonic_ns()
     save(directory / f"{phase}-ready.json", dict(t_ns=ready))
     while not barrier.exists():
@@ -105,8 +106,13 @@ def release_guest(args, directory, process, demote=False):
             raise RuntimeError("fleet start barrier expired")
         time.sleep(.05)
     epoch = int(barrier.read_text())
-    target = epoch if demote else epoch + round(args.fleet_offset * 1e9)
+    target = epoch + round(args.fleet_offset * 1e9) if phase == "fleet" else epoch
     time.sleep(max(0, (target - time.monotonic_ns()) / 1e9))
+    return ready, target
+
+
+def release_guest(args, directory, process, demote=False):
+    ready, target = wait_epoch(args, directory, process, "demote" if demote else "fleet")
     process.stdin.write("go\n")
     process.stdin.flush()
     actual = time.monotonic_ns()
@@ -130,13 +136,13 @@ def stage_tier(need_tiny=False):
                              (local / "traces", SOURCE / ".local/traces")):
             if not link.exists():
                 link.symlink_to(target.resolve())
-        if not TIER.exists():
-            shutil.copy2(SOURCE / "tier.py", TIER)
-            try:
-                subprocess.run(["patch", "-s", "--forward", TIER, HERE / "tier-ratio-47c.patch"], check=True)
-            except BaseException:
-                TIER.unlink(missing_ok=True)
-                raise
+        # Build against the published 42/44 preimage. Publish the complete file atomically.
+        with tempfile.TemporaryDirectory(dir=dest) as scratch:
+            staged = Path(scratch) / "tier.py"
+            shutil.copy2(ROOT.parent / "44/.local/tier-ref/tier.py", staged)
+            for series in (42, 44, 47):
+                subprocess.run(["patch", "-s", "--fuzz=0", staged, HERE / f"tier-ratio-{series}.patch"], check=True)
+            staged.replace(TIER)
         for src in (SOURCE / ".local").glob("overlay-initrd.*"):
             if not (local / src.name).exists():
                 shutil.copy2(src, local / src.name)
@@ -146,7 +152,7 @@ def stage_tier(need_tiny=False):
             from test_tier42 import make_input
             with tempfile.TemporaryDirectory(dir=cache) as scratch:
                 build = Path(scratch) / "fixture"
-                make_input(SimpleNamespace(LOCAL=build, HERE=build, sb=read_tier(TIER).sb), False)
+                make_input(SimpleNamespace(LOCAL=build, HERE=build, sb=read_tier(TIER).sb), True)
                 build.rename(tiny)
         if (tiny / "tiny.json").is_file():
             trace = json.loads((tiny / "tiny.json").read_text())
@@ -154,7 +160,8 @@ def stage_tier(need_tiny=False):
             # Identical GPAs now hold VM-specific bytes, checked again after demotion.
             pattern = 'B=/microvm/busybox; id=$($B cat /proc/sys/kernel/random/boot_id); '
             generate = '$B yes "$id" | $B head -c 8388608'
-            commands[0]["command"] = pattern + commands[0]["command"] + " && " + generate + " > /job/pattern-id"
+            commands[0]["command"] = (pattern + commands[0]["command"] + " && " + generate + " > /job/pattern-id"
+                                      + " && $B sha256sum /job/pattern-id > /job/out/pattern-id.sha256")
             commands[1]["command"] = pattern + generate + " | $B cmp - /job/pattern-id && " + commands[1]["command"]
             save(local / "tiny-47c.json", trace)
             extra["traces"].append(dict(name="tiny", trace=str(local / "tiny-47c.json"), image_key=str(tiny / "images/tiny")))
@@ -243,6 +250,40 @@ def plan(args, tier):
     return vms, entries
 
 
+def workload_key(options, vms):
+    bundle = tuple((v["trace_sha256"], v["image"], v["vm_mib"], v["vcpu_cpus"], v["offset_s"]) for v in vms)
+    settings = tuple(options.get(k) for k in ("cpus", "vcpus", "tcg", "pinned", "seed", "gap_cap",
+                                              "max_commands", "align_first_demote", "timeout", "upper_gib"))
+    return bundle, settings
+
+
+def select_handoffs(args, manifest):
+    """Use the corresponding DRAM VM's measured CPU, including slots with no heavy commands."""
+    import pvreport
+    from pvmem import replay_issue
+    candidates = ([args.dram_reference / "manifest.json"] if args.dram_reference else
+                  sorted(args.out.parent.glob("*/manifest.json")))
+    matches = []
+    for path in candidates:
+        ref = json.loads(path.read_text())
+        if (ref.get("state") == "complete" and ref["options"].get("condition") == "DRAM" and
+                all(ref[k] == manifest[k] for k in ("kernel_sha256", "tier_sha256", "host")) and
+                workload_key(ref["options"], ref["vms"]) == workload_key(manifest["options"], manifest["vms"])):
+            matches.append(path)
+    if len(matches) != 1:
+        raise ValueError("one matching completed DRAM fleet is required; specify --dram-reference DIRECTORY")
+    for vm in manifest["vms"]:
+        run, = pvreport.load([matches[0].parent / vm["directory"] / "result.json"])
+        issue = replay_issue(run)
+        if (issue or not run["completed"] or run["qemu_rc"] or not run["pv_42_configured"] or
+                not pvreport.is_dram(run) or run["trace_sha256"] != vm["trace_sha256"]):
+            raise ValueError(f"{vm['directory']}: invalid DRAM reference: {issue}")
+        vm["heavy_idx"] = [c["idx"] for c in run["commands"] if pvreport.command_cpu(c, run["hz"]) >= 1]
+        if args.align_handoff and not vm["heavy_idx"]:
+            raise ValueError("the TCG hand-off barrier requires a selected command in every VM")
+    manifest["dram_reference"] = str(matches[0])
+
+
 def sample(pids, seen, tier, shared, sock, backends, legacy, on_cxl):
     # /proc/PID/stat includes vCPUs. Keep final observations of exited tasks across samples.
     t = time.monotonic_ns()
@@ -318,9 +359,22 @@ def tier_command(args, vm, epoch, sock, log):
            "--fleet-epoch", str(epoch), "--fleet-offset", str(vm["offset_s"])]
     if args.tcg:
         cmd += ["--tcg", "--node1-dram"]
+    if args.condition:
+        cmd += ["--nokaslr", "--host-residency", "--kernel-layout", "--rep", str(args.rep)]
+        if not args.tcg:
+            cmd.append("--kvm-stats")
     if args.mode != "dram":
-        cmd += ["--pv-condition", "E2", "--headroom-mib", str(args.headroom_mib),
+        pv_condition = args.condition if args.condition in HANDOFF else "E2"
+        cmd += ["--pv-condition", pv_condition, "--headroom-mib", str(args.headroom_mib),
                 "--pressure-hold-ms", str(args.pressure_hold_ms)]
+    if args.condition == "E2-mov":
+        cmd.append("--node0-movable")
+    if args.condition in HANDOFF:
+        cmd += ["--handoff-at", "heavy", "--heavy-idx", ",".join(map(str, vm["heavy_idx"]))]
+        if args.tcg:
+            cmd.append("--host-move-single")
+        if args.align_handoff:
+            cmd.append("--align-handoff")
     if args.mode == "shared":
         cmd += ["--shared-control", str(sock), "--shared-log", str(log)]
         if args.priority:
@@ -363,10 +417,33 @@ def stop_groups(workers):
         time.sleep(.1)
 
 
+def handoff_isolation(out, vms):
+    memfds, intervals, patterns = [], [], []
+    for vm in vms:
+        directory = out / vm["directory"]
+        run = json.loads((directory / "result.json").read_text())
+        memfds.extend((b["dev"], b["ino"]) for b in run["host_memory"]["backends"])
+        event = run["handoff"]["events"][0]
+        down, up = event["depart"], event["return"]
+        if not (down["data_equal"] and up.get("ro_data_equal") and
+                down["moved_pages"] == up["moved_pages"] > 0 and down["verified"] and up["verified"]):
+            raise ValueError(f"{directory}: hand-off contents or placement changed")
+        intervals.append((down["start_ns"], down["end_ns"]))
+        if vm["name"] == "tiny":
+            patterns.append((directory / "out/pattern-id.sha256").read_text().split()[0])
+    overlap_ns = min(b for _, b in intervals) - max(a for a, _ in intervals)
+    if overlap_ns <= 0 or len(set(memfds)) != 2 * len(vms) or len(set(patterns)) != len(patterns):
+        raise ValueError("incomplete simultaneous, isolated first hand-off")
+    return dict(overlap_ns=overlap_ns, memfds=memfds, pattern_sha256=patterns)
+
+
 def run(args, tier, vms):
     out = args.out
     out.mkdir(parents=True, exist_ok=False)
-    required = 0 if args.tcg else sum(vm["node1_mib"] for vm in vms) * 1024
+    if args.tcg:
+        required = sum(v["node0_mib"] for v in vms) * 1024 if args.condition in HANDOFF else 0
+    else:
+        required = sum(v["node1_mib"] for v in vms) * 1024
     free = tier.node_meminfo(2)["MemFree"]
     manifest = dict(schema=1, state="starting", options={k:str(v) if isinstance(v,Path) else v
                     for k,v in vars(args).items()}, host=socket.gethostname(), kernel=os.uname().release,
@@ -385,6 +462,8 @@ def run(args, tier, vms):
     with tempfile.TemporaryDirectory(prefix="fleet47c-") as temporary:
         sock = Path(temporary) / "control"
         try:
+            if args.condition in HANDOFF:
+                select_handoffs(args, manifest)
             if args.mode == "shared":
                 cmd = [str(HERE/".local/pvcopyd-fleet"), "--engine", vms[0]["engine"], "--control",str(sock),
                        "--wq", args.wq, "--log", str(log), "--account-ms","100","--quantum-kib",str(args.quantum_kib)]
@@ -405,6 +484,8 @@ def run(args, tier, vms):
                 vm["argv"] = tier_command(args, vm, epoch, sock, log)
                 env = {**os.environ, "PYTHONDONTWRITEBYTECODE":"1", "OPENBLAS_NUM_THREADS":"1",
                        "PV_FORCE_ENGINE":vm["engine"]}
+                if args.condition:
+                    env["PV_GUEST_OPT"] = args.condition
                 with (out / f"{vm['directory']}.log").open("w") as stream:
                     proc = subprocess.Popen(vm["argv"], stdout=stream, stderr=subprocess.STDOUT,
                                             env=env, start_new_session=True)
@@ -441,6 +522,13 @@ def run(args, tier, vms):
                                 vm["valid"] &= result["balloon_knobs"].get("pressure_hold_ms") == str(args.pressure_hold_ms)
                             if vm["name"] == "tiny":
                                 vm["valid"] &= vm["commands"] == min(args.max_commands or 2,2) and vm["command_rc_matches"] == vm["commands"]
+                            if args.condition:
+                                vm["valid"] &= vm["command_rc_matches"] == vm["commands"]
+                                vm["valid"] &= result["node1_mib"] == vm["node1_mib"]
+                                vm["valid"] &= bool(result.get("node0_movable")) == (args.condition == "E2-mov")
+                            if args.condition in HANDOFF:
+                                handoff = result["handoff"]
+                                vm["valid"] &= handoff["valid"] and [e["idx"] for e in handoff["events"]] == vm["heavy_idx"]
                             vm["ready_ns"] = result["ready_ns"]
                             vm["complete_ns"] = next((t for t,m in result["markers"] if m.startswith("SWE_COMPLETE")), None)
                             if not vm["valid"]:
@@ -450,10 +538,13 @@ def run(args, tier, vms):
                     if not epoch.exists() and all((out/v["directory"]/"fleet-ready.json").is_file() for v in vms):
                         manifest["epoch_ns"] = time.monotonic_ns() + 250_000_000
                         save(epoch, manifest["epoch_ns"])
-                    demote_epoch = out / "epoch-demote"
-                    if (args.align_first_demote and not demote_epoch.exists() and
-                            all((out/v["directory"]/"demote-ready.json").is_file() for v in vms)):
-                        save(demote_epoch,time.monotonic_ns()+250_000_000)
+                    waiting = not epoch.exists()
+                    for phase, align in (("demote", args.align_first_demote), ("handoff", args.align_handoff)):
+                        barrier = out / f"epoch-{phase}"
+                        if align and not barrier.exists():
+                            waiting = True
+                            if all((out/v["directory"]/f"{phase}-ready.json").is_file() for v in vms):
+                                save(barrier, time.monotonic_ns()+250_000_000)
                     now = time.monotonic()
                     finished = all(p.returncode is not None for p in workers)
                     if now >= next_sample or finished:
@@ -465,12 +556,13 @@ def run(args, tier, vms):
                         break
                     if now - manifest["start_ns"]/1e9 > args.run_limit + 180:
                         raise TimeoutError("fleet run limit")
-                    at_barrier = not epoch.exists() or (args.align_first_demote and not demote_epoch.exists())
-                    time.sleep(min(.1 if at_barrier else 1, max(0,next_sample-time.monotonic())))
+                    time.sleep(min(.1 if waiting else 1, max(0,next_sample-time.monotonic())))
             for vm in vms:
                 vm["release"] = json.loads((out / vm["directory"] / "release.json").read_text())
             manifest["all_replays_overlap_s"] = max(0,(min(v["complete_ns"] for v in vms) -
                                                         max(v["ready_ns"] for v in vms))/1e9)
+            if args.align_handoff:
+                manifest["handoff_isolation"] = handoff_isolation(out, vms)
             manifest["state"] = "complete"
         except BaseException as exc:
             manifest.update(state="failed", error=f"{type(exc).__name__}: {exc}")
@@ -494,7 +586,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--k", type=int, default=4)
     ap.add_argument("--out", type=Path)
-    ap.add_argument("--mode", choices=("shared","legacy","dram"), default="shared")
+    ap.add_argument("--mode", choices=("shared","legacy","dram"), help="47c compatibility mode")
+    ap.add_argument("--condition", choices=CONDITIONS, action="append", help="select one fleet condition (default E2)")
+    ap.add_argument("--rep", type=int, default=1)
+    ap.add_argument("--dram-reference", type=Path, help="matching DRAM run for per-slot hand-off boundaries")
+    ap.add_argument("--align-handoff", action="store_true", help="TCG only: synchronize the first stopped transfer")
+    ap.add_argument("--plan", action="store_true", help="show the selected VM geometry without launching processes")
     ap.add_argument("--tcg", action="store_true", help="node 0 RAM and CPU copy only")
     ap.add_argument("--cpus", default="16-31")
     ap.add_argument("--vcpus", type=int, default=4)
@@ -524,6 +621,22 @@ def main():
     ap.add_argument("--wq", default="/dev/dsa/wq0.0")
     ap.add_argument("--locks-held", action="store_true", help="caller holds the common experiment locks")
     args = ap.parse_args()
+    if args.condition and len(args.condition) != 1:
+        ap.error("choose one condition; movable node 0 and a leftover hand-off cannot be combined")
+    args.condition = args.condition[0] if args.condition else None
+    if args.condition is None and not (args.mode or args.tuned or args.priority or args.reuse_populated):
+        args.condition = "E2"
+    if args.condition:
+        mode = "dram" if args.condition == "DRAM" else "shared"
+        if args.mode and args.mode != mode:
+            ap.error(f"{args.condition} requires --mode {mode}")
+        if args.condition != "E2-opt" and (args.tuned or args.priority or args.reuse_populated):
+            ap.error("use E2-opt for tuned replay or --mode shared for the 47c tuning controls")
+        args.mode = mode
+        args.tuned = args.condition == "E2-opt"
+    args.mode = args.mode or "shared"
+    if args.align_handoff and not (args.tcg and args.condition in HANDOFF):
+        ap.error("--align-handoff requires a TCG hand-off condition")
     if args.tuned:
         args.reuse_populated = args.priority = True
     if args.headroom_mib is None:
@@ -541,9 +654,9 @@ def main():
         stage_tier("tiny" in (args.traces or "").split(","))
     args.tier = args.tier.resolve()
     tier = read_tier(args.tier)
-    if args.list_traces:
-        _, entries = plan(args, tier)
-        print(json.dumps(entries, indent=2))
+    vms, entries = plan(args, tier)
+    if args.list_traces or args.plan:
+        print(json.dumps(vms if args.plan else entries, indent=2))
         return
     if not args.out:
         ap.error("--out is required")
@@ -553,7 +666,6 @@ def main():
     if not cpus or not cpus <= node0 & os.sched_getaffinity(0) or (args.pinned and args.vcpus > len(cpus)):
         ap.error("CPU pool must fit caller affinity and node 0, with one CPU per fixed vCPU")
     os.sched_setaffinity(0, cpus)
-    vms, _ = plan(args, tier)
     tier.sb.overlay_initrd()  # ensure the private stamped archive exists before parallel readers
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     with contextlib.ExitStack() as locks:
