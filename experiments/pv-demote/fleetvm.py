@@ -239,7 +239,13 @@ def plan(args, tier):
     for i in range(args.k):
         vm = entries[names[i % len(names)]].copy()
         total = args.vm_mib or vm["vm_mib"]
-        cxl = 0 if args.mode == "dram" else args.cxl_mib
+        if args.mode == "dram":
+            cxl = 0
+        elif args.node0_fixed_mib:
+            # Design layout: small DRAM node 0 sized for the heavy step, the rest is elastic CXL node 1.
+            cxl = total - min(args.node0_fixed_mib, total - 512)
+        else:
+            cxl = args.cxl_mib
         if total <= cxl or total < 128 or (cxl and min(total-cxl, cxl) < 64):
             raise ValueError(f"{vm['name']}: invalid guest node sizes {total-cxl}+{cxl} MiB")
         if args.pinned:
@@ -338,6 +344,11 @@ def sample(pids, seen, tier, shared, sock, backends, legacy, on_cxl, physical=Fa
     for n in (0, 2):
         info = tier.node_meminfo(n)
         row[f"node{n}_used_kib"] = info["MemTotal"] - info["MemFree"]
+        if n == 2:
+            headroom = info["MemFree"] + info.get("Active(file)", 0) + info.get("Inactive(file)", 0)
+            row["node2_headroom_kib"] = headroom
+            if headroom < 262144:
+                raise RuntimeError(f"host node 2 headroom below 256 MiB ({headroom} KiB)")
     memfd_bytes = [0, 0]
     missing = set()
     for b in backends:
@@ -482,6 +493,12 @@ def run(args, tier, vms):
     else:
         required = sum(v["node1_mib"] for v in vms) * 1024
     free = tier.node_meminfo(2)["MemFree"]
+    if args.node0_fixed_mib and not args.tcg:
+        # Elastic node 1 (prealloc off) only consumes what is demoted; node 2 page cache is
+        # reclaimable. Check that headroom instead and guard at runtime in sample().
+        info = tier.node_meminfo(2)
+        free = info["MemFree"] + info.get("Active(file)", 0) + info.get("Inactive(file)", 0)
+        required = 0
     manifest = dict(schema=1, state="starting", options={k:str(v) if isinstance(v,Path) else v
                     for k,v in vars(args).items()}, host=socket.gethostname(), kernel=os.uname().release,
                     inventory=str(INVENTORY), reference_set=str(PV40), start_ns=time.monotonic_ns(),
@@ -654,6 +671,8 @@ def main():
     ap.add_argument("--port", type=int, default=11730)
     ap.add_argument("--vm-mib", type=int, help="override each trace's pv40 total guest RAM")
     ap.add_argument("--cxl-mib", type=int, default=768, help="per-VM node 1 within that total")
+    ap.add_argument("--node0-fixed-mib", type=int, default=0,
+                    help="design layout: per-VM DRAM node 0 of this size, the rest of the VM is CXL node 1")
     ap.add_argument("--headroom-mib", type=int)
     ap.add_argument("--pressure-hold-ms", type=int, default=1000)
     ap.add_argument("--quantum-kib", type=int, default=1024)

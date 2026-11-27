@@ -84,7 +84,8 @@ fi
 if [[ ! -e $pv/.local ]]; then ln -s "$big/native" "$pv/.local"; fi
 make -s -C "$pv" -j4 fleet > "$campaign/build.log" 2>&1
 common=(--k 8 --cpus "$cpus" --vcpus 4 --cxl-mib 768 --seed 47 --gap-cap 20 --stagger-s 5
-        --cid 24730 --port 21730 --timeout 900 --run-limit 1200 --kernel "$big/out/bzImage")
+        --cid 24730 --port 21730 --timeout 900 --run-limit 1200 --kernel "$big/out/bzImage"
+        --node0-fixed-mib "${NODE0_FIXED_MIB:-0}")
 if [[ $phase == tcg ]]; then
     common=(--tcg --k 3 --cpus "$bind" --vcpus 2 --vm-mib 512 --cxl-mib 256 --traces tiny
             --seed 47 --gap-cap 20 --stagger-s 0 --cid 24730 --port 21730 --upper-gib 1
@@ -110,7 +111,10 @@ expected = [
     ("preactjs__preact-4182", 8192), ("jordansissel__fpm-1850", 2048),
 ]
 if not tcg and ([(v["name"], v["vm_mib"]) for v in slots] != expected or
-                any(v["node1_mib"] != 768 for v in slots)):
+                any(v["node1_mib"] != (v["vm_mib"] - min(int(__import__("os").environ.get("NODE0_FIXED_MIB", "0")),
+                                                        v["vm_mib"] - 512)
+                                       if __import__("os").environ.get("NODE0_FIXED_MIB", "0") != "0" else 768)
+                    for v in slots)):
     raise SystemExit("prepared seed-47 catalog or VM capacity changed")
 tier = f.read_tier(f.TIER)
 names = list(f.CONDITIONS)
@@ -152,6 +156,13 @@ for v in slots:
 f.save(root / "slots.json", slots)
 required = sum(v["node0_mib" if tcg else "node1_mib"] for v in slots) * 1024
 free = tier.node_meminfo(2)["MemFree"]
+import os
+if os.environ.get("NODE0_FIXED_MIB", "0") != "0" and not tcg:
+    # Design layout: node 1 is elastic (prealloc off) and node 2 page cache is reclaimable;
+    # fleetvm guards node 2 headroom at runtime instead of reserving every node 1 up front.
+    info = tier.node_meminfo(2)
+    free = info["MemFree"] + info.get("Active(file)", 0) + info.get("Inactive(file)", 0)
+    required = 0
 seconds = math.ceil(setup_s + len(runs)*(boot_s + max(v["estimated_slot_s"] for v in slots)))
 plan = dict(seed=47, k=len(slots), tcg=tcg, runs=runs, expected_s=seconds, setup_allowance_s=setup_s,
             boot_allowance_per_run_s=boot_s, command_wall_factor=2, per_step_allowance_s=1,
