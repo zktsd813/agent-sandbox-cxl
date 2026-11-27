@@ -374,7 +374,12 @@ def sample(pids, seen, tier, shared, sock, backends, legacy, on_cxl, physical=Fa
         row["dsa"] = dict(dsa_wait_ns=sum(wait.values()), per_vm_wait_ns=wait, waiting_vms=None,
                           queue_wait_ns=None, copy_queue_wait_ns=None)
     if shared:
-        row["dsa"] = control(sock, {"op":"stats"})
+        try:
+            row["dsa"] = control(sock, {"op":"stats"})
+        except OSError as exc:
+            # The last tier worker can stop the shared daemon between the liveness check and this
+            # final sample; daemon totals are still in pvcopyd.jsonl (kind=daemon_total).
+            row["dsa"] = {"ok": False, "error": f"daemon unavailable: {type(exc).__name__}"}
     return row
 
 
