@@ -172,6 +172,44 @@ if [ -f $J/demote-all ]; then
   ALL=1
   echo 'idx from to drop_clean scanned isolated migrated failed dropped kernel_ns pv_requests pv_bytes pv_host_wall_ns pv_host_cpu_ns fallback_pages guest_wall_ns' | $B tr ' ' '\t' > $J/out/demote-all.tsv
 fi
+OPT=
+HINT=/sys/kernel/mm/pv_promote
+if [ -f "$J/guest-opt" ]; then
+  read -r OPT < "$J/guest-opt" || pv_fail
+  case "$OPT" in
+    DRAM|E2|E2-mov|E2-hm1|E2-hm1s) scan=N; batch=0 ;;
+    E2-scan) scan=Y; batch=0 ;;
+    E2-bp|E2-promote) scan=N; batch=1 ;;
+    E2-opt|E2-both) scan=Y; batch=1 ;;
+    *) pv_fail ;;
+  esac
+  scan_knob=/sys/module/page_idle/parameters/demote_lru
+  read initial_scan < "$scan_knob" && read initial_batch < "$HINT/enabled" &&
+    read initial_account < "$HINT/account" || pv_fail
+  echo "$initial_scan $initial_batch $initial_account" > "$J/out/guest-opt-boot.txt"
+  echo "$scan" > "$scan_knob" && echo 1 > "$HINT/account" &&
+    echo "$batch" > "$HINT/enabled" || pv_fail
+  read actual_scan < "$scan_knob" && read actual_batch < "$HINT/enabled" &&
+    [ "$actual_scan" = "$scan" ] && [ "$actual_batch" = "$batch" ] || pv_fail
+  echo "$OPT $actual_scan $actual_batch" > "$J/out/guest-opt.txt"
+  for knob in batch_pages delay_ms retries account; do
+    read value < "$HINT/$knob" || pv_fail
+    echo "$knob $value" >> "$J/out/guest-opt.txt"
+  done
+fi
+scan_snapshot() {
+  [ -n "$OPT" ] || return 0
+  read probes < /sys/kernel/mm/page_idle/demote_scan_work || pv_fail
+  echo "$1 $probes" >> "$J/out/demote-scan-work.txt"
+}
+hint_snapshot() {
+  # Fold per-CPU vmstat before reading the native success counter.
+  $B cat /proc/sys/vm/stat_refresh > /dev/null || pv_fail
+  read -r totals < "$HINT/stats" || pv_fail
+  promoted=$($B awk '$1=="pgpromote_success" {print $2}' /proc/vmstat)
+  [ -n "$promoted" ] || pv_fail
+  echo "$1 $totals $promoted" >> "$J/out/hint-stats.txt"
+}
 read MODE DEMOTE < $J/numa
 echo "$MODE" > /proc/sys/kernel/numa_balancing
 [ -f /sys/kernel/mm/numa/demotion_enabled ] && echo "$DEMOTE" > /sys/kernel/mm/numa/demotion_enabled
@@ -227,6 +265,7 @@ if [ -f $J/fleet ]; then
   IFS= read -r go <&3 && [ "$go" = go ] || pv_fail
 fi
 $J/trx boundary -1 ready $J/out/boundaries.tsv
+[ -z "$OPT" ] || hint_snapshot ready
 if [ -f $J/pv-42 ]; then
   echo 'SWE_MEM_BOUNDARY -1 ready'
   if [ "$HOST_TIER" = 1 ]; then
@@ -256,7 +295,10 @@ while [ "$i" -lt "$COUNT" ]; do
     balloon_snap "$i" start 0
   fi
   if [ -f $J/handoff ] && [ -f "$J/cmd/$n.heavy" ]; then
+    [ -z "$OPT" ] || echo "SWE_MEM_BOUNDARY $i pre-handoff"
     $J/trx demote-all "$i" "$ALL_FROM" "$ALL_TO" "$ALL_DROP" $J/out/demote-all.tsv > /dev/null || pv_fail
+    [ -z "$OPT" ] || echo "SWE_MEM_BOUNDARY $i handoff-demoted"
+    scan_snapshot "$i"
     $J/trx prepare-handoff "$i" "$SHRINK" || pv_fail
     export TRX_HOST_TIER=1
   fi
@@ -273,6 +315,7 @@ while [ "$i" -lt "$COUNT" ]; do
       $B poweroff -f
       exit 1
     }
+    scan_snapshot "$i"
   elif [ "$TURN" = h ]; then
     # only after heavy commands (cmd/NNN.heavy): the turn spans everything since the previous heavy command
     [ -f $J/cmd/$n.heavy ] && $J/trx turn "$i" 1 $J/out/turns.tsv > /dev/null
@@ -302,6 +345,11 @@ while [ "$i" -lt "$COUNT" ]; do
   i=$((i + 1))
 done
 kernel_layout -1 complete
+if [ -n "$OPT" ]; then
+  # The final demote already fenced this step. Drain any subsequent hint too.
+  echo 0 > "$HINT/enabled" || pv_fail
+  hint_snapshot complete
+fi
 $J/trx boundary -1 complete $J/out/boundaries.tsv
 if [ -f $J/pv-42 ]; then
   echo 'SWE_MEM_BOUNDARY -1 complete'

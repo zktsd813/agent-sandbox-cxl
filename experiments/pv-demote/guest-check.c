@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/kernel-page-flags.h>
 #include <linux/mempolicy.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -9,6 +10,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 
 int balloon_checks(int diskfd, unsigned char *disk, size_t bytes);
@@ -423,11 +426,214 @@ static int promote_checks(unsigned char *anon, unsigned char *cache, unsigned ch
   return fail;
 }
 
+/* These fixtures run only when requested by tcg-check --scan/--hint-promote. */
+static int location(void *page)
+{
+	int node = -1;
+
+	if (syscall(SYS_move_pages, 0, 1, &page, NULL, &node, 0))
+		die("query placement");
+	return node;
+}
+
+static void hold_page(unsigned char *page, int pipefd[2])
+{
+	struct iovec iov = { .iov_base = page, .iov_len = 4096 };
+
+	if (pipe(pipefd) || vmsplice(pipefd[1], &iov, 1, 0) != 4096)
+		die("hold extra page reference");
+}
+
+static void compare_scan(void)
+{
+	unsigned long same, pfn_only, lru_only;
+	FILE *file = fopen("/sys/kernel/mm/page_idle/demote_compare", "r");
+
+	if (!file || fscanf(file, "%lu %lu %lu", &same, &pfn_only, &lru_only) != 3)
+		die("demote_compare");
+	fclose(file);
+	printf("SCAN_SET common=%lu pfn_only=%lu lru_only=%lu\n", same, pfn_only, lru_only);
+	if (!same || pfn_only || lru_only)
+		exit(1);
+}
+
+static unsigned long long folded_vmstat(const char *key)
+{
+	char buf[128];
+	int fd = open("/proc/sys/vm/stat_refresh", O_RDONLY);
+
+	if (fd < 0 || read(fd, buf, sizeof(buf)) < 0)
+		die("stat_refresh");
+	close(fd);
+	return read_counter("/proc/vmstat", key);
+}
+
+static unsigned long long queued_now(void)
+{
+	unsigned long long pending;
+	FILE *stats = fopen("/sys/kernel/mm/pv_promote/stats", "r");
+	if (!stats || fscanf(stats, "%*s %*s %*s %*s %*s %llu", &pending) != 1)
+		die("read pending");
+	fclose(stats);
+	return pending;
+}
+
+/* Observe the test page while kpromoted owns its isolation reference. */
+static int isolated_slow_page(unsigned char *page)
+{
+	uint64_t pte, flags;
+	unsigned char byte = *page;
+	int pm = open("/proc/self/pagemap", O_RDONLY);
+	int kf = open("/proc/kpageflags", O_RDONLY);
+
+	if (pm < 0 || kf < 0 || pread(pm, &pte, sizeof(pte), (uintptr_t)page / 4096 * 8) != 8)
+		die("read pagemap");
+	if (pread(kf, &flags, sizeof(flags), (pte & ((1ULL << 55) - 1)) * 8) != 8)
+		die("read page flags");
+	close(pm);
+	close(kf);
+	if (!(pte & (1ULL << 63)) || (flags & (1ULL << KPF_LRU)) || location(page) != 1)
+		return 0;
+	*(volatile unsigned char *)page = byte ^ 1;
+	*(volatile unsigned char *)page = byte;
+	return location(page) == 1;
+}
+
+static int exercise_writes(unsigned char *anon, int watch, unsigned int seconds)
+{
+	struct timespec start, now;
+	unsigned int passes = 0;
+	int observed = -1;
+
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	do {
+		for (int i = 0; i < PAGES; i++) {
+			unsigned long off = i * 4096UL;
+			if (anon[off] != (pattern(off, 11) ^ (passes & 1)))
+				exit(1);
+			anon[off] ^= 1;
+		}
+		if (watch && !(passes % 32) && observed < 0 && queued_now())
+			for (int i = 0; i < watch; i++)
+				if (isolated_slow_page(anon + i * 4096UL)) {
+					observed = i;
+					break;
+				}
+		passes++;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (observed >= 0 && location(anon + observed * 4096UL) == 0)
+			break;
+	} while (now.tv_sec - start.tv_sec < seconds);
+	if (passes & 1)
+		for (int i = 0; i < PAGES; i++)
+			anon[i * 4096UL] ^= 1;
+	return observed;
+}
+
+static int check_hint_promotion(unsigned char *anon, int huge)
+{
+	const char *balance = "/proc/sys/kernel/numa_balancing";
+	const char *control = "/sys/kernel/mm/pv_promote/enabled";
+	unsigned long long f, queued, skipped, moved, failed, pending, batches, retry, requests, cpu, fault_cpu;
+	unsigned long long before = pv_requests(), successes = folded_vmstat("pgpromote_success");
+	unsigned long mask = 1;
+	FILE *stats = fopen("/job/hint-promote", "r");
+	char mode[8];
+	int hold[2];
+
+	if (!stats || fscanf(stats, "%7s", mode) != 1)
+		die("hint-promote mode");
+	fclose(stats);
+	int sync = !strcmp(mode, "sync");
+	int test_retry = !strcmp(mode, "retry");
+	write_text("/sys/kernel/mm/pv_promote/account", "1");
+	if (!strcmp(mode, "batch") && !huge && node0_free_pages() < 262144) {
+		const char *rate = "/proc/sys/kernel/numa_balancing_promote_rate_limit_MBps";
+		size_t partial = (PAGES / 2) * 4096UL;
+		unsigned long long candidates = folded_vmstat("pgpromote_candidate");
+		char saved_rate[32];
+		FILE *sysctl = fopen(rate, "r");
+		if (!sysctl || !fgets(saved_rate, sizeof(saved_rate), sysctl))
+			die(rate);
+		fclose(sysctl);
+		if (syscall(SYS_mbind, anon, partial / 2, MPOL_BIND | MPOL_F_NUMA_BALANCING, &mask, 64, 0))
+			die("bind slow probe");
+		write_text("/sys/kernel/mm/pv_promote/batch_pages", "512");
+		write_text("/sys/kernel/mm/pv_promote/delay_ms", "500");
+		write_text(rate, "0");
+		write_text(control, "1");
+		write_text(balance, "2");
+		exercise_writes(anon, 0, 5);
+		unsigned long long denied = folded_vmstat("pgpromote_candidate") - candidates;
+		printf("HINT_RATE rate_zero_candidates=%llu requests=%llu pending=%llu first_node=%d\n",
+		       denied, pv_requests() - before, queued_now(), location(anon));
+		if (!denied || pv_requests() != before || queued_now() || location(anon) != 1)
+			return 1;
+		write_text(rate, saved_rate);
+		if (syscall(SYS_mbind, anon, partial, MPOL_BIND | MPOL_F_NUMA_BALANCING, &mask, 64, 0))
+			die("extend eligible range");
+		int index = exercise_writes(anon, PAGES / 2, 14);
+		int final_node = index < 0 ? -1 : location(anon + index * 4096UL);
+		printf("HINT_DELAY isolated_writable_page=%d final_node=%d\n", index, final_node);
+		if (index < 0 || final_node != 0)
+			return 1;
+	}
+	/* The first demote placed this verified mapping on node 1. Policy now
+	 * allows normal NUMA hinting toward CPU node 0 without moving it here.
+	 */
+	if (syscall(SYS_mbind, anon, SIZE, MPOL_BIND | MPOL_F_NUMA_BALANCING, &mask, 64, 0))
+		die("mbind balancing");
+	if (test_retry)
+		hold_page(anon, hold);
+	write_text("/sys/kernel/mm/pv_promote/batch_pages", "32");
+	write_text("/sys/kernel/mm/pv_promote/delay_ms", "5");
+	write_text("/sys/kernel/mm/pv_promote/retries", "1");
+	write_text(control, sync ? "0" : "1");
+	write_text(balance, "2");
+	exercise_writes(anon, 0, 8);
+	write_text(control, "0"); /* drain while tiering is still enabled */
+	write_text(balance, "0");
+	stats = fopen("/sys/kernel/mm/pv_promote/stats", "r");
+	if (!stats || fscanf(stats, "%llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+			     &f, &queued, &skipped, &moved, &failed, &pending, &batches,
+			     &retry, &requests, &cpu, &fault_cpu) != 11)
+		die("pv_promote/stats");
+	fclose(stats);
+	show("/sys/kernel/mm/pv_promote/stats");
+	unsigned long long after = pv_requests(), vmstat = folded_vmstat("pgpromote_success") - successes;
+	int hot = 0;
+	for (int i = 0; i < PAGES; i++)
+		hot += location(anon + i * 4096UL) == 0;
+	if (sync) {
+		printf("HINT_SYNC requests=%llu vmstat=%llu hot=%d\n", after - before, vmstat, hot);
+		return !f || !fault_cpu || !hot || vmstat < (unsigned int)hot || queued || skipped ||
+		       moved || failed || pending || batches || retry || requests || cpu || after != before ||
+		       check(anon, 11, -1, "sync-hint-write");
+	}
+	printf("HINT_COPY start=%llu end=%llu requests=%llu moved=%llu vmstat=%llu hot=%d\n",
+	       before, after, requests, moved, vmstat, hot);
+	if (test_retry) {
+		int node = location(anon);
+
+		close(hold[0]);
+		close(hold[1]);
+		printf("HINT_RETRY batches=%llu retries=%llu failed_pages=%llu held_node=%d\n",
+		       batches, retry, failed, node);
+		if (!retry || !failed || retry >= batches || node != 1)
+			return 1;
+	}
+	return !hot || !f || !cpu || !fault_cpu || !requests || !batches || moved <= batches ||
+	       vmstat != moved || moved + failed != queued || pending || after - before != requests ||
+	       check(anon, 11, -1, "hint-write");
+}
+
 int main(int argc, char **argv)
 {
 	unsigned char *anon, *cache, *disk, *victim = NULL;
 	int promote = argc > 4 && !strcmp(argv[4], "promote");
-	int fd, diskfd, fail = 0;
+	int fd, diskfd, fail = 0, pipefd[2];
+	int scan = !access("/job/demote-scan", F_OK);
+	unsigned char *locked = NULL, *pinned = NULL;
 	const char *enabled = argc > 1 ? argv[1] : "1";
 	int huge = argc > 2 && !strcmp(argv[2], "huge");
 	if (argc > 3) {
@@ -501,9 +707,23 @@ int main(int argc, char **argv)
 	fail |= check(cache, 79, 0, "shmem-before");
 	fail |= check(disk, 157, 0, "ext4-before");
 	show("/proc/self/numa_maps");
+	if (scan) {
+		FILE *mode = fopen("/job/demote-scan", "r");
+		char name[8];
+		if (!mode || fscanf(mode, "%7s", name) != 1)
+			die("demote-scan");
+		fclose(mode);
+		write_text("/sys/module/page_idle/parameters/demote_lru", !strcmp(name, "lru") ? "1" : "0");
+		locked = allocate_node(4096, 0, 1);
+		pinned = allocate_node(4096, 0, 0);
+		hold_page(pinned, pipefd);
+		compare_scan();
+	}
 	if (argc > 4 && !strcmp(argv[4], "balloon")) {
 		fail |= balloon_checks(diskfd, disk, SIZE);
 		show("/sys/kernel/mm/page_idle/demote_all");
+		if (scan)
+			show("/sys/kernel/mm/page_idle/demote_scan_work");
 		show("/sys/kernel/mm/pv_copy/stats");
 		fail |= check(anon, 11, -1, "balloon-anon");
 		fail |= check(cache, 79, -1, "balloon-shmem");
@@ -516,10 +736,22 @@ int main(int argc, char **argv)
 	show("/tmp/demote-first.tsv");
 	show("/sys/kernel/mm/page_idle/demote_all");
 	show("/sys/kernel/mm/pv_copy/stats");
+	if (scan) {
+		show("/sys/kernel/mm/page_idle/demote_scan_work");
+		int l = location(locked), p = location(pinned);
+		printf("SCAN_SPECIAL mlocked_node=%d pinned_node=%d\n", l, p);
+		fail |= l != 1 || p != 0 || locked[0] != 123 || pinned[0] != 123;
+		close(pipefd[0]);
+		close(pipefd[1]);
+		munmap(locked, 4096);
+		munmap(pinned, 4096);
+	}
 	fail |= check(anon, 11, 1, "anon-after");
 	fail |= check(cache, 79, 1, "shmem-after");
 	fail |= check(disk, 157, 1, "ext4-after");
 	show("/proc/self/numa_maps");
+	if (!access("/job/hint-promote", F_OK))
+		fail |= check_hint_promotion(anon, huge);
 	if (promote) return fail | promote_checks(anon, cache, disk, victim, enabled);
 	unsigned long long records[6];
 	read_records(records);

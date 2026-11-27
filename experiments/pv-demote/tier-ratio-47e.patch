@@ -1,0 +1,25 @@
+--- a/experiments/tier-ratio/tier.py
++++ b/experiments/tier-ratio/tier.py
+@@ -189,6 +189,11 @@
+             raise ValueError("init script has no single pagecache_promotion line to switch on")
+         (job / "init").write_text(init.replace(PAGECACHE_OFF, PAGECACHE_OFF.replace("echo 0", "echo 1")))
+     shutil.copy2(pv_dir / ".local/trx3" if pv_dir else TRX, job / "trx")
++    guest_opt = os.environ.get("PV_GUEST_OPT")
++    if guest_opt is not None:
++        if guest_opt not in ("DRAM", "E2", "E2-scan", "E2-promote", "E2-both"):
++            raise ValueError("unknown PV_GUEST_OPT condition")
++        (job / "guest-opt").write_text(guest_opt + "\n")
+     (job / "net").write_text(NET + "\n")
+     (job / "numa").write_text(f"{mode} {1 if mode == 2 else 0}\n")
+     if turnend:
+@@ -463,4 +468,10 @@
++        if "PV_GUEST_OPT" in os.environ and phase in ("ready", "end", "post-demote", "complete"):
++            vcpu = row.get("vcpu") or vcpu_snapshot(qemu_pid)
++            row["vcpu_run_ns"] = {
++                tid: int(Path(f"/proc/{qemu_pid}/task/{tid}/schedstat").read_text().split()[0])
++                for tid in vcpu["threads"]
++            }
+         self.boundaries.append(row)
+ 
+     def close(self):
+         self.done.set()

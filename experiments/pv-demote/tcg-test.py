@@ -196,8 +196,9 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--timeout", type=int, default=180)
     args = parser.parse_args()
-    if not set(os.sched_getaffinity(0)) <= set(range(24, 32)) or os.getpriority(os.PRIO_PROCESS, 0) < 19:
-        parser.error("run with nice -n 19 taskset -c 24-31 numactl --membind=0")
+    cpus = os.sched_getaffinity(0)
+    if not (cpus <= set(range(24, 32)) or cpus <= {13, 14, 15, 77, 78, 79}) or os.getpriority(os.PRIO_PROCESS, 0) < 19:
+        parser.error("run with nice -n 19 taskset -c 24-31 (47e: 13-15,77-79) numactl --membind=0")
     return run(args)
 
 
