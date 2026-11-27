@@ -37,6 +37,10 @@ while read -r seq op payload; do
             cat "$d"
             ;;
         demote) echo '0 1 0' > "$d"; cat "$d" ;;
+        bitmap)
+            echo "$payload" > /sys/kernel/mm/pv_handoff/prepare
+            echo "E2_BITMAP $(cat /sys/kernel/mm/pv_handoff/prepare)"
+            ;;
         zones) awk '/^Node / {node=$2; zone=$4} /managed +[1-9]/ {print node, zone, $2}' /proc/zoneinfo ;;
         *) exit 1 ;;
     esac

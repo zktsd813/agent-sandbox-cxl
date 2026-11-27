@@ -192,6 +192,7 @@ test_sources() {
     fc_cargo test -p vmm metal::tests
     fc_cargo test -p vmm ept_tier::tests
     fc_cargo test -p vmm ept_adopt::tests
+    fc_cargo test -p vmm ept_adopt::sparse::tests
 
 }
 

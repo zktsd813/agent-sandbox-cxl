@@ -59,7 +59,7 @@ def rpc(path, request):
 def memory(pages, n0, high, sparse):
     if sparse:
         with open('/dev/fc-e2pool', 'rb+', buffering=0) as control:
-            return fcntl.ioctl(control, CREATE, struct.pack('=3Q', pages, pages-n0 if high else 0, n0))
+            return fcntl.ioctl(control, CREATE, bytearray(struct.pack('=3Q', pages, pages-n0 if high else 0, n0)))
     fd = os.memfd_create('fc-e2-smoke')
     os.ftruncate(fd, pages*PAGE)
     return fd
@@ -262,6 +262,17 @@ class Host:
             return api(w.directory,'/vm','PATCH',dict(state='Paused'))
         if op == 'resume':
             return api(w.directory,'/vm','PATCH',dict(state='Resumed'))
+        if op == 'bitmap':
+            w.seq += 1
+            w.proc.stdin.write(f"{w.seq} bitmap {int(bool(args.get('shrink')))}\n".encode())
+            w.proc.stdin.flush()
+            line = w.wait('E2_BITMAP ',120)
+            fields = dict(part.split('=') for part in line.split()[1:])
+            descriptor = {k:int(val,0) for k,val in fields.items()}
+            if w.wait(f'E2_DONE {w.seq} ',120).split()[-1] != '0':
+                raise RuntimeError('guest hand-off bitmap failed')
+            (w.directory/'bitmap.json').write_text(json.dumps(descriptor))
+            return descriptor
         if op == 'send':
             w.action('EptAdoptExport')
             data = (w.directory/'packet').read_bytes()
