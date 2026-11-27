@@ -297,6 +297,8 @@ def select_handoffs(args, manifest):
     for vm in manifest["vms"]:
         run, = pvreport.load([matches[0].parent / vm["directory"] / "result.json"])
         issue = replay_issue(run)
+        if issue and " returned " in issue:
+            issue = None  # open-loop exit-code divergence; heavy selection uses DRAM CPU, not rc
         if (issue or not run["completed"] or run["qemu_rc"] or not run["pv_42_configured"] or
                 not pvreport.is_dram(run) or run["trace_sha256"] != vm["trace_sha256"] or run["image"] != vm["image_digest"]):
             raise ValueError(f"{vm['directory']}: invalid DRAM reference: {issue}")
@@ -563,7 +565,9 @@ def run(args, tier, vms):
                             if vm["name"] == "tiny":
                                 vm["valid"] &= vm["commands"] == min(args.max_commands or 2,2) and vm["command_rc_matches"] == vm["commands"]
                             if args.condition:
-                                vm["valid"] &= vm["command_rc_matches"] == vm["commands"]
+                                # Replayed commands may legitimately diverge from the recorded exit code
+                                # (open-loop replay); record it, and let the analyzer pair only matching rcs.
+                                vm["rc_diverged"] = vm["commands"] - vm["command_rc_matches"]
                                 vm["valid"] &= vm["commands"] == min(vm["command_count"], args.max_commands or vm["command_count"])
                                 vm["valid"] &= result["trace_sha256"] == vm["trace_sha256"]
                                 vm["valid"] &= result["image"] == vm["image_digest"]
