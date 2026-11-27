@@ -136,9 +136,11 @@ def guest_measurements(run, condition):
         raise ValueError(f"{out}: demotions differ from the selected command boundaries")
     bounds = {(b["idx"], b["phase"]): b for b in run["host_memory"]["boundaries"]}
     issue = pvmem.replay_issue(run)
-    if issue:
+    if issue and " returned " not in issue:
         raise ValueError(f"{out}: {issue}")
-    return dict(guest_promotion_core_s=(delta["fault_ns"] + delta["worker_ns"])/1e9,
+    # An exit code that differs from the recording is open-loop divergence, not a broken run;
+    # the tax pairing already skips commands whose rc differs from the DRAM fleet.
+    return dict(replay_rc_issue=issue or None,guest_promotion_core_s=(delta["fault_ns"] + delta["worker_ns"])/1e9,
                 hint_fault_core_s=delta["fault_ns"]/1e9, promotion_worker_core_s=delta["worker_ns"]/1e9,
                 promotion_requests=delta["requests"], promotion_moved_pages=delta["moved"],
                 pgpromote_pages=delta["pgpromote"], demote_pfn_probes=sum(p for _, p, _ in work),
