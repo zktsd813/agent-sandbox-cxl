@@ -1,0 +1,242 @@
+"""Step-boundary migration of a QEMU memfd on stock Linux (4 KiB pages)."""
+from concurrent.futures import ThreadPoolExecutor
+import ctypes
+import errno
+import mmap
+import os
+import subprocess
+import time
+
+import numpy as np
+
+PAGE = 4096
+BATCH = 8192
+MPOL_MF_MOVE = 2
+MPOL_MF_MOVE_ALL = 4
+libnuma = ctypes.CDLL("libnuma.so.1", use_errno=True)
+libnuma.move_pages.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p,
+                               ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+libnuma.move_pages.restype = ctypes.c_long
+libc = ctypes.CDLL(None, use_errno=True)
+
+
+def residency(pid, starts):
+    """Count each RAMBlock's VMA once. PCI aliases can share the same inode."""
+    result = {}
+    try:
+        with open(f"/proc/{pid}/numa_maps") as lines:
+            for line in lines:
+                start, _, fields = line.partition(" ")
+                if start not in starts:
+                    continue
+                fields = dict(f.split("=", 1) for f in fields.split() if "=" in f)
+                nodes = {"0": 0, "2": 0}
+                # An untouched sparse VMA has neither N<n>= nor kernelpagesize_kB.
+                for k, v in fields.items():
+                    if k.startswith("N") and k[1:].isdigit():
+                        nodes[k[1:]] = int(v) * int(fields["kernelpagesize_kB"]) * 1024
+                result[starts[start]] = nodes
+    except (FileNotFoundError, ProcessLookupError):
+        return None  # sampler can outlive QEMU after SWE_COMPLETE
+    return result if len(result) == len(starts) else None
+
+
+def kvm_counters(pid):
+    # Expansion needs debugfs permissions too. The only parameter is the QEMU PID.
+    script = ('set -- /sys/kernel/debug/kvm/"$1"-*; [ "$#" = 1 ] && '
+              'cat "$1/pf_fixed" "$1/exits"')
+    try:
+        p = subprocess.run(["sudo", "-n", "sh", "-c", script, "kvm-stats", str(pid)],
+                           capture_output=True, text=True, timeout=5, check=True)
+        fixed, exits = map(int, p.stdout.split())
+        return dict(pf_fixed=fixed, exits=exits)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return {"error": str(getattr(exc, "stderr", "") or exc).strip()}
+
+
+def move_pages(pid, addresses, target=None, flags=0):
+    nodes = None if target is None else np.full(len(addresses), target, dtype=np.intc)
+    status = np.empty(len(addresses), dtype=np.intc)
+    rc = libnuma.move_pages(pid, len(addresses), addresses.ctypes.data,
+                            nodes.ctypes.data if nodes is not None else None, status.ctypes.data, flags)
+    if rc < 0:
+        code = ctypes.get_errno()
+        raise OSError(code, f"move_pages(pid={pid}, flags={flags}): {os.strerror(code)}")
+    if rc > 0 and target is not None:
+        # Linux may stop a batch early and leave status entries unwritten.
+        return move_pages(pid, addresses)
+    return status
+
+
+class HostTier:
+    def __init__(self, qemu, qmp, sampler, maps, condition, single, cpus, commands):
+        if mmap.PAGESIZE != PAGE:
+            raise ValueError("host tiering requires 4 KiB base pages")
+        self.qemu, self.qmp, self.sampler = qemu, qmp, sampler
+        self.condition = condition
+        self.flags = MPOL_MF_MOVE if single else MPOL_MF_MOVE_ALL
+        backend = next(b for b in sampler.backends if b["node"] == 0)
+        self.hva, self.pages = backend["hva"], backend["ram_bytes"] // PAGE
+        self.alias = mmap.mmap(sampler.files[0].fileno(), self.pages * PAGE, flags=mmap.MAP_PRIVATE,
+                               prot=mmap.PROT_READ | mmap.PROT_WRITE, offset=backend["offset"])
+        # Send the actual flattened GPA ranges to trx3 for its free-PFN bitmap.
+        ranges = [self.pages]
+        for index in backend["maps"]:
+            gpa, size, _, offset = maps[index].split(":")
+            ranges.extend((int(gpa, 0) // PAGE, int(size, 0) // PAGE,
+                           (int(offset, 0) - backend["offset"]) // PAGE))
+        self.geometry = " ".join(map(str, ranges))
+        self.gaps = [round(c["gap_s"] * 1e9) for c in commands]
+        self.schedule = []
+        self.events = []
+        self.bitmaps = {}
+        self.previous = np.empty(0, dtype=np.intp)
+        self.pool = ThreadPoolExecutor(1, initializer=os.sched_setaffinity, initargs=(0, cpus))
+        self.pending = None
+        self.last_end = None
+
+    def fault_resident(self, indices):
+        """Install missing QEMU PTEs only for pages already resident in the shmem inode."""
+        incore = np.empty(self.pages, dtype=np.uint8)
+        where = ctypes.c_char.from_buffer(self.alias)
+        if libc.mincore(ctypes.byref(where), ctypes.c_size_t(len(self.alias)), incore.ctypes.data_as(ctypes.c_void_p)):
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code))
+        needed = indices[(incore[indices] & 1) != 0]
+        if needed.size:
+            with open(f"/proc/{self.qemu.pid}/mem", "rb", buffering=0) as mem:
+                for run in np.split(needed, np.flatnonzero(np.diff(needed) != 1) + 1):
+                    for i in range(0, len(run), 256):
+                        length = min(len(run) - i, 256) * PAGE
+                        if len(os.pread(mem.fileno(), length, self.hva + int(run[i]) * PAGE)) != length:
+                            raise OSError("short read of resident QEMU RAM")
+        return needed
+
+    def locations(self, indices):
+        status = np.empty(len(indices), dtype=np.intc)
+        for i in range(0, len(indices), BATCH):
+            batch = indices[i:i+BATCH]
+            status[i:i+BATCH] = move_pages(self.qemu.pid, self.hva + batch * PAGE)
+        return status
+
+    def migrate(self, idx, target):
+        pid = self.qemu.pid
+        start, cpu = time.monotonic_ns(), time.thread_time_ns()
+        indices = np.arange(self.pages, dtype=np.intp) if target == 2 else self.previous
+        locations = self.locations(indices)
+        holes = (locations == -errno.ENOENT) | (locations == -errno.EFAULT)
+        inode_pages = os.fstat(self.sampler.files[0].fileno()).st_blocks * 512 // PAGE
+        refault = 0
+        unresolved = 0
+        if holes.any() and (target == 0 or np.count_nonzero(locations >= 0) < inode_pages):
+            needed = self.fault_resident(indices[holes])
+            checked = self.locations(needed)
+            locations[np.searchsorted(indices, needed)] = checked
+            unresolved = int(np.count_nonzero((checked == -errno.ENOENT) | (checked == -errno.EFAULT)))
+            refault = len(needed)
+        resident = locations >= 0
+        # The selection is independent of all guest information.
+        source = 0 if target == 2 else 2
+        candidates = indices[locations == source]
+        moved = np.zeros(self.pages, dtype=np.bool_)
+        for i in range(0, len(candidates), BATCH):
+            batch = candidates[i:i+BATCH]
+            status = move_pages(pid, self.hva + batch * PAGE, target, self.flags)
+            moved[batch[status == target]] = True
+        count = int(moved.sum())
+        if target == 2:
+            self.previous = np.flatnonzero(moved)
+            self.bitmaps[idx] = tuple(np.packbits(a, bitorder="little").tobytes() for a in (resident, moved))
+        missing = int(np.count_nonzero((locations == -errno.ENOENT) | (locations == -errno.EFAULT)))
+        unknown = int(np.count_nonzero(~np.isin(locations, [0, 2, -errno.EFAULT, -errno.ENOENT])))
+        failed = len(candidates) - count + unknown
+        # Every member of the previous demotion was resident. On demotion, only
+        # charge missing PTEs if mincore actually identified a resident page.
+        failed += missing if target == 0 else unresolved
+        end = time.monotonic_ns()
+        row = dict(idx=idx, op="demote" if target == 2 else "promote", flags=self.flags,
+                   source_node=source, target_node=target,
+                   start_ns=start, end_ns=end, wall_ns=end-start, cpu_ns=time.thread_time_ns()-cpu,
+                   selected_pages=len(indices), resident_pages=int(resident.sum()), inode_pages=inode_pages,
+                   already_target_pages=int(np.count_nonzero(locations == target)), absent_pages=missing,
+                   pte_refault_pages=refault, attempted_pages=len(candidates), moved_pages=count,
+                   failed_pages=failed, unknown_pages=unknown, unresolved_resident_pages=unresolved)
+        observer_cpu = time.thread_time_ns()
+        row["after"] = residency(pid, self.sampler.starts)
+        row["after_ns"] = time.monotonic_ns()
+        row["residency_cpu_ns"] = time.thread_time_ns() - observer_cpu
+        nodes = (row["after"] or {}).get("m0", {})
+        row["placement_verified"] = (nodes.get(str(target), -1) >= (count + row["already_target_pages"]) * PAGE
+                                     and (target == 0 or nodes.get("0") == 0))
+        self.events.append(row)
+        return row
+
+    def paused_move(self, idx, target):
+        start = time.monotonic_ns()
+        self.qmp.call("stop")
+        try:
+            if self.qmp.call("query-status")["running"]:
+                raise RuntimeError("QEMU still running at synchronous move")
+            row = self.pool.submit(self.migrate, idx, target).result()
+        finally:
+            self.qmp.call("cont")
+        row["pause_wall_ns"] = time.monotonic_ns() - start
+
+    def boundary(self, idx, phase, now):
+        if phase == "end":
+            self.last_end = now
+            self.schedule[-1]["end_marker_ns"] = now
+        elif phase == "post-demote":
+            if self.pending is not None:
+                self.pending.result()
+                self.pending = None
+            self.paused_move(idx, 2)
+        elif phase == "start":
+            # QMP stop can freeze the guest clock. Count the move in the real LLM gap.
+            planned = self.last_end + self.gaps[idx] if idx else now
+            remaining = planned - time.monotonic_ns()
+            if remaining > 0:
+                time.sleep(remaining / 1e9)
+            if idx and self.condition == "H-bulk":
+                self.paused_move(idx, 0)
+            self.schedule.append(dict(idx=idx, marker_ns=now, planned_start_ns=planned))
+
+    def release(self, idx, phase):
+        if phase not in ("ready", "start", "post-demote"):
+            return
+        reply = self.geometry if phase == "ready" else f"go {idx} {phase}"
+        if phase == "start":
+            now = time.monotonic_ns()
+            row = self.schedule[-1]
+            row.update(release_ns=now, late_ns=max(0, now - row["planned_start_ns"]))
+        self.qemu.stdin.write(reply + "\n")
+        self.qemu.stdin.flush()
+        if phase == "start" and idx and self.condition == "H-bulk-bg":
+            self.pending = self.pool.submit(self.migrate, idx, 0)
+
+    def finish(self, out):
+        for row in self.events:
+            idx = row["idx"]
+            if row["op"] != "demote":
+                if self.condition == "H-bulk-bg":
+                    cmd = self.schedule[idx]
+                    if "end_marker_ns" in cmd:
+                        lo = max(cmd["release_ns"], row["start_ns"])
+                        hi = min(cmd["end_marker_ns"], row["end_ns"])
+                        row["overlap_ns"] = max(0, hi - lo)
+                continue
+            free = (out / f"free-{idx}.bin").read_bytes()
+            resident, moved = self.bitmaps[idx]
+            if len(free) != len(resident):
+                raise ValueError(f"step {idx}: incomplete guest free bitmap")
+            bits = int.from_bytes(free, "little")
+            row.update(guest_free_pages=bits.bit_count(),
+                       free_resident_pages=(bits & int.from_bytes(resident, "little")).bit_count(),
+                       free_moved_pages=(bits & int.from_bytes(moved, "little")).bit_count())
+            (out / f"resident-{idx}.bin").write_bytes(resident)
+            (out / f"moved-{idx}.bin").write_bytes(moved)
+
+    def close(self):
+        self.pool.shutdown(wait=True)
+        self.alias.close()
+        self.qmp.close()

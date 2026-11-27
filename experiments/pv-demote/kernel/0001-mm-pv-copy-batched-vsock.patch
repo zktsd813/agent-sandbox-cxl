@@ -1,0 +1,802 @@
+From: Codex <codex@openai.com>
+Subject: [PATCH] mm: pre-copy migration batches through a synchronous vsock client
+
+Keep migration ownership and page-table updates in the guest while
+copying eligible unmapped, locked folios through the fixed PVCP ABI.
+Retain the existing per-folio CPU path on refused or unavailable service.
+Apply on Linux 6.12.119 plus the tier-ratio page_idle turn patch.
+
+Signed-off-by: Codex <codex@openai.com>
+
+diff --git a/include/linux/pv_copy.h b/include/linux/pv_copy.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/pv_copy.h
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_PV_COPY_H
++#define _LINUX_PV_COPY_H
++
++#include <linux/types.h>
++
++struct folio;
++struct buffer_head;
++struct pv_copy_pair {
++	struct folio *src, *dst;
++	struct buffer_head *buffers;
++	bool copied;
++	bool quarantine;
++};
++
++struct pv_copy_stats {
++	u64 requests, entries, bytes, host_wall_ns, host_cpu_ns;
++	u64 guest_wait_ns, fallback_batches, fallback_pages;
++};
++
++bool pv_copy_enabled(int reason);
++void pv_copy_batch(struct pv_copy_pair *pairs, unsigned int n);
++void pv_copy_quarantine(struct folio *dst);
++void pv_copy_snapshot(struct pv_copy_stats *stats);
++
++#endif
+diff --git a/mm/Makefile b/mm/Makefile
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -145,3 +145,5 @@
+ obj-$(CONFIG_SHRINKER_DEBUG) += shrinker_debug.o
+ obj-$(CONFIG_EXECMEM) += execmem.o
+ obj-$(CONFIG_TMPFS_QUOTA) += shmem_quota.o
++
++obj-$(CONFIG_MIGRATION) += pv_copy.o
+diff --git a/mm/migrate.c b/mm/migrate.c
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -14,6 +14,7 @@
+  */
+ 
+ #include <linux/migrate.h>
++#include <linux/pv_copy.h>
+ #include <linux/export.h>
+ #include <linux/swap.h>
+ #include <linux/swapops.h>
+@@ -785,7 +786,7 @@
+ 
+ static int __migrate_folio(struct address_space *mapping, struct folio *dst,
+ 			   struct folio *src, void *src_private,
+-			   enum migrate_mode mode)
++			   enum migrate_mode mode, bool copied)
+ {
+ 	int rc, expected_count = folio_expected_ref_count(src) + 1;
+ 
+@@ -793,9 +794,11 @@
+ 	if (folio_ref_count(src) != expected_count)
+ 		return -EAGAIN;
+ 
+-	rc = folio_mc_copy(dst, src);
+-	if (unlikely(rc))
+-		return rc;
++	if (!copied) {
++		rc = folio_mc_copy(dst, src);
++		if (unlikely(rc))
++			return rc;
++	}
+ 
+ 	rc = __folio_migrate_mapping(mapping, dst, src, expected_count);
+ 	if (rc != MIGRATEPAGE_SUCCESS)
+@@ -824,7 +827,7 @@
+ 		  struct folio *src, enum migrate_mode mode)
+ {
+ 	BUG_ON(folio_test_writeback(src));	/* Writeback must be complete */
+-	return __migrate_folio(mapping, dst, src, NULL, mode);
++	return __migrate_folio(mapping, dst, src, NULL, mode, false);
+ }
+ EXPORT_SYMBOL(migrate_folio);
+ 
+@@ -862,24 +865,41 @@
+ 	return false;
+ }
+ 
++static void buffer_migrate_unlock_buffers(struct buffer_head *head)
++{
++	struct buffer_head *bh = head;
++
++	do {
++		unlock_buffer(bh);
++		bh = bh->b_this_page;
++	} while (bh != head);
++}
++
+ static int __buffer_migrate_folio(struct address_space *mapping,
+ 		struct folio *dst, struct folio *src, enum migrate_mode mode,
+-		bool check_refs)
++		bool check_refs, bool copied)
+ {
+ 	struct buffer_head *bh, *head;
+ 	int rc;
+ 	int expected_count;
+ 
+ 	head = folio_buffers(src);
+-	if (!head)
++	if (!head) {
++		if (copied)
++			return __migrate_folio(mapping, dst, src, NULL, mode, true);
+ 		return migrate_folio(mapping, dst, src, mode);
++	}
+ 
+ 	/* Check whether page does not have extra refs before we do more work */
+ 	expected_count = folio_expected_ref_count(src) + 1;
+-	if (folio_ref_count(src) != expected_count)
+-		return -EAGAIN;
+-
+-	if (!buffer_migrate_lock_buffers(head, mode))
++	if (folio_ref_count(src) != expected_count) {
++		if (!copied)
++			return -EAGAIN;
++		rc = -EAGAIN;
++		goto unlock_buffers;
++	}
++
++	if (!copied && !buffer_migrate_lock_buffers(head, mode))
+ 		return -EAGAIN;
+ 
+ 	if (check_refs) {
+@@ -909,7 +929,7 @@
+ 		}
+ 	}
+ 
+-	rc = filemap_migrate_folio(mapping, dst, src, mode);
++	rc = __migrate_folio(mapping, dst, src, folio_get_private(src), mode, copied);
+ 	if (rc != MIGRATEPAGE_SUCCESS)
+ 		goto unlock_buffers;
+ 
+@@ -922,12 +942,7 @@
+ unlock_buffers:
+ 	if (check_refs)
+ 		spin_unlock(&mapping->i_private_lock);
+-	bh = head;
+-	do {
+-		unlock_buffer(bh);
+-		bh = bh->b_this_page;
+-	} while (bh != head);
+-
++	buffer_migrate_unlock_buffers(head);
+ 	return rc;
+ }
+ 
+@@ -949,7 +964,7 @@
+ int buffer_migrate_folio(struct address_space *mapping,
+ 		struct folio *dst, struct folio *src, enum migrate_mode mode)
+ {
+-	return __buffer_migrate_folio(mapping, dst, src, mode, false);
++	return __buffer_migrate_folio(mapping, dst, src, mode, false, false);
+ }
+ EXPORT_SYMBOL(buffer_migrate_folio);
+ 
+@@ -970,7 +985,7 @@
+ int buffer_migrate_folio_norefs(struct address_space *mapping,
+ 		struct folio *dst, struct folio *src, enum migrate_mode mode)
+ {
+-	return __buffer_migrate_folio(mapping, dst, src, mode, true);
++	return __buffer_migrate_folio(mapping, dst, src, mode, true, false);
+ }
+ EXPORT_SYMBOL_GPL(buffer_migrate_folio_norefs);
+ #endif /* CONFIG_BUFFER_HEAD */
+@@ -978,7 +993,7 @@
+ int filemap_migrate_folio(struct address_space *mapping,
+ 		struct folio *dst, struct folio *src, enum migrate_mode mode)
+ {
+-	return __migrate_folio(mapping, dst, src, folio_get_private(src), mode);
++	return __migrate_folio(mapping, dst, src, folio_get_private(src), mode, false);
+ }
+ EXPORT_SYMBOL_GPL(filemap_migrate_folio);
+ 
+@@ -1063,7 +1078,7 @@
+  *  MIGRATEPAGE_SUCCESS - success
+  */
+ static int move_to_new_folio(struct folio *dst, struct folio *src,
+-				enum migrate_mode mode)
++				enum migrate_mode mode, bool copied)
+ {
+ 	struct address_space *mapping = folio_mapping(src);
+ 	int rc = -EAGAIN;
+@@ -1071,7 +1086,16 @@
+ 	VM_BUG_ON_FOLIO(!folio_test_locked(src), src);
+ 	VM_BUG_ON_FOLIO(!folio_test_locked(dst), dst);
+ 
+-	if (!mapping)
++	if (copied) {
++#ifdef CONFIG_BUFFER_HEAD
++		if (mapping && mapping->a_ops->migrate_folio == buffer_migrate_folio)
++			rc = __buffer_migrate_folio(mapping, dst, src, mode, false, true);
++		else
++#endif
++			rc = __migrate_folio(mapping, dst, src,
++				folio_test_swapcache(src) ? NULL : folio_get_private(src),
++				mode, true);
++	} else if (!mapping)
+ 		rc = migrate_folio(mapping, dst, src, mode);
+ 	else if (mapping_inaccessible(mapping))
+ 		rc = -EOPNOTSUPP;
+@@ -1344,7 +1368,7 @@
+ static int migrate_folio_move(free_folio_t put_new_folio, unsigned long private,
+ 			      struct folio *src, struct folio *dst,
+ 			      enum migrate_mode mode, enum migrate_reason reason,
+-			      struct list_head *ret)
++			      struct list_head *ret, bool copied)
+ {
+ 	int rc;
+ 	int old_page_state = 0;
+@@ -1370,7 +1394,7 @@
+ 		src_partially_mapped = folio_test_partially_mapped(src);
+ 	}
+ 
+-	rc = move_to_new_folio(dst, src, mode);
++	rc = move_to_new_folio(dst, src, mode, copied);
+ 	if (rc)
+ 		goto out;
+ 
+@@ -1527,7 +1551,7 @@
+ 	}
+ 
+ 	if (!folio_mapped(src))
+-		rc = move_to_new_folio(dst, src, mode);
++		rc = move_to_new_folio(dst, src, mode, false);
+ 
+ 	if (page_was_mapped)
+ 		remove_migration_ptes(src,
+@@ -1706,6 +1730,129 @@
+ 	return nr_failed;
+ }
+ 
++/* Only callbacks whose writers serialize on the folio lock may pre-copy. */
++static bool pv_copy_eligible(struct folio *src)
++{
++	struct address_space *mapping;
++
++	if (__folio_test_movable(src) || folio_test_hugetlb(src) ||
++	    folio_size(src) > SZ_2M || folio_test_writeback(src) ||
++	    folio_mapped(src) || folio_ref_count(src) !=
++	    folio_expected_ref_count(src) + 1)
++		return false;
++	mapping = folio_mapping(src);
++	if (!mapping)
++		return folio_test_anon(src);
++	if (mapping_inaccessible(mapping))
++		return false;
++#ifdef CONFIG_BUFFER_HEAD
++	if (mapping->a_ops->migrate_folio == buffer_migrate_folio)
++		return true;
++#endif
++	return mapping->a_ops->migrate_folio == migrate_folio ||
++		mapping->a_ops->migrate_folio == filemap_migrate_folio;
++}
++
++static struct pv_copy_pair *pv_copy_prepare(struct list_head *srcs,
++					  struct list_head *dsts,
++					  unsigned int *nr,
++		new_folio_t get_new_folio, free_folio_t put_new_folio,
++		unsigned long private, struct list_head *ret_folios,
++		struct migrate_pages_stats *stats, int *nr_failed)
++{
++	struct pv_copy_pair *pairs;
++	struct folio *src, *dst;
++	unsigned int count = 0, i;
++
++	list_for_each_entry(src, srcs, lru)
++		count++;
++	pairs = kcalloc(count, sizeof(*pairs), GFP_NOWAIT);
++	if (!pairs)
++		return NULL;
++	dst = list_first_entry(dsts, struct folio, lru);
++	list_for_each_entry(src, srcs, lru) {
++		if (pv_copy_eligible(src)) {
++			pairs[*nr].src = src;
++#ifdef CONFIG_BUFFER_HEAD
++			if (folio_mapping(src) &&
++			    folio_mapping(src)->a_ops->migrate_folio == buffer_migrate_folio &&
++			    folio_buffers(src)) {
++				if (buffer_migrate_lock_buffers(folio_buffers(src), MIGRATE_ASYNC))
++					pairs[*nr].buffers = folio_buffers(src);
++				else
++					pairs[*nr].src = NULL;
++			}
++#endif
++		}
++		pairs[(*nr)++].dst = dst;
++		dst = list_next_entry(dst, lru);
++	}
++	/*
++	 * migrate_folio_unmap() has locked both folios, replaced all source
++	 * PTEs with migration entries, and try_to_unmap_flush() has completed
++	 * the TLB invalidation. Faults wait for the source lock; buffered file
++	 * writers also take that lock. The expected-refcount check excludes
++	 * existing GUP/DMA users. No new writable pin can cross migration PTEs.
++	 * Destination PTEs are installed only in migrate_folio_move(), after
++	 * this synchronous copy finishes. Mapping/refcounts are revalidated
++	 * there. Buffer-backed folios also keep every buffer locked through
++	 * the copy and mapping transfer; custom/norefs callbacks use CPU copy.
++	 */
++	if (*nr)
++		pv_copy_batch(pairs, *nr);
++	for (i = 0; i < *nr; i++) {
++		struct folio *replacement;
++
++#ifdef CONFIG_BUFFER_HEAD
++		if (!pairs[i].copied && pairs[i].buffers) {
++			buffer_migrate_unlock_buffers(pairs[i].buffers);
++			pairs[i].buffers = NULL;
++		}
++#endif
++		if (!pairs[i].quarantine)
++			continue;
++		src = pairs[i].src;
++		dst = pairs[i].dst;
++		replacement = get_new_folio(src, private);
++		if (replacement && folio_trylock(replacement)) {
++			replacement->private = dst->private;
++			dst->private = NULL;
++			list_replace(&dst->lru, &replacement->lru);
++			pairs[i].dst = replacement;
++		} else {
++			int old_page_state;
++			struct anon_vma *anon_vma;
++
++			if (replacement)
++				migrate_folio_undo_dst(replacement, false,
++						       put_new_folio, private);
++			__migrate_folio_extract(dst, &old_page_state, &anon_vma);
++			migrate_folio_undo_src(src, old_page_state & PAGE_WAS_MAPPED,
++					       anon_vma, true, ret_folios);
++			list_del(&dst->lru);
++			(*nr_failed)++;
++			stats->nr_failed_pages += folio_nr_pages(src);
++			stats->nr_thp_failed += folio_test_large(src) &&
++						folio_test_pmd_mappable(src);
++		}
++		pv_copy_quarantine(dst);
++	}
++	return pairs;
++}
++
++static struct pv_copy_pair *pv_copy_find(struct pv_copy_pair *pairs, unsigned int n,
++			      struct folio *dst, unsigned int *next)
++{
++	/* Lists preserve order across move retries; visit each pair once/pass. */
++	while (*next < n) {
++		unsigned int i = (*next)++;
++
++		if (pairs[i].dst == dst)
++			return &pairs[i];
++	}
++	return NULL;
++}
++
+ /*
+  * migrate_pages_batch() first unmaps folios in the from list as many as
+  * possible, then move the unmapped folios.
+@@ -1733,6 +1880,8 @@
+ 	LIST_HEAD(unmap_folios);
+ 	LIST_HEAD(dst_folios);
+ 	bool nosplit = (reason == MR_NUMA_MISPLACED);
++	struct pv_copy_pair *copy_pairs = NULL;
++	unsigned int nr_copy = 0, next_copy;
+ 
+ 	VM_WARN_ON_ONCE(mode != MIGRATE_ASYNC &&
+ 			!list_empty(from) && !list_is_singular(from));
+@@ -1892,9 +2041,14 @@
+ move:
+ 	/* Flush TLBs for all unmapped folios */
+ 	try_to_unmap_flush();
++	if (pv_copy_enabled(reason) && !list_empty(&unmap_folios))
++		copy_pairs = pv_copy_prepare(&unmap_folios, &dst_folios, &nr_copy,
++			get_new_folio, put_new_folio, private, ret_folios,
++			stats, &nr_failed);
+ 
+ 	retry = 1;
+ 	for (pass = 0; pass < nr_pass && retry; pass++) {
++		next_copy = 0;
+ 		retry = 0;
+ 		thp_retry = 0;
+ 		nr_retry_pages = 0;
+@@ -1902,14 +2056,23 @@
+ 		dst = list_first_entry(&dst_folios, struct folio, lru);
+ 		dst2 = list_next_entry(dst, lru);
+ 		list_for_each_entry_safe(folio, folio2, &unmap_folios, lru) {
++			struct pv_copy_pair *copy;
++
+ 			is_thp = folio_test_large(folio) && folio_test_pmd_mappable(folio);
+ 			nr_pages = folio_nr_pages(folio);
+ 
+ 			cond_resched();
+ 
++			copy = pv_copy_find(copy_pairs, nr_copy, dst, &next_copy);
+ 			rc = migrate_folio_move(put_new_folio, private,
+-						folio, dst, mode,
+-						reason, ret_folios);
++						folio, dst, mode, reason, ret_folios,
++						copy && copy->copied);
++			/* Buffer callbacks released their locks; retries must recopy. */
++			if (copy) {
++				copy->buffers = NULL;
++				if (rc)
++					copy->copied = false;
++			}
+ 			/*
+ 			 * The rules are:
+ 			 *	Success: folio will be freed
+@@ -1958,6 +2121,7 @@
+ 		dst2 = list_next_entry(dst, lru);
+ 	}
+ 
++	kfree(copy_pairs);
+ 	return rc;
+ }
+ 
+diff --git a/mm/pv_copy.c b/mm/pv_copy.c
+new file mode 100644
+--- /dev/null
++++ b/mm/pv_copy.c
+@@ -0,0 +1,363 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Synchronous guest migration copy client; wire ABI: 39-PLAN.md. */
++#include <linux/init.h>
++#include <linux/completion.h>
++#include <linux/sched/mm.h>
++#include <linux/workqueue.h>
++#include <linux/ktime.h>
++#include <linux/migrate.h>
++#include <linux/moduleparam.h>
++#include <linux/mutex.h>
++#include <linux/net.h>
++#include <linux/pv_copy.h>
++#include <linux/slab.h>
++#include <linux/sizes.h>
++#include <linux/socket.h>
++#include <linux/sysfs.h>
++#include <linux/vm_sockets.h>
++#include <net/net_namespace.h>
++#include <net/sock.h>
++
++#define PVCP_MAGIC 0x50564350
++#define PVCP_MAX_ENTRIES 1024
++#define PVCP_MAX_LEN SZ_2M
++
++struct pvcp_req_hdr {
++	__le32 magic;
++	__le16 version, op;
++	__le32 seq, n;
++	__le64 flags;
++};
++
++struct pvcp_entry {
++	__le64 src_gpa, dst_gpa, len;
++};
++
++struct pvcp_resp {
++	__le32 magic;
++	__le16 version, status;
++	__le32 seq, n_done, engine, fallback;
++	__le64 host_wall_ns, host_cpu_ns, bytes;
++};
++
++static_assert(sizeof(struct pvcp_req_hdr) == 24);
++static_assert(sizeof(struct pvcp_entry) == 24);
++static_assert(sizeof(struct pvcp_resp) == 48);
++
++static bool enabled;
++static unsigned long reasons = BIT(MR_DEMOTION);
++static unsigned int port = 9407;
++module_param(port, uint, 0400);
++MODULE_PARM_DESC(port, "Host vsock copy service port (CID 2)");
++static DEFINE_MUTEX(pv_copy_lock);
++static struct socket *pv_copy_sock;
++static u32 sequence;
++static struct pv_copy_stats totals;
++static LIST_HEAD(quarantined_folios);
++
++void pv_copy_quarantine(struct folio *dst)
++{
++	/*
++	 * EOF cannot prove that a crashed host has stopped DMA. Keep the old
++	 * destination allocated for the VM's lifetime, so a late write can
++	 * never damage a reused page. The guest retries with a fresh target.
++	 * Source memory may be reused: the abandoned request only reads it.
++	 */
++	mutex_lock(&pv_copy_lock);
++	list_add_tail(&dst->lru, &quarantined_folios);
++	mutex_unlock(&pv_copy_lock);
++	folio_unlock(dst);
++	pr_warn_ratelimited("pv_copy: quarantined %lu destination pages after transport failure\n",
++			    folio_nr_pages(dst));
++}
++
++bool pv_copy_enabled(int reason)
++{
++	return READ_ONCE(enabled) && reason >= 0 && reason < MR_TYPES &&
++		(READ_ONCE(reasons) & BIT(reason));
++}
++
++void pv_copy_snapshot(struct pv_copy_stats *stats)
++{
++	mutex_lock(&pv_copy_lock);
++	*stats = totals;
++	mutex_unlock(&pv_copy_lock);
++}
++
++static void pv_copy_disconnect(void)
++{
++	if (pv_copy_sock) {
++		sock_release(pv_copy_sock);
++		pv_copy_sock = NULL;
++	}
++}
++
++static int pv_copy_connect(void)
++{
++#if IS_BUILTIN(CONFIG_VSOCKETS)
++	struct sockaddr_vm addr = {
++		.svm_family = AF_VSOCK,
++		.svm_cid = VMADDR_CID_HOST,
++		.svm_port = port,
++	};
++	int rc;
++
++	if (pv_copy_sock)
++		return 0;
++	rc = sock_create_kern(&init_net, AF_VSOCK, SOCK_STREAM, 0,
++			      &pv_copy_sock);
++	if (rc)
++		return rc;
++	/* Connect and stream I/O use socket wait queues, never polling. */
++	rc = kernel_connect(pv_copy_sock, (struct sockaddr *)&addr,
++			    sizeof(addr), 0);
++	if (rc)
++		pv_copy_disconnect();
++	return rc;
++#else
++	return -EAFNOSUPPORT;
++#endif
++}
++
++static int pv_copy_io(void *data, size_t len, bool send)
++{
++	while (len) {
++		struct msghdr msg = { .msg_flags = send ? MSG_NOSIGNAL : 0 };
++		struct kvec iov = { .iov_base = data, .iov_len = len };
++		int rc;
++
++		if (send)
++			rc = kernel_sendmsg(pv_copy_sock, &msg, &iov, 1, len);
++		else
++			rc = kernel_recvmsg(pv_copy_sock, &msg, &iov, 1, len, 0);
++		if (rc <= 0)
++			return rc ?: -ECONNRESET;
++		data += rc;
++		len -= rc;
++	}
++	return 0;
++}
++
++static bool pv_copy_request_sync(struct pvcp_entry *entries, unsigned int n,
++			    u64 bytes, unsigned long pages,
++				 bool *quarantine)
++{
++	struct pvcp_req_hdr hdr = {
++		.magic = cpu_to_le32(PVCP_MAGIC),
++		.version = cpu_to_le16(1),
++		.op = cpu_to_le16(1),
++		.n = cpu_to_le32(n),
++	};
++	struct pvcp_resp resp;
++	u64 start;
++	bool success = false, submitted = false;
++	int rc;
++
++	mutex_lock(&pv_copy_lock);
++	start = ktime_get_ns();
++	hdr.seq = cpu_to_le32(++sequence);
++	totals.requests++;
++	totals.entries += n;
++	totals.bytes += bytes;
++	rc = pv_copy_connect();
++	if (!rc) {
++		submitted = true;
++		rc = pv_copy_io(&hdr, sizeof(hdr), true);
++	}
++	if (!rc)
++		rc = pv_copy_io(entries, n * sizeof(*entries), true);
++	if (!rc)
++		rc = pv_copy_io(&resp, sizeof(resp), false);
++	if (!rc && resp.magic == hdr.magic &&
++	    resp.version == hdr.version && resp.seq == hdr.seq &&
++	    le16_to_cpu(resp.status) <= 2) {
++		totals.host_wall_ns += le64_to_cpu(resp.host_wall_ns);
++		totals.host_cpu_ns += le64_to_cpu(resp.host_cpu_ns);
++		success = !resp.status && le32_to_cpu(resp.n_done) == n &&
++			le64_to_cpu(resp.bytes) == bytes;
++		if (!resp.status && !success) {
++			*quarantine = submitted;
++			pv_copy_disconnect();
++		}
++	} else {
++		*quarantine = submitted;
++		pv_copy_disconnect();
++	}
++	totals.guest_wait_ns += ktime_get_ns() - start;
++	if (!success) {
++		totals.fallback_batches++;
++		totals.fallback_pages += pages;
++	}
++	mutex_unlock(&pv_copy_lock);
++	return success;
++}
++
++struct pv_copy_work {
++	struct work_struct work;
++	struct completion done;
++	struct pvcp_entry *entries;
++	unsigned int n;
++	u64 bytes;
++	unsigned long pages;
++	bool success;
++	bool quarantine;
++};
++
++static void pv_copy_workfn(struct work_struct *work)
++{
++	struct pv_copy_work *req = container_of(work, struct pv_copy_work, work);
++	unsigned int noreclaim = memalloc_noreclaim_save();
++
++	req->success = pv_copy_request_sync(req->entries, req->n, req->bytes,
++					  req->pages, &req->quarantine);
++	memalloc_noreclaim_restore(noreclaim);
++	complete(&req->done);
++}
++
++static bool pv_copy_request(struct pvcp_entry *entries, unsigned int n,
++			    u64 bytes, unsigned long pages,
++			    bool *quarantine)
++{
++	struct pv_copy_work req = {
++		.entries = entries, .n = n, .bytes = bytes, .pages = pages,
++	};
++
++	/*
++	 * A signal to the migrating userspace task must not abandon an in-flight
++	 * host write. Socket I/O runs in a worker with no user signal handlers;
++	 * the owner sleeps uninterruptibly until the response or transport EOF.
++	 * There is deliberately no reply timeout: a timeout cannot cancel DMA.
++	 * The host must drain writes before an error response or orderly close.
++	 */
++	init_completion(&req.done);
++	INIT_WORK_ONSTACK(&req.work, pv_copy_workfn);
++	queue_work(system_unbound_wq, &req.work);
++	wait_for_completion(&req.done);
++	/* Wait for the worker to return before releasing its on-stack work. */
++	flush_work(&req.work);
++	destroy_work_on_stack(&req.work);
++	*quarantine = req.quarantine;
++	return req.success;
++}
++
++void pv_copy_batch(struct pv_copy_pair *pairs, unsigned int n)
++{
++	struct pvcp_entry *entries;
++	unsigned int first = 0;
++
++	entries = kmalloc_array(PVCP_MAX_ENTRIES, sizeof(*entries), GFP_NOWAIT);
++	if (!entries)
++		return;
++	while (first < n) {
++		unsigned int i = first, count = 0, j;
++		u64 bytes = 0;
++		bool copied = false, quarantine = false;
++
++		for (; i < n; i++) {
++			u64 src, dst, len;
++			struct pvcp_entry *e = count ? &entries[count - 1] : NULL;
++
++			if (!pairs[i].src)
++				continue;
++			src = PFN_PHYS(folio_pfn(pairs[i].src));
++			dst = PFN_PHYS(folio_pfn(pairs[i].dst));
++			len = folio_size(pairs[i].src);
++			if (e && le64_to_cpu(e->src_gpa) + le64_to_cpu(e->len) == src &&
++			    le64_to_cpu(e->dst_gpa) + le64_to_cpu(e->len) == dst &&
++			    le64_to_cpu(e->len) + len <= PVCP_MAX_LEN) {
++				e->len = cpu_to_le64(le64_to_cpu(e->len) + len);
++			} else if (e && src + len == le64_to_cpu(e->src_gpa) &&
++				   dst + len == le64_to_cpu(e->dst_gpa) &&
++				   le64_to_cpu(e->len) + len <= PVCP_MAX_LEN) {
++				e->src_gpa = cpu_to_le64(src);
++				e->dst_gpa = cpu_to_le64(dst);
++				e->len = cpu_to_le64(le64_to_cpu(e->len) + len);
++			} else {
++				if (count == PVCP_MAX_ENTRIES)
++					break;
++				entries[count++] = (struct pvcp_entry) {
++					.src_gpa = cpu_to_le64(src),
++					.dst_gpa = cpu_to_le64(dst),
++					.len = cpu_to_le64(len),
++				};
++			}
++			bytes += len;
++		}
++		if (count)
++			copied = pv_copy_request(entries, count, bytes,
++						 bytes >> PAGE_SHIFT, &quarantine);
++		for (j = first; j < i; j++) {
++			pairs[j].copied = pairs[j].src && copied;
++			pairs[j].quarantine = pairs[j].src && quarantine;
++		}
++		first = i;
++	}
++	kfree(entries);
++}
++
++static ssize_t enabled_show(struct kobject *kobj, struct kobj_attribute *attr,
++			    char *buf)
++{
++	return sysfs_emit(buf, "%u\n", READ_ONCE(enabled));
++}
++
++static ssize_t enabled_store(struct kobject *kobj, struct kobj_attribute *attr,
++			     const char *buf, size_t count)
++{
++	bool value;
++
++	if (kstrtobool(buf, &value))
++		return -EINVAL;
++	WRITE_ONCE(enabled, value);
++	return count;
++}
++
++static ssize_t reasons_show(struct kobject *kobj, struct kobj_attribute *attr,
++			    char *buf)
++{
++	return sysfs_emit(buf, "%#lx\n", READ_ONCE(reasons));
++}
++
++static ssize_t reasons_store(struct kobject *kobj, struct kobj_attribute *attr,
++			     const char *buf, size_t count)
++{
++	unsigned long value;
++
++	if (kstrtoul(buf, 0, &value) || value & ~GENMASK(MR_TYPES - 1, 0))
++		return -EINVAL;
++	WRITE_ONCE(reasons, value);
++	return count;
++}
++
++static ssize_t stats_show(struct kobject *kobj, struct kobj_attribute *attr,
++			  char *buf)
++{
++	struct pv_copy_stats s;
++
++	pv_copy_snapshot(&s);
++	return sysfs_emit(buf, "%llu %llu %llu %llu %llu %llu %llu %llu\n",
++			  s.requests, s.entries, s.bytes, s.host_wall_ns,
++			  s.host_cpu_ns, s.guest_wait_ns, s.fallback_batches,
++			  s.fallback_pages);
++}
++
++static struct kobj_attribute enabled_attr = __ATTR_RW(enabled);
++static struct kobj_attribute reasons_attr = __ATTR_RW(reasons);
++static struct kobj_attribute stats_attr = __ATTR_RO(stats);
++static struct attribute *pv_copy_attrs[] = {
++	&enabled_attr.attr,
++	&reasons_attr.attr,
++	&stats_attr.attr,
++	NULL,
++};
++
++static const struct attribute_group pv_copy_group = {
++	.name = "pv_copy",
++	.attrs = pv_copy_attrs,
++};
++
++static int __init pv_copy_init(void)
++{
++	return sysfs_create_group(mm_kobj, &pv_copy_group);
++}
++subsys_initcall(pv_copy_init);

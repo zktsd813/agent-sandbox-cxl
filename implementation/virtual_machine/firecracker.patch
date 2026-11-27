@@ -2214,7 +2214,7 @@
 +    Ok((overlay.copy_ns,start.elapsed().as_nanos() as u64-overlay.copy_ns))
 +}
 +/// Staging leases an arena slot and keeps the old home alias alive through flush.
-+pub(crate) struct Promotion {pub chunk:u64,offset:u64,span:usize,home:std::sync::Arc<View>,overlay:Overlay,dsa_ready:bool,proof:Option<CopyProof>,recopied:std::cell::Cell<[u64;8]>}
++pub(crate) struct Promotion {pub chunk:u64,pub(crate) offset:u64,span:usize,home:std::sync::Arc<View>,overlay:Overlay,dsa_ready:bool,proof:Option<CopyProof>,recopied:std::cell::Cell<[u64;8]>}
 +pub(crate) fn promotion_chunks()->Vec<u64> {
 +    manifest_for_profile().map_or_else(Vec::new,|m|m.homes.iter().enumerate()
 +        .filter_map(|(c,h)|(*h!=u64::MAX).then_some(c as u64)).collect())
@@ -3414,7 +3414,7 @@
              metrics: BlockMetricsPerDevice::alloc(config.drive_id),
          })
      }
-@@ -744,11 +758,23 @@
+@@ -744,13 +758,30 @@
 
      /// Prepare device for being snapshotted.
      pub fn prepare_save(&mut self) {
@@ -3438,8 +3438,15 @@
 +        }
          if let FileEngine::Async(ref _engine) = self.disk.file_engine {
              self.process_async_completion_queue();
++            if let FileEngine::Async(ref engine)=self.disk.file_engine {
++                if engine.pending_ops()!=0 {
++                    self.snapshot_prepare_error=Some("async CQ reap incomplete before memory remap".into());
++                }
++            }
          }
-@@ -985,8 +1011,9 @@
+     }
+ }
+@@ -985,8 +1016,9 @@
 
              assert_eq!(size, u64::from(SECTOR_SIZE) * num_sectors);
              assert_eq!(disk_properties.nsectors, num_sectors);
@@ -3451,10 +3458,39 @@
 
              let res = DiskProperties::new("invalid-disk-path".to_string(), true, engine);
              assert!(
-@@ -1969,6 +1996,29 @@
+@@ -1969,6 +2001,58 @@
      }
 
      #[test]
++    fn test_prepare_save_read_publishes_data_dirty_bit_and_used_ring() {
++        use std::os::unix::fs::FileExt;
++        use vm_memory::{GuestMemoryBackend, GuestMemoryRegion, bitmap::Bitmap};
++        use crate::vstate::memory::{anonymous, test_utils::into_region_ext, GuestMemoryExtension};
++        use crate::vmm_config::machine_config::HugePageConfig;
++        let mut block=default_block(FileEngineType::Async);
++        block.read_only=true;
++        block.disk.file_engine.file().write_all_at(&[0x5a;4096],0).unwrap();
++        let mem=into_region_ext(anonymous([(GuestAddress(0),0x10000)].into_iter(),true,HugePageConfig::None).unwrap());
++        let vq=VirtQueue::new(GuestAddress(0),&mem,16);
++        block.queues[0]=vq.create_queue();
++        block.activate(mem.clone(),default_interrupt()).unwrap();
++        read_blk_req_descriptors(&vq);
++        mem.write_obj::<u32>(VIRTIO_BLK_T_IN,GuestAddress(0x1000)).unwrap();
++        mem.reset_dirty();
++        simulate_queue_event(&mut block,None);
++        // Completion is deliberately not dispatched via the event manager.
++        assert_eq!(vq.used.idx.get(),0);
++        block.prepare_save();
++        assert!(block.snapshot_prepare_error.is_none());
++        assert_eq!(vq.used.idx.get(),1);
++        assert_eq!(mem.read_obj::<u8>(GuestAddress(0x3000)).unwrap(),0);
++        let mut data=[0;4096];mem.read_slice(&mut data,GuestAddress(0x2000)).unwrap();
++        assert_eq!(data,[0x5a;4096]);
++        assert!(mem.find_region(GuestAddress(0x2000)).unwrap().bitmap().dirty_at(0x2000));
++        if let FileEngine::Async(ref engine)=block.disk.file_engine {assert_eq!(engine.pending_ops(),0);}
++    }
++
++    #[test]
 +    fn test_prepare_save_flush_failure_is_reported_and_retryable() {
 +        for engine in [FileEngineType::Sync, FileEngineType::Async] {
 +            let mut block = default_block(engine);
@@ -3481,7 +3517,7 @@
      fn test_prepare_save() {
          for engine in [FileEngineType::Sync, FileEngineType::Async] {
              let mut block = default_block(engine);
-@@ -1983,6 +2033,7 @@
+@@ -1983,6 +2067,7 @@
              add_flush_requests_batch(&mut block, &vq, 5);
              simulate_queue_event(&mut block, None);
              block.prepare_save();
@@ -3489,6 +3525,178 @@
 
              // Check that all the pending flush requests were processed during `prepare_save()`.
              check_flush_requests_batch(5, &vq);
+--- a/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs
+@@ -40,23 +40,36 @@
+     file: File,
+     ring: IoUring<WrappedRequest>,
+     completion_evt: EventFd,
++    proof: bool,
++    queued: Vec<BlockTrace>,
+ }
+
++#[derive(Clone, Debug, serde::Serialize)]
++struct BlockTrace {id:u64,op:&'static str,gpa:u64,count:u32,offset:u64,queued_ns:u64,promotion:bool}
++impl BlockTrace {
++    fn new(op:&'static str,gpa:u64,count:u32,offset:u64)->Self {
++        static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
++        Self{id:NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed),op,gpa,count,offset,
++            queued_ns:crate::persist::monotonic_ns(),promotion:crate::ept_tier::block_window()}
++    }
++}
+ #[derive(Debug)]
+ pub struct WrappedRequest {
+     addr: Option<GuestAddress>,
+     req: PendingRequest,
++    trace: Option<BlockTrace>,
+ }
+
+ impl WrappedRequest {
+     fn new(req: PendingRequest) -> Self {
+-        WrappedRequest { addr: None, req }
++        WrappedRequest { addr: None, req, trace:None }
+     }
+
+     fn new_with_dirty_tracking(addr: GuestAddress, req: PendingRequest) -> Self {
+         WrappedRequest {
+             addr: Some(addr),
+             req,
++            trace:None,
+         }
+     }
+
+@@ -64,7 +77,10 @@
+         if let Some(addr) = self.addr {
+             mem.mark_dirty(addr, count as usize)
+         }
+-
++        if let Some(ref trace)=self.trace.filter(|t|t.promotion || crate::ept_tier::block_window()) {
++            crate::logger::info_unrestricted!("METAL_BLOCK_IO_JSON {}",serde_json::json!({
++                "phase":"dirty_marked","mono_ns":crate::persist::monotonic_ns(),"request":trace,"count":count}));
++        }
+         self.req
+     }
+ }
+@@ -100,6 +116,8 @@
+             file,
+             ring,
+             completion_evt,
++            proof:std::env::var_os("FC_METAL_PROOF").is_some(),
++            queued:Vec::new(),
+         })
+     }
+
+@@ -138,7 +156,9 @@
+             }
+         };
+
+-        let wrapped_user_data = WrappedRequest::new_with_dirty_tracking(addr, req);
++        let mut wrapped_user_data = WrappedRequest::new_with_dirty_tracking(addr, req);
++        let trace=self.proof.then(||BlockTrace::new("read",addr.0,count,offset));
++        wrapped_user_data.trace=trace.clone();
+
+         self.ring
+             .push(Operation::read(
+@@ -148,6 +168,7 @@
+                 offset,
+                 wrapped_user_data,
+             ))
++            .inspect(|_| {if let Some(t)=trace {self.queued.push(t);}})
+             .map_err(|(io_uring_error, data)| RequestError {
+                 req: data.req,
+                 error: AsyncIoError::IoUring(io_uring_error),
+@@ -172,7 +193,9 @@
+             }
+         };
+
+-        let wrapped_user_data = WrappedRequest::new(req);
++        let mut wrapped_user_data = WrappedRequest::new(req);
++        let trace=self.proof.then(||BlockTrace::new("write",addr.0,count,offset));
++        wrapped_user_data.trace=trace.clone();
+
+         self.ring
+             .push(Operation::write(
+@@ -182,6 +205,7 @@
+                 offset,
+                 wrapped_user_data,
+             ))
++            .inspect(|_| {if let Some(t)=trace {self.queued.push(t);}})
+             .map_err(|(io_uring_error, data)| RequestError {
+                 req: data.req,
+                 error: AsyncIoError::IoUring(io_uring_error),
+@@ -189,10 +213,13 @@
+     }
+
+     pub fn push_flush(&mut self, req: PendingRequest) -> Result<(), RequestError<AsyncIoError>> {
+-        let wrapped_user_data = WrappedRequest::new(req);
++        let mut wrapped_user_data = WrappedRequest::new(req);
++        let trace=self.proof.then(||BlockTrace::new("fsync",0,0,0));
++        wrapped_user_data.trace=trace.clone();
+
+         self.ring
+             .push(Operation::fsync(0, wrapped_user_data))
++            .inspect(|_| {if let Some(t)=trace {self.queued.push(t);}})
+             .map_err(|(io_uring_error, data)| RequestError {
+                 req: data.req,
+                 error: AsyncIoError::IoUring(io_uring_error),
+@@ -204,17 +231,18 @@
+     }
+
+     pub fn kick_submission_queue(&mut self) -> Result<(), AsyncIoError> {
+-        self.ring
+-            .submit()
+-            .map(|_| ())
+-            .map_err(AsyncIoError::IoUring)
++        self.trace_submit("submit_begin");
++        let result=self.ring.submit();
++        if let Ok(n)=result {self.queued.drain(..(n as usize).min(self.queued.len()));}
++        self.trace_submit("submit_return");
++        result.map(|_| ()).map_err(AsyncIoError::IoUring)
+     }
+
+     pub fn drain(&mut self, discard_cqes: bool) -> Result<(), AsyncIoError> {
+-        self.ring
+-            .submit_and_wait_all()
+-            .map(|_| ())
+-            .map_err(AsyncIoError::IoUring)?;
++        self.trace_submit("drain_begin");
++        self.ring.submit_and_wait_all().map_err(AsyncIoError::IoUring)?;
++        self.queued.clear();
++        self.trace_submit("drain_complete");
+
+         if discard_cqes {
+             // Drain the completion queue so that we may deallocate the user_data fields.
+@@ -235,8 +263,29 @@
+         Ok(())
+     }
+
++    pub(crate) fn pending_ops(&self)->u32 {self.ring.num_ops()}
++    fn trace_submit(&self,phase:&str) {
++        if self.proof && (crate::ept_tier::block_window() || phase.starts_with("drain")) {
++            crate::logger::info_unrestricted!("METAL_BLOCK_IO_JSON {}",serde_json::json!({
++                "phase":phase,"mono_ns":crate::persist::monotonic_ns(),"requests":self.queued,
++                "ops_not_reaped":self.ring.num_ops(),"fd":self.file.as_raw_fd()}));
++        }
++    }
+     fn do_pop(&mut self) -> Result<Option<Cqe<WrappedRequest>>, AsyncIoError> {
+-        self.ring.pop().map_err(AsyncIoError::IoUring)
++        let cqe=self.ring.pop().map_err(AsyncIoError::IoUring)?;
++        if !self.proof {return Ok(cqe)}
++        Ok(cqe.map(|cqe| {
++            let result=cqe.result().map(|n|n as i64).unwrap_or_else(|e|e.raw_os_error().unwrap_or(-1) as i64);
++            cqe.map_user_data(|wrapped| {
++                if let Some(ref trace)=wrapped.trace.as_ref().filter(|t|t.promotion || crate::ept_tier::block_window()) {
++                    // This is CQ reap time, an upper bound on kernel completion;
++                    // request CQE publication precedes dirty marking below.
++                    crate::logger::info_unrestricted!("METAL_BLOCK_IO_JSON {}",serde_json::json!({
++                        "phase":"cq_reap","mono_ns":crate::persist::monotonic_ns(),"request":trace,"result":result}));
++                }
++                wrapped
++            })
++        }))
+     }
+
+     pub fn pop(
 --- a/src/vmm/src/devices/virtio/block/virtio/persist.rs
 +++ b/src/vmm/src/devices/virtio/block/virtio/persist.rs
 @@ -66,6 +66,25 @@
@@ -4331,7 +4539,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/ept_tier.rs
-@@ -0,0 +1,519 @@
+@@ -0,0 +1,625 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Stopped-owner 2 MiB overlays with node0 homes carried by the RAM manifest.
 +use std::collections::{BTreeMap, BTreeSet};
@@ -4419,6 +4627,72 @@
 +    }
 +    q[3..].fill(0);true
 +}
++static BLOCK_WINDOW:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
++pub(crate) fn block_window()->bool {BLOCK_WINDOW.load(std::sync::atomic::Ordering::Relaxed)}
++fn proof_window(active:bool) {
++    if std::env::var_os("FC_METAL_PROOF").is_some() {
++        BLOCK_WINDOW.store(active,std::sync::atomic::Ordering::Relaxed);
++    }
++}
++struct StoppedProofWindow;
++impl Drop for StoppedProofWindow {
++    fn drop(&mut self) {
++        proof_window(false);
++        crate::logger::info_unrestricted!("METAL_PROMOTION_WINDOW_JSON {}",serde_json::json!({
++            "phase":"window_end","mode":"stopped","mono_ns":crate::persist::monotonic_ns()}));
++    }
++}
++fn stopped_proof_window(chunks:&BTreeSet<u64>)->Option<StoppedProofWindow> {
++    if std::env::var_os("FC_METAL_PROOF").is_none() || chunks.is_empty() {return None}
++    proof_window(true);
++    crate::logger::info_unrestricted!("METAL_PROMOTION_WINDOW_JSON {}",serde_json::json!({
++        "phase":"pause_begin","mode":"stopped","chunks":chunks,"mono_ns":crate::persist::monotonic_ns()}));
++    Some(StoppedProofWindow)
++}
++static PROOF_HOMES:Mutex<BTreeMap<u64,u64>>=Mutex::new(BTreeMap::new());
++#[repr(C)]
++struct LeafQuery {chunk:u64,vcpu:u64,root:u64,pfns:[u64;512]}
++fn pagemap_pfn(entry:u64)->io::Result<u64> {
++    if entry & (1<<63)==0 || entry & (1<<62)!=0 {return Err(invalid("HVA pagemap not present"))}
++    let pfn=entry & ((1<<55)-1);
++    if pfn==0 {return Err(invalid("HVA pagemap PFN hidden; root CAP_SYS_ADMIN required"))}
++    Ok(pfn)
++}
++fn leaf_mismatches(ept:&[u64],hva:&[u64])->Vec<usize> {
++    ept.iter().zip(hva).enumerate().filter_map(|(i,(a,b))|(*a!=u64::MAX && a!=b).then_some(i)).collect()
++}
++fn verify_ept_hva(vm:&KvmVm,chunks:&BTreeSet<u64>,phase:&str)->io::Result<()> {
++    if std::env::var_os("FC_METAL_PROOF").is_none() || chunks.is_empty() {return Ok(())}
++    use std::os::unix::fs::FileExt;
++    let pagemap=std::fs::File::open("/proc/self/pagemap")?;
++    let manifest=crate::cxl_ram::manifest_for_profile().ok_or_else(||invalid("EPT proof manifest absent"))?;
++    let vcpus=vm.vcpus_handles().len();
++    if vcpus==0 {return Err(invalid("EPT proof requires vCPUs"))}
++    let mut present=0;let mut absent=0;
++    for chunk in chunks {
++        let mut bytes=[0u8;4096];
++        pagemap.read_exact_at(&mut bytes,((0x400000000000u64/4096)+chunk*512)*8)?;
++        let hva=bytes.chunks_exact(8).map(|b|pagemap_pfn(u64::from_le_bytes(b.try_into().unwrap()))).collect::<io::Result<Vec<_>>>()?;
++        for vcpu in 0..vcpus {
++            let mut q=LeafQuery{chunk:*chunk,vcpu:vcpu as u64,root:0,pfns:[u64::MAX;512]};
++            // _IOWR(0xae,0xfd,4120): private read-only leaf query ABI.
++            if unsafe {libc::ioctl(vm.fd().as_raw_fd(),0xd018aefdu32 as _,&mut q)}<0 {return Err(io::Error::last_os_error())}
++            let mismatches=leaf_mismatches(&q.pfns,&hva);
++            for page in &mismatches {
++                crate::logger::error_unrestricted!("METAL_EPT_HVA_MISMATCH {}",serde_json::json!({
++                    "gpa":chunk*2097152+*page as u64*4096,"chunk":chunk,
++                    "home":PROOF_HOMES.lock().unwrap().get(chunk).copied().or_else(||manifest.homes.get(*chunk as usize).copied()),"ept_pfn":q.pfns[*page],"hva_pfn":hva[*page],
++                    "vcpu":vcpu,"root":q.root,"phase":phase}));
++            }
++            if !mismatches.is_empty() {return Err(invalid("EPT/HVA mismatch; keep guest stopped"))}
++            let n=q.pfns.iter().filter(|p|**p!=u64::MAX).count();present+=n;absent+=512-n;
++        }
++    }
++    crate::logger::info_unrestricted!("METAL_EPT_HVA_CHECK_JSON {}",serde_json::json!({
++        "phase":phase,"chunks":chunks.len(),"present":present,"absent":absent,"equal":true,
++        "mono_ns":crate::persist::monotonic_ns()}));
++    Ok(())
++}
 +fn publish(vm: &KvmVm) -> io::Result<()> {
 +    let ledger=crate::noncoherent::collect(vm)?;
 +    crate::noncoherent::send(vm.guest_memory(),&ledger)?;
@@ -4440,6 +4714,7 @@
 +    let n0=crate::cxl_ram::node0_chunks() as u64;
 +    publish(vm)?; // Preserve CXL dirty pages harvested at the stopped boundary.
 +    let current: BTreeSet<_>=STATE.lock().unwrap().chunks.keys().copied().collect();
++    verify_ept_hva(vm,&current,"before_demotion")?;
 +    if std::env::var_os("FC_COPY_CPUS").is_none() && std::env::var("FC_DEMOTE_ENGINE").as_deref()!=Ok("dsa") {
 +        for chunk in current.difference(target) {
 +            let dirty=STATE.lock().unwrap().chunks[chunk];
@@ -4493,6 +4768,7 @@
 +        let map=Instant::now();staged.install(&[0;8])?;map_ns+=map.elapsed().as_nanos() as u64;
 +        let k=Instant::now();let pt=kernel(vm,chunk,1,eager)?;kvm_ns+=k.elapsed().as_nanos() as u64;eager_pages+=pt[5];
 +        staged.verify_copy()?; // Hash-mode check also covers stopped DSA/fallback copies.
++        if std::env::var_os("FC_METAL_PROOF").is_some() {PROOF_HOMES.lock().unwrap().insert(chunk,staged.offset);}
 +        staged.commit()?;
 +        STATE.lock().unwrap().chunks.insert(chunk,[0;8]);
 +        crate::noncoherent::tier_boundary(mem,chunk,6,&[0;8])?;
@@ -4509,6 +4785,7 @@
 +        crate::noncoherent::tier_boundary(mem,*chunk,6,&bits)?;
 +        promoted+=1;node0_promoted+=u64::from(*chunk<n0);
 +    }
++    verify_ept_hva(vm,&target.difference(&current).copied().collect(),"after_stopped_promotion")?;
 +    publish(vm)?;
 +    // Eager faults mark new writable leaves dirty without changing RAM. All
 +    // writers are still stopped; establish the post-copy baseline after harvest.
@@ -4543,6 +4820,7 @@
 +        let path=std::env::var("FC_EPT_TIER_REQUEST").map_err(invalid)?;
 +        let request:Request=serde_json::from_slice(&std::fs::read(&path)?).map_err(invalid)?;
 +        std::fs::remove_file(path)?;
++        let _proof_window=stopped_proof_window(&request.chunks);
 +        let devices=self.device_manager.save();
 +        self.check_block_snapshot_preparation().map_err(invalid)?;
 +        if !crate::ept_adopt::devices_ok(&devices) {return Err(invalid("tier device contract"));}
@@ -4663,6 +4941,7 @@
 +        if cpu.is_some_and(|c|c>=libc::CPU_SETSIZE as usize) {return Err(invalid("FC_BG_PROMOTE_CPU range"))}
 +        let progress=Arc::new(Mutex::new(Progress::default()));let work=progress.clone();
 +        let stats=PromotionStats{chunks:chunks.len(),start_mono_ns:resume,..Default::default()};
++        proof_window(true);
 +        let handle=std::thread::Builder::new().name("bg_promoter".into()).spawn(move || {
 +            let thread_cpu=crate::cpu_time::Timer::new();
 +            let mut result=run_promoter(&work,plan,stats,cpu);
@@ -4674,7 +4953,7 @@
 +        self.bg_promoter=Some(Promoter{progress,handle});Ok(())
 +    }
 +    pub(crate) fn stop_bg_promoter(&mut self)->io::Result<()> {
-+        if let Some(promoter)=self.bg_promoter.take() {promoter.finish(true)?;}
++        if let Some(promoter)=self.bg_promoter.take() {promoter.finish(true)?;proof_window(false);}
 +        Ok(())
 +    }
 +    pub(crate) fn bg_promote_event(&mut self)->io::Result<()> {
@@ -4686,6 +4965,10 @@
 +            let cpu=crate::cpu_time::Timer::new();
 +            let cpu_stages=crate::cpu_time::stages();
 +            let start=Instant::now();
++            if std::env::var_os("FC_METAL_PROOF").is_some() {
++                crate::logger::info_unrestricted!("METAL_PROMOTION_WINDOW_JSON {}",serde_json::json!({
++                    "phase":"pause_begin","chunks":batch.iter().map(|c|c.chunk).collect::<Vec<_>>(),"mono_ns":crate::persist::monotonic_ns()}));
++            }
 +            self.pause_vm_inner().map_err(invalid)?;
 +            self.worker_restore_failed=true; // Every partial mapping error is fatal/fenced.
 +            self.device_manager.prepare_memory_remap();
@@ -4706,6 +4989,7 @@
 +                kvm_ns+=kvm.elapsed().as_nanos() as u64;
 +                // Hash mode checks the installed DRAM mapping before freeing any home.
 +                let verify=Instant::now();crate::cpu_time::measure("verify",||chunk.verify_copy())?;verify_ns+=verify.elapsed().as_nanos() as u64;
++                if std::env::var_os("FC_METAL_PROOF").is_some() {PROOF_HOMES.lock().unwrap().insert(chunk.chunk,chunk.offset);}
 +                let commit=Instant::now();crate::cpu_time::measure("commit",||chunk.commit())?;
 +                STATE.lock().unwrap().chunks.insert(chunk.chunk,[0;8]);
 +                commit_ns+=commit.elapsed().as_nanos() as u64;
@@ -4714,6 +4998,11 @@
 +                crate::logger::info_unrestricted!("METAL_BGPROMOTE_VERIFY_JSON {}",serde_json::json!({
 +                    "chunks":batch.iter().map(|c|c.chunk).collect::<Vec<_>>(),"pages":batch.len()*512,
 +                    "recopy_pages":recopy,"verify_ns":verify_ns,"equal":true}));
++            }
++            verify_ept_hva(vm,&batch.iter().map(|c|c.chunk).collect(),"after_batch_install")?;
++            if std::env::var_os("FC_METAL_PROOF").is_some() {
++                crate::logger::info_unrestricted!("METAL_PROMOTION_WINDOW_JSON {}",serde_json::json!({
++                    "phase":"before_resume","mono_ns":crate::persist::monotonic_ns()}));
 +            }
 +            self.worker_restore_failed=false;
 +            self.resume_vm().map_err(invalid)?;
@@ -4727,13 +5016,38 @@
 +            reply.send((batch,recopy,pause)).map_err(|_|invalid("promoter reply lost"))?;
 +        }
 +        let done=self.bg_promoter.as_ref().is_some_and(|p|p.progress.lock().unwrap().finished);
-+        if done {self.bg_promoter.take().unwrap().finish(false)?;}
++        if done {
++            if std::env::var_os("FC_METAL_PROOF").is_some() {
++                self.pause_vm_inner().map_err(invalid)?;
++                self.worker_restore_failed=true;
++                self.device_manager.prepare_memory_remap();
++                self.check_block_snapshot_preparation().map_err(invalid)?;
++                let chunks=STATE.lock().unwrap().chunks.keys().copied().collect();
++                verify_ept_hva(self.vm.as_kvm().unwrap(),&chunks,"after_background_promotion")?;
++                self.worker_restore_failed=false;
++                self.resume_vm().map_err(invalid)?;
++            }
++            self.bg_promoter.take().unwrap().finish(false)?;
++            proof_window(false);
++        }
 +        Ok(())
 +    }
 +}
 +
 +#[cfg(test)]
 +mod tests {
++    #[test]
++    fn ept_leaf_proof_checks_every_present_pfn_and_rejects_hidden_pagemap() {
++        assert_eq!(std::mem::size_of::<LeafQuery>(),4120);
++        assert_eq!(pagemap_pfn((1<<63)|123).unwrap(),123);
++        assert!(pagemap_pfn(1<<63).is_err());
++        assert!(pagemap_pfn(123).is_err());
++        let mut ept=[u64::MAX;512];let hva=[123;512];
++        ept[0]=123;ept[511]=124;
++        assert_eq!(leaf_mismatches(&ept,&hva),vec![511]);
++        ept[511]=123;assert!(leaf_mismatches(&ept,&hva).is_empty());
++    }
++
 +    use super::*;
 +    #[test]
 +    fn background_guard_and_optional_demotion_flags() {
@@ -4851,6 +5165,183 @@
 +        t.pending.fill(0);assert!(t.pending.iter().all(|w|*w==0));
 +    }
 +}
+--- a/src/vmm/src/io_uring/mod.rs
++++ b/src/vmm/src/io_uring/mod.rs
+@@ -65,6 +65,29 @@
+     UnsupportedOperation(&'static str),
+ }
+
++fn drain_complete(ops: u32, pending: u32, ready: u32) -> bool {
++    pending == 0 && ready == ops
++}
++
++// io-wq defaults to cpu_possible_mask, independently of taskset. Initialize
++// the submitting thread's context without SQEs, then constrain its workers.
++// Used at ring creation for metal and tests, never on a promotion boundary.
++fn constrain_iowq(num_entries:u32)->std::io::Result<()> {
++    let mut params=io_uring_params::default();
++    let fd=SyscallReturnCode(unsafe {libc::syscall(libc::SYS_io_uring_setup,num_entries,&mut params)})
++        .into_result()? as RawFd;
++    let file=unsafe {File::from_raw_fd(fd)};
++    // Empty SQ: to_submit=1 initializes io_uring_task/io_wq, submits no work.
++    SyscallReturnCode(unsafe {libc::syscall(libc::SYS_io_uring_enter,fd,1u32,0u32,0u32,
++        std::ptr::null::<libc::sigset_t>(),0usize)}).into_result()?;
++    let mut mask:libc::cpu_set_t=unsafe {std::mem::zeroed()};
++    let size=std::mem::size_of_val(&mask);
++    SyscallReturnCode(unsafe {libc::sched_getaffinity(0,size,&mut mask)}).into_empty_result()?;
++    SyscallReturnCode(unsafe {libc::syscall(libc::SYS_io_uring_register,fd,
++        io_uring_register_op::IORING_REGISTER_IOWQ_AFF,&mask,size)}).into_empty_result()?;
++    drop(file);Ok(())
++}
++
+ impl IoUringError {
+     /// Return true if this error is caused by a full submission or completion queue.
+     pub fn is_throttling_err(&self) -> bool {
+@@ -109,6 +132,9 @@
+         restrictions: Vec<Restriction>,
+         eventfd: Option<RawFd>,
+     ) -> Result<Self, IoUringError> {
++        if cfg!(test) || crate::cxl_ram::enabled() {
++            constrain_iowq(num_entries).map_err(IoUringError::Setup)?;
++        }
+         let mut params = io_uring_params {
+             // Create the ring as disabled, so that we may register restrictions.
+             flags: generated::IORING_SETUP_R_DISABLED,
+@@ -229,7 +255,29 @@
+
+     /// Submit all operations and wait for their completion.
+     pub fn submit_and_wait_all(&mut self) -> Result<u32, IoUringError> {
+-        self.do_submit(self.num_ops)
++        // A positive io_uring_enter result counts submitted SQEs, not CQEs.
++        // Linux can hide an interrupted completion wait behind that result.
++        // Check kernel-published CQEs as well as the remaining SQ before remap.
++        let mut submitted = 0;
++        let mut waits = 0;
++        loop {
++            let ready = self.cqueue.ready().map_err(IoUringError::CQueue)?;
++            if drain_complete(self.num_ops, self.pending_sqes()?, ready) {
++                return Ok(submitted);
++            }
++            if waits>0 && std::env::var_os("FC_METAL_PROOF").is_some() {
++                crate::logger::warn_unrestricted!("METAL_BLOCK_DRAIN_RETRY_JSON {}",serde_json::json!({
++                    "mono_ns":crate::persist::monotonic_ns(),"ops":self.num_ops,"ready":ready,
++                    "pending_sqes":self.pending_sqes()?,"submitted":submitted,"wait_returns":waits}));
++            }
++            waits+=1;
++            match self.do_submit(self.num_ops) {
++                Ok(n) => submitted += n,
++                Err(IoUringError::SQueue(SQueueError::Submit(ref e)))
++                    if e.kind() == std::io::ErrorKind::Interrupted => continue,
++                Err(e) => return Err(e),
++            }
++        }
+     }
+
+     /// Return the number of operations currently on the submission queue.
+@@ -395,6 +443,88 @@
+     use super::*;
+     use crate::vstate::memory::{Bytes, MmapRegion};
+
++    #[test]
++    fn test_drain_retries_interrupted_wait_with_partial_cq() {
++        for legacy in [true,false] {
++            use std::io::Write;
++            use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
++            use std::time::Duration;
++            static SIGNALED:AtomicBool=AtomicBool::new(false);
++            extern "C" fn handler(_:libc::c_int) {SIGNALED.store(true,Ordering::Relaxed);}
++            struct RestoreSignal(libc::sigaction);
++            impl Drop for RestoreSignal {
++                fn drop(&mut self) {unsafe {libc::sigaction(libc::SIGUSR1,&self.0,std::ptr::null_mut());}}
++            }
++            let mut action:libc::sigaction=unsafe {std::mem::zeroed()};
++            let mut old:libc::sigaction=unsafe {std::mem::zeroed()};
++            action.sa_sigaction=handler as *const () as usize;
++            unsafe {libc::sigemptyset(&mut action.sa_mask);}
++            assert_eq!(unsafe {libc::sigaction(libc::SIGUSR1,&action,&mut old)},0);
++            let _restore=RestoreSignal(old);
++            SIGNALED.store(false,Ordering::Relaxed);
++            let mut fds=[-1;2];assert_eq!(unsafe {libc::pipe2(fds.as_mut_ptr(),libc::O_CLOEXEC)},0);
++            let reader=unsafe {File::from_raw_fd(fds[0])};
++            let mut writer=unsafe {File::from_raw_fd(fds[1])};
++            let file=TempFile::new().unwrap();file.as_file().write_all_at(&[0x5a;4096],0).unwrap();
++            let mut ring=IoUring::new(8,vec![file.as_file(),&reader],vec![],None).unwrap();
++            let mut data=[0u8;4096];let mut byte=[0u8;1];
++            ring.push(Operation::read(0,data.as_mut_ptr() as usize,4096,0,0u32)).unwrap();
++            ring.push(Operation::read(1,byte.as_mut_ptr() as usize,1,0,1u32)).unwrap();
++            let target=unsafe {libc::pthread_self()} as usize;
++            let returned=Arc::new(AtomicBool::new(false));let observed=returned.clone();
++            let helper=std::thread::spawn(move || {
++                // The pipe cannot complete before this helper writes. The
++                // single-enter control below must return early after this signal.
++                std::thread::sleep(Duration::from_millis(100));
++                let signal_result=unsafe {libc::pthread_kill(target as libc::pthread_t,libc::SIGUSR1)};
++                std::thread::sleep(Duration::from_millis(100));
++                let early=observed.load(Ordering::Acquire);
++                let mut allowed:libc::cpu_set_t=unsafe {std::mem::zeroed()};
++                assert_eq!(unsafe {libc::sched_getaffinity(0,std::mem::size_of_val(&allowed),&mut allowed)},0);
++                let mut affinity_ok=true;
++                for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
++                    if !std::fs::read_to_string(task.path().join("comm")).unwrap_or_default().starts_with("iou-wrk") {continue}
++                    let tid=task.file_name().to_string_lossy().parse::<libc::pid_t>().unwrap();
++                    let mut worker:libc::cpu_set_t=unsafe {std::mem::zeroed()};
++                    if unsafe {libc::sched_getaffinity(tid,std::mem::size_of_val(&worker),&mut worker)}!=0 {continue}
++                    for cpu in 0..libc::CPU_SETSIZE as usize {
++                        if unsafe {libc::CPU_ISSET(cpu,&worker)} && !unsafe {libc::CPU_ISSET(cpu,&allowed)} {affinity_ok=false;}
++                    }
++                }
++                // Always unblock the pipe, even if a regression returned early.
++                writer.write_all(&[0x7b]).unwrap();
++                (signal_result,early,affinity_ok)
++            });
++            let drain=if legacy {ring.do_submit(ring.num_ops)} else {ring.submit_and_wait_all()};returned.store(true,Ordering::Release);
++            let (signal_result,early,affinity_ok)=helper.join().unwrap();
++            // Ensure even a regressed implementation leaves no live buffer access.
++            ring.submit_and_wait_all().unwrap();
++            assert!(affinity_ok,"io-wq escaped the test CPU mask");
++            assert_eq!(signal_result,0);assert!(SIGNALED.load(Ordering::Relaxed));
++            assert!(drain.is_ok(),"{drain:?}");assert_eq!(early,legacy,"single-enter control must return early; fixed drain must wait");
++            assert_eq!(ring.cqueue.ready().unwrap(),2);assert_eq!(data,[0x5a;4096]);assert_eq!(byte,[0x7b]);
++            while let Some(cqe)=ring.pop().unwrap() {cqe.result().unwrap();}
++        }
++    }
++
++    #[test]
++    fn test_drain_real_reads_publish_all_cqes_before_return() {
++        let file=TempFile::new().unwrap();
++        file.as_file().write_all_at(&[0x5a;4096],0).unwrap();
++        let mut ring=IoUring::new(8,vec![file.as_file()],vec![],None).unwrap();
++        let mut buffers=vec![vec![0u8;4096];8];
++        for (i,buf) in buffers.iter_mut().enumerate() {
++            ring.push(Operation::read(0,buf.as_mut_ptr() as usize,4096,0,i)).unwrap();
++        }
++        assert_eq!(ring.submit_and_wait_all().unwrap(),8);
++        assert_eq!(ring.pending_sqes().unwrap(),0);
++        assert_eq!(ring.cqueue.ready().unwrap(),8);
++        for buf in &buffers {assert!(buf.iter().all(|b|*b==0x5a));}
++        for _ in 0..8 {assert_eq!(ring.pop().unwrap().unwrap().result().unwrap(),4096);}
++        assert_eq!(ring.num_ops(),0);
++        assert_eq!(ring.submit_and_wait_all().unwrap(),0);
++    }
++
+     fn drain_cqueue(ring: &mut IoUring<u32>) {
+         while let Some(entry) = ring.pop().unwrap() {
+             entry.result().unwrap();
+--- a/src/vmm/src/io_uring/queue/completion.rs
++++ b/src/vmm/src/io_uring/queue/completion.rs
+@@ -75,6 +75,12 @@
+         self.count
+     }
+
++    /// CQEs published by the kernel, without consuming user_data.
++    pub(crate) fn ready(&self) -> Result<u32, CQueueError> {
++        let tail = self.cqes.as_volatile_slice().load::<u32>(self.tail_off, Ordering::Acquire)?;
++        Ok((Wrapping(tail) - self.unmasked_head).0)
++    }
++
+     pub(crate) fn pop<T: Debug>(
+         &mut self,
+         slab: &mut slab::Slab<T>,
 --- a/src/vmm/src/lib.rs
 +++ b/src/vmm/src/lib.rs
 @@ -81,6 +81,13 @@

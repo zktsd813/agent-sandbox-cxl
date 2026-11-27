@@ -1,0 +1,7 @@
+{
+  "interpreter": "packaged static BusyBox",
+  "files": 4,
+  "bounded_content_sample": true,
+  "large_file_metadata_included": true,
+  "guest_script_equal": true
+}

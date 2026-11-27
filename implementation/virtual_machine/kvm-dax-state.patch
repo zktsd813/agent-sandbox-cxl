@@ -266,7 +266,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 @@ -1370 +1547 @@
 -	sp = __tdp_mmu_alloc_sp_for_split(GFP_KERNEL_ACCOUNT);
 +	sp = __tdp_mmu_alloc_sp_for_split(kvm, GFP_KERNEL_ACCOUNT);
-@@ -1817,0 +1995,556 @@
+@@ -1817,0 +1995,600 @@
 +
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +/* Walk only non-leaf tables. Leaf contents never participate in adoption. */
@@ -651,6 +651,50 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    return -EAGAIN;
 +}
 +
++/* Query the actual reachable root, never the allocation metadata list. */
++int kvm_ept_leaf_query_ioctl(struct kvm *kvm, unsigned long arg)
++{
++    struct kvm_ept_leaf_query *q;
++    struct kvm_ept_adopt_state *s;
++    struct kvm_vcpu *vcpu;
++    struct tdp_iter iter;
++    int ret = -EINVAL, i;
++    gfn_t start;
++    if (!capable(CAP_SYS_ADMIN)) return -EPERM;
++    q = memdup_user((void __user *)arg, sizeof(*q));
++    if (IS_ERR(q)) return PTR_ERR(q);
++    mutex_lock(&kvm->slots_lock);
++    s = kvm->arch.ept_adopt;
++    if (!s || s->failed || s->released || q->chunk >= s->data_bytes >> 21 ||
++        q->vcpu >= atomic_read(&kvm->online_vcpus)) goto out;
++    vcpu = kvm_get_vcpu(kvm, q->vcpu);
++    if (!mutex_trylock(&vcpu->mutex)) { ret = -EBUSY; goto out; }
++    start = q->chunk * 512;
++    memset(q->pfns, 0xff, sizeof(q->pfns));
++    write_lock(&kvm->mmu_lock);
++    rcu_read_lock();
++    q->root = vcpu->arch.mmu->root.hpa;
++    if (VALID_PAGE(q->root)) {
++        tdp_mmu_for_each_pte(iter, vcpu->arch.mmu, start, start + 512) {
++            gfn_t lo, hi;
++            if (!is_shadow_present_pte(iter.old_spte) ||
++                !is_last_spte(iter.old_spte, iter.level)) continue;
++            lo = max(start, iter.gfn);
++            hi = min(start + 512, iter.gfn + KVM_PAGES_PER_HPAGE(iter.level));
++            for (i = lo - start; i < hi - start; i++)
++                q->pfns[i] = spte_to_pfn(iter.old_spte) + start + i - iter.gfn;
++        }
++    }
++    rcu_read_unlock();
++    write_unlock(&kvm->mmu_lock);
++    mutex_unlock(&vcpu->mutex);
++    ret = copy_to_user((void __user *)arg, q, sizeof(*q)) ? -EFAULT : 0;
++out:
++    mutex_unlock(&kvm->slots_lock);
++    kfree(q);
++    return ret;
++}
++
 +int kvm_ept_tier_ioctl(struct kvm *kvm, unsigned long arg)
 +{
 +    struct kvm_ept_tier q;
@@ -826,15 +870,17 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -6783,0 +6784,7 @@
+@@ -6783,0 +6784,9 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
++    case KVM_EPT_LEAF_QUERY:
++        return kvm_ept_leaf_query_ioctl(kvm, arg);
 +    case KVM_EPT_TIER:
 +        return kvm_ept_tier_ioctl(kvm, arg);
 +    case KVM_EPT_RELEASE:
 +    case KVM_EPT_ADOPT:
 +        return kvm_ept_adopt_ioctl(kvm, ioctl, arg);
 +#endif
-@@ -11107 +11114,4 @@
+@@ -11107 +11116,4 @@
 -
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (!kvm_ept_adopt_can_run(vcpu->kvm) && !kvm_run->immediate_exit)
@@ -843,7 +889,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 diff --git a/include/linux/kvm_dax.h b/include/linux/kvm_dax.h
 --- /dev/null
 +++ b/include/linux/kvm_dax.h
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,16 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef __LINUX_KVM_DAX_H
 +#define __LINUX_KVM_DAX_H
@@ -855,6 +901,7 @@ diff --git a/include/linux/kvm_dax.h b/include/linux/kvm_dax.h
 +int kvm_ept_adopt_ioctl(struct kvm *kvm, unsigned int cmd, unsigned long arg);
 +bool kvm_ept_adopt_can_run(struct kvm *kvm);
 +int kvm_ept_adopt_mapped(struct kvm *kvm, u64 bytes);
++int kvm_ept_leaf_query_ioctl(struct kvm *kvm, unsigned long arg);
 +int kvm_ept_tier_ioctl(struct kvm *kvm, unsigned long arg);
 +void kvm_ept_adopt_nested_sync(u64 root);
 +#endif
@@ -867,7 +914,7 @@ diff --git a/include/linux/kvm_host.h b/include/linux/kvm_host.h
 diff --git a/include/uapi/linux/kvm_dax.h b/include/uapi/linux/kvm_dax.h
 --- /dev/null
 +++ b/include/uapi/linux/kvm_dax.h
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,34 @@
 +/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 +#ifndef _UAPI_LINUX_KVM_DAX_H
 +#define _UAPI_LINUX_KVM_DAX_H
@@ -892,6 +939,15 @@ diff --git a/include/uapi/linux/kvm_dax.h b/include/uapi/linux/kvm_dax.h
 +/* dram: 0=CXL, 1=DRAM, 2=query PT placement. flags: 1=eager, 2=lab skip final flush. */
 +struct kvm_ept_tier { __u64 chunk, dram, flags, local_pt, cxl_pt, eager_pages; };
 +#define KVM_EPT_TIER _IOWR(0xae, 0xfc, struct kvm_ept_tier)
++
++/* Private, root-only, read-only debug ABI. No faults, zap or TLB flush.
++ * chunk is a 2MiB GPA index; vcpu selects the currently loaded root.
++ * pfns[i] = ~0ULL if absent (including an unloaded root). */
++struct kvm_ept_leaf_query {
++    __u64 chunk, vcpu, root;
++    __u64 pfns[512];
++};
++#define KVM_EPT_LEAF_QUERY _IOWR(0xae, 0xfd, struct kvm_ept_leaf_query)
 +#endif
 diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
 --- a/virt/kvm/kvm_main.c

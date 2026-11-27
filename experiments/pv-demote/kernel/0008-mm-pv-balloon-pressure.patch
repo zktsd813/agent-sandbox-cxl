@@ -1,0 +1,645 @@
+From: Codex <codex@openai.com>
+Subject: [PATCH 8/8] mm: reserve zone high watermarks and reclaim PV balloon pages
+
+Limit each inflate batch to free pages above high plus the node floor.
+Report free space above high to the host. Let local reclaim and global
+OOM recovery release acknowledged pages during DISCARD. Delay renewed
+growth on each node that released pages.
+
+Signed-off-by: Codex <codex@openai.com>
+---
+ .../ABI/testing/sysfs-kernel-mm-pv-balloon         |  29 +-
+ mm/pv_balloon.c                                    | 307 ++++++++++++++++-----
+ 2 files changed, 261 insertions(+), 75 deletions(-)
+
+diff --git a/Documentation/ABI/testing/sysfs-kernel-mm-pv-balloon b/Documentation/ABI/testing/sysfs-kernel-mm-pv-balloon
+index a3d65f5..9909989 100644
+--- a/Documentation/ABI/testing/sysfs-kernel-mm-pv-balloon
++++ b/Documentation/ABI/testing/sysfs-kernel-mm-pv-balloon
+@@ -17,21 +17,33 @@ Description:
+ 		an asynchronous target. In host mode an acknowledged SYNC
+ 		sets it only when response flags bit 0 is set. The wire format
+ 		addresses node IDs 0..7 by position; holes have zero counters.
++		SYNC free is the node's free pages above the sum of its zone
++		high watermarks, clamped to zero. Held includes pending pages
++		and total counts managed pages.
+ 
+ What:		/sys/kernel/mm/pv_balloon/sync_ms
++What:		/sys/kernel/mm/pv_balloon/pressure_hold_ms
+ What:		/sys/kernel/mm/pv_balloon/node0_after_demote_floor
+ Date:		November 2026
+ Contact:	Linux memory management list <linux-mm@kvack.org>
+ Description:
+ 		sync_ms is the positive SYNC/retry interval in milliseconds
+ 		(default 100). A host-mode guest also sends a fresh SYNC at the
+-		end of demote_all. The floor is the node-0 free page count to
+-		leave after a 0-to-1 demote_all, or -1 (default, disabled).
++		end of demote_all. All target growth leaves the sum of the
++		node's zone high watermarks free. A nonnegative floor reserves
++		that many additional node-0 pages and grows the node-0 balloon
++		to this limit after a 0-to-1 demote_all (-1 disables the floor).
+ 		Before that scan the worker releases acknowledged node-1 pages
+-		to cover the difference between source LRU pages and free
+-		destination pages. Regular target reconciliation resumes after
++		to cover the difference between source LRU pages and destination
++		pages free above high. Regular target reconciliation resumes after
+ 		the scan and the post-demote boundary.
+ 
++		The NUMA-aware shrinker releases acknowledged pages on its
++		node. The global OOM notifier releases them on all nodes.
++		Each such release pauses new allocations on the affected node
++		for pressure_hold_ms milliseconds (default 1000, zero disables
++		the pause). Pending discards continue through their normal ACK.
++
+ What:		/sys/kernel/mm/pv_balloon/stats
+ Date:		November 2026
+ Contact:	Linux memory management list <linux-mm@kvack.org>
+@@ -41,8 +53,9 @@ Description:
+ 		deflate_calls, deflate_pages, deflate_ns, discard_requests,
+ 		discard_bytes, discard_status1, discard_status2,
+ 		discard_transport_errors, discard_host_ns, sync_requests,
+-		sync_errors, demote_pre_deflate_pages, demote_post_inflate_pages
+-		and promotion_nospace_pages. Each node ID from 0 to nr_node_ids-1
++		sync_errors, demote_pre_deflate_pages, demote_post_inflate_pages,
++		promotion_nospace_pages, shrinker_deflate_pages, oom_deflate_pages
++		and watermark_stops. Each node ID from 0 to nr_node_ids-1
+ 		then contributes held, returned, pending, target and last applied
+ 		SYNC target in pages. Held equals returned plus pending.
+ 
+@@ -54,3 +67,7 @@ Description:
+ 		pages actually released/allocated. Promotion failures count base
+ 		pages rejected by the node-0 watermark/allocation checks during
+ 		a lower-tier NUMA promotion while node 0 holds balloon pages.
++		Shrinker and OOM counts are pages actually released (included
++		in deflate_pages). Watermark stops count inflation attempts cut
++		short at the high-plus-floor limit and post-demote boundaries
++		that reached the limit.
+diff --git a/mm/pv_balloon.c b/mm/pv_balloon.c
+index a88001b..52bf271 100644
+--- a/mm/pv_balloon.c
++++ b/mm/pv_balloon.c
+@@ -7,8 +7,11 @@
+ #include <linux/memory_hotplug.h>
+ #include <linux/mm.h>
+ #include <linux/mutex.h>
++#include <linux/notifier.h>
++#include <linux/oom.h>
+ #include <linux/sched/sysctl.h>
+ #include <linux/seq_buf.h>
++#include <linux/shrinker.h>
+ #include <linux/sizes.h>
+ #include <linux/slab.h>
+ #include <linux/swap.h>
+@@ -20,13 +23,13 @@
+ 
+ #define BATCH_PAGES	1024
+ #define SYNC_NODES	8
+-#define GLOBAL_FIELDS	18
++#define GLOBAL_FIELDS	21
+ #define NODE_FIELDS	5
+ 
+ struct balloon_node {
+ 	struct list_head pending_list, returned_list;
+-	unsigned long held, pending, target, last_sync_target;
+-	unsigned long retry_at;
++	unsigned long returned, pending, target, last_sync_target;
++	unsigned long retry_at, pressure_until;
+ 	bool backoff, singles, host;
+ 	unsigned int generation;
+ 	struct kobj_attribute mode_attr, target_attr;
+@@ -37,8 +40,14 @@ static struct balloon_node nodes[MAX_NUMNODES];
+ static struct pvcp_entry ranges[BATCH_PAGES];
+ static struct workqueue_struct *balloon_wq;
+ static DEFINE_MUTEX(balloon_lock);
++/* Reclaim takes only pages_lock. Never wait for I/O, hotplug, or direct
++ * reclaim under it. It serializes a bounded inflate batch with pressure
++ * deflation and protects the returned lists, counts and deflate stats.
++ */
++static DEFINE_MUTEX(pages_lock);
+ static bool enabled, demoting;
+ static unsigned int sync_ms = 100;
++static unsigned int pressure_hold_ms = 1000;
+ static unsigned long next_sync;
+ static long node0_after_demote_floor = -1;
+ static atomic64_t promotion_nospace;
+@@ -49,38 +58,78 @@ static struct {
+ 	u64 discard_transport_errors, discard_host_ns;
+ 	u64 sync_requests, sync_errors;
+ 	u64 demote_pre_deflate_pages, demote_post_inflate_pages;
++	u64 shrinker_deflate_pages, oom_deflate_pages, watermark_stops;
+ } stats;
+ 
+ static void balloon_workfn(struct work_struct *work);
+ static DECLARE_DELAYED_WORK(balloon_work, balloon_workfn);
+ 
+-/* Writers can change policy and read pending counts during a blocked socket
+- * operation. Only balloon_wq touches lists or the shared range buffer, even
+- * for a synchronous demote_all boundary. No socket wait holds balloon_lock.
++/* Only balloon_wq touches pending lists or the range buffer. Neither lock
++ * is held during a socket wait, including at a demote_all boundary.
+  */
+ static void kick(void)
+ {
+ 	mod_delayed_work(balloon_wq, &balloon_work, 0);
+ }
+ 
++static unsigned long held_pages(struct balloon_node *bn)
++{
++	return READ_ONCE(bn->pending) + READ_ONCE(bn->returned);
++}
++
++static unsigned long until(unsigned long deadline)
++{
++	unsigned long now = jiffies;
++
++	return time_after(deadline, now) ? deadline - now : 0;
++}
++
++/* Caller holds the memory hotplug read lock. Include per-CPU vmstat
++ * deltas when sizing a batch close to the watermarks.
++ */
++static unsigned long free_above_high(int nid)
++{
++	pg_data_t *pgdat = NODE_DATA(nid);
++	unsigned long free = 0, high = 0;
++	int z;
++
++	for (z = 0; z < MAX_NR_ZONES; z++) {
++		struct zone *zone = &pgdat->node_zones[z];
++
++		high += high_wmark_pages(zone);
++		if (managed_zone(zone))
++			free += zone_page_state_snapshot(zone, NR_FREE_PAGES);
++	}
++	return free - min(free, high);
++}
++
++static unsigned long inflate_room(int nid)
++{
++	unsigned long free = free_above_high(nid);
++	unsigned long floor = nid == 0 ? max(0L, node0_after_demote_floor) : 0;
++
++	return free - min(free, floor);
++}
++
+ void pv_balloon_promotion_nospace(int from, int to, unsigned long pages)
+ {
+ 	/* The fault path may hold a PTL. Count observed allocation/watermark
+ 	 * failures towards node 0 while it holds pages, without taking a mutex.
+ 	 */
+-	if (READ_ONCE(enabled) && to == 0 && from != to && READ_ONCE(nodes[0].held) &&
++	if (READ_ONCE(enabled) && to == 0 && from != to && held_pages(&nodes[0]) &&
+ 	    (sysctl_numa_balancing_mode & NUMA_BALANCING_MEMORY_TIERING) &&
+ 	    !node_is_toptier(from) && node_is_toptier(to))
+ 		atomic64_add(pages, &promotion_nospace);
+ }
+ 
+-static unsigned long inflate(struct balloon_node *bn, unsigned long want)
++static int inflate(struct balloon_node *bn, unsigned long want)
+ {
+ 	/* Take free pages only. A short batch is retried after backoff. */
+ 	gfp_t gfp = (GFP_HIGHUSER_MOVABLE & ~__GFP_DIRECT_RECLAIM) |
+ 		    __GFP_THISNODE | __GFP_NOWARN | __GFP_NOMEMALLOC;
+ 	int nid = bn - nodes;
+-	unsigned long nr = 0;
++	unsigned long limit, nr = 0;
++	int ret = -EAGAIN;
+ 
+ 	/*
+ 	 * The allocator reference pins each order-0 GPA. __GFP_MOVABLE selects
+@@ -90,8 +139,12 @@ static unsigned long inflate(struct balloon_node *bn, unsigned long want)
+ 	 * No list links or other guest metadata live in the punched page data.
+ 	 */
+ 	get_online_mems();
++	mutex_lock(&pages_lock);
++	if (until(bn->pressure_until))
++		goto out;
+ 	if (node_state(nid, N_MEMORY)) {
+-		while (nr < want) {
++		limit = min(want, inflate_room(nid));
++		while (nr < limit) {
+ 			struct page *page = alloc_pages_node(nid, gfp, 0);
+ 
+ 			if (!page)
+@@ -99,37 +152,98 @@ static unsigned long inflate(struct balloon_node *bn, unsigned long want)
+ 			list_add_tail(&page->lru, &bn->pending_list);
+ 			nr++;
+ 		}
++		stats.watermark_stops += nr == limit && limit < want;
+ 	}
+-	put_online_mems();
+-	WRITE_ONCE(bn->held, bn->held + nr);
+-	bn->pending += nr;
++	WRITE_ONCE(bn->pending, bn->pending + nr);
+ 	stats.inflate_calls++;
+ 	stats.inflate_pages += nr;
+ 	stats.inflate_failures += nr != want;
+-	return nr;
++	ret = nr;
++out:
++	mutex_unlock(&pages_lock);
++	put_online_mems();
++	return ret;
+ }
+ 
+ static unsigned long deflate(struct balloon_node *bn, unsigned long want)
+ {
+-	unsigned long nr = min(want, bn->held - bn->pending);
+-	unsigned long i;
+-	u64 start = ktime_get_ns();
++	unsigned long nr = min(want, bn->returned);
++	unsigned long freed = 0;
+ 
+-	if (!nr)
+-		return 0;
+-	for (i = 0; i < nr; i++) {
+-		struct page *page = list_first_entry(&bn->returned_list, struct page, lru);
++	lockdep_assert_held(&pages_lock);
++	while (freed < nr) {
++		unsigned long batch = min(nr - freed, BATCH_PAGES);
++		u64 start = ktime_get_ns();
++		unsigned long i;
+ 
+-		list_del(&page->lru);
+-		__free_page(page);
++		for (i = 0; i < batch; i++) {
++			struct page *page = list_first_entry(&bn->returned_list, struct page, lru);
++
++			list_del(&page->lru);
++			__free_page(page);
++		}
++		WRITE_ONCE(bn->returned, bn->returned - batch);
++		stats.deflate_calls++;
++		stats.deflate_pages += batch;
++		stats.deflate_ns += ktime_get_ns() - start;
++		freed += batch;
++		if (freed < nr)
++			cond_resched();
+ 	}
+-	WRITE_ONCE(bn->held, bn->held - nr);
+-	stats.deflate_calls++;
+-	stats.deflate_pages += nr;
+-	stats.deflate_ns += ktime_get_ns() - start;
+-	return nr;
++	return freed;
+ }
+ 
++static unsigned long pressure_deflate(struct balloon_node *bn, unsigned long want)
++{
++	unsigned long freed = deflate(bn, want);
++
++	if (freed) {
++		unsigned long hold = msecs_to_jiffies(READ_ONCE(pressure_hold_ms));
++
++		WRITE_ONCE(bn->pressure_until, jiffies + hold);
++	}
++	return freed;
++}
++
++static unsigned long balloon_count(struct shrinker *shrinker, struct shrink_control *sc)
++{
++	return READ_ONCE(nodes[sc->nid].returned) ?: SHRINK_EMPTY;
++}
++
++static unsigned long balloon_scan(struct shrinker *shrinker, struct shrink_control *sc)
++{
++	unsigned long freed;
++
++	mutex_lock(&pages_lock);
++	freed = pressure_deflate(&nodes[sc->nid], sc->nr_to_scan);
++	stats.shrinker_deflate_pages += freed;
++	mutex_unlock(&pages_lock);
++	if (freed) {
++		mm_account_reclaimed_pages(freed);
++		kick();
++	}
++	return freed;
++}
++
++static int balloon_oom(struct notifier_block *nb, unsigned long action, void *data)
++{
++	unsigned long *released = data, freed = 0;
++	int nid;
++
++	mutex_lock(&pages_lock);
++	for_each_node(nid)
++		freed += pressure_deflate(&nodes[nid], ULONG_MAX);
++	stats.oom_deflate_pages += freed;
++	mutex_unlock(&pages_lock);
++	if (freed) {
++		*released += freed;
++		kick();
++	}
++	return NOTIFY_OK;
++}
++
++static struct notifier_block balloon_oom_nb = { .notifier_call = balloon_oom };
++
+ static int compare_pfns(void *priv, const struct list_head *a, const struct list_head *b)
+ {
+ 	unsigned long p = page_to_pfn(list_entry(a, struct page, lru));
+@@ -183,8 +297,11 @@ static int discard(struct balloon_node *bn)
+ 		 * servicing its replacement. Thus a later full ACK fences both
+ 		 * attempts before any of these pages can reach the allocator.
+ 		 */
++		mutex_lock(&pages_lock);
+ 		list_splice_tail_init(&bn->pending_list, &bn->returned_list);
+-		bn->pending = 0;
++		WRITE_ONCE(bn->returned, bn->returned + bn->pending);
++		WRITE_ONCE(bn->pending, 0);
++		mutex_unlock(&pages_lock);
+ 		bn->singles = false;
+ 	}
+ 	return rc;
+@@ -213,17 +330,19 @@ static void sync_targets(void)
+ 	next_sync = jiffies + msecs_to_jiffies(sync_ms);
+ 	stats.sync_requests++;
+ 	get_online_mems();
++	mutex_lock(&pages_lock);
+ 	for_each_node_state(nid, N_MEMORY) {
+ 		if (nid >= SYNC_NODES)
+ 			goto unlock_mems;
+ 		n = nid + 1;
+ 		si_meminfo_node(&si, nid);
+-		entries[nid].src_gpa = cpu_to_le64(si.freeram);
+-		entries[nid].dst_gpa = cpu_to_le64(nodes[nid].held);
++		entries[nid].src_gpa = cpu_to_le64(free_above_high(nid));
++		entries[nid].dst_gpa = cpu_to_le64(held_pages(&nodes[nid]));
+ 		entries[nid].len = cpu_to_le64(si.totalram);
+ 	}
+ 	for (nid = 0; nid < n; nid++)
+ 		generation[nid] = nodes[nid].generation;
++	mutex_unlock(&pages_lock);
+ 	put_online_mems();
+ 	mutex_unlock(&balloon_lock);
+ 	rc = pv_copy_control(PVCP_SYNC, entries, n, 0, &host_ns);
+@@ -242,6 +361,7 @@ static void sync_targets(void)
+ 	}
+ 	goto out;
+ unlock_mems:
++	mutex_unlock(&pages_lock);
+ 	put_online_mems();
+ out:
+ 	stats.sync_errors += !!rc;
+@@ -253,12 +373,17 @@ out:
+ static bool grow_or_retry(struct balloon_node *bn, unsigned long want)
+ {
+ 	u64 start = ktime_get_ns();
++	unsigned long held = held_pages(bn);
+ 	bool failed = false;
+ 
+-	if (!bn->pending && bn->held < want) {
+-		unsigned long nr = min(want - bn->held, BATCH_PAGES);
++	if (!bn->pending && held < want) {
++		unsigned long nr = min(want - held, BATCH_PAGES);
++		int allocated = inflate(bn, nr);
+ 
+-		failed = inflate(bn, nr) != nr;
++		/* Pressure has its own deadline, independent of retry backoff. */
++		if (allocated == -EAGAIN)
++			return false;
++		failed = allocated != nr;
+ 	}
+ 	if (bn->pending && discard(bn))
+ 		failed = true;
+@@ -269,11 +394,12 @@ static bool grow_or_retry(struct balloon_node *bn, unsigned long want)
+ 	return !failed;
+ }
+ 
+-static unsigned long until(unsigned long deadline)
++static unsigned long grow_delay(struct balloon_node *bn)
+ {
+-	unsigned long now = jiffies;
++	unsigned long retry = bn->backoff ? until(bn->retry_at) : 0;
+ 
+-	return time_after(deadline, now) ? deadline - now : 0;
++	/* A hold prevents new allocations. Pending DISCARD still needs its ACK. */
++	return bn->pending ? retry : max(retry, until(READ_ONCE(bn->pressure_until)));
+ }
+ 
+ static void balloon_workfn(struct work_struct *work)
+@@ -287,20 +413,23 @@ static void balloon_workfn(struct work_struct *work)
+ 	for_each_node(nid) {
+ 		struct balloon_node *bn = &nodes[nid];
+ 		unsigned long want = enabled ? bn->target : 0;
++		unsigned long held;
+ 
+ 		if (demoting)
+ 			break;
+-		if (bn->held > want)
+-			deflate(bn, min(bn->held - want, BATCH_PAGES));
+-		if (bn->pending || bn->held < want) {
+-			if (!bn->backoff || !until(bn->retry_at))
+-				grow_or_retry(bn, want);
+-		}
++		mutex_lock(&pages_lock);
++		held = held_pages(bn);
++		if (held > want)
++			deflate(bn, min(held - want, BATCH_PAGES));
++		mutex_unlock(&pages_lock);
++		if ((bn->pending || held_pages(bn) < want) && !grow_delay(bn))
++			grow_or_retry(bn, want);
+ 		want = enabled ? bn->target : 0;
+-		if (bn->held > want && bn->held > bn->pending)
++		held = held_pages(bn);
++		if (held > want && held > bn->pending)
+ 			delay = 0;
+-		if (bn->pending || bn->held < want)
+-			delay = min(delay, bn->backoff ? until(bn->retry_at) : 0);
++		if (bn->pending || held < want)
++			delay = min(delay, grow_delay(bn));
+ 		cond_resched();
+ 	}
+ 	if (host_mode())
+@@ -332,10 +461,10 @@ static void drain_node(int nid)
+ 
+ static void demote_prepare(void)
+ {
+-	unsigned long movable = 0, free, need, released = 0;
++	unsigned long movable = 0, free, need, released;
+ 	enum lru_list lru;
+ 
+-	if (nodes[1].held == nodes[1].pending)
++	if (!READ_ONCE(nodes[1].returned))
+ 		return;
+ 	lru_add_drain_all();
+ 	get_online_mems();
+@@ -343,17 +472,11 @@ static void demote_prepare(void)
+ 		goto out;
+ 	for_each_lru(lru)
+ 		movable += node_page_state(NODE_DATA(0), NR_LRU_BASE + lru);
+-	free = sum_zone_node_page_state(1, NR_FREE_PAGES);
++	mutex_lock(&pages_lock);
++	free = free_above_high(1);
+ 	need = movable - min(movable, free);
+-	while (need) {
+-		unsigned long nr = deflate(&nodes[1], min(need, BATCH_PAGES));
+-
+-		if (!nr)
+-			break;
+-		released += nr;
+-		need -= nr;
+-		cond_resched();
+-	}
++	released = deflate(&nodes[1], need);
++	mutex_unlock(&pages_lock);
+ 	if (released)
+ 		drain_node(1);
+ 	stats.demote_pre_deflate_pages += released;
+@@ -365,33 +488,40 @@ static void demote_finish(void)
+ {
+ 	struct balloon_node *bn = &nodes[0];
+ 	unsigned int generation = bn->generation;
+-	unsigned long before = bn->held;
++	u64 before = stats.inflate_pages;
+ 
+ 	while (enabled && generation == bn->generation && node0_after_demote_floor >= 0) {
+-		unsigned long floor = node0_after_demote_floor;
+-		unsigned long free;
++		unsigned long room;
+ 
+ 		get_online_mems();
+ 		if (!node_state(0, N_MEMORY)) {
+ 			put_online_mems();
+ 			break;
+ 		}
+-		free = sum_zone_node_page_state(0, NR_FREE_PAGES);
+-		if (free <= floor) {
++		mutex_lock(&pages_lock);
++		room = inflate_room(0);
++		if (!room) {
++			mutex_unlock(&pages_lock);
+ 			drain_node(0);
+-			free = sum_zone_node_page_state(0, NR_FREE_PAGES);
++			mutex_lock(&pages_lock);
++			room = inflate_room(0);
+ 		}
++		bn->target = held_pages(bn) + room;
++		mutex_unlock(&pages_lock);
+ 		put_online_mems();
+ 		/* Migration can leave source pages on per-CPU lists. Re-read
+ 		 * free after each batch as they reach the buddy. A concurrent
+ 		 * guest target write supersedes this boundary's target.
+ 		 */
+-		bn->target = bn->held + (free - min(free, floor));
+-		if (free <= floor || !grow_or_retry(bn, bn->target))
++		if (!room) {
++			stats.watermark_stops++;
++			break;
++		}
++		if (!grow_or_retry(bn, bn->target))
+ 			break;
+ 		cond_resched();
+ 	}
+-	stats.demote_post_inflate_pages += bn->held - before;
++	stats.demote_post_inflate_pages += stats.inflate_pages - before;
+ }
+ 
+ static void demote_boundary_work(struct work_struct *work)
+@@ -491,6 +621,23 @@ static ssize_t node0_after_demote_floor_show(struct kobject *kobj,
+ 	return sysfs_emit(buf, "%ld\n", READ_ONCE(node0_after_demote_floor));
+ }
+ 
++static ssize_t pressure_hold_ms_show(struct kobject *kobj,
++				     struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%u\n", READ_ONCE(pressure_hold_ms));
++}
++
++static ssize_t pressure_hold_ms_store(struct kobject *kobj, struct kobj_attribute *attr,
++				      const char *buf, size_t count)
++{
++	unsigned int value;
++
++	if (kstrtouint(buf, 0, &value))
++		return -EINVAL;
++	WRITE_ONCE(pressure_hold_ms, value);
++	return count;
++}
++
+ static ssize_t node0_after_demote_floor_store(struct kobject *kobj, struct kobj_attribute *attr,
+ 					      const char *buf, size_t count)
+ {
+@@ -580,6 +727,7 @@ static ssize_t stats_read(struct file *file, struct kobject *kobj, struct bin_at
+ 		return -ENOMEM;
+ 	seq_buf_init(&s, data, attr->size + 1);
+ 	mutex_lock(&balloon_lock);
++	mutex_lock(&pages_lock);
+ 	{
+ 		u64 fields[] = {
+ 			stats.inflate_calls, stats.inflate_pages, stats.inflate_ns,
+@@ -590,6 +738,8 @@ static ssize_t stats_read(struct file *file, struct kobject *kobj, struct bin_at
+ 			stats.discard_host_ns, stats.sync_requests, stats.sync_errors,
+ 			stats.demote_pre_deflate_pages, stats.demote_post_inflate_pages,
+ 			atomic64_read(&promotion_nospace),
++			stats.shrinker_deflate_pages, stats.oom_deflate_pages,
++			stats.watermark_stops,
+ 		};
+ 
+ 		static_assert(ARRAY_SIZE(fields) == GLOBAL_FIELDS);
+@@ -600,9 +750,10 @@ static ssize_t stats_read(struct file *file, struct kobject *kobj, struct bin_at
+ 		struct balloon_node *bn = &nodes[nid];
+ 
+ 		seq_buf_printf(&s, "%20lu %20lu %20lu %20lu %20lu ",
+-			       bn->held, bn->held - bn->pending, bn->pending,
++			       held_pages(bn), bn->returned, bn->pending,
+ 			       bn->target, bn->last_sync_target);
+ 	}
++	mutex_unlock(&pages_lock);
+ 	mutex_unlock(&balloon_lock);
+ 	data[attr->size - 1] = '\n';
+ 	len = memory_read_from_buffer(buf, count, &pos, data, attr->size);
+@@ -612,10 +763,11 @@ static ssize_t stats_read(struct file *file, struct kobject *kobj, struct bin_at
+ 
+ static struct kobj_attribute enabled_attr = __ATTR_RW(enabled);
+ static struct kobj_attribute sync_ms_attr = __ATTR_RW(sync_ms);
++static struct kobj_attribute pressure_hold_ms_attr = __ATTR_RW(pressure_hold_ms);
+ static struct kobj_attribute floor_attr = __ATTR_RW(node0_after_demote_floor);
+ static struct bin_attribute stats_attr = __BIN_ATTR_RO(stats, 0);
+ static struct attribute *balloon_attrs[] = {
+-	&enabled_attr.attr, &sync_ms_attr.attr, &floor_attr.attr, NULL,
++	&enabled_attr.attr, &sync_ms_attr.attr, &pressure_hold_ms_attr.attr, &floor_attr.attr, NULL,
+ };
+ static struct bin_attribute *balloon_bin_attrs[] = { &stats_attr, NULL };
+ static const struct attribute_group balloon_group = {
+@@ -626,6 +778,7 @@ static const struct attribute_group balloon_group = {
+ int __init pv_balloon_init(void)
+ {
+ 	struct kobject *kobj;
++	struct shrinker *shrinker;
+ 	int nid, rc;
+ 
+ 	balloon_wq = alloc_ordered_workqueue("pv_balloon", WQ_MEM_RECLAIM);
+@@ -642,6 +795,7 @@ int __init pv_balloon_init(void)
+ 
+ 		INIT_LIST_HEAD(&bn->pending_list);
+ 		INIT_LIST_HEAD(&bn->returned_list);
++		bn->pressure_until = jiffies;
+ 		snprintf(bn->mode_name, sizeof(bn->mode_name), "mode_node%d", nid);
+ 		snprintf(bn->target_name, sizeof(bn->target_name), "target_node%d", nid);
+ 		bn->mode_attr = (struct kobj_attribute)__ATTR_RW(mode);
+@@ -656,9 +810,24 @@ int __init pv_balloon_init(void)
+ 		if (rc)
+ 			goto fail;
+ 	}
++	shrinker = shrinker_alloc(SHRINKER_NUMA_AWARE, "pv_balloon");
++	if (!shrinker) {
++		rc = -ENOMEM;
++		goto fail;
++	}
++	shrinker->count_objects = balloon_count;
++	shrinker->scan_objects = balloon_scan;
++	shrinker->seeks = DEFAULT_SEEKS;
++	rc = register_oom_notifier(&balloon_oom_nb);
++	if (rc)
++		goto free_shrinker;
++	shrinker_register(shrinker);
+ 	rc = sysfs_create_group(kobj, &balloon_group);
+ 	if (!rc)
+ 		return 0;
++	unregister_oom_notifier(&balloon_oom_nb);
++free_shrinker:
++	shrinker_free(shrinker);
+ fail:
+ 	kobject_put(kobj);
+ destroy_wq:

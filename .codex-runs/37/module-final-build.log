@@ -1,0 +1,8 @@
+make: Entering directory '/home/ijkim/agent-sandbox-cxl-wt/37/implementation/virtual_machine/.local/37-kvm/build'
+  CC [M]  /home/ijkim/agent-sandbox-cxl-wt/37/implementation/virtual_machine/.local/37-kvm/source/arch/x86/kvm/mmu/tdp_mmu.o
+  LD [M]  /home/ijkim/agent-sandbox-cxl-wt/37/implementation/virtual_machine/.local/37-kvm/source/arch/x86/kvm/kvm.o
+  MODPOST /home/ijkim/agent-sandbox-cxl-wt/37/implementation/virtual_machine/.local/37-kvm/source/arch/x86/kvm/Module.symvers
+  LD [M]  /home/ijkim/agent-sandbox-cxl-wt/37/implementation/virtual_machine/.local/37-kvm/source/arch/x86/kvm/kvm.ko
+  BTF [M] /home/ijkim/agent-sandbox-cxl-wt/37/implementation/virtual_machine/.local/37-kvm/source/arch/x86/kvm/kvm.ko
+Skipping BTF generation for /home/ijkim/agent-sandbox-cxl-wt/37/implementation/virtual_machine/.local/37-kvm/source/arch/x86/kvm/kvm.ko due to unavailability of vmlinux
+make: Leaving directory '/home/ijkim/agent-sandbox-cxl-wt/37/implementation/virtual_machine/.local/37-kvm/build'

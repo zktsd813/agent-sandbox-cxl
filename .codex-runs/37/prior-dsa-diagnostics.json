@@ -1,0 +1,70 @@
+{
+  "run": "/home/ijkim/agent-sandbox-cxl-wt/36/implementation/virtual_machine/.local/metal/20261124-bg5/20261124T095357Z-226923-swe-dsa",
+  "cases": [
+    {
+      "file": "/home/ijkim/agent-sandbox-cxl-wt/36/implementation/virtual_machine/.local/metal/20261124-bg5/20261124T095357Z-226923-swe-dsa/lane0/numa-bg-swe-n1024-dsa/report.json",
+      "swe": true,
+      "engine": "dsa",
+      "mode": "background",
+      "hops": 3,
+      "disk_checks": 0,
+      "ept_phases": {
+        "after_background_promotion": 0,
+        "after_stopped_promotion": 0,
+        "before_demotion": 0
+      },
+      "ext4_errors": 7,
+      "disk_equal": true,
+      "drop_caches_recovered": 0,
+      "disk_by_hop": []
+    }
+  ],
+  "failures": [
+    "/home/ijkim/agent-sandbox-cxl-wt/36/implementation/virtual_machine/.local/metal/20261124-bg5/20261124T095357Z-226923-swe-dsa/lane0/numa-bg-swe-n1024-dsa/report.json: trial failed",
+    "/home/ijkim/agent-sandbox-cxl-wt/36/implementation/virtual_machine/.local/metal/20261124-bg5/20261124T095357Z-226923-swe-dsa/lane0/numa-bg-swe-n1024-dsa/report.json: missing pre-demotion EPT proof",
+    "/home/ijkim/agent-sandbox-cxl-wt/36/implementation/virtual_machine/.local/metal/20261124-bg5/20261124T095357Z-226923-swe-dsa/lane0/numa-bg-swe-n1024-dsa/report.json: missing post-promotion EPT proof",
+    "/home/ijkim/agent-sandbox-cxl-wt/36/implementation/virtual_machine/.local/metal/20261124-bg5/20261124T095357Z-226923-swe-dsa/lane0/numa-bg-swe-n1024-dsa/report.json: post-promotion EPT proof has no present leaves",
+    "/home/ijkim/agent-sandbox-cxl-wt/36/implementation/virtual_machine/.local/metal/20261124-bg5/20261124T095357Z-226923-swe-dsa/lane0/numa-bg-swe-n1024-dsa/report.json: missing baseline/hop/final disk checks",
+    "/home/ijkim/agent-sandbox-cxl-wt/36/implementation/virtual_machine/.local/metal/20261124-bg5/20261124T095357Z-226923-swe-dsa/lane0/numa-bg-swe-n1024-dsa/report.json: guest EXT4 errors",
+    "guest EXT4 messages in final logs"
+  ],
+  "ext4_messages": [
+    {
+      "file": "/home/ijkim/agent-sandbox-cxl-wt/36/implementation/virtual_machine/.local/metal/20261124-bg5/20261124T095357Z-226923-swe-dsa/lane0/numa-bg-swe-n1024-dsa/0114-final-guest-log.bin",
+      "line": "[   24.841278] EXT4-fs error (device vda): ext4_lookup:1855: inode #913: comm go: iget: checksum invalid"
+    },
+    {
+      "file": "/home/ijkim/agent-sandbox-cxl-wt/36/implementation/virtual_machine/.local/metal/20261124-bg5/20261124T095357Z-226923-swe-dsa/lane0/numa-bg-swe-n1024-dsa/0114-final-guest-log.bin",
+      "line": "[   24.853093] EXT4-fs error (device vda): ext4_lookup:1855: inode #913: comm go: iget: checksum invalid"
+    },
+    {
+      "file": "/home/ijkim/agent-sandbox-cxl-wt/36/implementation/virtual_machine/.local/metal/20261124-bg5/20261124T095357Z-226923-swe-dsa/lane0/numa-bg-swe-n1024-dsa/0118-final-guest-log.bin",
+      "line": "[   15.676857] EXT4-fs error (device vda): ext4_lookup:1855: inode #913: comm go: iget: checksum invalid"
+    },
+    {
+      "file": "/home/ijkim/agent-sandbox-cxl-wt/36/implementation/virtual_machine/.local/metal/20261124-bg5/20261124T095357Z-226923-swe-dsa/lane0/numa-bg-swe-n1024-dsa/0118-final-guest-log.bin",
+      "line": "[   15.685891] EXT4-fs error (device vda): ext4_lookup:1855: inode #913: comm go: iget: checksum invalid"
+    },
+    {
+      "file": "/home/ijkim/agent-sandbox-cxl-wt/36/implementation/virtual_machine/.local/metal/20261124-bg5/20261124T095357Z-226923-swe-dsa/lane0/numa-bg-swe-n1024-dsa/0118-final-guest-log.bin",
+      "line": "[   17.866360] EXT4-fs error (device vda): ext4_lookup:1855: inode #913: comm go: iget: checksum invalid"
+    },
+    {
+      "file": "/home/ijkim/agent-sandbox-cxl-wt/36/implementation/virtual_machine/.local/metal/20261124-bg5/20261124T095357Z-226923-swe-dsa/lane0/numa-bg-swe-n1024-dsa/0118-final-guest-log.bin",
+      "line": "[   33.251125] EXT4-fs error (device vda): ext4_lookup:1855: inode #913: comm go: iget: checksum invalid"
+    },
+    {
+      "file": "/home/ijkim/agent-sandbox-cxl-wt/36/implementation/virtual_machine/.local/metal/20261124-bg5/20261124T095357Z-226923-swe-dsa/lane0/numa-bg-swe-n1024-dsa/0118-final-guest-log.bin",
+      "line": "[   33.263304] EXT4-fs error (device vda): ext4_lookup:1855: inode #913: comm go: iget: checksum invalid"
+    }
+  ],
+  "ept_mismatches": [],
+  "ept_checks": 0,
+  "present_leaf_comparisons": 0,
+  "absent_leaf_observations": 0,
+  "block_time_semantics": "same-host CLOCK_MONOTONIC; submit-call boundaries and CQ-reap upper bounds, not kernel write timestamps",
+  "drain_retries": [],
+  "block_events": 0,
+  "batch_pauses": 0,
+  "block_requests_overlapping_pauses": []
+}

@@ -342,7 +342,7 @@ class BackgroundPromotionTests(unittest.TestCase):
     def test_dsa_cases_and_actual_lane_environments(self):
         from types import SimpleNamespace
         cases=[(name,row) for name,row in metal.bg_cases() if row.get('copy_engine')=='dsa' and 'cpu-saving' not in name]
-        self.assertEqual(len(cases),6)
+        self.assertEqual(len(cases),7)
         self.assertEqual({name for name,row in cases if row.get('measure')},
             {f'numa-bg-time-n1024-dsa-{mode}-{repeat}' for mode in ['background','stopped'] for repeat in [1,2]})
         for lane in [0,1,2]:
@@ -356,7 +356,7 @@ class BackgroundPromotionTests(unittest.TestCase):
         self.assertTrue(all(row['iterations']==(50 if 'correct-complete' in n else 25) and not row.get('baseline') for n,row in cases))
 
     def test_case_counts_scheduler_and_optional_swe(self):
-        cases=[(n,c) for n,c in metal.select_suite_cases('^numa-bg-') if 'cpu-saving' not in n];self.assertEqual(len(cases),17)
+        cases=[(n,c) for n,c in metal.select_suite_cases('^numa-bg-') if 'cpu-saving' not in n];self.assertEqual(len(cases),18)
         correct=[(n,c) for n,c in cases if n.startswith('numa-bg-correct')]
         timing=[(n,c) for n,c in cases if c.get('measure')]
         self.assertEqual(len(correct),3);self.assertEqual(len(timing),12)

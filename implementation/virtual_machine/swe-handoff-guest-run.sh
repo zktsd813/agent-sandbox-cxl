@@ -43,6 +43,65 @@ finish_command() {
     RUNNING=0
 }
 
+# Immutable /lower deliberately excludes trace edits in the overlay upperdir.
+# Bound content reads to tool binaries plus <=64 small module/repo files each.
+disk_prepare() {
+    D=/ram/disk-proof
+    mkdir -p "$D"
+    : > "$D/roots"
+    for path in usr/local/go/bin usr/local/go/pkg/tool/linux_amd64 usr/local/go/src/runtime root/go/pkg/mod root/.cache/go-build testbed; do
+        [ ! -d "/lower/$path" ] || echo "/lower/$path" >> "$D/roots"
+    done
+    : > "$D/files"
+    for path in usr/local/go/VERSION usr/local/go/go.env usr/local/go/bin/go usr/local/go/pkg/tool/linux_amd64/compile usr/local/go/src/runtime/runtime2.go root/.cache/go-build/21/215a238c260a16d850bdcce194bc78c4e8fb58df8b1a2751eb9b651d35b5514b-a testbed/go.mod testbed/go.sum; do
+        [ ! -f "/lower/$path" ] || echo "/lower/$path" >> "$D/files"
+    done
+    for path in root/go/pkg/mod root/.cache/go-build testbed; do
+        if [ -d "/lower/$path" ]; then
+            find "/lower/$path" -type f -size -1025k | LC_ALL=C sort | head -n 64 >> "$D/files"
+        fi
+    done
+    LC_ALL=C sort -u "$D/files" > "$D/files.sorted"
+    mv "$D/files.sorted" "$D/files"
+    cp "$D/files" "$R/disk-files.txt"; cp "$D/roots" "$R/disk-roots.txt"
+}
+disk_snapshot() {
+    output=$1
+    : > "$output.sha256"; : > "$output.metadata"
+    # Reading each name separately preserves whitespace and propagates failures.
+    while IFS= read -r path; do
+        sha256sum "$path" >> "$output.sha256" || return 1
+    done < "$D/files"
+    while IFS= read -r path; do
+        LC_ALL=C ls -lnR "$path" >> "$output.metadata" || return 1
+    done < "$D/roots"
+}
+ext4_count() { dmesg | awk '/EXT4-fs (error|warning)/ {n++} END {print n+0}'; }
+disk_check() {
+    D=/ram/disk-proof
+    [ "$EXTRA" != baseline ] || disk_prepare
+    equal=false; retry_equal=null; first_ok=true; retry_ok=null
+    before=$(ext4_count)
+    disk_snapshot "$R/disk-$TOKEN-first" || first_ok=false
+    content=$(sha256sum "$R/disk-$TOKEN-first.sha256"); content=${content%% *}
+    metadata=$(sha256sum "$R/disk-$TOKEN-first.metadata"); metadata=${metadata%% *}
+    actual=$content:$metadata
+    if [ "$EXTRA" = baseline ]; then expected=$actual; else expected=$EXTRA; fi
+    if [ "$actual" = "$expected" ] && [ "$first_ok" = true ]; then equal=true; fi
+    retry_content=none; retry_metadata=none
+    if [ "$equal" = false ]; then
+        echo 3 > /proc/sys/vm/drop_caches
+        retry_ok=true
+        disk_snapshot "$R/disk-$TOKEN-retry" || retry_ok=false
+        retry_content=$(sha256sum "$R/disk-$TOKEN-retry.sha256"); retry_content=${retry_content%% *}
+        retry_metadata=$(sha256sum "$R/disk-$TOKEN-retry.metadata"); retry_metadata=${retry_metadata%% *}
+        retry_equal=false
+        if [ "$retry_content:$retry_metadata" = "$expected" ] && [ "$retry_ok" = true ]; then retry_equal=true; fi
+    fi
+    after=$(ext4_count)
+    printf '{"event":"trace_disk_check","label":"%s","content_sha256":"%s","metadata_sha256":"%s","equal":%s,"first_ok":%s,"retry_equal":%s,"retry_ok":%s,"retry_content_sha256":"%s","retry_metadata_sha256":"%s","ext4_before":%s,"ext4_errors":%s,"files":%s}\n' "$TOKEN" "$content" "$metadata" "$equal" "$first_ok" "$retry_equal" "$retry_ok" "$retry_content" "$retry_metadata" "$before" "$after" "$(wc -l < "$D/files")"
+}
+
 while read -r OP ARG TOKEN EXTRA; do
     case "$OP" in
         run) INDEX=$ARG ;;
@@ -50,6 +109,9 @@ while read -r OP ARG TOKEN EXTRA; do
     esac
     case "$TOKEN" in ''|*[!a-zA-Z0-9_-]*) echo '{"event":"trace_protocol_error"}'; continue ;; esac
     case "$OP" in
+        disk_check)
+            disk_check
+            ;;
         heartbeat)
             case "$EXTRA" in
                 *@*) export LAB_HEARTBEAT_POLL_US=${EXTRA##*@}; EXTRA=${EXTRA%@*} ;;

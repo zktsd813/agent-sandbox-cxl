@@ -1,0 +1,782 @@
+From: Codex <codex@openai.com>
+Subject: [PATCH 5/5] mm: opt in to bulk demote_all and ordered pv-copy bursts
+
+Keep the 512-page/1024-entry/one-request defaults and existing result ABI.
+Pass a larger batch limit explicitly only from demote_all, preserving
+MR_DEMOTION and the reclaim/NUMA/compaction callers. Use virtual arrays
+without recursive reclaim and count allocation failure. Pipeline bounded
+bursts on one stream, falling back per status and quarantining every
+submitted target whose reply becomes ambiguous. Do not time out DMA.
+
+Signed-off-by: Codex <codex@openai.com>
+
+Base: Linux 6.12.119 + turn patch + pv-demote patches 0001-0004.
+---
+diff --git a/include/linux/pv_copy.h b/include/linux/pv_copy.h
+--- a/include/linux/pv_copy.h
++++ b/include/linux/pv_copy.h
+@@ -22,5 +22,8 @@
+ void pv_copy_batch(struct pv_copy_pair *pairs, unsigned int n);
+ void pv_copy_quarantine(struct folio *dst);
+ void pv_copy_snapshot(struct pv_copy_stats *stats);
++unsigned int pv_copy_bulk_pages(void);
++void pv_copy_array_failure(void);
++void pv_copy_demote_account(unsigned long batches);
+ 
+ #endif
+diff --git a/mm/internal.h b/mm/internal.h
+--- a/mm/internal.h
++++ b/mm/internal.h
+@@ -1276,6 +1276,12 @@
+ 	enum migrate_reason reason;
+ };
+ 
++/* Only page_idle demote_all supplies a larger migration batch limit. */
++int migrate_pages_demote(struct list_head *from,
++			 struct migration_target_control *mtc,
++			 unsigned int batch_pages, unsigned int *succeeded,
++			 unsigned long *batches);
++
+ /*
+  * mm/filemap.c
+  */
+diff --git a/mm/migrate.c b/mm/migrate.c
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -1768,11 +1768,20 @@
+ 	struct folio *src, *dst;
+ 	unsigned int count = 0, i;
+ 
+-	list_for_each_entry(src, srcs, lru)
++	unsigned int noreclaim;
++
++	list_for_each_entry(src, srcs, lru) {
+ 		count++;
+-	pairs = kcalloc(count, sizeof(*pairs), GFP_NOWAIT);
+-	if (!pairs)
++		cond_resched();
++	}
++	/* Locked migration folios must never be reclaimed by this allocation. */
++	noreclaim = memalloc_noreclaim_save();
++	pairs = kvcalloc(count, sizeof(*pairs), GFP_KERNEL | __GFP_NOWARN);
++	memalloc_noreclaim_restore(noreclaim);
++	if (!pairs) {
++		pv_copy_array_failure();
+ 		return NULL;
++	}
+ 	dst = list_first_entry(dsts, struct folio, lru);
+ 	list_for_each_entry(src, srcs, lru) {
+ 		if (pv_copy_eligible(src)) {
+@@ -1790,6 +1799,7 @@
+ 		}
+ 		pairs[(*nr)++].dst = dst;
+ 		dst = list_next_entry(dst, lru);
++		cond_resched();
+ 	}
+ 	/*
+ 	 * migrate_folio_unmap() has locked both folios, replaced all source
+@@ -1807,6 +1817,7 @@
+ 	for (i = 0; i < *nr; i++) {
+ 		struct folio *replacement;
+ 
++		cond_resched();
+ #ifdef CONFIG_BUFFER_HEAD
+ 		if (!pairs[i].copied && pairs[i].buffers) {
+ 			buffer_migrate_unlock_buffers(pairs[i].buffers);
+@@ -1851,6 +1862,7 @@
+ 	while (*next < n) {
+ 		unsigned int i = (*next)++;
+ 
++		cond_resched();
+ 		if (pairs[i].dst == dst)
+ 			return &pairs[i];
+ 	}
+@@ -2118,6 +2130,7 @@
+ 		int old_page_state = 0;
+ 		struct anon_vma *anon_vma = NULL;
+ 
++		cond_resched();
+ 		__migrate_folio_extract(dst, &old_page_state, &anon_vma);
+ 		migrate_folio_undo_src(folio, old_page_state & PAGE_WAS_MAPPED,
+ 				       anon_vma, true, ret_folios);
+@@ -2127,7 +2140,7 @@
+ 		dst2 = list_next_entry(dst, lru);
+ 	}
+ 
+-	kfree(copy_pairs);
++	kvfree(copy_pairs);
+ 	return rc;
+ }
+ 
+@@ -2135,7 +2148,7 @@
+ 		free_folio_t put_new_folio, unsigned long private,
+ 		enum migrate_mode mode, int reason,
+ 		struct list_head *ret_folios, struct list_head *split_folios,
+-		struct migrate_pages_stats *stats)
++		struct migrate_pages_stats *stats, unsigned long *batches)
+ {
+ 	int rc, nr_failed = 0;
+ 	LIST_HEAD(folios);
+@@ -2143,6 +2156,8 @@
+ 
+ 	memset(&astats, 0, sizeof(astats));
+ 	/* Try to migrate in batch with MIGRATE_ASYNC mode firstly */
++	if (batches)
++		(*batches)++;
+ 	rc = migrate_pages_batch(from, get_new_folio, put_new_folio, private, MIGRATE_ASYNC,
+ 				 reason, &folios, split_folios, &astats,
+ 				 NR_MAX_MIGRATE_ASYNC_RETRY);
+@@ -2170,6 +2185,8 @@
+ 	list_splice_tail_init(&folios, from);
+ 	while (!list_empty(from)) {
+ 		list_move(from->next, &folios);
++		if (batches)
++			(*batches)++;
+ 		rc = migrate_pages_batch(&folios, get_new_folio, put_new_folio,
+ 					 private, mode, reason, ret_folios,
+ 					 split_folios, stats, NR_MAX_MIGRATE_SYNC_RETRY);
+@@ -2208,9 +2225,10 @@
+  * considered as the number of non-migrated large folio, no matter how many
+  * split folios of the large folio are migrated successfully.
+  */
+-int migrate_pages(struct list_head *from, new_folio_t get_new_folio,
++static int migrate_pages_limit(struct list_head *from, new_folio_t get_new_folio,
+ 		free_folio_t put_new_folio, unsigned long private,
+-		enum migrate_mode mode, int reason, unsigned int *ret_succeeded)
++		enum migrate_mode mode, int reason, unsigned int *ret_succeeded,
++		unsigned int batch_pages, unsigned long *batches)
+ {
+ 	int rc, rc_gather;
+ 	int nr_pages;
+@@ -2239,22 +2257,26 @@
+ 		}
+ 
+ 		nr_pages += folio_nr_pages(folio);
+-		if (nr_pages >= NR_MAX_BATCHED_MIGRATION)
++		cond_resched();
++		if (nr_pages >= batch_pages)
+ 			break;
+ 	}
+-	if (nr_pages >= NR_MAX_BATCHED_MIGRATION)
++	if (nr_pages >= batch_pages)
+ 		list_cut_before(&folios, from, &folio2->lru);
+ 	else
+ 		list_splice_init(from, &folios);
+-	if (mode == MIGRATE_ASYNC)
++	if (mode == MIGRATE_ASYNC) {
++		if (batches)
++			(*batches)++;
+ 		rc = migrate_pages_batch(&folios, get_new_folio, put_new_folio,
+ 				private, mode, reason, &ret_folios,
+ 				&split_folios, &stats,
+ 				NR_MAX_MIGRATE_PAGES_RETRY);
+-	else
++	} else {
+ 		rc = migrate_pages_sync(&folios, get_new_folio, put_new_folio,
+ 				private, mode, reason, &ret_folios,
+-				&split_folios, &stats);
++				&split_folios, &stats, batches);
++	}
+ 	list_splice_tail_init(&folios, &ret_folios);
+ 	if (rc < 0) {
+ 		rc_gather = rc;
+@@ -2267,6 +2289,8 @@
+ 		 * is counted as 1 failure already.  And, we only try to migrate
+ 		 * with minimal effort, force MIGRATE_ASYNC mode and retry once.
+ 		 */
++		if (batches)
++			(*batches)++;
+ 		migrate_pages_batch(&split_folios, get_new_folio,
+ 				put_new_folio, private, MIGRATE_ASYNC, reason,
+ 				&ret_folios, NULL, &stats, 1);
+@@ -2303,6 +2327,30 @@
+ 		*ret_succeeded = stats.nr_succeeded;
+ 
+ 	return rc_gather;
++}
++
++int migrate_pages(struct list_head *from, new_folio_t get_new_folio,
++		free_folio_t put_new_folio, unsigned long private,
++		enum migrate_mode mode, int reason, unsigned int *ret_succeeded)
++{
++	return migrate_pages_limit(from, get_new_folio, put_new_folio, private,
++			mode, reason, ret_succeeded, NR_MAX_BATCHED_MIGRATION, NULL);
++}
++
++int migrate_pages_demote(struct list_head *from,
++			 struct migration_target_control *mtc,
++			 unsigned int batch_pages, unsigned int *succeeded,
++			 unsigned long *batches)
++{
++	/*
++	 * Explicit call-scoped limit: neither kswapd nor nested reclaim/NUMA
++	 * migration can inherit it. Keep MR_DEMOTION and all vmstat accounting.
++	 * Bulk leaves more source folios locked and unmapped until copy/move
++	 * completes. Use it only at step end, while the workload waits for LLM.
++	 */
++	return migrate_pages_limit(from, alloc_migration_target, NULL,
++			(unsigned long)mtc, MIGRATE_SYNC, MR_DEMOTION,
++			succeeded, batch_pages, batches);
+ }
+ 
+ struct folio *alloc_migration_target(struct folio *src, unsigned long private)
+diff --git a/mm/page_idle.c b/mm/page_idle.c
+--- a/mm/page_idle.c
++++ b/mm/page_idle.c
+@@ -686,22 +686,39 @@
+ 
+ static void demote_all_batch(struct list_head *folios,
+ 			     struct migration_target_control *mtc,
+-			     unsigned long *migrated)
++			     unsigned long *migrated, unsigned int batch_limit,
++			     unsigned long *batches)
+ {
+ 	unsigned int succeeded = 0;
+ 	struct folio *folio;
+ 
+ 	/* MR_DEMOTION callers own NR_ISOLATED accounting in Linux 6.12. */
+-	list_for_each_entry(folio, folios, lru)
++	list_for_each_entry(folio, folios, lru) {
+ 		node_stat_mod_folio(folio, NR_ISOLATED_ANON +
+ 				    folio_is_file_lru(folio), -folio_nr_pages(folio));
+-	migrate_pages(folios, alloc_migration_target, NULL, (unsigned long)mtc,
+-		      MIGRATE_SYNC, MR_DEMOTION, &succeeded);
++		cond_resched();
++	}
++	migrate_pages_demote(folios, mtc, batch_limit, &succeeded, batches);
+ 	*migrated += succeeded;
+-	list_for_each_entry(folio, folios, lru)
++	list_for_each_entry(folio, folios, lru) {
+ 		node_stat_mod_folio(folio, NR_ISOLATED_ANON +
+ 				    folio_is_file_lru(folio), folio_nr_pages(folio));
+-	putback_movable_pages(folios);
++		cond_resched();
++	}
++	/* Return failures in small chunks too; the bulk list may be 1 GiB. */
++	while (!list_empty(folios)) {
++		struct folio *next;
++		unsigned int nr = 0;
++		LIST_HEAD(putback);
++
++		list_for_each_entry_safe(folio, next, folios, lru) {
++			list_move_tail(&folio->lru, &putback);
++			if (++nr == 512)
++				break;
++		}
++		putback_movable_pages(&putback);
++		cond_resched();
++	}
+ }
+ 
+ static ssize_t demote_all_show(struct kobject *kobj,
+@@ -726,7 +743,8 @@
+ 	};
+ 	struct pv_copy_stats before, after;
+ 	unsigned long scanned = 0, isolated = 0, migrated = 0, dropped = 0;
+-	unsigned long pfn, end, batch_pages = 0;
++	unsigned long pfn, end, batch_pages = 0, batches = 0;
++	unsigned int batch_limit;
+ 	int from, to, drop_clean = 0, fields, consumed = 0;
+ 	char extra;
+ 	u64 start;
+@@ -744,6 +762,8 @@
+ 	mutex_lock(&turn_lock);
+ 	start = ktime_get_ns();
+ 	pv_copy_snapshot(&before);
++	/* Snapshot once: sysfs writes cannot resize a running demote_all. */
++	batch_limit = pv_copy_bulk_pages();
+ 	if (READ_ONCE(pb_track)) {
+ 		pb_reset();
+ 		WRITE_ONCE(pb_collector, current);
+@@ -780,15 +800,16 @@
+ next:
+ 		folio_put(folio);
+ 		pfn += nr - 1;
+-		if (batch_pages >= 512) {
+-			demote_all_batch(&folios, &mtc, &migrated);
++		if (batch_pages >= batch_limit) {
++			demote_all_batch(&folios, &mtc, &migrated, batch_limit, &batches);
+ 			batch_pages = 0;
+ 		}
+ 		cond_resched();
+ 	}
+ 	if (!list_empty(&folios))
+-		demote_all_batch(&folios, &mtc, &migrated);
++		demote_all_batch(&folios, &mtc, &migrated, batch_limit, &batches);
+ 	WRITE_ONCE(pb_collector, NULL);
++	pv_copy_demote_account(batches);
+ 	pv_copy_snapshot(&after);
+ 	snprintf(demote_all_result, sizeof(demote_all_result),
+ 		 "%lu %lu %lu %lu %lu %llu %llu %llu %llu %llu %llu",
+diff --git a/mm/pv_copy.c b/mm/pv_copy.c
+--- a/mm/pv_copy.c
++++ b/mm/pv_copy.c
+@@ -46,14 +46,47 @@
+ 
+ static bool enabled;
+ static unsigned long reasons = BIT(MR_DEMOTION);
++static unsigned int bulk_pages;
++static unsigned int max_entries = PVCP_MAX_ENTRIES;
++static unsigned int inflight = 1;
+ static unsigned int port = 9407;
+ module_param(port, uint, 0400);
+ MODULE_PARM_DESC(port, "Host vsock copy service port (CID 2)");
+ static DEFINE_MUTEX(pv_copy_lock);
++static DEFINE_MUTEX(pv_copy_config_lock);
++static struct workqueue_struct *pv_copy_pipeline_wq;
+ static struct socket *pv_copy_sock;
+ static u32 sequence;
+ static struct pv_copy_stats totals;
++static struct {
++	u64 max_request_entries, max_inflight, array_alloc_failures, rejects;
++	u64 demote_calls, demote_batch_calls, last_demote_batch_calls;
++	u64 max_demote_batch_calls, quarantine_pages, transport_failures;
++	u64 status_errors, unsent_fallback_pages, submitted_requests;
++} bulk;
+ static LIST_HEAD(quarantined_folios);
++
++unsigned int pv_copy_bulk_pages(void)
++{
++	return READ_ONCE(bulk_pages) ?: 512;
++}
++
++void pv_copy_array_failure(void)
++{
++	mutex_lock(&pv_copy_lock);
++	bulk.array_alloc_failures++;
++	mutex_unlock(&pv_copy_lock);
++}
++
++void pv_copy_demote_account(unsigned long batches)
++{
++	mutex_lock(&pv_copy_lock);
++	bulk.demote_calls++;
++	bulk.demote_batch_calls += batches;
++	bulk.last_demote_batch_calls = batches;
++	bulk.max_demote_batch_calls = max_t(u64, bulk.max_demote_batch_calls, batches);
++	mutex_unlock(&pv_copy_lock);
++}
+ 
+ void pv_copy_quarantine(struct folio *dst)
+ {
+@@ -65,6 +98,7 @@
+ 	 */
+ 	mutex_lock(&pv_copy_lock);
+ 	list_add_tail(&dst->lru, &quarantined_folios);
++	bulk.quarantine_pages += folio_nr_pages(dst);
+ 	mutex_unlock(&pv_copy_lock);
+ 	folio_unlock(dst);
+ 	pr_warn_ratelimited("pv_copy: quarantined %lu destination pages after transport failure\n",
+@@ -159,9 +193,12 @@
+ 	totals.requests++;
+ 	totals.entries += n;
+ 	totals.bytes += bytes;
++	bulk.max_request_entries = max_t(u64, bulk.max_request_entries, n);
+ 	rc = pv_copy_connect();
+ 	if (!rc) {
+ 		submitted = true;
++		bulk.submitted_requests++;
++		bulk.max_inflight = max_t(u64, bulk.max_inflight, 1);
+ 		rc = pv_copy_io(&hdr, sizeof(hdr), true);
+ 	}
+ 	if (!rc)
+@@ -173,14 +210,18 @@
+ 	    le16_to_cpu(resp.status) <= 2) {
+ 		totals.host_wall_ns += le64_to_cpu(resp.host_wall_ns);
+ 		totals.host_cpu_ns += le64_to_cpu(resp.host_cpu_ns);
++		bulk.rejects += le16_to_cpu(resp.status) == 1;
++		bulk.status_errors += !!resp.status;
+ 		success = !resp.status && le32_to_cpu(resp.n_done) == n &&
+ 			le64_to_cpu(resp.bytes) == bytes;
+ 		if (!resp.status && !success) {
+ 			*quarantine = submitted;
++			bulk.transport_failures++;
+ 			pv_copy_disconnect();
+ 		}
+ 	} else {
+ 		*quarantine = submitted;
++		bulk.transport_failures++;
+ 		pv_copy_disconnect();
+ 	}
+ 	totals.guest_wait_ns += ktime_get_ns() - start;
+@@ -240,59 +281,232 @@
+ 	return req.success;
+ }
+ 
++struct pv_copy_pending {
++	unsigned int first, end, n;
++	u32 seq;
++	u64 bytes;
++	bool submitted;
++};
++
++/* Same ordering/coalescing as the 1024-entry serial path. */
++static unsigned int pv_copy_encode(struct pv_copy_pair *pairs, unsigned int n,
++				  struct pvcp_entry *entries, unsigned int limit,
++				  struct pv_copy_pending *req)
++{
++	unsigned int i = req->first, count = 0;
++
++	for (; i < n; i++) {
++		u64 src, dst, len;
++		struct pvcp_entry *e = count ? &entries[count - 1] : NULL;
++
++		cond_resched();
++		if (!pairs[i].src)
++			continue;
++		src = PFN_PHYS(folio_pfn(pairs[i].src));
++		dst = PFN_PHYS(folio_pfn(pairs[i].dst));
++		len = folio_size(pairs[i].src);
++		if (e && le64_to_cpu(e->src_gpa) + le64_to_cpu(e->len) == src &&
++		    le64_to_cpu(e->dst_gpa) + le64_to_cpu(e->len) == dst &&
++		    le64_to_cpu(e->len) + len <= PVCP_MAX_LEN) {
++			e->len = cpu_to_le64(le64_to_cpu(e->len) + len);
++		} else if (e && src + len == le64_to_cpu(e->src_gpa) &&
++			   dst + len == le64_to_cpu(e->dst_gpa) &&
++			   le64_to_cpu(e->len) + len <= PVCP_MAX_LEN) {
++			e->src_gpa = cpu_to_le64(src);
++			e->dst_gpa = cpu_to_le64(dst);
++			e->len = cpu_to_le64(le64_to_cpu(e->len) + len);
++		} else {
++			if (count == limit)
++				break;
++			entries[count++] = (struct pvcp_entry) {
++				.src_gpa = cpu_to_le64(src),
++				.dst_gpa = cpu_to_le64(dst),
++				.len = cpu_to_le64(len),
++			};
++		}
++		req->bytes += len;
++	}
++	req->end = i;
++	req->n = count;
++	return i;
++}
++
++static void pv_copy_finish(struct pv_copy_pair *pairs,
++			   struct pv_copy_pending *req, bool copied, bool quarantine)
++{
++	unsigned int i;
++
++	for (i = req->first; i < req->end; i++) {
++		pairs[i].copied = pairs[i].src && copied;
++		pairs[i].quarantine = pairs[i].src && quarantine;
++		cond_resched();
++	}
++	if (!copied) {
++		totals.fallback_batches++;
++		totals.fallback_pages += req->bytes >> PAGE_SHIFT;
++	}
++}
++
++struct pv_copy_pipeline {
++	struct work_struct work;
++	struct completion done;
++	struct pv_copy_pair *pairs;
++	struct pvcp_entry *entries;
++	struct pv_copy_pending *pending;
++	unsigned int n, limit, depth;
++};
++
++static void pv_copy_pipeline_work(struct work_struct *work)
++{
++	struct pv_copy_pipeline *p = container_of(work, struct pv_copy_pipeline, work);
++	unsigned int first = 0, sent = 0, head = 0;
++	unsigned int noreclaim = memalloc_noreclaim_save();
++	u64 start;
++	int rc;
++
++	mutex_lock(&pv_copy_lock);
++	start = ktime_get_ns();
++	while (first < p->n) {
++		/* A bounded burst fits at most 64 * 48 bytes of replies. */
++		for (sent = 0, head = 0; sent < p->depth && first < p->n; ) {
++			struct pv_copy_pending *req = &p->pending[sent];
++			struct pvcp_req_hdr hdr = {
++				.magic = cpu_to_le32(PVCP_MAGIC),
++				.version = cpu_to_le16(1), .op = cpu_to_le16(1),
++			};
++
++			*req = (struct pv_copy_pending) { .first = first };
++			first = pv_copy_encode(p->pairs, p->n, p->entries, p->limit, req);
++			if (!req->n)
++				break;
++			req->seq = ++sequence;
++			hdr.seq = cpu_to_le32(req->seq);
++			hdr.n = cpu_to_le32(req->n);
++			totals.requests++;
++			totals.entries += req->n;
++			totals.bytes += req->bytes;
++			bulk.max_request_entries = max_t(u64, bulk.max_request_entries, req->n);
++			rc = pv_copy_connect();
++			if (!rc) {
++				/* A partial header/write is ambiguous too. */
++				req->submitted = true;
++				bulk.submitted_requests++;
++				bulk.max_inflight = max_t(u64, bulk.max_inflight, sent + 1);
++				rc = pv_copy_io(&hdr, sizeof(hdr), true);
++			}
++			if (!rc)
++				rc = pv_copy_io(p->entries, req->n * sizeof(*p->entries), true);
++			sent++;
++			if (rc)
++				goto broken;
++		}
++		for (head = 0; head < sent; head++) {
++			struct pv_copy_pending *req = &p->pending[head];
++			struct pvcp_resp resp;
++			unsigned int status;
++
++			rc = pv_copy_io(&resp, sizeof(resp), false);
++			if (rc || le32_to_cpu(resp.magic) != PVCP_MAGIC ||
++			    le16_to_cpu(resp.version) != 1 ||
++			    le32_to_cpu(resp.seq) != req->seq)
++				goto broken;
++			status = le16_to_cpu(resp.status);
++			if (status > 2 || (!status &&
++			    (le32_to_cpu(resp.n_done) != req->n ||
++			     le64_to_cpu(resp.bytes) != req->bytes)))
++				goto broken;
++			totals.host_wall_ns += le64_to_cpu(resp.host_wall_ns);
++			totals.host_cpu_ns += le64_to_cpu(resp.host_cpu_ns);
++			bulk.rejects += status == 1;
++			bulk.status_errors += !!status;
++			pv_copy_finish(p->pairs, req, !status, false);
++		}
++	}
++	goto out;
++broken:
++	/*
++	 * Status 1/2 proves host writes drained: only that request falls back.
++	 * EOF/short record/write failure does NOT prove DMA has stopped. Every
++	 * submitted request without a valid reply quarantines all its targets,
++	 * including the partially sent request. Unsent requests use CPU copy.
++	 * Keep one ordered connection; no reply timeout can safely cancel DMA.
++	 */
++	bulk.transport_failures++;
++	pv_copy_disconnect();
++	for (; head < sent; head++)
++		pv_copy_finish(p->pairs, &p->pending[head], false, p->pending[head].submitted);
++	while (first < p->n) {
++		struct pv_copy_pending req = { .first = first };
++
++		first = pv_copy_encode(p->pairs, p->n, p->entries, p->limit, &req);
++		if (req.n) {
++			bulk.unsent_fallback_pages += req.bytes >> PAGE_SHIFT;
++			pv_copy_finish(p->pairs, &req, false, false);
++		}
++	}
++out:
++	totals.guest_wait_ns += ktime_get_ns() - start;
++	mutex_unlock(&pv_copy_lock);
++	memalloc_noreclaim_restore(noreclaim);
++	complete(&p->done);
++}
++
+ void pv_copy_batch(struct pv_copy_pair *pairs, unsigned int n)
+ {
+ 	struct pvcp_entry *entries;
+-	unsigned int first = 0;
+-
+-	entries = kmalloc_array(PVCP_MAX_ENTRIES, sizeof(*entries), GFP_NOWAIT);
+-	if (!entries)
++	unsigned int first = 0, limit = READ_ONCE(max_entries);
++	unsigned int depth, noreclaim;
++
++	/* Acquire the pipeline queue published by inflight_store(). */
++	depth = smp_load_acquire(&inflight);
++	/* These folios are locked: allow vmalloc, but never recurse into reclaim. */
++	noreclaim = memalloc_noreclaim_save();
++	entries = kvmalloc_array(min(limit, n), sizeof(*entries), GFP_KERNEL | __GFP_NOWARN);
++	memalloc_noreclaim_restore(noreclaim);
++	if (!entries) {
++		pv_copy_array_failure();
+ 		return;
++	}
++	if (depth > 1) {
++		struct pv_copy_pipeline p = {
++			.pairs = pairs, .entries = entries, .n = n, .limit = limit, .depth = depth,
++		};
++
++		noreclaim = memalloc_noreclaim_save();
++		p.pending = kvcalloc(depth, sizeof(*p.pending), GFP_KERNEL | __GFP_NOWARN);
++		memalloc_noreclaim_restore(noreclaim);
++		if (!p.pending) {
++			pv_copy_array_failure();
++			goto out;
++		}
++		init_completion(&p.done);
++		INIT_WORK_ONSTACK(&p.work, pv_copy_pipeline_work);
++		queue_work(pv_copy_pipeline_wq, &p.work);
++		wait_for_completion(&p.done);
++		flush_work(&p.work);
++		destroy_work_on_stack(&p.work);
++		kvfree(p.pending);
++		goto out;
++	}
++
+ 	while (first < n) {
+-		unsigned int i = first, count = 0, j;
+-		u64 bytes = 0;
++		struct pv_copy_pending req = { .first = first };
++		unsigned int i, j;
+ 		bool copied = false, quarantine = false;
+ 
+-		for (; i < n; i++) {
+-			u64 src, dst, len;
+-			struct pvcp_entry *e = count ? &entries[count - 1] : NULL;
+-
+-			if (!pairs[i].src)
+-				continue;
+-			src = PFN_PHYS(folio_pfn(pairs[i].src));
+-			dst = PFN_PHYS(folio_pfn(pairs[i].dst));
+-			len = folio_size(pairs[i].src);
+-			if (e && le64_to_cpu(e->src_gpa) + le64_to_cpu(e->len) == src &&
+-			    le64_to_cpu(e->dst_gpa) + le64_to_cpu(e->len) == dst &&
+-			    le64_to_cpu(e->len) + len <= PVCP_MAX_LEN) {
+-				e->len = cpu_to_le64(le64_to_cpu(e->len) + len);
+-			} else if (e && src + len == le64_to_cpu(e->src_gpa) &&
+-				   dst + len == le64_to_cpu(e->dst_gpa) &&
+-				   le64_to_cpu(e->len) + len <= PVCP_MAX_LEN) {
+-				e->src_gpa = cpu_to_le64(src);
+-				e->dst_gpa = cpu_to_le64(dst);
+-				e->len = cpu_to_le64(le64_to_cpu(e->len) + len);
+-			} else {
+-				if (count == PVCP_MAX_ENTRIES)
+-					break;
+-				entries[count++] = (struct pvcp_entry) {
+-					.src_gpa = cpu_to_le64(src),
+-					.dst_gpa = cpu_to_le64(dst),
+-					.len = cpu_to_le64(len),
+-				};
+-			}
+-			bytes += len;
+-		}
+-		if (count)
+-			copied = pv_copy_request(entries, count, bytes,
+-						 bytes >> PAGE_SHIFT, &quarantine);
++		i = pv_copy_encode(pairs, n, entries, limit, &req);
++		if (req.n)
++			copied = pv_copy_request(entries, req.n, req.bytes,
++						req.bytes >> PAGE_SHIFT, &quarantine);
+ 		for (j = first; j < i; j++) {
+ 			pairs[j].copied = pairs[j].src && copied;
+ 			pairs[j].quarantine = pairs[j].src && quarantine;
++			cond_resched();
+ 		}
+ 		first = i;
+ 	}
+-	kfree(entries);
++out:
++	kvfree(entries);
+ }
+ 
+ static ssize_t enabled_show(struct kobject *kobj, struct kobj_attribute *attr,
+@@ -341,13 +555,107 @@
+ 			  s.fallback_pages);
+ }
+ 
++static ssize_t bulk_pages_show(struct kobject *kobj, struct kobj_attribute *attr,
++			      char *buf)
++{
++	return sysfs_emit(buf, "%u\n", READ_ONCE(bulk_pages));
++}
++
++static ssize_t bulk_pages_store(struct kobject *kobj, struct kobj_attribute *attr,
++			       const char *buf, size_t count)
++{
++	unsigned int value;
++
++	if (kstrtouint(buf, 0, &value) || (value && (value < 512 || value > 262144)))
++		return -EINVAL;
++	WRITE_ONCE(bulk_pages, value);
++	return count;
++}
++
++static ssize_t max_entries_show(struct kobject *kobj, struct kobj_attribute *attr,
++			       char *buf)
++{
++	return sysfs_emit(buf, "%u\n", READ_ONCE(max_entries));
++}
++
++static ssize_t max_entries_store(struct kobject *kobj, struct kobj_attribute *attr,
++				const char *buf, size_t count)
++{
++	unsigned int value;
++
++	if (kstrtouint(buf, 0, &value) || value < 1 || value > 65536)
++		return -EINVAL;
++	WRITE_ONCE(max_entries, value);
++	return count;
++}
++
++static ssize_t inflight_show(struct kobject *kobj, struct kobj_attribute *attr,
++			    char *buf)
++{
++	return sysfs_emit(buf, "%u\n", READ_ONCE(inflight));
++}
++
++static ssize_t inflight_store(struct kobject *kobj, struct kobj_attribute *attr,
++			     const char *buf, size_t count)
++{
++	unsigned int value;
++
++	if (kstrtouint(buf, 0, &value) || value < 1 || value > 64)
++		return -EINVAL;
++	mutex_lock(&pv_copy_config_lock);
++	if (value > 1 && !pv_copy_pipeline_wq) {
++		/*
++		 * kswapd may use the opt-in pipeline too. Its flush must have a
++		 * reclaim rescuer; retain the default serial worker unchanged.
++		 * Allocate before publishing depth, and never free on disable:
++		 * a batch that already snapped depth may still be using it.
++		 */
++		pv_copy_pipeline_wq = alloc_workqueue("pv_copy_pipeline",
++						    WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
++		if (!pv_copy_pipeline_wq) {
++			mutex_unlock(&pv_copy_config_lock);
++			return -ENOMEM;
++		}
++	}
++	/* Publish the initialized queue to batches acquiring a depth > 1. */
++	smp_store_release(&inflight, value);
++	mutex_unlock(&pv_copy_config_lock);
++	return count;
++}
++
++static ssize_t bulk_stats_show(struct kobject *kobj, struct kobj_attribute *attr,
++			      char *buf)
++{
++	ssize_t n;
++
++	mutex_lock(&pv_copy_lock);
++	n = sysfs_emit(buf,
++		      "%llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
++		      totals.requests, bulk.max_request_entries, bulk.max_inflight,
++		      bulk.array_alloc_failures, bulk.rejects, bulk.demote_calls,
++		      bulk.demote_batch_calls, bulk.last_demote_batch_calls,
++		      bulk.max_demote_batch_calls, bulk.quarantine_pages,
++		      bulk.transport_failures, bulk.status_errors,
++		      bulk.unsent_fallback_pages, bulk.submitted_requests);
++	mutex_unlock(&pv_copy_lock);
++	return n;
++}
++
+ static struct kobj_attribute enabled_attr = __ATTR_RW(enabled);
+ static struct kobj_attribute reasons_attr = __ATTR_RW(reasons);
+ static struct kobj_attribute stats_attr = __ATTR_RO(stats);
++static struct kobj_attribute bulk_pages_attr = __ATTR_RW(bulk_pages);
++static struct kobj_attribute max_entries_attr = __ATTR_RW(max_entries);
++static struct kobj_attribute inflight_attr = __ATTR_RW(inflight);
++static struct kobj_attribute bulk_stats_attr = __ATTR_RO(bulk_stats);
+ static struct attribute *pv_copy_attrs[] = {
+ 	&enabled_attr.attr,
+ 	&reasons_attr.attr,
+ 	&stats_attr.attr,
++	&bulk_pages_attr.attr,
++	&max_entries_attr.attr,
++	&inflight_attr.attr,
++	&bulk_stats_attr.attr,
+ 	NULL,
+ };
+ 
