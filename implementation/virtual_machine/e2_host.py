@@ -147,7 +147,7 @@ def proc_seconds(proc):
 
 
 class Worker:
-    def __init__(self, host, ident, role, standby):
+    def __init__(self, host, ident, role, legacy=False):
         self.host = host
         self.role = role
         self.vm = f'vm-{ident}'
@@ -159,7 +159,7 @@ class Worker:
         self.vsock = self.short / 'vsock'
         (self.directory/'api.sock').symlink_to(self.api_sock)
         self.proc = self.single = None
-        self.fd = memory(host.mib*256, host.n0*256, host.method == 2, host.sparse)
+        self.fd = None if legacy else memory(host.mib*256, host.n0*256, host.method == 2, host.sparse)
         self.cid = ident + 30
         self.seq = 0
         self.pos = 0
@@ -168,11 +168,12 @@ class Worker:
         h = self.host
         fd = str(self.fd)
         env = {k:v for k,v in os.environ.items() if not k.startswith('FC_')}
-        env.update(FC_E2_RAM_FD=fd, FC_GUEST_NODE0_BYTES=str(h.n0*MIB),
+        if self.fd is not None:
+            env.update(FC_E2_RAM_FD=fd, FC_GUEST_NODE0_BYTES=str(h.n0*MIB),
                    FC_POOL_VM_ID=self.vm, FC_E2_METHOD=str(h.method), FC_E2_CID=str(self.cid),
                    FC_E2_VSOCK=str(self.vsock), FC_E2_CONTROL=str(h.control),
                    FC_E2_STANDBY=str(int(standby)), FC_DAX_FIXED_HVA='0x400000000000')
-        if h.standalone:
+        if h.standalone and self.fd is not None:
             env['FC_E2_STANDALONE'] = '1'
             data = f'/proc/self/fd/{fd}'
             address = str(self.vsock)+'_9407'
@@ -208,11 +209,15 @@ class Worker:
         (self.directory/'fc.log').touch()
         with (self.directory/'serial.log').open('wb') as serial, (self.directory/'stderr').open('wb') as err:
             self.proc = subprocess.Popen(['setpriv','--pdeathsig','TERM','--',h.bundle/'firecracker','--no-seccomp','--api-sock',self.api_sock,
-                                         '--log-path',self.directory/'fc.log'], stdin=subprocess.PIPE,
-                                        stdout=serial,stderr=err,env=env,cwd=self.directory,pass_fds=(self.fd,))
+                                         '--level','Info','--log-path',self.directory/'fc.log'], stdin=subprocess.PIPE,
+                                        stdout=serial,stderr=err,env=env,cwd=self.directory,pass_fds=() if self.fd is None else (self.fd,))
         wait_socket(self.proc,self.api_sock)
         args = 'console=ttyS0 reboot=k panic=1 pci=off rdinit=/init nokaslr nmi_watchdog=0'
-        if h.method == 2:
+        if h.rootfs:
+            args += ' fc_rootfs=1'
+        if self.fd is None:
+            args += ' fc_legacy=1'
+        elif h.method == 2:
             args += ' movable_node'
         api(self.directory,'/machine-config','PUT',dict(vcpu_count=2,mem_size_mib=h.mib,track_dirty_pages=True))
         api(self.directory,'/boot-source','PUT',dict(kernel_image_path=str(h.bundle/'vmlinux'),
@@ -220,24 +225,20 @@ class Worker:
         if h.rootfs:
             api(self.directory,'/drives/data','PUT',dict(drive_id='data',is_root_device=False,
                 is_read_only=True,path_on_host='data.raw',io_engine='Sync'))
-        api(self.directory,'/vsock','PUT',dict(guest_cid=self.cid,uds_path=str(self.vsock)))
+        if self.fd is not None:
+            api(self.directory,'/vsock','PUT',dict(guest_cid=self.cid,uds_path=str(self.vsock)))
         self.action('InstanceStart')
-        return self.wait('E2_READY ',120)
+        return self.wait('FC_LEGACY ' if self.fd is None else 'E2_READY ',120)
 
     def wait(self, marker, timeout):
         end = time.monotonic() + timeout
-        if h.rootfs:
-            image = h.bundle / h.rootfs.format(vm=ident)
-            if not image.is_file():
-                raise FileNotFoundError(image)
-            (self.directory/'data.raw').symlink_to(image)
-        (self.directory/'fc.log').touch()
         path = self.directory/'serial.log'
         with changes(path,self.proc) as until, path.open('rb') as f:
             f.seek(self.pos)
             text = b''
             while time.monotonic() < end:
-                text += f.read()
+                block=f.read(65536)
+                text += block
                 lines = text.split(b'\n')
                 for line in lines[:-1]:
                     self.pos += len(line)+1
@@ -245,7 +246,9 @@ class Worker:
                     if line.startswith(marker):
                         return line
                 text = lines[-1]
+                if len(block)==65536: continue
                 if self.proc.poll() is not None:
+                    if f.tell() < os.fstat(f.fileno()).st_size: continue
                     break
                 until(end)
         raise RuntimeError(f'{self.vm}/{self.role} missed {marker}, see {self.directory}')
@@ -266,12 +269,18 @@ class Worker:
         self.seq += 1
         self.proc.stdin.write(f'{self.seq} {op} {payload}\n'.encode())
         self.proc.stdin.flush()
-        reply = self.wait(f'E2_DONE {self.seq} ',300)
-        return int(reply.split()[-1])
+        demote=None
+        if op in ('run','runfile','demote'):
+            row=self.wait(f'E2_DEMOTE {self.seq} ',300).split()[2:]
+            fields=('scanned','isolated','migrated','remaining','dropped','wall_ns','requests',
+                    'bytes','host_wall_ns','host_cpu_ns','fallback_pages')
+            demote=dict(zip(fields,map(int,row),strict=True))
+        rc=int(self.wait(f'E2_DONE {self.seq} ',300).split()[-1])
+        return {'rc':rc,'demote':demote} if demote is not None else rc
 
     def close(self):
         with ExitStack() as close:
-            close.callback(os.close,self.fd)
+            if self.fd is not None: close.callback(os.close,self.fd)
             if self.single: close.callback(stop,self.single)
             if self.proc:
                 close.callback(self.proc.stdin.close)
@@ -313,7 +322,7 @@ class Host:
             return pool_smoke()
         key = vm,role
         if op == 'boot':
-            w = Worker(self,vm,role,args['standby'])
+            w = Worker(self,vm,role,args.get('legacy',False))
             self.workers[key] = w
             return w.start(vm,args['standby'])
         if op == 'seal':
@@ -355,7 +364,7 @@ class Host:
             return receipts
         if op == 'stats':
             return {'fc_cpu_s':sum(proc_seconds(w.proc) for w in self.workers.values()),
-                    'daemon_cpu_s':proc_seconds(self.daemon) if self.daemon else sum(proc_seconds(w.single) for w in self.workers.values()),
+                    'daemon_cpu_s':proc_seconds(self.daemon) if self.daemon else sum(proc_seconds(w.single) for w in self.workers.values() if w.single),
                     'host_runner_cpu_s':time.process_time(), 'allocated_core_busy_s':core_seconds(),
                     'pvcopy':rpc(self.control,{'op':'stats'}) if self.daemon else {},
                     'pages':{f'{n}-{r}':page_counts(w.fd) for (n,r),w in self.workers.items()} if self.sparse else {}}

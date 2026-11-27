@@ -20,7 +20,7 @@ E2는 명령이 끝날 때 guest가 node 0의 이동 가능 페이지를 node 1�
 
 ## 부팅과 등록
 
-base42e/build-turnend/.config는 NUMA, ACPI_NUMA, VSOCKETS, VIRTIO_VSOCKETS, VIRTIO_BLK, EXT4_FS, OVERLAY_FS가 built-in이고 VIRTIO_MMIO가 꺼져 있다. 개인 복사본에서 MMIO와 CMDLINE_DEVICES를 켜고 vmlinux ELF를 만든다. vstate/memory.rs::anonymous의 고정 HVA와 단일 memslot, 30a의 MMIO SRAT/SLIT을 사용한다. guest CID 2, port 9407로 연결한다. ept_adopt.rs::devices_ok와 device_manager/persist.rs::restore_worker가 block 전용이라 vsock의 세 큐, transport, reset 및 로컬 UDS 수명도 복원해야 한다.
+base42e/build-turnend/.config는 NUMA, ACPI_NUMA, VSOCKETS, VIRTIO_VSOCKETS, VIRTIO_BLK, EXT4_FS, OVERLAY_FS가 built-in이고 VIRTIO_MMIO가 꺼져 있다. 개인 복사본에서 VIRTIO_MMIO, VIRTIO_MMIO_CMDLINE_DEVICES, MEMORY_HOTREMOVE와 0010의 PV_HANDOFF를 켜고 vmlinux ELF를 만든다. guest 6.12의 movable_node_is_enabled()에는 MEMORY_HOTREMOVE가 필요하다. 같은 config로 부팅한 TCG의 체크는 아래에 있다. vstate/memory.rs::anonymous의 고정 HVA와 단일 memslot, 30a의 MMIO SRAT/SLIT을 사용한다. guest의 로컬 CID는 VM마다 다르다. guest가 host CID 2의 port 9407로 연결한다. ept_adopt.rs::devices_ok와 device_manager/persist.rs::restore_worker가 block 전용이라 vsock의 세 큐, transport, reset 및 로컬 UDS 수명도 복원해야 한다.
 
 47c DAEMON_API.md v1을 사용한다. 파일당 고유 inode인 VM RAM fd를 guest NUMA 구간별로 나누어 한 번의 SCM_RIGHTS에 붙인다. 논리 파일은 mmap 및 PUNCH_HOLE을 구현하므로 register의 punch 가능 backing 타입 memfd를 사용한다. raw devdax 타입은 DISCARD 때 scrub만 수행한다. FC는 자신의 vsock UDS와 fd를 알고 있다. 정책은 node 1 headroom 8192 pages, E2 node 0 target 0이다. 준비된 목적지는 export 전 PV COPY를 접수하지 않는다. 출발 VM을 pause하고 daemon unregister ACK로 admitted IO를 drain한 뒤 dirty 수확·cache write-back·EPT release를 한다. 목적지의 import, queue 복원, register ACK가 끝나야 resume한다. 각 RPC는 같은 host monotonic clock으로 잰다. 단독 모드는 같은 fd, port 및 Unix listener로 한 VM씩 시험한다.
 
@@ -54,3 +54,14 @@ host별 VM 목록·active 명령 수·pool 잔량을 추적한다. trace에서 �
 bud04 실행 kernel은 6.6.0-rc6-roam-20261127, bg7 bundle의 kvm.ko vermagic은 6.6.0-rc6-niagara-lreclaim-20260923 SMP preempt mod_unload modversions다. 양쪽 stock kvm.ko.zst SHA256은 bud04 cf105115…와 bud05 d9647d0f…, boot config는 197180c9…와 8af28cb0…다. bud04의 /lib/modules/$(uname -r)/build/Module.symvers도 없다. Roam의 정확한 build tree로 module pair와 mapper를 빌드하거나 Claude가 호환 커널로 돌아가야 한다.
 
 두 host 모두 memmap=128G^0x2880000000, firmware/memmap의 Soft Reserved 범위는 0x2880000000–0x487fffffff이고 decoder0.0 크기는 0x2000000000이다. CEDT 원본, decoder start, DAX resource는 일반 계정에서 EACCES다. 동일 HPA 확정에는 root의 CEDT 및 실제 선택 장치 resource 대조가 필요하다. bud04 dax62.0/63.0 align은 2097152, bud05 기존 FC admission은 4096을 요구한다. root 사전 검사에서 module·HPA·정렬을 모두 확인한다. 두 host의 cmdline은 intel_iommu=on,sm_on을 포함한다.
+
+
+## 구현과 비특권 부팅 검증
+
+확정한 입력은 47a e2bbcda, 47b 35a1c7b, 47c 202044a다. Firecracker는 v1 register에 기존 RAM fd 하나와 같은 inode의 두 GPA 범위를 싣는다. 첫 EptAdoptClean은 vCPU pause, unregister 및 device drain 뒤 dirty epoch를 연다. 두 번째 호출은 실행 중 0010의 선택 페이지를 복사한다. export의 정지 구간에서 dirty를 다시 복사하고 node 0의 이전 EPT leaf를 제거한다. node 1의 4 KiB SPTE와 공유 EPT root를 넘긴다. packet과 slot table 양쪽에 대한 checksum, VM id, run 세대, owner와 epoch가 일치한 뒤 import한다. 출발에서 export된 root HPA와 도착에서 채택된 HPA를 실행기가 대조한다.
+
+방법 2는 47a의 낮은 boot node 1과 높은 hotplug node 0을 따른다. FC의 단일 memslot 계약 안에서 두 범위를 연속 배치한다. 512 MiB 중 node 0이 192 MiB인 구성에서 CXL은 GPA 0–320 MiB, DRAM은 320–512 MiB다. vmlinux ELF entry는 16 MiB이고 initrd의 상한은 320 MiB다. ACPI는 FC의 SYSTEM_MEM_START부터 1 MiB 아래에 쓴다. Linux mm/numa_memblks.c의 numa_clear_kernel_node_hotplug()는 초기 memblock 예약 하나로 node 전체의 hotplug를 해제한다. 이를 재현한 QEMU 공용 BIOS의 상단 예약을 TCG 검사에서는 guest의 두 SRAT 범위 밖에 둔다. 동일 guest의 node 0은 Movable 49,152쪽, 다른 zone 0쪽으로 부팅했다. 0010은 demote 직후에도 남아 있던 2쪽을 검출했다. 방법 2도 이 bitmap과 이후 dirty를 보존한다.
+
+실행기는 experiment.py fc-e2이며 host마다 e2_host.py 하나가 stdio RPC와 FC·daemon 수명을 맡는다. 커널 mapper가 source의 node 0 크기만큼 staging 용량을 잠시 예약한다. pool allocator가 다른 VM의 fault 및 다른 hand-off를 포함해 이 예약을 지킨다. 예약이 부족하면 현재 host에서 명령을 시작한다. VM별 80 MiB 주소 범위에는 EPT 16 MiB와 metadata 64 MiB가 있다. sparse table은 metadata의 +52 MiB에서 시작하는 4 MiB 안에 들어간다. 이 주소 공간 및 먼저 잡는 용량을 게스트의 실점유량과 별도로 기록한다. Host CPU와 PV 시간은 results.json 및 events.jsonl로 남긴다.
+
+bud04의 glibc는 2.35였다. 두 host에 전달할 C/C++ daemon과 probe는 정적으로 링크했다. bud04에서 확인한 두 사용자의 kernel build tree는 각각 6.12.0 및 6.6.0-rc6으로, 실행 중인 Roam 릴리스와 다르다. 장비 실행 순서와 미측정 항목은 [47d 보고서](../../.codex-runs/47d.report.md)에 있다.

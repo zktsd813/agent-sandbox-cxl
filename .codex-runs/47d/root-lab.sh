@@ -3,7 +3,7 @@
 set -euo pipefail
 stage=$1
 shift
-case $stage in guest|pool|method1|method2|two-host) ;; *) exit 2 ;; esac
+case $stage in merge|guest|pool|method1|method2|two-host) ;; *) exit 2 ;; esac
 test "$(id -u)" = 0
 [[ $(hostname -s) == bud05 || " $(hostname -I) " == *" 143.248.188.122 "* ]]
 export PYTHONDONTWRITEBYTECODE=1
@@ -29,13 +29,17 @@ shape=$("${N[@]}" python3 "$repo/harness/trace-replay/experiment.py" fc-e2 "${ar
 read -r vms pool_mib <<< "$shape"
 mkdir -p "$root"
 roles=(A)
-if [[ $stage = two-host ]]; then
-    roles+=(B)
+if [[ $stage = two-host ]]; then roles+=(B); fi
+peer_locked=0
+if [[ $stage != guest && $stage != merge ]]; then
     # Keep the peer's local shared locks on a dedicated SSH session until restore.
     printf -v lock_cmd '%q ' sudo -n bash -c 'set -eu; exec 9<"$1/lab.lock"; flock -xn 9; exec 8<"$1/quiet.lock"; flock -xn 8; echo LOCKED; cat >/dev/null' bash "$locks"
     coproc PEER_LOCK { runuser -u ijkim -- ssh -T -o BatchMode=yes bud04 "$lock_cmd"; }
     read -r -t 20 locked <&"${PEER_LOCK[0]}"
     test "$locked" = LOCKED
+    peer_locked=1
+    peer_lock_input=${PEER_LOCK[1]}
+    peer_lock_pid=$PEER_LOCK_PID
 fi
 
 precheck() {
@@ -67,7 +71,7 @@ precheck() {
     test ! -d /sys/module/e2pool
     mountpoint -q /sys/kernel/debug
     test "$(modinfo -F vermagic "$b/modules/e2pool.ko")" = "$(modinfo -F vermagic kvm)"
-    if [[ $stage != guest ]]; then
+    if [[ $stage != guest && $stage != merge ]]; then
         python3 -B "$b/configure.py" setup --dry-run --wqs 1 --engines 1 --state-file "$3/dsa.json" >&2
         python3 -B "$b/metal.py" idle --devices /dev/dax62.0 /dev/dax63.0 >&2
         for m in dax62.0 dax63.0; do
@@ -90,7 +94,7 @@ while pos<len(data):
     assert 4<=length<=len(data)-pos
     if kind==1: windows.append(struct.unpack_from('<QQ',data,pos+8))
     pos+=length
-assert windows
+assert pos==len(data)
 print('CEDT',sorted(windows))
 CEDT
         tr ' ' '\n' < /proc/cmdline | grep '^memmap='
@@ -114,7 +118,7 @@ setup() {
     for m in kvm kvm_intel; do
         test "$(cat /sys/module/$m/srcversion)" = "$(modinfo -F srcversion "$b/modules/${m/_/-}.ko")"
     done
-    if [[ $stage != guest ]]; then
+    if [[ $stage != guest && $stage != merge ]]; then
         base=$(cat /sys/bus/dax/devices/dax62.0/resource)
         bytes=$((capacity << 20))
         pages=$((bytes / 4096)); first=0; count=$pages
@@ -158,7 +162,7 @@ restore() {
 maintain() {
     local b=$1 stage=$2 state=$3 role=$4 vms=$5 capacity=$6 action=$7 seed=$8
     local mib=$((1<<20)) vm off bytes left op dev
-    [[ $stage != guest ]] || return 0
+    [[ $stage != guest && $stage != merge ]] || return 0
     case $action in
         invalidate)
             for ((off=0; off<(capacity<<20); off+=64*mib)); do
@@ -210,20 +214,33 @@ cleanup() {
     for role in "${roles[@]}"; do
         on_host "$role" restore >"$root/restore-$role.log" 2>&1 || rc=1
     done
-    if [[ $stage = two-host ]]; then
+    if ((peer_locked)); then
         exec {peer_lock_input}>&-
         wait "$peer_lock_pid" || rc=1
     fi
     chown -R ijkim:ijkim "$root" || rc=1
     exit "$rc"
 }
-if [[ $stage = two-host ]]; then peer_lock_input=${PEER_LOCK[1]}; peer_lock_pid=$PEER_LOCK_PID; fi
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
+if ((peer_locked)) && [[ $stage != two-host ]]; then
+    # Both physical hosts can see these CXL bytes. A one-host VM run only reads
+    # the peer's idle state and holds its existing lock fds. It needs no peer bundle.
+    peer_shell <<'PEER_IDLE'
+set -eu
+[[ $(hostname -s) = bud04 || " $(hostname -I) " = *" 143.248.188.22 "* ]]
+test ! -d /sys/module/e2pool
+for dev in /dev/dax62.0 /dev/dax63.0; do
+    test -c "$dev"
+    rc=0; output=$(fuser -v "$dev" 2>&1) || rc=$?
+    test "$rc" = 1 && test -z "$output" || { echo "peer DAX busy or unreadable: $dev $output" >&2; exit 1; }
+done
+PEER_IDLE
+fi
 for role in "${roles[@]}"; do on_host "$role" precheck >"$root/geometry-$role"; done
 if [[ $stage = two-host ]]; then cmp "$root/geometry-A" "$root/geometry-B"; fi
-if [[ $stage != guest ]]; then
+if [[ $stage != guest && $stage != merge ]]; then
     for role in "${roles[@]}"; do on_host "$role" maintain invalidate >"$root/invalidate-$role.log"; done
     if [[ $stage = two-host ]]; then
         on_host A maintain peer-write >"$root/canary-write.log"

@@ -26,13 +26,18 @@ bash "$v/build.sh" firecracker
 bash "$repo/.codex-runs/47d/build-guest.sh"
 cp "$v/e2pool/"{Makefile,e2pool.c} "$d/module/"
 make -s -C "$kdir" M="$d/module" modules
-make -C "$repo/experiments/pv-demote" OUT="$d/pv" -j4 fleet
+make -C "$repo/experiments/pv-demote" OUT="$d/pv-static" LDFLAGS=-static -j4 fleet
 (cd "$mods" && sha256sum --strict -c SHA256SUMS)
 cp "$mods/"{kvm.ko,kvm-intel.ko} "$d/module/e2pool.ko" "$b/modules/"
 cp "$CXL_LAB_FC_SOURCE/build/cargo_target/x86_64-unknown-linux-musl/release/firecracker" "$b/"
 cp "$d/base42e/build-turnend/vmlinux" "$b/"
 cp "$d/base42e/build-turnend/.config" "$b/guest.config"
-cp "$d/pv/"{pvcopyd,pvcopyd-fleet} "$configure" "$b/"
+cp "$d/pv-static/"{pvcopyd,pvcopyd-fleet} "$configure" "$b/"
+for bin in firecracker pvcopyd pvcopyd-fleet; do
+    if readelf -lW "$b/$bin" | grep -q 'Requesting program interpreter'; then
+        echo "$bin needs a host dynamic loader" >&2; exit 1
+    fi
+done
 cp "$v/"{e2_host,metal,handoff_bench,lab,nfs_bench,experiment_sources}.py "$b/"
 gcc -O2 -Wall -Wextra -Werror -static "$v/metal_probe.c" -o "$b/metal-probe"
 image=$(mktemp -d "$d/initrd.XXXXXXXX")

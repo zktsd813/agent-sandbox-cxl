@@ -38,3 +38,8 @@ Python의 파일 기반 계약 시험 통과와 nested VM 실행 호환성을 �
 이전 구현은 annotated tag `vm-pre-mapper-removal-20261123`에 보존했다.
 `vm-pre-ept-adopt-cleanup-20261119`, `vm-pre-cleanup-20261111`과 과거 결과·원시 자료도 유지한다.
 태그·commit은 로컬에만 두고 push하지 않는다.
+
+
+## Firecracker E2 hand-off
+
+`harness/trace-replay/experiment.py fc-e2`는 47c 공유 pv-copy daemon, 4 KiB sparse devdax pool과 두 가지 node 0 배치를 사용한다. `root-run-merge.sh`는 E2 플래그가 없는 부팅을 확인한다. [설계와 주소 배치](E2_FC_PLAN.md) · [장비 실행 순서와 판정 기준](../../.codex-runs/47d.report.md)

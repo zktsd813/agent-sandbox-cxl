@@ -7,7 +7,9 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 mount -t tmpfs tmpfs /tmp
-if [ -b /dev/vda ]; then
+if grep -qw fc_rootfs=1 /proc/cmdline; then
+    for i in $(seq 100); do [ -b /dev/vda ] && break; sleep .1; done
+    test -b /dev/vda
     mkdir -p /base /worktree /tmp/upper /tmp/work
     mount -t ext4 -o ro,noload /dev/vda /base
     mount -t overlay overlay -o lowerdir=/base,upperdir=/tmp/upper,workdir=/tmp/work /worktree
@@ -18,6 +20,16 @@ if [ -b /dev/vda ]; then
 fi
 exec </dev/ttyS0 >/dev/ttyS0 2>&1
 stty -echo
+if grep -qw fc_legacy=1 /proc/cmdline; then
+    test "$(cat /sys/devices/system/node/online)" = 0
+    test ! -e /sys/firmware/acpi/tables/SRAT
+    echo "FC_LEGACY $(uname -r) nodes=1 srat=0"
+    while read -r seq op payload; do
+        test "$op" = baseline
+        echo "E2_DONE $seq 0"
+    done
+    exit 0
+fi
 p=/sys/kernel/mm/pv_copy
 b=/sys/kernel/mm/pv_balloon
 d=/sys/kernel/mm/page_idle/demote_all
@@ -37,6 +49,10 @@ test "$(cat /sys/devices/system/node/online)" = 0-1
 test -z "$(cat /sys/devices/system/node/node1/cpulist)"
 test "$(cat /sys/devices/system/node/node0/cpulist)" = 0-1
 echo "E2_READY $(uname -r) $(cat /sys/devices/system/node/node0/cpulist)"
+demote() {
+    echo '0 1 0' > "$d"
+    echo "E2_DEMOTE $seq $(cat "$d")"
+}
 while read -r seq op payload; do
     rc=0
     case "$op" in
@@ -53,11 +69,10 @@ while read -r seq op payload; do
             else
                 sh /tmp/command || rc=$?
             fi
-            echo '0 1 0' > "$d"
-            cat "$d"
+            demote
             ;;
         proof) echo "E2_PROOF $(cat /tmp/e2-id) $(sha256sum /tmp/e2-data | cut -d' ' -f1)" ;;
-        demote) echo '0 1 0' > "$d"; cat "$d" ;;
+        demote) demote ;;
         bitmap)
             echo "$payload" > /sys/kernel/mm/pv_handoff/prepare
             echo "E2_BITMAP $(cat /sys/kernel/mm/pv_handoff/prepare)"

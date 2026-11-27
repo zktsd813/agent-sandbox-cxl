@@ -30,9 +30,11 @@ def boot(method):
     table.write_bytes(srat)
     args='mem=512M console=ttyS0 loglevel=4 panic=1 rdinit=/init nokaslr'
     if method==2: args+=' movable_node'
+    acpi=['-acpitable',f'file={table}'] if method else []
+    if not method: args+=' fc_legacy=1'
     proc=subprocess.Popen(['qemu-system-x86_64','-machine','q35,accel=tcg','-cpu','max','-nodefaults',
         '-display','none','-monitor','none','-serial','stdio','-no-reboot','-smp','2','-m','576',
-        '-kernel',kernel,'-initrd',initrd,'-acpitable',f'file={table}','-append',args],
+        '-kernel',kernel,'-initrd',initrd,*acpi,'-append',args],
         stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
     data=b''
     sent=False
@@ -43,6 +45,7 @@ def boot(method):
             block=os.read(proc.stdout.fileno(),65536)
             if not block: break
             data+=block
+            if not method and b'FC_LEGACY 6.12.119 nodes=1 srat=0' in data: break
             if not sent and b'E2_READY 6.12.119 0-1' in data:
                 proc.stdin.write(b'1 zones 0\n2 demote 0\n3 bitmap 0\n')
                 proc.stdin.flush()
@@ -52,6 +55,9 @@ def boot(method):
         proc.terminate()
         proc.wait(5)
         (area/f'm{method}.log').write_bytes(data)
+    if not method:
+        assert b'FC_LEGACY 6.12.119 nodes=1 srat=0' in data
+        return {'method':0,'nodes':1,'srat':False}
     assert b'E2_DONE 3 0' in data, (area/f'm{method}.log')
     def fields(tag):
         line=next(x for x in data.decode(errors='replace').splitlines() if x.startswith(tag+' '))
@@ -63,9 +69,10 @@ def boot(method):
         assert zones['movable'] and not zones['fixed'] and bitmap['base_pfn']>=320*256
     else:
         assert zones['fixed'] and bitmap['base_pfn']<192*256
-    return {'method':method,'zones':zones,'bitmap':bitmap}
+    line=next(x for x in data.decode().splitlines() if x.startswith('E2_DEMOTE 2 '))
+    return {'method':method,'zones':zones,'bitmap':bitmap,'demote':list(map(int,line.split()[2:]))}
 
 with open('/home/ijkim/agent-sandbox-cxl-latest/.codex-runs/quiet.lock','rb') as lock:
     fcntl.flock(lock,fcntl.LOCK_SH)
-    rows=[boot(m) for m in (1,2)]
+    rows=[boot(m) for m in (0,1,2)]
     print(json.dumps(rows,indent=2))

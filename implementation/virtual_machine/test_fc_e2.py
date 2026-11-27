@@ -4,6 +4,7 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import time
 import unittest
@@ -45,6 +46,17 @@ sys.stdin.read()
             finally:
                 host.close()
 
+    def test_serial_event_wakes_for_fragment_and_preserves_following_receipt(self):
+        with tempfile.TemporaryDirectory() as d:
+            w=object.__new__(e2_host.Worker)
+            w.directory=Path(d)
+            w.pos=0
+            with (w.directory/'serial.log').open('wb') as out:
+                prog="import os,time;os.write(1,b'E2_');time.sleep(.02);os.write(1,b'DONE 1 0\\nE2_DONE 2 0\\n')"
+                with subprocess.Popen([sys.executable,'-c',prog],stdout=out) as w.proc:
+                    self.assertEqual(w.wait('E2_DONE 1 ',5),'E2_DONE 1 0')
+                    self.assertEqual(w.wait('E2_DONE 2 ',5),'E2_DONE 2 0')
+
     def test_long_guest_command_stays_below_serial_line_limit(self):
         worker=object.__new__(e2_host.Worker)
         parts=[]
@@ -73,7 +85,7 @@ sys.stdin.read()
                     cmd=args.get('command','')
                     if cmd.startswith('echo '): self.data[vm]=[cmd.split()[1],'4a'*32]
                     if cmd=='wait': time.sleep(.15)
-                    return 0
+                    return {'rc':0,'demote':dict(migrated=8,host_wall_ns=10,fallback_pages=0)}
                 if op=='proof': return self.data[vm]
                 if op=='bitmap': return {'pages':42}
                 if op in ('send','receive'):

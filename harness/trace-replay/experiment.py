@@ -1258,7 +1258,7 @@ def fc_place(current, heavy, active, free, reserved, handoff_pages):
 
 def fc_options(argv):
     p = argparse.ArgumentParser(prog='experiment.py fc-e2',allow_abbrev=False)
-    p.add_argument('--stage',choices=['guest','pool','method1','method2','two-host'],required=True)
+    p.add_argument('--stage',choices=['merge','guest','pool','method1','method2','two-host'],required=True)
     p.add_argument('--bundle',type=Path,required=True)
     p.add_argument('--out',type=Path,required=True)
     p.add_argument('--peer-bundle',type=Path)
@@ -1278,7 +1278,7 @@ def fc_options(argv):
         a.vms = {'pool':2,'two-host':4}.get(a.stage,1)
     if not 1 <= a.vms <= 64 or (a.stage=='two-host' and (a.vms<4 or not a.peer_bundle or not a.peer_out)):
         p.error('two hosts require peer paths and at least four VMs')
-    if a.stage=='guest' and a.vms!=1:
+    if a.stage in ('merge','guest') and a.vms!=1:
         p.error('standalone smoke uses one VM')
     method = 2 if a.stage=='method2' else 1
     if a.method and a.stage!='two-host' and a.method!=method:
@@ -1330,14 +1330,19 @@ def fc_experiment(argv):
     def call(role, vm, op, **args):
         return host(role).call(op,role=role,vm=vm,**args)
     def command(role,vm,cmd,rc=0):
-        actual = call(role,vm,'serial',name='run',command=cmd)
+        result = call(role,vm,'serial',name='run',command=cmd)
+        actual=result['rc']
+        record('demote',vm=vm,host=role,cause='command',**result['demote'])
         if actual != rc:
             raise RuntimeError(f'vm {vm} command returned {actual}, expected {rc}')
+        return result['demote']
     def handoff(vm,source,dest,claimed=False):
         start = time.monotonic_ns()
         if not claimed and not call(source,vm,'reserve'):
             raise RuntimeError(f'vm {vm} has insufficient node 0 staging capacity')
-        if call(source,vm,'serial',name='demote') != 0:
+        fence=call(source,vm,'serial',name='demote')
+        record('demote',vm=vm,host=source,cause='handoff',**fence['demote'])
+        if fence['rc'] != 0:
             raise RuntimeError('guest demote_all failed')
         call(source,vm,'action',name='EptAdoptClean')
         bitmap = call(source,vm,'bitmap',shrink=a.shrink)
@@ -1350,6 +1355,10 @@ def fc_experiment(argv):
         if call(dest,vm,'proof') != hashes[vm]:
             raise RuntimeError(f'vm {vm} hash after {source} to {dest} changed')
         owner[vm] = dest
+        if not a.trace:
+            copy=command(dest,vm,'rm -f /tmp/e2-hop && dd if=/dev/zero of=/tmp/e2-hop bs=1M count=8')
+            if not copy['host_wall_ns'] or copy['migrated']<=copy['fallback_pages']:
+                raise RuntimeError(f'vm {vm} has no acknowledged PV COPY after import')
         record('handoff',vm=vm,source=source,dest=dest,bitmap=bitmap,wall_ns=elapsed,export_to_import_ns=transport_ns)
 
     try:
@@ -1360,7 +1369,7 @@ def fc_experiment(argv):
                     'python3','-B',bundle/'e2_host.py','--bundle',bundle,'--out',out,
                     '--method',a.method,'--generation',generation,'--capacity',a.pool_mib<<20,
                     '--mib',a.mib,'--n0',a.n0,'--engine',a.engine]
-            argv += ['--standalone'] if a.stage=='guest' else ['--sparse']
+            argv += ['--standalone'] if a.stage in ('merge','guest') else ['--sparse']
             if a.rootfs:
                 argv.extend(['--rootfs',a.rootfs])
             argv = list(map(str,argv))
@@ -1368,6 +1377,15 @@ def fc_experiment(argv):
                 argv=['runuser','-u','ijkim','--','ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=10','bud04',
                       shlex.join(['sudo','-n',*argv])]
             hosts[role] = FCHost(argv,a.out/f'agent-{role}.stderr')
+        if a.stage=='merge':
+            ready=call('A',0,'boot',standby=False,legacy=True)
+            if ready!='FC_LEGACY 6.12.119 nodes=1 srat=0' or call('A',0,'serial',name='baseline'):
+                raise RuntimeError(f'legacy FC boot failed {ready}')
+            result=dict(stage=a.stage,guest=ready,stats=hosts['A'].call('stats'))
+            (a.out/'results.json').write_text(json.dumps(result,indent=2)+'\n')
+            record('pass',vm_count=1,hops=0,guest=ready)
+            print(ready)
+            return
         initial_free = {p:hosts[p].call('free') for p in physical} if a.stage!='guest' else {}
         if a.stage=='pool':
             record('reuse',**host('A').call('pool'))
@@ -1386,7 +1404,8 @@ def fc_experiment(argv):
                 call(source,vm,'action',name='MemoryTier')
                 call(source,vm,'resume')
             token=f'{generation}-{vm}'
-            command(source,vm,f'echo {token} > /tmp/e2-id && dd if=/dev/urandom of=/tmp/e2-data bs=1M count=12')
+            size='bs=4096 count=1' if a.trace else 'bs=1M count=12'
+            command(source,vm,f'echo {token} > /tmp/e2-id && dd if=/dev/urandom of=/tmp/e2-data {size}')
             hashes[vm]=call(source,vm,'proof')
             if len(hashes[vm]) != 2 or hashes[vm][0]!=token or len(bytes.fromhex(hashes[vm][1]))!=32:
                 raise RuntimeError(f'vm {vm} identity/hash missing')
@@ -1492,12 +1511,12 @@ def fc_experiment(argv):
         (a.out/'results.json').write_text(json.dumps(report,indent=2)+'\n')
         if initial_free and sum(initial_free.values())!=sum(final_free.values()):
             raise RuntimeError('shared pool failed conservation across all VMs and hosts')
-        if not counters['copy_bytes'] or not counters['discard_bytes'] or counters['errors']:
+        if counters['errors'] or (not a.trace and (not counters['copy_bytes'] or not counters['discard_bytes'])):
             raise RuntimeError(f'PV COPY/DISCARD evidence failed {counters}')
         hop_count=sum(r['event']=='handoff' for r in rows)
         if len(exports)!=hop_count or imports!=exports:
             raise RuntimeError('EPT root/epoch receipts differ from acknowledged hand-offs')
-        if a.stage!='guest' and a.engine=='dsa' and any(not receipts[h]['engine_bytes']['dsa'] for h in physical):
+        if not a.trace and a.stage!='guest' and a.engine=='dsa' and any(not receipts[h]['engine_bytes']['dsa'] for h in physical):
             raise RuntimeError('no successful DSA COPY on a participating host')
         if a.stage=='two-host' and not a.trace and not hop_count:
             raise RuntimeError('builtin trace did not exercise cross-host placement')
