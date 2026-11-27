@@ -356,7 +356,7 @@ P-bg는 `trx3 run`이 command boundary에서 promotion child와 workload child�
 | E2 | 매 step demote_all, DSA, 41 bulk | off / none | guest mode, floor −1, target 0 유지 | E1과 동일 |
 | 단일 DRAM + `--pv-42` | heavy 명령 tax의 기준 실행 | on, daemon 없음 | host sampler | 없음 |
 
-42 비교의 C·E1·E2는 모두 `bulk_pages=65536 max_entries=65536 inflight=1`이다. E1/E2는 42 설정을 자동 선택한다. `grid.conditions`나 명시적 `runs` 목록에 E1/E2가 있으면 같은 계획의 C와 단일 DRAM 기준에도 `--pv-42`가 적용된다. 기존 C를 단독 실행하거나 기존 grid를 다시 돌리면 종전 설정을 쓴다. 결과 디렉터리 이름에는 42 기준, node1-full, E headroom 및 E1 setter 설정이 구별된다.
+42 비교의 C·E1·E2는 모두 `bulk_pages=8192 max_entries=8192 inflight=1`(32 MiB 단위)이다. 11-27 측정에서 32 MiB부터 bulk 효과가 포화했고(1 GiB당 0.43초), 더 크면 batch 하나가 page를 잡고 있는 시간과 pvcopyd 점유만 늘었다. 11-26 실측(runs42e)은 65536이었다. E1/E2는 42 설정을 자동 선택한다. `grid.conditions`나 명시적 `runs` 목록에 E1/E2가 있으면 같은 계획의 C와 단일 DRAM 기준에도 `--pv-42`가 적용된다. 기존 C를 단독 실행하거나 기존 grid를 다시 돌리면 종전 설정을 쓴다. 결과 디렉터리 이름에는 42 기준, node1-full, E headroom 및 E1 setter 설정이 구별된다.
 
 `--node1-full`을 주면 node 1에 `vm_mib` 전체를 배정한다. 예를 들어 `--vm-mib 2048 --node0-mib 256`은 기본 256+1792 MiB, full은 256+2048 MiB다. `result.json`의 `vm_mib`는 trace 데이터 기준 크기이고 `gpa_ram_mib`는 두 RAM 객체 크기의 합이다. grid가 만드는 단일 DRAM 기준은 원래 데이터 크기를 쓴다.
 

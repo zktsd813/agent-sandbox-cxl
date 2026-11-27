@@ -396,7 +396,7 @@
 +        expected.append((-1, "complete"))
 +        configured = [(b["idx"], b["phase"]) for b in sampler.boundaries] == expected
 +        if args.pv_condition:
-+            configured = configured and bulk == dict(bulk_pages="65536", max_entries="65536", inflight="1")
++            configured = configured and bulk == dict(bulk_pages="8192", max_entries="8192", inflight="1")
 +        if args.pv_condition in PV_ELASTIC:
 +            configured = (configured and policy.get("enabled") == "1" and policy.get("mode_node0") == "guest"
 +                          and policy.get("mode_node1") == "host" and policy.get("node0_after_demote_floor") == str(floor))

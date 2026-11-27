@@ -38,7 +38,8 @@ if [ -f $J/pv-42 ]; then
   SAMPLE_MS=100
   if [ -f $J/pv-copy ]; then
     for knob in bulk_pages max_entries inflight; do
-      case "$knob" in inflight) value=1 ;; *) value=65536 ;; esac
+      # 32 MiB per batch and request: the 11-27 sweep reached the full bulk benefit at 32 MiB.
+      case "$knob" in inflight) value=1 ;; *) value=8192 ;; esac
       echo "$value" > "$PV/$knob" || pv_fail
       read actual < "$PV/$knob" && [ "$actual" = "$value" ] || pv_fail
       echo "$knob $actual" >> $J/out/bulk-knobs.txt
