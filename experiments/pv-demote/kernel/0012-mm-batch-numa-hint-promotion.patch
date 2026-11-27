@@ -1,0 +1,734 @@
+From 49659e614ed4327114bd8b8ccd84cd3c845d5f81 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Fri, 27 Nov 2026 06:25:07 +0000
+Subject: [PATCH] mm: batch tiering hint promotions on a sleeping guest worker
+
+Restore the slow mapping at PTE and PMD hint faults after the normal
+NUMA policy and migration preparation. A single guest thread drains
+bounded per-target queues through migrate_pages and the existing PVCP
+COPY protocol. Run its sleepable stream I/O on this thread to measure
+the full guest migration CPU cost. Preserve success charges per memcg
+and destination, and drain accepted promotions across demote_all.
+
+Signed-off-by: Codex <codex@openai.com>
+---
+ mm/Makefile      |   1 +
+ mm/huge_memory.c |  17 ++-
+ mm/memory.c      |  19 ++-
+ mm/migrate.c     |  37 ++++++
+ mm/page_idle.c   |   3 +
+ mm/pv_copy.c     |  26 +++-
+ mm/pv_promote.c  | 339 +++++++++++++++++++++++++++++++++++++++++++++++
+ mm/pv_promote.h  |  24 ++++
+ 8 files changed, 454 insertions(+), 12 deletions(-)
+ create mode 100644 mm/pv_promote.c
+ create mode 100644 mm/pv_promote.h
+
+diff --git a/mm/Makefile b/mm/Makefile
+index fb6003f..01d537e 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -92,6 +92,7 @@ obj-$(CONFIG_FAILSLAB) += failslab.o
+ obj-$(CONFIG_FAIL_PAGE_ALLOC) += fail_page_alloc.o
+ obj-$(CONFIG_MEMTEST)		+= memtest.o
+ obj-$(CONFIG_MIGRATION) += migrate.o
++obj-$(CONFIG_NUMA_BALANCING) += pv_promote.o
+ obj-$(CONFIG_NUMA) += memory-tiers.o
+ obj-$(CONFIG_DEVICE_MIGRATION) += migrate_device.o
+ obj-$(CONFIG_TRANSPARENT_HUGEPAGE) += huge_memory.o khugepaged.o
+diff --git a/mm/huge_memory.c b/mm/huge_memory.c
+index 6cd88cd..eeb027e 100644
+--- a/mm/huge_memory.c
++++ b/mm/huge_memory.c
+@@ -46,6 +46,7 @@
+ #include <asm/tlb.h>
+ #include <asm/pgalloc.h>
+ #include "internal.h"
++#include "pv_promote.h"
+ #include "swap.h"
+ 
+ #define CREATE_TRACE_POINTS
+@@ -1938,7 +1939,8 @@ vm_fault_t do_huge_pmd_numa_page(struct vm_fault *vmf)
+ 	struct vm_area_struct *vma = vmf->vma;
+ 	struct folio *folio;
+ 	unsigned long haddr = vmf->address & HPAGE_PMD_MASK;
+-	int nid = NUMA_NO_NODE;
++	int nid = NUMA_NO_NODE, queued;
++	u64 cpu_start = 0;
+ 	int target_nid, last_cpupid;
+ 	pmd_t pmd, old_pmd;
+ 	bool writable = false;
+@@ -1969,6 +1971,7 @@ vm_fault_t do_huge_pmd_numa_page(struct vm_fault *vmf)
+ 
+ 	nid = folio_nid(folio);
+ 
++	cpu_start = pv_promote_fault_start(nid);
+ 	target_nid = numa_migrate_check(folio, vmf, haddr, &flags, writable,
+ 					&last_cpupid);
+ 	if (target_nid == NUMA_NO_NODE)
+@@ -1977,6 +1980,12 @@ vm_fault_t do_huge_pmd_numa_page(struct vm_fault *vmf)
+ 		flags |= TNF_MIGRATE_FAIL;
+ 		goto out_map;
+ 	}
++	queued = pv_promote_queue(folio, target_nid);
++	if (queued) {
++		if (queued < 0)
++			flags |= TNF_MIGRATE_FAIL;
++		goto out_map;
++	}
+ 	/* The folio is isolated and isolation code holds a folio reference. */
+ 	spin_unlock(vmf->ptl);
+ 	writable = false;
+@@ -1985,14 +1994,14 @@ vm_fault_t do_huge_pmd_numa_page(struct vm_fault *vmf)
+ 		flags |= TNF_MIGRATED;
+ 		nid = target_nid;
+ 		task_numa_fault(last_cpupid, nid, HPAGE_PMD_NR, flags);
+-		return 0;
++		goto out_account;
+ 	}
+ 
+ 	flags |= TNF_MIGRATE_FAIL;
+ 	vmf->ptl = pmd_lock(vma->vm_mm, vmf->pmd);
+ 	if (unlikely(!pmd_same(pmdp_get(vmf->pmd), vmf->orig_pmd))) {
+ 		spin_unlock(vmf->ptl);
+-		return 0;
++		goto out_account;
+ 	}
+ out_map:
+ 	/* Restore the PMD */
+@@ -2006,6 +2015,8 @@ vm_fault_t do_huge_pmd_numa_page(struct vm_fault *vmf)
+ 
+ 	if (nid != NUMA_NO_NODE)
+ 		task_numa_fault(last_cpupid, nid, HPAGE_PMD_NR, flags);
++out_account:
++	pv_promote_fault_end(cpu_start);
+ 	return 0;
+ }
+ 
+diff --git a/mm/memory.c b/mm/memory.c
+index 37b039c..81329a0 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -91,6 +91,7 @@
+ 
+ #include "pgalloc-track.h"
+ #include "internal.h"
++#include "pv_promote.h"
+ #include "swap.h"
+ 
+ #if defined(LAST_CPUPID_NOT_IN_PAGE_FLAGS) && !defined(CONFIG_COMPILE_TEST)
+@@ -5603,7 +5604,8 @@ static vm_fault_t do_numa_page(struct vm_fault *vmf)
+ {
+ 	struct vm_area_struct *vma = vmf->vma;
+ 	struct folio *folio = NULL;
+-	int nid = NUMA_NO_NODE;
++	int nid = NUMA_NO_NODE, queued;
++	u64 cpu_start = 0;
+ 	bool writable = false, ignore_writable = false;
+ 	bool pte_write_upgrade = vma_wants_manual_pte_write_upgrade(vma);
+ 	int last_cpupid;
+@@ -5642,6 +5644,7 @@ static vm_fault_t do_numa_page(struct vm_fault *vmf)
+ 	nid = folio_nid(folio);
+ 	nr_pages = folio_nr_pages(folio);
+ 
++	cpu_start = pv_promote_fault_start(nid);
+ 	target_nid = numa_migrate_check(folio, vmf, vmf->address, &flags,
+ 					writable, &last_cpupid);
+ 	if (target_nid == NUMA_NO_NODE)
+@@ -5650,6 +5653,12 @@ static vm_fault_t do_numa_page(struct vm_fault *vmf)
+ 		flags |= TNF_MIGRATE_FAIL;
+ 		goto out_map;
+ 	}
++	queued = pv_promote_queue(folio, target_nid);
++	if (queued) {
++		if (queued < 0)
++			flags |= TNF_MIGRATE_FAIL;
++		goto out_map;
++	}
+ 	/* The folio is isolated and isolation code holds a folio reference. */
+ 	pte_unmap_unlock(vmf->pte, vmf->ptl);
+ 	writable = false;
+@@ -5660,17 +5669,17 @@ static vm_fault_t do_numa_page(struct vm_fault *vmf)
+ 		nid = target_nid;
+ 		flags |= TNF_MIGRATED;
+ 		task_numa_fault(last_cpupid, nid, nr_pages, flags);
+-		return 0;
++		goto out_account;
+ 	}
+ 
+ 	flags |= TNF_MIGRATE_FAIL;
+ 	vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd,
+ 				       vmf->address, &vmf->ptl);
+ 	if (unlikely(!vmf->pte))
+-		return 0;
++		goto out_account;
+ 	if (unlikely(!pte_same(ptep_get(vmf->pte), vmf->orig_pte))) {
+ 		pte_unmap_unlock(vmf->pte, vmf->ptl);
+-		return 0;
++		goto out_account;
+ 	}
+ out_map:
+ 	/*
+@@ -5687,6 +5696,8 @@ static vm_fault_t do_numa_page(struct vm_fault *vmf)
+ 
+ 	if (nid != NUMA_NO_NODE)
+ 		task_numa_fault(last_cpupid, nid, nr_pages, flags);
++out_account:
++	pv_promote_fault_end(cpu_start);
+ 	return 0;
+ }
+ 
+diff --git a/mm/migrate.c b/mm/migrate.c
+index 1ee1e7f..f68f8f6 100644
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -54,6 +54,7 @@
+ 
+ #include "internal.h"
+ #include "pv_balloon.h"
++#include "pv_promote.h"
+ 
+ bool isolate_movable_page(struct page *page, isolate_mode_t mode)
+ {
+@@ -1206,6 +1207,28 @@ static void migrate_folio_done(struct folio *src,
+ 		folio_put(src);
+ }
+ 
++/* A batch may mix memcgs. Credit the owning charge on each successful
++ * folio, including the native migration shortcut for a vanished mapping.
++ */
++static void account_batch_promotion(struct folio *charged, int from, int to, int reason)
++{
++#ifdef CONFIG_NUMA_BALANCING
++	struct mem_cgroup *memcg;
++	unsigned int nr;
++
++	if (reason != MR_NUMA_MISPLACED || !pv_promote_worker())
++		return;
++	nr = folio_nr_pages(charged);
++	memcg = get_mem_cgroup_from_folio(charged);
++	count_vm_numa_events(NUMA_PAGE_MIGRATE, nr);
++	count_memcg_events(memcg, NUMA_PAGE_MIGRATE, nr);
++	if ((READ_ONCE(sysctl_numa_balancing_mode) & NUMA_BALANCING_MEMORY_TIERING) &&
++	    !node_is_toptier(from) && node_is_toptier(to))
++		mod_lruvec_state(mem_cgroup_lruvec(memcg, NODE_DATA(to)), PGPROMOTE_SUCCESS, nr);
++	mem_cgroup_put(memcg);
++#endif
++}
++
+ /* Obtain the lock on page, remove all ptes. */
+ static int migrate_folio_unmap(new_folio_t get_new_folio,
+ 		free_folio_t put_new_folio, unsigned long private,
+@@ -1222,6 +1245,7 @@ static int migrate_folio_unmap(new_folio_t get_new_folio,
+ 
+ 	if (folio_ref_count(src) == 1) {
+ 		/* Folio was freed from under us. So we are done. */
++		account_batch_promotion(src, folio_nid(src), (int)private, reason);
+ 		folio_clear_active(src);
+ 		folio_clear_unevictable(src);
+ 		/* free_pages_prepare() will clear PG_isolated. */
+@@ -1429,6 +1453,7 @@ static int migrate_folio_move(free_folio_t put_new_folio, unsigned long private,
+ out_unlock_both:
+ 	/* Both folios are still locked and dst has its migration reference. */
+ 	page_idle_record_migration(src, dst, reason);
++	account_batch_promotion(dst, folio_nid(src), folio_nid(dst), reason);
+ 	folio_unlock(dst);
+ 	set_page_owner_migrate_reason(&dst->page, reason);
+ 	/*
+@@ -2847,6 +2872,18 @@ static struct folio *alloc_misplaced_dst_folio(struct folio *src,
+ 	return dst;
+ }
+ 
++/* Queued faults have already passed the NUMA hotness/rate checks. Target
++ * headroom may have changed while they were waiting for the batch.
++ */
++struct folio *pv_promote_alloc(struct folio *src, unsigned long nid)
++{
++	if (!migrate_balanced_pgdat(NODE_DATA(nid), folio_nr_pages(src))) {
++		pv_balloon_promotion_nospace(folio_nid(src), nid, folio_nr_pages(src));
++		return NULL;
++	}
++	return alloc_misplaced_dst_folio(src, nid);
++}
++
+ /* A NULL VMA is used by deferred, unmapped page-cache promotion. */
+ static int migrate_misplaced_folio_check(struct folio *folio,
+ 		struct vm_area_struct *vma, int node)
+diff --git a/mm/page_idle.c b/mm/page_idle.c
+index 4d45c8d..c8e3d28 100644
+--- a/mm/page_idle.c
++++ b/mm/page_idle.c
+@@ -24,6 +24,7 @@
+ #include <linux/sort.h>
+ 
+ #include "demote_scan.h"
++#include "pv_promote.h"
+ 
+ #include "internal.h"
+ #include "pv_balloon.h"
+@@ -833,6 +834,7 @@ static ssize_t demote_all_store(struct kobject *kobj,
+ 		return -EINVAL;
+ 	mtc.nid = to;
+ 	mutex_lock(&turn_lock);
++	pv_promote_pause();
+ 	balloon = pv_balloon_demote_begin(from, to);
+ 	start = ktime_get_ns();
+ 	pv_copy_snapshot(&before);
+@@ -909,6 +911,7 @@ static ssize_t demote_all_store(struct kobject *kobj,
+ 		 after.fallback_pages - before.fallback_pages);
+ 	if (balloon)
+ 		pv_balloon_demote_end(from, to);
++	pv_promote_resume();
+ 	mutex_unlock(&turn_lock);
+ 	return err ? err : count;
+ }
+diff --git a/mm/pv_copy.c b/mm/pv_copy.c
+index 2b8c7c9..e7dcb89 100644
+--- a/mm/pv_copy.c
++++ b/mm/pv_copy.c
+@@ -19,6 +19,7 @@
+ #include <net/sock.h>
+ 
+ #include "pv_balloon.h"
++#include "pv_promote.h"
+ 
+ #define PVCP_MAGIC 0x50564350
+ #define PVCP_MAX_ENTRIES 1024
+@@ -105,7 +106,8 @@ void pv_copy_quarantine(struct folio *dst)
+ bool pv_copy_enabled(int reason)
+ {
+ 	return smp_load_acquire(&enabled) && reason >= 0 && reason < MR_TYPES &&
+-		(READ_ONCE(reasons) & BIT(reason));
++		((READ_ONCE(reasons) & BIT(reason)) ||
++		 (reason == MR_NUMA_MISPLACED && pv_promote_worker()));
+ }
+ 
+ void pv_copy_snapshot(struct pv_copy_stats *stats)
+@@ -188,6 +190,7 @@ static bool pv_copy_request_sync(struct pvcp_entry *entries, unsigned int n,
+ 	start = ktime_get_ns();
+ 	hdr.seq = cpu_to_le32(++sequence);
+ 	totals.requests++;
++	pv_promote_request();
+ 	totals.entries += n;
+ 	totals.bytes += bytes;
+ 	bulk.max_request_entries = max_t(u64, bulk.max_request_entries, n);
+@@ -329,7 +332,15 @@ static bool pv_copy_request(struct pvcp_entry *entries, unsigned int n,
+ 		.op = PVCP_COPY, .entries = entries, .n = n, .bytes = bytes, .pages = pages,
+ 	};
+ 
+-	pv_copy_run_work(&req);
++	/* kpromoted already has the signal/lifetime guarantees of our worker. */
++	if (pv_promote_worker()) {
++		unsigned int noreclaim = memalloc_noreclaim_save();
++
++		req.success = pv_copy_request_sync(entries, n, bytes, pages, &req.quarantine);
++		memalloc_noreclaim_restore(noreclaim);
++	} else {
++		pv_copy_run_work(&req);
++	}
+ 	*quarantine = req.quarantine;
+ 	return req.success;
+ }
+@@ -448,6 +459,7 @@ static void pv_copy_pipeline_work(struct work_struct *work)
+ 			hdr.seq = cpu_to_le32(req->seq);
+ 			hdr.n = cpu_to_le32(req->n);
+ 			totals.requests++;
++			pv_promote_request();
+ 			totals.entries += req->n;
+ 			totals.bytes += req->bytes;
+ 			bulk.max_request_entries = max_t(u64, bulk.max_request_entries, req->n);
+@@ -544,9 +556,13 @@ void pv_copy_batch(struct pv_copy_pair *pairs, unsigned int n)
+ 		}
+ 		init_completion(&p.done);
+ 		INIT_WORK_ONSTACK(&p.work, pv_copy_pipeline_work);
+-		queue_work(pv_copy_wq, &p.work);
+-		wait_for_completion(&p.done);
+-		flush_work(&p.work);
++		if (pv_promote_worker()) {
++			pv_copy_pipeline_work(&p.work);
++		} else {
++			queue_work(pv_copy_wq, &p.work);
++			wait_for_completion(&p.done);
++			flush_work(&p.work);
++		}
+ 		destroy_work_on_stack(&p.work);
+ 		kvfree(p.pending);
+ 		goto out;
+diff --git a/mm/pv_promote.c b/mm/pv_promote.c
+new file mode 100644
+index 0000000..cfbe886
+--- /dev/null
++++ b/mm/pv_promote.c
+@@ -0,0 +1,339 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <linux/kthread.h>
++#include <linux/memory-tiers.h>
++#include <linux/migrate.h>
++#include <linux/mm_inline.h>
++#include <linux/sched/cputime.h>
++#include <linux/sched/sysctl.h>
++#include <linux/sysfs.h>
++#include "internal.h"
++#include "pv_promote.h"
++
++struct promotion_queue {
++	struct list_head folios;
++	unsigned int pages;
++	unsigned long first;
++};
++
++/* Finite backlog while the previous batch waits for the daemon. */
++#define QUEUE_BATCHES 8
++static struct promotion_queue queues[MAX_NUMNODES];
++static DEFINE_SPINLOCK(queue_lock);
++static DEFINE_MUTEX(config_lock);
++static DECLARE_WAIT_QUEUE_HEAD(waiters);
++static struct task_struct *worker;
++static bool enabled, paused, account;
++static unsigned int batch_pages = 64, delay_ms = 2, retries = 1, sequence;
++static atomic64_t faults, fault_ns, queued, skipped, pending;
++static atomic64_t batches, succeeded, failed, pv_requests, retry_batches;
++static u64 stopped_cpu_ns;
++
++bool pv_promote_worker(void)
++{
++	return current == READ_ONCE(worker);
++}
++
++void pv_promote_request(void)
++{
++	if (pv_promote_worker())
++		atomic64_inc(&pv_requests);
++}
++
++u64 pv_promote_fault_start(int nid)
++{
++	if (!(READ_ONCE(account) || READ_ONCE(enabled)) || node_is_toptier(nid) ||
++	    !(READ_ONCE(sysctl_numa_balancing_mode) & NUMA_BALANCING_MEMORY_TIERING))
++		return 0;
++	atomic64_inc(&faults);
++	return task_sched_runtime(current);
++}
++
++void pv_promote_fault_end(u64 start)
++{
++	if (start)
++		atomic64_add(task_sched_runtime(current) - start, &fault_ns);
++}
++
++/* PTL still held; the caller restores the original PTE/PMD before returning.
++ * The prepare path already owns the isolation reference and NR_ISOLATED charge.
++ * Zero selects the original synchronous path. A full queue never blocks.
++ */
++int pv_promote_queue(struct folio *folio, int nid)
++{
++	struct promotion_queue *q = &queues[nid];
++	unsigned int nr = folio_nr_pages(folio);
++	bool notify = false;
++
++	if (!READ_ONCE(enabled) || node_is_toptier(folio_nid(folio)) ||
++	    !node_is_toptier(nid) ||
++	    !(READ_ONCE(sysctl_numa_balancing_mode) & NUMA_BALANCING_MEMORY_TIERING))
++		return 0;
++
++	spin_lock(&queue_lock);
++	if (paused || !enabled || q->pages >= QUEUE_BATCHES * batch_pages) {
++		spin_unlock(&queue_lock);
++		atomic64_add(nr, &skipped);
++		node_stat_sub_folio(folio, NR_ISOLATED_ANON + folio_is_file_lru(folio));
++		folio_putback_lru(folio);
++		return -EAGAIN;
++	}
++	if (!q->pages) {
++		q->first = jiffies;
++		notify = true;
++	}
++	list_add_tail(&folio->lru, &q->folios);
++	q->pages += nr;
++	atomic64_add(nr, &queued);
++	atomic64_add(nr, &pending);
++	if (notify || (q->pages >= batch_pages && q->pages - nr < batch_pages)) {
++		sequence++;
++		notify = true;
++	}
++	spin_unlock(&queue_lock);
++	if (notify)
++		wake_up(&waiters);
++	return 1;
++}
++
++static void promote_batch(struct list_head *list, int nid, unsigned int pages)
++{
++	unsigned int done = 0, attempt, limit = READ_ONCE(retries);
++	struct folio *f, *next;
++	LIST_HEAD(reject);
++
++	list_for_each_entry_safe(f, next, list, lru) {
++		if (!folio_mapped(f) || (folio_is_file_lru(f) && folio_test_dirty(f)) ||
++		    !(READ_ONCE(sysctl_numa_balancing_mode) & NUMA_BALANCING_MEMORY_TIERING))
++			list_move(&f->lru, &reject);
++	}
++	putback_movable_pages(&reject);
++	for (attempt = 0; !list_empty(list); attempt++) {
++		unsigned int moved;
++
++		if (attempt) {
++			if (attempt > limit)
++				break;
++			schedule_timeout_idle(1);
++			atomic64_inc(&retry_batches);
++		}
++		atomic64_inc(&batches);
++		migrate_pages(list, pv_promote_alloc, NULL, nid, MIGRATE_ASYNC,
++			      MR_NUMA_MISPLACED, &moved);
++		done += moved;
++	}
++	putback_movable_pages(list);
++	atomic64_add(done, &succeeded);
++	atomic64_add(pages - done, &failed);
++	atomic64_sub(pages, &pending);
++	wake_up_all(&waiters);
++}
++
++static int kpromoted(void *unused)
++{
++	int last = 0;
++
++	for (;;) {
++		unsigned int pages = 0, seq;
++		long timeout = MAX_SCHEDULE_TIMEOUT;
++		unsigned long now;
++		int i, nid = 0;
++		LIST_HEAD(list);
++
++		spin_lock(&queue_lock);
++		now = jiffies;
++		for (i = 1; i <= MAX_NUMNODES; i++) {
++			struct promotion_queue *q;
++			long left;
++
++			nid = (last + i) % MAX_NUMNODES;
++			q = &queues[nid];
++			if (!q->pages)
++				continue;
++			left = q->first + msecs_to_jiffies(delay_ms) - now;
++			if (q->pages < batch_pages && left > 0 && !paused) {
++				timeout = min(timeout, left);
++				continue;
++			}
++			do {
++				struct folio *f = list_first_entry(&q->folios, struct folio, lru);
++
++				list_move_tail(&f->lru, &list);
++				pages += folio_nr_pages(f);
++			} while (pages < batch_pages && !list_empty(&q->folios));
++			q->pages -= pages;
++			/* A short tail retains the oldest deadline and can run early. */
++			last = nid;
++			break;
++		}
++		seq = sequence;
++		spin_unlock(&queue_lock);
++		if (pages) {
++			promote_batch(&list, nid, pages);
++			cond_resched();
++			continue;
++		}
++		if (kthread_should_stop())
++			return 0;
++		wait_event_idle_timeout(waiters, kthread_should_stop() ||
++					READ_ONCE(sequence) != seq, timeout);
++	}
++}
++
++static void set_paused(bool value)
++{
++	spin_lock(&queue_lock);
++	paused = value;
++	sequence++;
++	spin_unlock(&queue_lock);
++	wake_up_all(&waiters);
++}
++
++/* Serialize the step-end snapshot with prior fault submissions. */
++void pv_promote_pause(void)
++{
++	mutex_lock(&config_lock);
++	if (worker) {
++		set_paused(true);
++		wait_event(waiters, !atomic64_read(&pending));
++	}
++}
++
++void pv_promote_resume(void)
++{
++	if (worker)
++		set_paused(false);
++	mutex_unlock(&config_lock);
++}
++
++static ssize_t enabled_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%u\n", READ_ONCE(enabled));
++}
++
++static ssize_t enabled_store(struct kobject *kobj, struct kobj_attribute *attr,
++			     const char *buf, size_t count)
++{
++	struct task_struct *task;
++	bool on;
++	int err = 0;
++
++	if (kstrtobool(buf, &on))
++		return -EINVAL;
++	mutex_lock(&config_lock);
++	if (on == enabled)
++		goto out;
++	if (on) {
++		task = kthread_run(kpromoted, NULL, "kpromoted");
++		if (IS_ERR(task)) {
++			err = PTR_ERR(task);
++			goto out;
++		}
++		get_task_struct(task);
++		WRITE_ONCE(worker, task);
++		spin_lock(&queue_lock);
++		WRITE_ONCE(enabled, true);
++		spin_unlock(&queue_lock);
++	} else {
++		spin_lock(&queue_lock);
++		WRITE_ONCE(enabled, false);
++		spin_unlock(&queue_lock);
++		set_paused(true);
++		/* kthread_stop() can cancel a newly started thread before its
++		 * entry point. First release every outstanding isolation ref.
++		 */
++		wait_event(waiters, !atomic64_read(&pending));
++		kthread_stop(worker);
++		stopped_cpu_ns += task_sched_runtime(worker);
++		put_task_struct(worker);
++		WRITE_ONCE(worker, NULL);
++		set_paused(false);
++	}
++out:
++	mutex_unlock(&config_lock);
++	return err ? err : count;
++}
++
++struct promotion_knob {
++	struct kobj_attribute attr;
++	unsigned int *value, min, max;
++};
++
++static ssize_t knob_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	struct promotion_knob *k = container_of(attr, struct promotion_knob, attr);
++
++	return sysfs_emit(buf, "%u\n", READ_ONCE(*k->value));
++}
++
++static ssize_t knob_store(struct kobject *kobj, struct kobj_attribute *attr,
++			  const char *buf, size_t count)
++{
++	struct promotion_knob *k = container_of(attr, struct promotion_knob, attr);
++	unsigned int value;
++
++	if (kstrtouint(buf, 0, &value) || value < k->min || value > k->max)
++		return -EINVAL;
++	spin_lock(&queue_lock);
++	WRITE_ONCE(*k->value, value);
++	sequence++;
++	spin_unlock(&queue_lock);
++	wake_up(&waiters);
++	return count;
++}
++
++#define KNOB(name, lo, hi) { __ATTR(name, 0600, knob_show, knob_store), &name, lo, hi }
++static struct promotion_knob batch = KNOB(batch_pages, 1, 512);
++static struct promotion_knob delay = KNOB(delay_ms, 0, 1000);
++static struct promotion_knob retry = KNOB(retries, 0, 8);
++
++static ssize_t account_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%u\n", READ_ONCE(account));
++}
++
++static ssize_t account_store(struct kobject *kobj, struct kobj_attribute *attr,
++			     const char *buf, size_t count)
++{
++	bool on;
++
++	if (kstrtobool(buf, &on))
++		return -EINVAL;
++	WRITE_ONCE(account, on);
++	return count;
++}
++
++static ssize_t stats_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	u64 cpu;
++
++	mutex_lock(&config_lock);
++	cpu = stopped_cpu_ns + (worker ? task_sched_runtime(worker) : 0);
++	mutex_unlock(&config_lock);
++	return sysfs_emit(buf, "%lld %lld %lld %lld %lld %lld %lld %lld %lld %llu %lld\n",
++			  atomic64_read(&faults), atomic64_read(&queued), atomic64_read(&skipped),
++			  atomic64_read(&succeeded), atomic64_read(&failed),
++			  atomic64_read(&pending),
++			  atomic64_read(&batches), atomic64_read(&retry_batches),
++			  atomic64_read(&pv_requests), cpu, atomic64_read(&fault_ns));
++}
++
++static struct kobj_attribute enabled_attr = __ATTR_RW(enabled);
++static struct kobj_attribute account_attr = __ATTR_RW(account);
++static struct kobj_attribute stats_attr = __ATTR_RO(stats);
++static struct attribute *promotion_attrs[] = {
++	&enabled_attr.attr, &account_attr.attr, &stats_attr.attr,
++	&batch.attr.attr, &delay.attr.attr, &retry.attr.attr, NULL
++};
++static const struct attribute_group promotion_group = {
++	.name = "pv_promote", .attrs = promotion_attrs,
++};
++
++static int __init pv_promote_init(void)
++{
++	int nid;
++
++	for (nid = 0; nid < MAX_NUMNODES; nid++)
++		INIT_LIST_HEAD(&queues[nid].folios);
++	return sysfs_create_group(mm_kobj, &promotion_group);
++}
++subsys_initcall(pv_promote_init);
+diff --git a/mm/pv_promote.h b/mm/pv_promote.h
+new file mode 100644
+index 0000000..efc6251
+--- /dev/null
++++ b/mm/pv_promote.h
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef MM_PV_PROMOTE_H
++#define MM_PV_PROMOTE_H
++
++#include <linux/mm_types.h>
++#ifdef CONFIG_NUMA_BALANCING
++struct folio *pv_promote_alloc(struct folio *src, unsigned long nid);
++int pv_promote_queue(struct folio *folio, int nid);
++bool pv_promote_worker(void);
++void pv_promote_request(void);
++void pv_promote_pause(void);
++void pv_promote_resume(void);
++u64 pv_promote_fault_start(int nid);
++void pv_promote_fault_end(u64 start);
++#else
++static inline int pv_promote_queue(struct folio *folio, int nid) { return 0; }
++static inline bool pv_promote_worker(void) { return false; }
++static inline void pv_promote_request(void) { }
++static inline void pv_promote_pause(void) { }
++static inline void pv_promote_resume(void) { }
++static inline u64 pv_promote_fault_start(int nid) { return 0; }
++static inline void pv_promote_fault_end(u64 start) { }
++#endif
++#endif
+-- 
+2.43.0
+

@@ -583,3 +583,46 @@ nice -n 19 taskset -c 24-31 numactl --membind=0   python3 "$PV/test_40.py" --tie
 TCG VM은 384/256 MiB, 2 vCPU, HMAT 119/661 ns·116G/10G, distance 14, shared memfd 두 개 모두 **host node0**, -accel tcg다. anon/shmem/ext4 각 4 MiB의 매 byte와 placement, track=0 B demotion 뒤 bitmap 미할당, track=1 node0 131,072 page 해제 중 기록 불변, node1 victim 해제의 GONE 증가, OFF/재ON 때 bitmap 보존, 실제 PFN 재사용 1,024 page, untracked node1 불변, moved/gone skip, cap, 공간 부족 후 재시도, 집합 reset, P-bg overlap을 확인한다. 40b 최종 raw evidence는 `.local/40/check40b-*`, 분석 fixture는 `.local/40/fixtures*`에 있다. 실제 patched tier.replay도 개인 snapshot에서 TCG로 실행했다(`check40b-tier/`). 이 기능 fixture는 QEMU 생성과 image/trace 입력만 작은 로컬 자료로 대체하고, production replay/CPU·mincore worker/daemon 수명/추출/parser/report를 그대로 실행한다. network는 쓰지 않고 offload engine만 host CPU로 강제해 DSA device를 열지 않는다.
 
 기존 wire LE 24/24/48 byte, CID 2/port 9407, share/GPA 검증, DSA close/drain 후 CPU fallback 및 불명확한 응답의 guest destination quarantine은 유지한다. daemon은 진행 중 강제 종료/reset하지 않는다. 기존 `kvm-dsa-smoke.sh`는 39 계열 root operator용이며 40 세션에서는 실행하지 않는다. 40에서 sudo/module/KVM/DAX/DSA device/host sysfs 쓰기/host NUMA1/push는 수행하지 않는다.
+
+## 47e
+
+명령 끝의 `demote_all`과 실행 중 NUMA hint fault 승격을 각각 전환할 수 있다. 기본값은 PFN 순회와 동기 승격이다. 두 기능은 Linux 6.12.119의 0001–0008 위에 적용하며 47b의 0010도 두 패치 앞에 적용할 수 있다. [0011 LRU scan](kernel/0011-mm-demote-lru-scan.patch) · [0012 hint promotion](kernel/0012-mm-batch-numa-hint-promotion.patch)
+
+### node 0 후보와 경계 계수
+
+`/sys/module/page_idle/parameters/demote_lru`에 1을 쓰면 각 memcg에서 출발 node의 active/inactive anon·file 목록과 MGLRU generation 목록을 순회한다. 6.12에서 mlock된 unevictable folio는 목록에 연결되지 않으므로 LRU에 드나들 때 별도 색인에 기록한다. 시험은 보통의 node 0 → 1 명령인 `echo '0 1 0' > /sys/kernel/mm/page_idle/demote_all`을 그대로 쓴다.
+
+후보는 folio head PFN으로 잠시 저장한다. 실제 처리 때 원래의 LRU·node·head 검사를 다시 거친다. mapped file과 THP의 migration, `drop_clean=1`일 때 깨끗하고 unmapped인 파일 folio의 eviction, isolate 실패와 추가 참조가 있는 페이지의 반환은 0002와 0005 경로가 맡는다. 임시 PFN 배열은 LRU 사용량에 따라 자라며 각 memcg 목록을 복사하는 동안 해당 LRU lock을 잡는다.
+
+| guest 파일 | 한 번의 읽기가 돌려주는 값 |
+|---|---|
+| `/sys/kernel/mm/page_idle/demote_all` | 직전 호출의 scanned, isolated, migrated, failed, dropped (4 KiB page), kernel wall (ns), PV 요청 수, bytes, host wall·CPU (ns), fallback page |
+| `/sys/kernel/mm/page_idle/demote_scan_work` | 직전 호출에서 검사한 PFN 수, 목록에서 방문한 head 수. LRU 모드에서는 첫 값이 재검사한 후보 수다. 배열을 늘려 다시 순회하면 방문 수에 포함한다. |
+| `/sys/kernel/mm/page_idle/demote_compare` | node 0에서 두 선택기가 공통으로 찾은 head 수, PFN에만 있는 수, LRU에만 있는 수. 정지한 workload의 검증용으로 읽으면 완전한 PFN 순회를 한 번 수행한다. |
+
+### 비동기 hint promotion
+
+`/sys/kernel/mm/pv_promote/` 아래에서 설정한다. PTE와 THP PMD fault는 커널의 hotness·rate limit과 isolate 검사를 거친 뒤 원래 매핑을 복구하고 돌아간다. VM당 `kpromoted` 하나가 목적 node별 목록을 모아 `migrate_pages(MR_NUMA_MISPLACED)`로 넘긴다. 평소에는 잠들어 있다. node별 대기열은 8개 batch 분량으로 제한하며 마지막 THP를 통째로 받는다. 포화된 후보는 LRU로 돌려보내 이후 hint에서 다시 선택할 수 있다. 실제 이주가 시작된 뒤 같은 페이지를 다시 접근하면 커널의 migration PTE 대기가 적용된다.
+
+| 파일 | 기본값 및 의미 |
+|---|---|
+| `enabled` | 0 동기, 1 비동기. 0으로 전환하거나 step의 demotion을 시작하면 앞서 수락한 작업을 비운다. |
+| `batch_pages` | 64. 범위 1–512, 단위 4 KiB page. THP는 나누지 않고 한 번에 처리한다. |
+| `delay_ms` | 2. 범위 0–1000 ms. 첫 enqueue부터 묶음을 채우기 위해 기다릴 시간이다. 이미 처리 중인 복사와 스케줄링 지연은 별도다. |
+| `retries` | 1. 범위 0–8. 첫 호출에서 남은 folio만 한 tick 쉰 뒤 다시 시도한다. |
+| `account` | 0. 1이면 동기 기준 조건에서도 slow-tier hint fault의 task CPU를 잰다. 비동기를 켜면 자동 계측한다. |
+| `stats` | 누적 slow-tier fault 수, queued·skipped·moved·failed·pending page, batch 호출 수, 그중 재시도 수, 승격용 PV COPY 요청 수, kthread CPU ns, fault task CPU ns 순서다. pending은 처리 중인 page를 포함한다. |
+
+승격 성공은 실제 migration 시 소유 memcg와 목적 node의 `pgpromote_success`에 반영한다. PV copy를 켠 E2에서는 0001의 COPY v1이 source GPA, destination GPA, byte 길이를 전달한다. 기존 pvcopyd와 47c 공유 daemon이 같은 frame을 받는다. 후보 집합과 내용은 `tcg-check.py disabled --scan lru`, 지연 중 쓰기와 실제 승격은 `tcg-check.py daemon --scan lru --hint-promote`로 검증한다. `--hint-promote sync`는 동기 기준, `--hint-promote retry`는 한 페이지의 추가 참조를 유지한 재시도 시험이다.
+
+### bud05 재현
+
+worktree 루트에서 실행한다. `single`은 bat·hugo·druid를 순서대로, `fleet`은 47c 실행기로 기본 3개 VM을 함께 돌린다. 양쪽 모두 DRAM 기준과 E2, E2-scan, E2-promote, E2-both를 실행한다. 단일·다중 VM의 trace별 총 RAM과 CXL 크기를 맞췄다. 게스트당 CXL 기본값은 1536 MiB다. `tiny`와 `tiny-fleet`은 일반 계정에서 TCG와 host node 0의 CPU 복사로 실행한다. [측정 스크립트](../../.codex-runs/47e/root-run.sh)
+
+```bash
+cd /home/ijkim/agent-sandbox-cxl-wt/47e
+sudo -n ./.codex-runs/47e/root-run.sh single
+sudo -n ./.codex-runs/47e/root-run.sh fleet
+```
+
+결과는 `/Serverless/agent-sandbox-cxl/wt47/47e/runs/`의 새 하위 디렉터리에 쓴다. `metrics.csv`의 demotion wall, QEMU vCPU schedstat, 승격 page와 fault·kthread CPU, daemon CPU, DRAM 대비 heavy tax의 정의와 이번 TCG 수치는 보고서에 있다. [47e 실험 보고서](../../.codex-runs/47e.report.md)
