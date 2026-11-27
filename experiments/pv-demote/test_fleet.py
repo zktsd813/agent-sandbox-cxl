@@ -37,6 +37,22 @@ def read_bytes(sock, n):
 
 
 class FleetTest(unittest.TestCase):
+    def test_copy_and_populate_have_independent_byte_totals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "pvcopyd.jsonl"
+            records = [dict(kind="request", bytes=2*PAGE, cpu_ns=0, t0_ns=1, t1_ns=2),
+                       dict(kind="populate", bytes=PAGE, reuse_bytes=PAGE),
+                       dict(kind="total", requests=1, bytes=2*PAGE)]
+            log.write_text("".join(json.dumps(r) + "\n" for r in records))
+            stats = log.with_name("daemon-stats.json")
+            stats.write_text(json.dumps(dict(populate_bytes=PAGE, reuse_bytes=PAGE)))
+            work = fleetreport.daemon_work(log, [], "shared")
+            self.assertEqual((work["copy_bytes"], work["populate_bytes"], work["reuse_bytes"]),
+                             (2*PAGE, PAGE, PAGE))
+            stats.write_text(json.dumps(dict(populate_bytes=2*PAGE, reuse_bytes=PAGE)))
+            with self.assertRaisesRegex(ValueError, "populate_bytes"):
+                fleetreport.daemon_work(log, [], "shared")
+
     def test_final_vcpu_exit_keeps_in_window_steps_and_exposes_full_coverage(self):
         edges = [dict(idx=idx, phase=phase, marker_ns=t, vcpu_run_ns={"7": ns})
                  for idx, phase, t, ns in [(-1, "ready", 10, 100), (0, "end", 20, 200),

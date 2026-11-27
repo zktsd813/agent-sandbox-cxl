@@ -102,6 +102,7 @@ def step_cpu(run, end_at_last_command=False):
 def daemon_work(path, windows, mode, expected_engine=None):
     total, queue = {}, []
     copy_bytes = requests = 0
+    populated = reused = 0
     service = step = engine = pop = punch = discarded = 0
     ends = [b for _,b in windows or []]
     if path.exists():
@@ -112,6 +113,9 @@ def daemon_work(path, windows, mode, expected_engine=None):
                     if total:
                         raise ValueError(f"{path}: duplicate VM totals")
                     total = r
+                if r["kind"] == "populate":
+                    populated += r["bytes"]
+                    reused += r.get("reuse_bytes", 0)
                 if r["kind"] not in ("request","discard","sync"):
                     continue
                 service += r["cpu_ns"]
@@ -140,6 +144,9 @@ def daemon_work(path, windows, mode, expected_engine=None):
         raise ValueError(f"no drained daemon totals in {path}")
     if total and (requests, copy_bytes) != (total["requests"], total["bytes"]):
         raise ValueError(f"{path}: COPY requests disagree with drained VM totals")
+    for key, logged in (("populate_bytes", populated), ("reuse_bytes", reused)):
+        if key in stats and logged != stats[key]:
+            raise ValueError(f"{path}: populate records sum to {logged} for {key}, drained stats give {stats[key]}")
     return dict(daemon_service_core_s=service/1e9,
                 step_daemon_core_s_est=step/1e9 if windows is not None else None,
                 copy_requests=requests, copy_bytes=copy_bytes, copy_total_bytes=total.get("bytes",0),
