@@ -477,6 +477,31 @@ taskset -c 0-7 nice -n 19 numactl --membind=0 python3 "$P/pvmem.py" "$OUT" --out
 | `heavy_tax_pct`, `replay_s`, `host_replay_s` | 같은 trace/image/kernel/VM 크기·vCPU 수·가속기의 DRAM 기준에서 CPU ≥ 1초인 명령의 가중 wall tax. 뒤 두 열은 각각 guest와 host의 ready–complete 초다. |
 | `vcpu_s`, `guest_kernel_s`, `pvcopyd_cpu_s`, `host_total_cpu_s` | 앞 세 열은 42 방식의 core-초. 물리 상주를 수집한 실행의 host 합계는 QEMU 전체, daemon, 이동 thread를 포함한 harness, 그 구간에 회수된 계측 자식의 CPU 합이다. `step_end_total_cpu_s`는 같은 CPU를 명령 end~post-demote마다 합산한다. vCPU와 guest CPU는 이 합계에 중복해서 더하지 않는다. |
 
+## 47a. node 0 movable(방법 2)
+
+`--pv-condition E2 --node0-movable`은 guest node 0의 DRAM 전체를 `ZONE_MOVABLE`로 부팅한다. 커널 이미지와 unmovable 할당은 guest node 1의 CXL을 쓴다. 이 조건을 E2-mov라고 한다. 플래그 기본값은 off다. E2와 E2-mov 모두 두 memfd를 `prealloc=off,share=on,policy=bind`로 열고, 명령 끝에 `demote_all 0 1`을 실행한다. E2 balloon은 node 1에만 hole을 낸다.
+
+개인 사본의 44 harness에 47a patch를 적용한다. QEMU 8.2의 q35에서는 CXL `m1`을 boot RAM(PXM 0)으로, DRAM `m0`를 cold-plug pc-dimm(PXM 1)으로 기술한다. vCPU를 전부 PXM 1에 두면 Linux가 이를 guest node 0으로 번호 매긴다. `movable_node`와 DIMM 실크기만큼의 `memmap=SIZE@GPA`를 함께 넘긴다. PXM 1이 유일한 initiator인 HMAT를 공급해 기존 DRAM/CXL 거리와 자동 demotion 대상도 보존한다. base42e의 6.12.119에 `CONFIG_MEMORY_HOTREMOVE=y`를 켜서 빌드한 이미지는 `/Serverless/agent-sandbox-cxl/wt47/47a/out/bzImage`에 있다. [harness patch](tier-ratio-47a.patch) · [부팅 및 커널 빌드 근거](../../.codex-runs/47a.report.md#부팅-구성)
+
+E2-mov는 부팅 때 zone 용량, vCPU 위치, tier 순서를 검사한다. 비교할 E2에는 `--kernel-layout`을 준다. 두 조건에 같은 guest kernel과 계측을 쓴다.
+
+| 원자료 | 내용 |
+|---|---|
+| `out/post-demote.tsv` | 기존 형식의 step 번호, node 0 free KiB, `MemTotal − MemFree` KiB |
+| `out/kernel-memory.tsv` | boot, ready, 매 post-demote, complete에서 node별 total/free, Slab, PageTables, KernelStack, anon/file KiB |
+| `out/zones.tsv` | 같은 시점의 zone별 present, managed, present − managed, per-CPU free list 수량. 단위는 4 KiB 페이지 |
+| `out/samples.tsv` | 100 ms 간격의 node별 Slab, PageTables, KernelStack을 포함한 replay 표본 |
+| `out/zoneinfo-boot.txt`, `nodes-boot.txt`, `iomem-boot.txt`, `SRAT.bin`, `dmesg.txt` | boot의 원본 zoneinfo, node meminfo, 커널 GPA, SRAT CPU affinity, zone과 tier 로그. 모두 `out/`에 있다. |
+
+bud05에서 Claude가 아래 명령을 실행하면 bat, hugo, druid 각각의 E2와 E2-mov를 KVM·DSA로 순차 측정한다. vCPU는 20–27이고, 비교 기준은 runs44의 같은 trace DRAM이다. 날짜별 결과와 표는 `/Serverless/agent-sandbox-cxl/wt47/47a/runs/` 아래에 생긴다. [실측 스크립트](../../.codex-runs/47a/root-run.sh)
+
+```bash
+cd /home/ijkim/agent-sandbox-cxl-wt/47a
+sudo bash .codex-runs/47a/root-run.sh
+```
+
+`node0mov.py`는 `runs.csv`, `placement.csv`, `summary.md`를 쓴다. DRAM의 heavy 명령을 기준으로 CPU 가중 wall tax를 구하고, replay wall, guest system time, 명령 끝 demotion의 CPU·양, CXL kernel 메모리를 표로 낸다. step별 node 0 잔여량은 원래 값과 per-CPU free list를 차감한 값을 함께 남긴다. tiny TCG에서는 E2-mov의 차감 후 잔여가 두 step에서 136·92 KiB였고 node 0의 세 kernel 카운터와 예약량이 모두 0이었다. [분석기](node0mov.py) · [TCG 결과 및 리스크](../../.codex-runs/47a.report.md)
+
 ## tier.py 제안 patch (소유 세션만 적용)
 
 `tier-ratio-40.patch`는 **39c `tier-ratio.patch`가 이미 적용된 tier.py + 소유 세션의 queue no-lock 수정** 위의 incremental patch다. 최초 요청의 preimage는 `33867af30696600026e2bac4adb4298df34d4ffee25548d80b9e7c321db8db18`이었다. 작업 중 소유 세션이 QMP socket을 짧은 /tmp 경로로 바꿨으므로 그 변경을 보존해 다시 만들었다. **40b 최종 preimage SHA256** (2026-11-25 09:36 확인):

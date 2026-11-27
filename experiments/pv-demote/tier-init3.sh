@@ -29,6 +29,41 @@ if [ -f $J/net ]; then
   for d in $(echo "$DNS" | $B tr ',' ' '); do echo "nameserver $d"; done > /etc/resolv.conf
 fi
 pv_fail() { echo SWE_PV_FAILED; $B poweroff -f; exit 1; }
+kernel_layout() {
+  [ -f "$J/kernel-layout" ] || return 0
+  $B awk -v i="$1" -v phase="$2" -v out="$J/out" '
+    BEGIN { OFS="\t" }
+    function finish_zone() {
+      if (zone!="") print i,phase,node,zone,present,managed,present-managed,pcp >> (out "/zones.tsv")
+    }
+    FILENAME == "/proc/zoneinfo" {
+      if ($1=="Node" && $3=="zone") {finish_zone(); node=$2+0; zone=$4; pcp=0}
+      if ($1=="present") present=$2
+      if ($1=="managed") managed=$2
+      if ($1=="count:") pcp+=$2
+      next
+    }
+    $1=="Node" {seen[$2]=1; mem[$2,$3]=$4}
+    END {
+      finish_zone()
+      for (n in seen) {
+        print i,phase,n,mem[n,"MemTotal:"],mem[n,"MemFree:"],mem[n,"Slab:"],mem[n,"PageTables:"],
+              mem[n,"KernelStack:"],mem[n,"AnonPages:"],mem[n,"FilePages:"] >> (out "/kernel-memory.tsv")
+        if (n==0 && phase=="post-demote")
+          print i,mem[n,"MemFree:"],mem[n,"MemTotal:"]-mem[n,"MemFree:"] >> (out "/post-demote.tsv")
+      }
+    }' /proc/zoneinfo /sys/devices/system/node/node*/meminfo || pv_fail
+}
+if [ -f "$J/kernel-layout" ]; then
+  export TRX_KERNEL_LAYOUT=1
+  $B printf 'idx\tphase\tnode\tzone\tpresent\tmanaged\treserved\tpcp_free\n' > "$J/out/zones.tsv"
+  $B printf 'idx\tphase\tnode\ttotal_kib\tfree_kib\tslab_kib\tpt_kib\tstack_kib\tanon_kib\tfile_kib\n' > "$J/out/kernel-memory.tsv"
+  $B cat /proc/zoneinfo > "$J/out/zoneinfo-boot.txt" || pv_fail
+  $B cat /sys/devices/system/node/node*/meminfo > "$J/out/nodes-boot.txt" || pv_fail
+  $B cat /proc/iomem > "$J/out/iomem-boot.txt" || pv_fail
+  $B cat /sys/firmware/acpi/tables/SRAT > "$J/out/SRAT.bin" || pv_fail
+  kernel_layout -1 boot
+fi
 PV=/sys/kernel/mm/pv_copy
 BAL=/sys/kernel/mm/pv_balloon
 BAL_GLOBALS=18
@@ -157,6 +192,17 @@ echo "$MODE" > /proc/sys/kernel/numa_balancing
   echo "thp $($B cat /sys/kernel/mm/transparent_hugepage/enabled)"
   echo "uname $($B uname -r)"
 } > $J/out/layout.txt 2>&1
+if [ -f "$J/kernel-layout" ]; then
+  read MOVABLE_MIB < "$J/kernel-layout" || pv_fail
+  if [ "$MOVABLE_MIB" -gt 0 ]; then
+    $B awk -v pages="$((MOVABLE_MIB * 256))" '$3==0 && $5>0 {
+      if ($4=="Movable" && $5==pages && $6==pages) ok++; else bad++
+    } END {exit !(ok==1 && !bad)}' "$J/out/zones.tsv" || pv_fail
+    [ "$($B cat /sys/devices/system/node/node0/cpulist)" = "$($B cat /sys/devices/system/cpu/online)" ] || pv_fail
+    $B awk '/^tier / {if ($4=="0") fast=substr($2,12); if ($4=="1") slow=substr($2,12)}
+      END {exit !(fast!="" && slow!="" && fast+0<slow+0)}' "$J/out/layout.txt" || pv_fail
+  fi
+fi
 $B cat /proc/meminfo > $J/out/meminfo-start.txt
 $B cat /proc/vmstat > $J/out/vmstat-start.txt
 read COUNT CAP < $J/meta
@@ -183,6 +229,7 @@ if [ -f $J/pv-42 ]; then
   fi
   balloon_snap -1 ready 1
 fi
+kernel_layout -1 ready
 $J/trx sample "$SAMPLE_MS" $J/out/samples.tsv &
 SAMPLER=$!
 cd "$($B cat $J/cwd)" || { echo SWE_CWD_FAILED; $B poweroff -f; }
@@ -229,8 +276,12 @@ while [ "$i" -lt "$COUNT" ]; do
     balloon_snap "$i" post-demote 0
   fi
   # Record residual node-0 use after either whole-LRU or legacy turn demotion.
-  $B awk -v i="$i" '/MemTotal:/ {t=$4} /MemFree:/ {f=$4} END {printf "%d\t%d\t%d\n",i,f,t-f}' \
-    /sys/devices/system/node/node0/meminfo >> $J/out/post-demote.tsv
+  if [ -f "$J/kernel-layout" ]; then
+    kernel_layout "$i" post-demote
+  else
+    $B awk -v i="$i" '/MemTotal:/ {t=$4} /MemFree:/ {f=$4} END {printf "%d\t%d\t%d\n",i,f,t-f}' \
+      /sys/devices/system/node/node0/meminfo >> $J/out/post-demote.tsv
+  fi
   if [ "$PROMOTE" = sync ]; then
     $J/trx promote-back "$i" "$PROMOTE_FROM" "$PROMOTE_TO" "$PROMOTE_MAX" $J/out/promote-back.tsv > /dev/null || pv_fail
     $J/trx boundary "$i" post-promote $J/out/boundaries.tsv
@@ -238,6 +289,7 @@ while [ "$i" -lt "$COUNT" ]; do
   echo "SWE_STEP_END $i"
   i=$((i + 1))
 done
+kernel_layout -1 complete
 $J/trx boundary -1 complete $J/out/boundaries.tsv
 if [ -f $J/pv-42 ]; then
   echo 'SWE_MEM_BOUNDARY -1 complete'
