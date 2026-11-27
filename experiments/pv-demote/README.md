@@ -1,5 +1,7 @@
 # Guest demotion, explicit promote-back, bulk copy와 node balloon
 
+47m의 여러 VM 실험은 `fleetvm.py --condition`으로 선택한다. 기본값은 E2다. 실행기는 전용 tier.py에 42·44·47 통합 patch를 순서대로 적용한다. [8개 조건, 검증 결과와 bud05 실행 명령](../../.codex-runs/47m.report.md)
+
 ## 42a–42e. 4 KiB node balloon
 
 0001–0005 다음에 `0006-mm-pv-balloon.patch`, `0007-mm-pv-reclaim-workqueues.patch`, `0008-mm-pv-balloon-pressure.patch`를 순서대로 적용한다. 단위는 4 KiB page다.
