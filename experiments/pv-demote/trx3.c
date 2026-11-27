@@ -386,8 +386,54 @@ static int free_map(int idx) {
   return fclose(out) != 0;
 }
 
+static int save_proc(int idx, const char *name, const char *data, int size) {
+  char path[96];
+  snprintf(path, sizeof(path), "/job/out/%s-%d", name, idx);
+  FILE *out = fopen(path, "wb");
+  if (!out) return -1;
+  int ok = fwrite(data, 1, size, out) == (size_t)size;
+  return fclose(out) || !ok ? -1 : 0;
+}
+
+static int prepare_handoff(int idx, const char *shrink) {
+  const char *zoneinfo = "/proc/zoneinfo";
+  char descriptor[1024], node[4096];
+  unsigned long rodata = 0;
+  int check = access("/job/handoff-check", F_OK) == 0;
+  if (check && slurp(zoneinfo) <= 0) return 1; /* fault in the observer buffer first */
+  if (sysfs_op("/sys/kernel/mm/pv_handoff/prepare", shrink, descriptor, sizeof(descriptor)) < 0) {
+    perror("pv_handoff/prepare"); return 1;
+  }
+  if (check) {
+    /* Same live task for both samples. Don't fork cat or allocate output
+       disk blocks between the kernel snapshot and the independent counts. */
+    if (slurp("/proc/sys/vm/stat_refresh") < 0) return 1;
+    int n = slurp("/sys/devices/system/node/node0/meminfo");
+    if (n <= 0 || (size_t)n >= sizeof(node)) return 1;
+    memcpy(node, buf, n);
+    int z = slurp(zoneinfo);
+    if (z <= 0 || (size_t)z == sizeof(buf)-1 || save_proc(idx, "zoneinfo", buf, z)
+        || save_proc(idx, "node0", node, n)) return 1;
+    /* A read-only kernel page can be checked again while the VM runs. */
+    if (slurp("/proc/iomem") <= 0) return 1;
+    for (char *line = strtok(buf, "\n"); line; line = strtok(NULL, "\n")) {
+      unsigned long lo, hi;
+      if (strstr(line, ": Kernel rodata") && sscanf(line, "%lx-%lx", &lo, &hi) == 2) {
+        unsigned long aligned = (lo + 4095) & ~4095UL;
+        if (aligned + 4095 <= hi) rodata = aligned;
+        break;
+      }
+    }
+  }
+  printf("SWE_HANDOFF %d %s", idx, descriptor);
+  if (check) printf(" check_ro_gpa=%#lx", rodata);
+  putchar('\n');
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (getenv("TRX_KERNEL_LAYOUT")) mem_fields = NM;
+  if (argc == 4 && !strcmp(argv[1], "prepare-handoff")) return prepare_handoff(atoi(argv[2]), argv[3]);
   if (argc == 3 && !strcmp(argv[1], "free-map")) return free_map(atoi(argv[2]));
   if (argc >= 2 && !strcmp(argv[1], "balloon-set")) return balloon_main(argc, argv, 1);
   if (argc >= 2 && !strcmp(argv[1], "balloon-stat")) return balloon_main(argc, argv, 0);

@@ -104,7 +104,8 @@ def migration_edges(run):
             edges[r["idx"], phase] = edge
     else:
         cpu = {(r["idx"], r["operation"]): r["guest_kernel_cpu_ns"]/NS for r in run["operations"]}
-        for op, phase, name, rows in (("demote", "post-demote", "demote_all", run["demotions"]),
+        demote_phase = "start" if "handoff" in run else "post-demote"
+        for op, phase, name, rows in (("demote", demote_phase, "demote_all", run["demotions"]),
                                       ("promote", "post-promote", "promote_back", run["promotions"])):
             for r in rows:
                 guest = cpu.get((r["idx"], name))
@@ -239,6 +240,7 @@ def summarize(run, reference):
     row["valid"] = bool(row["completed"] and run.get("qemu_rc", 0) == 0
                         and row["pv_valid"] is not False and row["pv_42_configured"] is not False
                         and run.get("host_tier", {}).get("valid", True)
+                        and run.get("handoff", {}).get("valid", True)
                         and not row["replay_issue"])
     if not row["valid"]:
         row.update(tax_valid=False, heavy_tax_pct=None)
@@ -269,7 +271,9 @@ def summarize(run, reference):
         row[field] = sum_field(demotes, field) if "host_tier" in run else None
     for field in ("pf_fixed", "exits"):
         row[f"kvm_{field}"] = counter_delta(a.get("kvm", {}), b.get("kvm", {}), field)
-    tier_events = run.get("host_tier", {}).get("events", [])
+    tier_events = list(run.get("host_tier", {}).get("events", []))
+    for handoff in run.get("handoff", {}).get("events", []):
+        tier_events.extend((handoff["depart"], handoff["return"]))
     row["residency_cpu_s"] = None
     if host_span and memory.get("residency_source"):
         reads = chain(memory["samples"], memory["boundaries"])
@@ -294,7 +298,7 @@ def summarize(run, reference):
     steps = [r for r in boundaries if r["phase"] == "post-demote"]
     row["step_end_total_cpu_s"] = sum_field(steps, "step_end_total_cpu_s") if steps else None
     series = []
-    moving = run.get("pv_condition") in ("H-bulk", "H-bulk-bg", "H-none")
+    moving = "handoff" in run or run.get("pv_condition") in ("H-bulk", "H-bulk-bg", "H-none")
     fixed_tiers = not moving and not (run.get("node1_dram") and row["node1_mib"])
     for n, tier in enumerate(TIERS):
         mib = min(row["node0_mib"], row["vm_mib"]) if n == 0 else row["node1_mib"]
@@ -358,18 +362,53 @@ def summarize(run, reference):
     return row, boundaries, commands
 
 
+def handoff_metrics(run, event, command):
+    g, down, up = event["guest"], event["depart"], event["return"]
+    idx = event["idx"]
+    edges = {r["phase"]: r.get("kvm", {}) for r in run["host_memory"]["boundaries"] if r["idx"] == idx}
+    row = dict(trace=run["name"], condition=run["pv_condition"], path=run["path"], rep=run.get("rep", 0),
+               idx=idx, valid=command["valid"], heavy=command["heavy"],
+               command_tax_pct=command["tax_pct"] if command["valid"] else None,
+               used_pages=g["pages"], used_mib=g["pages"]/256, home_chunks=g["chunks"], homes_mib=g["chunks"]*2,
+               backed_pages=down["at_target_pages"], sparse_pages=down["sparse_pages"],
+               dentries=g["dentries"], inodes=g["inodes"],
+               sreclaim_before_pages=g["sreclaim_before"], sreclaim_after_pages=g["sreclaim_after"],
+               shrink_saved_mib=(g["sreclaim_before"]-g["sreclaim_after"])/256,
+               shrink_ms=g["shrink_ns"]/1e6, shrink_core_s=g["shrink_cpu_ns"]/NS,
+               scan_ms=g["scan_ns"]/1e6, scan_core_s=g["scan_cpu_ns"]/NS,
+               pause_ms=event["pause_ns"]/1e6, pause_core_s=event["pause_cpu_ns"]/NS,
+               tcg_digest_ms=down["digest_wall_ns"]/1e6 if "digest_wall_ns" in down else None,
+               depart_move_ms=down["wall_ns"]/1e6, depart_move_core_s=down["cpu_ns"]/NS,
+               depart_pages=down["moved_pages"], depart_failed=down["failed_pages"],
+               return_ms=up["wall_ns"]/1e6, return_core_s=up["cpu_ns"]/NS,
+               release_to_return_ms=(event["return_done_ns"]-event["release_ns"])/1e6,
+               return_total_core_s=event["return_cpu_ns"]/NS,
+               return_pages=up["moved_pages"], return_failed=up["failed_pages"],
+               overlap_ms=event["overlap_ns"]/1e6, return_pf_fixed=event.get("return_pf_fixed"),
+               resume_to_return_pf_fixed=event.get("resume_to_return_pf_fixed"),
+               command_pf_fixed=counter_delta(edges["start"], edges["end"], "pf_fixed"))
+    for kind in ("slab", "pgtable", "stack", "reserved", "other"):
+        row[f"{kind}_pages"] = g[kind]
+    # bud05 request-size-20261127/sweep.csv, anon-512m-r8192-batch/warm.
+    # Host COPY only, idle WQ. FC transfers a whole home for each touched chunk.
+    for unit, mib in (("4k", down["at_target_pages"]/256), ("2m", row["homes_mib"])):
+        row[f"dsa_{unit}_est_ms"] = mib * 145.631766 / 512.1875
+        row[f"dsa_{unit}_est_core_s"] = mib * .010351993 / 512.1875
+    return row
+
+
 def report(runs, out, threshold=1.0):
     runs = [dict(r, replay_issue=replay_issue(r)) for r in runs]
     candidates = defaultdict(list)
     for run in runs:
         if run.get("pv_42_configured") is not False and not run["replay_issue"]:
-            candidates[accelerator(run), run.get("vcpus"), bool(run.get("pv_42"))].append(run)
+            candidates[accelerator(run), run.get("vcpus"), bool(run.get("nokaslr")), bool(run.get("pv_42"))].append(run)
     references = {k: pv.references(group, threshold) for k, group in candidates.items()}
-    rows, boundaries, commands = [], [], []
+    rows, boundaries, commands, handoffs = [], [], [], []
     groups = defaultdict(list)
     for run in runs:
         profile = bool(run.get("pv_42"))
-        setup = (accelerator(run), run.get("vcpus"))
+        setup = (accelerator(run), run.get("vcpus"), bool(run.get("nokaslr")))
         key = pv.identity(run)
         if key not in references.get((*setup, profile), {}):
             profile = not profile
@@ -379,6 +418,10 @@ def report(runs, out, threshold=1.0):
         rows.append(row)
         boundaries.extend(edges)
         commands.extend(faults)
+        if run.get("handoff"):
+            per_cmd = {c["idx"]: c for c in faults}
+            for event in run["handoff"]["events"]:
+                handoffs.append(handoff_metrics(run, event, per_cmd[event["idx"]]))
         groups[tuple(row[k] for k in KEYS)].append(row)
     summary = []
     for key, group in sorted(groups.items(), key=lambda pair: str(pair[0])):
@@ -395,6 +438,11 @@ def report(runs, out, threshold=1.0):
         summary.append(r)
 
     out.mkdir(parents=True, exist_ok=True)
+    handoff_path = out / "handoffs.csv"
+    if handoffs:
+        pv.write_csv(handoff_path, handoffs)
+    else:
+        handoff_path.unlink(missing_ok=True)
     for name, data in (("summary", summary), ("runs", rows), ("boundaries", boundaries), ("commands", commands)):
         pv.write_csv(out / f"{name}.csv", data)
     ident = ["trace", "condition", "node0_mib", "node1_mib"]

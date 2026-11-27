@@ -210,6 +210,12 @@ HOST_TIER=0
 if [ -f $J/host-tier ]; then
   HOST_TIER=1
   export TRX_HOST_TIER=1
+fi
+if [ -f $J/handoff ]; then
+  read SHRINK < $J/handoff || pv_fail
+  ALL=0  # The hand-off gate runs this demotion before the selected command.
+fi
+if [ "$HOST_TIER" = 1 ] || [ -f $J/handoff ]; then
   exec 3</dev/ttyS0
   $B stty -echo <&3 || pv_fail
 fi
@@ -249,7 +255,13 @@ while [ "$i" -lt "$COUNT" ]; do
     fi
     balloon_snap "$i" start 0
   fi
+  if [ -f $J/handoff ] && [ -f "$J/cmd/$n.heavy" ]; then
+    $J/trx demote-all "$i" "$ALL_FROM" "$ALL_TO" "$ALL_DROP" $J/out/demote-all.tsv > /dev/null || pv_fail
+    $J/trx prepare-handoff "$i" "$SHRINK" || pv_fail
+    export TRX_HOST_TIER=1
+  fi
   TRX_GAP_S="$gap" $J/trx run "$i" "$($B cat $J/cmd/$n.timeout)" "$J/cmd/$n.sh" || pv_fail
+  [ ! -f $J/handoff ] || unset TRX_HOST_TIER
   [ ! -f $J/pv-42 ] || balloon_snap "$i" end 0
   if [ "$i" = 0 ] && [ -f $J/fleet-align ]; then
     echo SWE_FLEET_DEMOTE
@@ -293,6 +305,9 @@ kernel_layout -1 complete
 $J/trx boundary -1 complete $J/out/boundaries.tsv
 if [ -f $J/pv-42 ]; then
   echo 'SWE_MEM_BOUNDARY -1 complete'
+  if [ -f $J/handoff ]; then
+    IFS= read -r ack <&3 && [ "$ack" = "go -1 complete" ] || pv_fail
+  fi
   balloon_snap -1 complete 0
 fi
 [ "$PROMOTE" != none ] && $B cat /sys/kernel/mm/page_idle/promote_back_records > $J/out/promote-back-records.txt

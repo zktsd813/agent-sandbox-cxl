@@ -876,8 +876,8 @@ static void write_client(struct client *c)
     }
 }
 
-enum control_op { CMD_INVALID, CMD_SET, CMD_HEADROOM, CMD_CLEAR, CMD_GET };
-static const char *const command_names[] = {"invalid", "set", "headroom", "clear", "get"};
+enum control_op { CMD_INVALID, CMD_SET, CMD_HEADROOM, CMD_CLEAR, CMD_GET, CMD_DROP_PTES };
+static const char *const command_names[] = {"invalid", "set", "headroom", "clear", "get", "tcg-drop-ptes"};
 struct command { enum control_op op; uint64_t cid, node, pages; };
 
 static bool decimal(const char *s, uint64_t *value)
@@ -893,11 +893,11 @@ static const char *parse_command(char *line, struct command *cmd)
     const char *separators = " \t\r";
     char *save = NULL, *verb = strtok_r(line, separators, &save);
     if (!verb) return "empty command";
-    for (unsigned i = CMD_SET; i <= CMD_GET; i++)
+    for (unsigned i = CMD_SET; i <= CMD_DROP_PTES; i++)
         if (!strcmp(verb, command_names[i])) cmd->op = i;
     if (cmd->op == CMD_INVALID) return "unknown command";
     if (!decimal(strtok_r(NULL, separators, &save), &cmd->cid) || cmd->cid > UINT32_MAX) return "invalid CID";
-    if (cmd->op != CMD_GET &&
+    if (cmd->op != CMD_GET && cmd->op != CMD_DROP_PTES &&
         (!decimal(strtok_r(NULL, separators, &save), &cmd->node) || cmd->node >= PVCP_MAX_NODES))
         return "invalid node";
     if ((cmd->op == CMD_SET || cmd->op == CMD_HEADROOM) &&
@@ -914,6 +914,16 @@ static void control_reply(struct control_client *c, char *line)
         index = vm_index(cmd.cid);
         if (index < 0) error = "unknown CID";
     }
+    if (!error && cmd.op == CMD_DROP_PTES) {
+        /* Unprivileged TCG MOVE cannot migrate a multiply mapped page.
+         * Drop this CPU daemon's PTEs while the VM is stopped. MAP_SHARED
+         * shmem keeps the bytes. This control runs between wire requests. */
+        struct vm *vm = &vms[index];
+        if (dsa || populate_all) error = "requires lazy CPU mappings";
+        for (unsigned i = 0; !error && i < vm->nmap; i++)
+            if (madvise(vm->maps[i].ptr, vm->maps[i].len, MADV_DONTNEED))
+                error = strerror(errno);
+    }
     c->sent = c->reply_len = 0;
     if (error) {
         c->reply_len = snprintf(c->output, sizeof(c->output), "err %s\n", error);
@@ -928,7 +938,7 @@ static void control_reply(struct control_client *c, char *line)
                         "%u %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %s\n", i,
                         node->free_pages, node->held_pages, node->total_pages, node_target(node), modes[node->mode]);
             }
-        } else {
+        } else if (cmd.op != CMD_DROP_PTES) {
             struct balloon_node *node = &vm->nodes[cmd.node];
             node->mode = cmd.op == CMD_SET ? TARGET_SET : cmd.op == CMD_HEADROOM ? TARGET_HEADROOM : TARGET_NONE;
             node->rule_pages = cmd.pages;
