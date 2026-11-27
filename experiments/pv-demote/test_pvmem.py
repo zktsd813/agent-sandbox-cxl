@@ -134,6 +134,36 @@ class MemoryTest(unittest.TestCase):
         self.assertTrue(all(e["dram_retained_minus_host_gib"] == 0 for e in edges))
         self.assertEqual((r["inflate_calls"], r["deflate_s"], r["discard_bytes"]), (0, 0, 0))
 
+    def test_host_move_with_constant_inode_sizes(self):
+        run = copy.deepcopy(self.elastic)
+        run.update(condition="H-bulk", pv_condition="H-bulk", demotions=[], operations=[])
+        memory = run["host_memory"]
+        memory["residency_source"] = "numa_maps"
+        for sample in memory["samples"] + memory["boundaries"]:
+            t = sample["t_ns"] - OFFSET
+            migrated = t * G // S
+            sample.update(n0_bytes=4*G, n1_bytes=4*G, residency_cpu_ns=0,
+                          residency={"m0": {"0": 4*G-migrated, "2": migrated}, "m1": {"0": 0, "2": 4*G}})
+        memory["boundaries"][0]["kvm"] = dict(pf_fixed=100, exits=300)
+        memory["boundaries"][-1]["kvm"] = dict(pf_fixed=105, exits=320)
+        event = dict(idx=0, op="demote", wall_ns=S//2, cpu_ns=S//4, moved_pages=100, failed_pages=0,
+                     guest_free_pages=80, free_resident_pages=70, free_moved_pages=60)
+        run["host_tier"] = dict(valid=True, events=[event, dict(event, idx=1, op="promote")], free_scan=[])
+        row, edges, _ = self.summary(run)
+        self.assertAlmostEqual(row["dram_host_gib_s"], 8)
+        self.assertAlmostEqual(row["cxl_host_gib_s"], 24)
+        self.assertAlmostEqual(row["cxl_host_avg_gib"], 6)
+        self.assertEqual((row["cxl_host_max_gib"], row["cxl_source"]), (8, "numa_maps"))
+        self.assertEqual((row["demote_wall_s"], row["promote_cpu_s"], row["free_moved_pages"]), (.5, .25, 60))
+        self.assertEqual((row["kvm_pf_fixed"], row["kvm_exits"]), (5, 20))
+        self.assertTrue(any(e.get("move_op") == "demote" and e["free_resident_pages"] == 70 for e in edges))
+        del memory["boundaries"][-1]["kvm"]
+        for sample in memory["samples"] + memory["boundaries"]:
+            sample.pop("residency")
+        row, _, _ = self.summary(run)
+        self.assertIsNone(row["kvm_pf_fixed"])
+        self.assertIsNone(row["dram_host_gib_s"])  # an H inode's blocks have no tier label
+
     def test_missing_coverage_and_identity(self):
         r = copy.deepcopy(self.elastic)
         memory = r["host_memory"]

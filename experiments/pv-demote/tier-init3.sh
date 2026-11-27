@@ -157,10 +157,21 @@ echo "$MODE" > /proc/sys/kernel/numa_balancing
 $B cat /proc/meminfo > $J/out/meminfo-start.txt
 $B cat /proc/vmstat > $J/out/vmstat-start.txt
 read COUNT CAP < $J/meta
+HOST_TIER=0
+if [ -f $J/host-tier ]; then
+  HOST_TIER=1
+  export TRX_HOST_TIER=1
+  exec 3</dev/ttyS0
+  $B stty -echo <&3 || pv_fail
+fi
 $J/trx hz > $J/out/clock-ticks.txt
 $J/trx boundary -1 ready $J/out/boundaries.tsv
 if [ -f $J/pv-42 ]; then
   echo 'SWE_MEM_BOUNDARY -1 ready'
+  if [ "$HOST_TIER" = 1 ]; then
+    IFS= read -r ranges <&3 || pv_fail
+    echo "$ranges" > $J/hosttier-map
+  fi
   balloon_snap -1 ready 1
 fi
 $J/trx sample "$SAMPLE_MS" $J/out/samples.tsv &
@@ -174,7 +185,7 @@ i=0
 while [ "$i" -lt "$COUNT" ]; do
   n=$($B printf '%03d' "$i")
   gap=$($B cat $J/cmd/$n.gap)
-  $J/trx wait "$gap" || pv_fail
+  if [ "$HOST_TIER" = 0 ]; then $J/trx wait "$gap" || pv_fail; fi
   if [ -f $J/pv-42 ]; then
     balloon_snap "$i" pre-command 0
     if [ "$PV_BALLOON" = 1 ] && [ "$PV_BALLOON_NODE0_FLOOR" -ge 0 ]; then
@@ -194,9 +205,14 @@ while [ "$i" -lt "$COUNT" ]; do
     # only after heavy commands (cmd/NNN.heavy): the turn spans everything since the previous heavy command
     [ -f $J/cmd/$n.heavy ] && $J/trx turn "$i" 1 $J/out/turns.tsv > /dev/null
   elif [ "$TURN" != 0 ]; then $J/trx turn "$i" "$TURN" $J/out/turns.tsv > /dev/null; fi
+  if [ "$HOST_TIER" = 1 ]; then
+    $J/trx free-map "$i" || pv_fail
+    echo "SWE_MEM_BOUNDARY $i post-demote"
+    IFS= read -r ack <&3 && [ "$ack" = "go $i post-demote" ] || pv_fail
+  fi
   $J/trx boundary "$i" post-demote $J/out/boundaries.tsv
   if [ -f $J/pv-42 ]; then
-    echo "SWE_MEM_BOUNDARY $i post-demote"
+    [ "$HOST_TIER" = 1 ] || echo "SWE_MEM_BOUNDARY $i post-demote"
     balloon_snap "$i" post-demote 0
   fi
   # Record residual node-0 use after either whole-LRU or legacy turn demotion.

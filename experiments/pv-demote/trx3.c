@@ -17,7 +17,9 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/kernel-page-flags.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -333,7 +335,57 @@ static int wait_gap(const char *text) {
   return result ? 1 : 0;
 }
 
+/* Bitmap indices are m0 RAMBlock offsets, including across the PCI hole. Reading
+   kpageflags inspects struct page; it does not fault the free guest frames in. */
+static int free_map(int idx) {
+  struct timespec cpu0, cpu1;
+  long long start = now_ns(), before[NM], after[NM];
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu0);
+  FILE *map = fopen("/job/hosttier-map", "r");
+  int fd = open("/proc/kpageflags", O_RDONLY);
+  unsigned long pages, pfn, count, offset;
+  if (!map || fd < 0 || fscanf(map, "%lu", &pages) != 1 || !pages) return 1;
+  size_t bytes = (pages + 7) / 8;
+  unsigned char *bits = calloc(bytes, 1);
+  if (!bits) return 1;
+  nodemem(0, before);
+  int fields;
+  while ((fields = fscanf(map, "%lu %lu %lu", &pfn, &count, &offset)) == 3) {
+    if (offset > pages || count > pages - offset) return 1;
+    while (count) {
+      uint64_t flags[4096];
+      size_t n = count < 4096 ? count : 4096;
+      size_t size = n * sizeof(*flags);
+      if (pread(fd, flags, size, pfn * sizeof(*flags)) != (ssize_t)size) return 1;
+      for (size_t i = 0; i < n; i++)
+        if (flags[i] & (1UL << KPF_BUDDY))
+          bits[(offset + i) / 8] |= 1U << ((offset + i) % 8);
+      offset += n;
+      pfn += n;
+      count -= n;
+    }
+  }
+  if (fields != EOF || ferror(map)) return 1;
+  fclose(map);
+  close(fd);
+  nodemem(0, after);
+  char path[80];
+  snprintf(path, sizeof(path), "/job/out/free-%d.bin", idx);
+  FILE *out = fopen(path, "wb");
+  if (!out || fwrite(bits, 1, bytes, out) != bytes || fclose(out)) return 1;
+  free(bits);
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu1);
+  long long cpu_ns = (cpu1.tv_sec - cpu0.tv_sec) * 1000000000LL + cpu1.tv_nsec - cpu0.tv_nsec;
+  out = fopen("/job/out/free-scan.tsv", "a+");
+  if (!out) return 1;
+  if (!fseek(out, 0, SEEK_END) && !ftell(out))
+    fprintf(out, "idx\tmemfree_before_kib\tmemfree_after_kib\twall_ns\tcpu_ns\n");
+  fprintf(out, "%d\t%lld\t%lld\t%lld\t%lld\n", idx, before[0], after[0], now_ns()-start, cpu_ns);
+  return fclose(out) != 0;
+}
+
 int main(int argc, char **argv) {
+  if (argc == 3 && !strcmp(argv[1], "free-map")) return free_map(atoi(argv[2]));
   if (argc >= 2 && !strcmp(argv[1], "balloon-set")) return balloon_main(argc, argv, 1);
   if (argc >= 2 && !strcmp(argv[1], "balloon-stat")) return balloon_main(argc, argv, 0);
   if (argc == 3 && !strcmp(argv[1], "wait")) return wait_gap(argv[2]);
@@ -376,6 +428,16 @@ int main(int argc, char **argv) {
   }
   int idx = atoi(argv[2]);
   int timeout = atoi(argv[3]);
+  int host_tier = getenv("TRX_HOST_TIER") != NULL;
+  if (host_tier) {
+    char reply[64], expected[64];
+    FILE *tty = fopen("/dev/ttyS0", "r");
+    printf("SWE_CMD_START %d\n", idx);
+    fflush(stdout);
+    snprintf(expected, sizeof(expected), "go %d start\n", idx);
+    if (!tty || !fgets(reply, sizeof(reply), tty) || strcmp(reply, expected)) return 1;
+    fclose(tty);
+  }
   long long v0[NV], v1[NV], m0[2][NM], m1[2][NM], cpu0[NC], cpu1[NC];
   cpu_ticks(cpu0);
   vmstat(v0);
@@ -385,8 +447,10 @@ int main(int argc, char **argv) {
   char outpath[64];
   snprintf(outpath, sizeof(outpath), "/job/out/%03d.out", idx);
   boundary(idx, "start", "/job/out/boundaries.tsv");
-  printf("SWE_CMD_START %d\n", idx);
-  fflush(stdout);
+  if (!host_tier) {
+    printf("SWE_CMD_START %d\n", idx);
+    fflush(stdout);
+  }
   long long t0 = now_ns();
   /* P-bg starts at the command boundary, rather than in the preceding LLM
      wait. The parent fences it before the next demotion/reset of the set. */

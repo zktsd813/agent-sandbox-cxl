@@ -12,7 +12,8 @@ import pvreport as pv
 GIB = 1 << 30
 NS = 1_000_000_000
 TIERS = ("dram", "cxl")
-KEYS = ("trace", "condition", "vm_mib", "node0_mib", "node1_mib", "trace_sha256", "image", "gap_cap", "kernel_id")
+KEYS = ("trace", "condition", "vm_mib", "node0_mib", "node1_mib", "trace_sha256", "image",
+        "gap_cap", "kernel_id", "accelerator", "vcpus")
 BALLOON = ("inflate_calls", "inflate_pages", "inflate_ns", "deflate_calls", "deflate_pages", "deflate_ns")
 GUEST_FAILURE = re.compile(r"^(?:\d+\t)?(?:SWE_[^\[]*)?\[\s*\d+\.\d+\]\s+"
                            r"(?:BUG:|Kernel panic|general protection fault|trx\[\d+\]: segfault at|"
@@ -32,6 +33,17 @@ def replay_issue(run):
                     if GUEST_FAILURE.match(line):
                         return line.strip()
     return None
+
+
+def accelerator(run):
+    if run.get("accelerator"):
+        return run["accelerator"]
+    threads = run.get("host", {}).get("vcpu_at_ready", {}).get("threads", {})
+    for thread in threads.values():
+        name = thread.get("comm", "")
+        if name.endswith(("/KVM", "/TCG")):
+            return name.split("/")[-1].lower()
+    return "unknown"
 
 
 def host_series(run, memory, node):
@@ -57,6 +69,69 @@ def window(rows):
     if "t_ns" in ready and "t_ns" in complete and complete["t_ns"] > ready["t_ns"]:
         return ready["t_ns"], complete["t_ns"]
     return None
+
+
+def physical_series(memory, host_node, events):
+    """The same backend can contribute to both host nodes in a single sample."""
+    points = {}
+    observations = [(r["t_ns"], r.get("residency")) for r in
+                    chain(memory.get("samples", []), memory.get("boundaries", []))]
+    observations.extend((r["after_ns"], r["after"]) for r in events if "after_ns" in r)
+    for t, backends in observations:
+        if backends:
+            points[t] = sum(nodes[str(host_node)] for nodes in backends.values()) / GIB
+    return sorted(points.items())
+
+
+def migration_edges(run):
+    """Per-operation wall and core-seconds. Keep the CPU components available."""
+    edges = {}
+    if "host_tier" in run:
+        scans = {s["idx"]: s for s in run["host_tier"]["free_scan"]}
+        for r in run["host_tier"]["events"]:
+            phase = "post-demote" if r["op"] == "demote" else "start"
+            edge = dict(move_op=r["op"], move_wall_s=r["wall_ns"]/NS, move_cpu_s=r["cpu_ns"]/NS,
+                        moved_pages=r["moved_pages"], failed_pages=r["failed_pages"],
+                        pause_wall_s=r.get("pause_wall_ns", 0)/NS)
+            if r["op"] == "demote":
+                scan = scans.get(r["idx"], {})
+                for field in ("guest_free_pages", "free_resident_pages", "free_moved_pages"):
+                    edge[field] = r.get(field)
+                for field in ("cpu_ns", "wall_ns"):
+                    edge["free_scan_" + field.replace("_ns", "_s")] = scan[field]/NS if field in scan else None
+            elif "overlap_ns" in r:
+                edge["promote_overlap_s"] = r["overlap_ns"]/NS
+            edges[r["idx"], phase] = edge
+    else:
+        cpu = {(r["idx"], r["operation"]): r["guest_kernel_cpu_ns"]/NS for r in run["operations"]}
+        for op, phase, name, rows in (("demote", "post-demote", "demote_all", run["demotions"]),
+                                      ("promote", "post-promote", "promote_back", run["promotions"])):
+            for r in rows:
+                guest = cpu.get((r["idx"], name))
+                daemon = r["pv_host_cpu_ns"]/NS if "pv_host_cpu_ns" in r else None
+                edges[r["idx"], phase] = dict(move_op=op, move_wall_s=r["guest_wall_ns"]/NS,
+                    moved_pages=r["migrated"], failed_pages=r.get("failed"),
+                    guest_caller_sys_s=guest, daemon_copy_cpu_s=daemon,
+                    move_cpu_s=guest+daemon if guest is not None and daemon is not None else None)
+    return edges
+
+
+def sum_field(rows, field):
+    return sum(r[field] for r in rows) if all(r.get(field) is not None for r in rows) else None
+
+
+def counter_delta(first, last, key):
+    a, b = first.get(key), last.get(key)
+    return b - a if a is not None and b is not None and b >= a else None
+
+
+def host_cpu(first, last, hz):
+    # Live QEMU and daemon ticks, the harness (including the mover), and reaped helpers.
+    ticks = [counter_delta(first, last, key) for key in ("qemu_ticks", "daemon_ticks")]
+    harness = counter_delta(first, last, "harness_cpu_ns")
+    helpers = counter_delta(first, last, "reaped_child_cpu_s")
+    if hz and None not in (*ticks, harness, helpers):
+        return sum(ticks)/hz + harness/NS + helpers
 
 
 def memory_stats(points, span):
@@ -157,17 +232,21 @@ def summarize(run, reference):
             "rep", "completed", "pv_valid", "heavy_tax_pct", "tax_valid", "replay_s", "path")
     row = {k: previous[k] for k in keep}
     row["condition"] = run["condition"]
+    row["accelerator"], row["vcpus"] = accelerator(run), run.get("vcpus")
     row["node1_mib"] = run.get("node1_mib", max(0, run["vm_mib"] - run["node0_mib"]))
     row["pv_42_configured"] = run.get("pv_42_configured")
     row["replay_issue"] = run["replay_issue"] if "replay_issue" in run else replay_issue(run)
     row["valid"] = bool(row["completed"] and run.get("qemu_rc", 0) == 0
                         and row["pv_valid"] is not False and row["pv_42_configured"] is not False
+                        and run.get("host_tier", {}).get("valid", True)
                         and not row["replay_issue"])
     if not row["valid"]:
         row.update(tax_valid=False, heavy_tax_pct=None)
     row["host_replay_s"] = (host_span[1] - host_span[0]) / NS if host_span else None
     row["guest_kernel_s"] = previous["cpu_sys_s"]
     a, b = host.get((-1, "ready"), {}), host.get((-1, "complete"), {})
+    hz = memory.get("host_clock_hz")
+    row["host_total_cpu_s"] = host_cpu(a, b, hz)
     row["vcpu_s"] = pv.vcpu_delta(a.get("vcpu"), b.get("vcpu")) if host else previous["host_vcpu_s"]
     row["pvcopyd_cpu_s"] = None
     if "daemon_ticks" in a and "daemon_ticks" in b and memory.get("host_clock_hz"):
@@ -177,32 +256,74 @@ def summarize(run, reference):
     # On older runs only the COPY request CPU is available.
     row["pvcopyd_copy_cpu_s"] = previous["host_pvcopyd_cpu_s"]
     row.update(costs(run, memory, host_span, balloon))
+    moves = migration_edges(run)
+    for op in ("demote", "promote"):
+        events = [v for v in moves.values() if v["move_op"] == op]
+        # Automatic guest NUMA promotion has no separate timed transaction.
+        known = bool(events) or "host_tier" in run or pv.is_dram(run)
+        for field in ("wall_s", "cpu_s", "moved_pages", "failed_pages"):
+            key = "move_" + field if field.endswith("_s") else field
+            row[f"{op}_{field}"] = sum_field(events, key) if known else None
+    demotes = [v for v in moves.values() if v["move_op"] == "demote"]
+    for field in ("free_resident_pages", "free_moved_pages", "free_scan_wall_s", "free_scan_cpu_s"):
+        row[field] = sum_field(demotes, field) if "host_tier" in run else None
+    for field in ("pf_fixed", "exits"):
+        row[f"kvm_{field}"] = counter_delta(a.get("kvm", {}), b.get("kvm", {}), field)
+    tier_events = run.get("host_tier", {}).get("events", [])
+    row["residency_cpu_s"] = None
+    if host_span and memory.get("residency_source"):
+        reads = chain(memory["samples"], memory["boundaries"])
+        row["residency_cpu_s"] = sum(r["residency_cpu_ns"] for r in reads
+                                      if host_span[0] <= r["t_ns"] <= host_span[1])/NS
+        row["residency_cpu_s"] += sum(r.get("residency_cpu_ns", 0) for r in tier_events)/NS
 
     base = {k: row[k] for k in (*KEYS, "rep", "valid", "path")}
     boundaries = []
     for g in run["boundaries"]:
         key = (g["idx"], g["phase"])
+        snapshot = host.get(key, {})
         boundaries.append(dict(**base, idx=key[0], phase=key[1], guest_t_ns=g["t_ns"],
-                               host_t_ns=host.get(key, {}).get("t_ns")))
+                               host_t_ns=snapshot.get("t_ns"), **moves.get(key, {})))
+        for field in ("pf_fixed", "exits"):
+            boundaries[-1]["kvm_" + field] = snapshot.get("kvm", {}).get(field)
+        for memfd, nodes in (snapshot.get("residency") or {}).items():
+            for node, count in nodes.items():
+                boundaries[-1][f"{memfd}_host_n{node}_mib"] = count / (1 << 20)
+        if key[1] == "post-demote":
+            boundaries[-1]["step_end_total_cpu_s"] = host_cpu(host.get((key[0], "end"), {}), snapshot, hz)
+    steps = [r for r in boundaries if r["phase"] == "post-demote"]
+    row["step_end_total_cpu_s"] = sum_field(steps, "step_end_total_cpu_s") if steps else None
     series = []
+    moving = run.get("pv_condition") in ("H-bulk", "H-bulk-bg", "H-none")
+    fixed_tiers = not moving and not (run.get("node1_dram") and row["node1_mib"])
     for n, tier in enumerate(TIERS):
         mib = min(row["node0_mib"], row["vm_mib"]) if n == 0 else row["node1_mib"]
         capacity = mib / 1024
         row[f"{tier}_capacity_gib"] = capacity
-        account, proc = host_series(run, memory, n)
+        account, proc = host_series(run, memory, n) if not moving else ([], [])
         primary, source = [], None
         for name, points in (("account", account), ("proc", proc)):
             stats = memory_stats(points, host_span)
             row[f"{tier}_{name}_avg_gib"] = stats[1]
             if not primary and stats[0] is not None:
                 primary, source = points, name
-        if mib == 0 and host_span:
+        if memory.get("residency_source") or moving:
+            primary = physical_series(memory, (0, 2)[n], tier_events)
+            source = "numa_maps" if primary else None
+        elif run.get("node1_dram") and host_span:
+            # In a legacy DRAM control both fixed-placement inodes belong to N0.
+            primary = sorted({r["t_ns"]: (sum(r.get(f"n{i}_bytes", 0) for i in (0, 1))/GIB if n == 0 else 0)
+                              for r in chain(memory.get("samples", []), memory.get("boundaries", []))
+                              if "n0_bytes" in r and ("n1_bytes" in r or row["node1_mib"] == 0)}.items())
+            source = "bound-dram" if primary else None
+        elif mib == 0 and host_span:
             primary, source = [(t, 0) for t in host_span], "absent-node"
         series.append(primary)
         row[f"{tier}_source"] = source
         area, avg, peak = memory_stats(primary, host_span)
         row[f"{tier}_host_gib_s"], row[f"{tier}_host_avg_gib"], row[f"{tier}_host_max_gib"] = area, avg, peak
-        unused = [(t, capacity - v) for t, v in primary]
+        # With host movement the GPA capacity is no longer a physical tier limit.
+        unused = [(t, capacity - v) for t, v in primary] if fixed_tiers else []
         unused_area, unused_avg, _ = memory_stats(unused, host_span)
         row[f"{tier}_capacity_minus_host_avg_gib"] = unused_avg
         row[f"{tier}_capacity_minus_host_gib_s"] = unused_area
@@ -214,7 +335,7 @@ def summarize(run, reference):
             for name, points in (("host", primary), ("account", account), ("proc", proc)):
                 edge[f"{tier}_{name}_gib"] = pv.interpolate(points, t) if t is not None else None
             actual = edge[f"{tier}_host_gib"]
-            edge[f"{tier}_capacity_minus_host_gib"] = capacity - actual if actual is not None else None
+            edge[f"{tier}_capacity_minus_host_gib"] = capacity - actual if fixed_tiers and actual is not None else None
             used = g.get(f"n{n}_used_kib", -1)
             edge[f"{tier}_guest_used_gib"] = used / pv.GIB_KIB if used >= 0 else (0 if mib == 0 else None)
             stats = balloon.get((idx, phase), {})
@@ -226,7 +347,7 @@ def summarize(run, reference):
                 returned = 0  # the preallocated reference disables the balloon, including on kernel 41
             retained = capacity - returned * 4096 / GIB if returned is not None else None
             edge[f"{tier}_capacity_minus_returned_gib"] = retained
-            edge[f"{tier}_retained_minus_host_gib"] = retained - actual if retained is not None and actual is not None else None
+            edge[f"{tier}_retained_minus_host_gib"] = retained - actual if fixed_tiers and retained is not None and actual is not None else None
         for metric in ("host_gib", "guest_used_gib"):
             values = [e[f"{tier}_{metric}"] for e in boundaries if e["phase"] == "post-demote"
                       and e[f"{tier}_{metric}"] is not None]
@@ -239,19 +360,20 @@ def summarize(run, reference):
 
 def report(runs, out, threshold=1.0):
     runs = [dict(r, replay_issue=replay_issue(r)) for r in runs]
-    references = {}
-    for profile in (False, True):
-        candidates = [r for r in runs if bool(r.get("pv_42")) == profile
-                      and r.get("pv_42_configured") is not False and not r["replay_issue"]]
-        references[profile] = pv.references(candidates, threshold)
+    candidates = defaultdict(list)
+    for run in runs:
+        if run.get("pv_42_configured") is not False and not run["replay_issue"]:
+            candidates[accelerator(run), run.get("vcpus"), bool(run.get("pv_42"))].append(run)
+    references = {k: pv.references(group, threshold) for k, group in candidates.items()}
     rows, boundaries, commands = [], [], []
     groups = defaultdict(list)
     for run in runs:
         profile = bool(run.get("pv_42"))
+        setup = (accelerator(run), run.get("vcpus"))
         key = pv.identity(run)
-        if key not in references[profile]:
+        if key not in references.get((*setup, profile), {}):
             profile = not profile
-        reference = references[profile].get(key)
+        reference = references.get((*setup, profile), {}).get(key)
         row, edges, faults = summarize(run, reference)
         row["tax_reference_source"] = ("42" if profile else "legacy") if reference else None
         rows.append(row)
@@ -279,8 +401,13 @@ def report(runs, out, threshold=1.0):
     if len({tuple(r[k] for k in ident) for r in summary}) < len(summary):
         ident += [k for k in KEYS if k not in ident and len({r[k] for r in summary}) > 1]
     panels = [
+        [f"{tier}_host_{metric}" for tier in TIERS for metric in ("gib_s", "avg_gib", "max_gib")]
+        + ["demote_wall_s", "demote_cpu_s", "promote_wall_s", "promote_cpu_s", "kvm_pf_fixed", "kvm_exits",
+           "heavy_tax_pct", "replay_s", "host_replay_s"],
         ["reps", "valid_reps", "tax_reps", "tax_reference_source", "heavy_tax_pct", "replay_s", "host_replay_s",
-         "guest_kernel_s", "pvcopyd_cpu_s", "pvcopyd_copy_cpu_s", "vcpu_s"],
+         "guest_kernel_s", "pvcopyd_cpu_s", "pvcopyd_copy_cpu_s", "vcpu_s", "host_total_cpu_s", "step_end_total_cpu_s"],
+        ["demote_moved_pages", "demote_failed_pages", "promote_moved_pages", "promote_failed_pages",
+         "free_resident_pages", "free_moved_pages", "free_scan_wall_s", "free_scan_cpu_s", "residency_cpu_s"],
         *[[f"{tier}_{f}" for f in ("source", "host_gib_s", "guest_used_gib_s", "host_avg_gib", "guest_used_avg_gib",
             "host_max_gib", "guest_used_max_gib", "capacity_gib", "capacity_minus_host_avg_gib",
             "capacity_minus_host_gib_s", "post_demote_host_gib", "post_demote_guest_used_gib",
@@ -292,7 +419,9 @@ def report(runs, out, threshold=1.0):
     ]
     text = "# Trace × condition\n\nMedians over completed repetitions with matching command exit codes, valid offload/policy checks and no detected guest failure. "
     text += "Host and guest each use their own ready-to-complete clock. Capacity is the configured backend address size. "
-    text += "Host allocation uses allocated inode blocks. Guest used includes balloon-held pages. "
+    text += "Host tiers use per-memfd NUMA residency when collected and inode blocks for older fixed-placement runs. "
+    text += "Move CPU is the host migration thread in H, or guest caller system time plus COPY CPU for demote_all. "
+    text += "Free-page totals count page-steps. Guest used includes balloon-held pages. "
     text += "VM costs include initialization. Request costs are charged at completion. "
     text += f"Heavy tax uses compatible DRAM references with CPU ≥ {threshold:g} s.\n\n"
     (out / "summary.md").write_text(text + "\n\n".join(pv.markdown(summary, ident + p) for p in panels) + "\n")

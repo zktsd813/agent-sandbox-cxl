@@ -428,6 +428,55 @@ nice -n 19 taskset -c 16-23 numactl --membind=0 python3 "$PV/pvmem.py" \
 
 `--heavy`는 guest가 demote된 파일의 SHA256을 64회 검증하는 명령을 실행한다. DRAM 기준과 함께 돌리면 원래 기준인 CPU 1초로 heavy tax가 실제 집계되는지 검사하고 같은 출력 디렉터리 아래 `analysis/`를 만든다. 기본 기능 trace는 파일 복사와 전 바이트 비교를 수행한다.
 
+## 44. host 이동(EPT 변경) 조건
+
+같은 42e guest에서 host가 QEMU의 `m0` memfd 뒤에 있는 4 KiB page를 옮긴다. guest node 0의 GPA, NUMA topology, memfd inode와 QEMU HVA는 유지된다. KVM에서는 host page migration의 MMU notifier가 기존 EPT 매핑을 무효화하고, 다음 접근 때 KVM이 새 물리 page를 매핑한다.
+
+| `--pv-condition` | step 끝 | 다음 명령 시작 | 기본 prealloc |
+|---|---|---|---|
+| C + `--pv-42` | guest `demote_all 0 1`, DSA COPY | guest NUMA balancing | on |
+| E1 / E2 | C의 이동과 node 1 balloon. E1은 node 0도 반납 | E1은 node 0 target을 0으로 복원 | off |
+| H-bulk | VM을 정지하고 m0의 host N0 상주 page 전부를 N2로 이동 | 직전 step에서 옮긴 page를 정지 중 N0로 돌린 뒤 명령 시작 | off |
+| H-bulk-bg | 같은 demotion | 명령을 풀고 같은 집합을 host thread에서 N0로 이동. 다음 demotion 전에 join | off |
+| H-none | 같은 demotion | CXL에 둔 채 명령 시작 | off |
+
+H는 `numa_balancing=2`, `demotion_enabled=1`, PV COPY reasons `0x100`을 쓴다. 일반 reclaim에는 C와 같은 guest 설정이 적용된다. H의 pvcopyd는 `--populate none`으로 같은 memfd를 공유한다. reclaim COPY는 기본 host CPU이고, 실기에서 `--host-reclaim-dsa`를 주면 C와 같은 DSA를 쓴다. 세 H 조건의 step 이동은 모두 host kernel이 복사한다. `--host-prealloc on`은 H의 두 backend를 처음부터 채운다.
+
+실기 기본은 `move_pages(..., MPOL_MF_MOVE_ALL)`이다. 두 프로세스에 PTE가 있는 공유 page까지 옮기려면 호출자에 `CAP_SYS_NICE`가 필요하다. bud05에서 `policy=bind,host-nodes=0`인 m0의 N2 이동과 복귀가 확인되어 두 backend 모두 기존 bind 정책을 쓴다. 도구는 QMP RAMBlock과 VMA의 dev/inode로 m0를 식별하고, 8,192 page씩 위치를 조회해 출발 node 상주분만 요청한다. inode에는 상주하지만 QEMU PTE가 없는 page는 `mincore`로 찾아 해당 HVA를 읽고 다시 조회한다. sparse hole은 보존된다. [move_pages(2)](https://man7.org/linux/man-pages/man2/move_pages.2.html)
+
+**경계와 시간.** H의 `SWE_MEM_BOUNDARY … post-demote`와 `SWE_CMD_START`에서 guest는 serial 응답을 기다린다. 동기 이동은 QMP `stop`부터 `cont`까지 VM을 멈춘다. host는 이전 `SWE_CMD_END` 수신 시각에 trace의 capped gap을 더한 시각까지 남은 시간만 잔다. VM 정지가 guest clock에 미치는 영향과 관계없이 demotion은 이 대기 예산에 들어간다. `host_tier.schedule`에 목표·명령 해제·지각·종료 marker 시각이 남는다. guest 명령 wall과 tax는 기존 trx3의 실제 명령 구간을 쓴다.
+
+**빈 page 비용.** guest는 demotion 직전 m0의 실제 GPA 구간에서 `/proc/kpageflags`의 `KPF_BUDDY`를 bitmap에 기록한다. 실행 후 같은 memfd offset에서 host의 상주 및 이동 bitmap과 교차한다. `free_resident_pages`는 이미 CXL에 있던 빈 page도 포함하고, `free_moved_pages`는 이번 DRAM→CXL 복사에 들어간 빈 page다. 한 page를 여러 step에서 옮기면 그때마다 센다. bitmap은 스캔 시점의 관측이며 `out/free-scan.tsv`에 스캔 전후 node 0 MemFree, 경과시간과 guest thread CPU가 남는다. [Linux의 PFN별 free 판정](https://github.com/torvalds/linux/blob/v6.12/fs/proc/page.c#L152-L159)
+
+**실행 예.** 원본 `dfeeed06…`의 개인 사본에 42 patch, 44 patch 순서로 적용한다. 이 worktree의 `trx3`, `pvcopyd`, `tier-init3.sh`, `pvmap.py`, `hosttier.py`를 사용한다. 아래는 준비된 개인 checkout에서 Claude가 실행할 bat의 stock CPU 조건이다. H용 Python에는 NumPy와 libnuma가 필요하다. 세 trace의 DRAM·C·E1·E2·H 전체 명령과 checkout 준비는 보고서에 있다. [44 실측 명령](../../.codex-runs/44.report.md#claude-실측-명령)
+
+```bash
+W=/home/ijkim/agent-sandbox-cxl-wt/44
+P="$W/experiments/pv-demote"
+T="$W/.local/tier44-live/experiments/tier-ratio/tier.py"
+K=/home/ijkim/agent-sandbox-cxl-wt/42e/.local/42e/out/bzImage
+L=/home/ijkim/agent-sandbox-cxl-latest/.codex-runs
+OUT="$W/.local/host44-$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -p "$OUT"
+sudo -n taskset -c 0-7 nice -n 19 numactl --membind=0 \
+  flock -x "$L/lab.lock" flock -x "$L/quiet.lock" \
+  env PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 PV_DEMOTE_DIR="$P" \
+  taskset -c 6 python3 "$T" run sharkdp__bat-562 --kernel "$K" --pv-dir "$P" \
+  --vm-mib 2048 --node0-mib 536 --pv-condition H-bulk --kvm-stats \
+  --vcpu-cpus 0-5 --vmm-cpus 6 --pv-cpus 7 --pv-wait sleep --no-lock --out "$OUT/H-bulk"
+taskset -c 0-7 nice -n 19 numactl --membind=0 python3 "$P/pvmem.py" "$OUT" --out "$OUT/analysis"
+```
+
+| 측정 열 | 구간과 단위 |
+|---|---|
+| `{dram,cxl}_host_{gib_s,avg_gib,max_gib}` | host ready–complete. m0와 m1의 `numa_maps`를 물리 N0·N2별로 합산한 GiB·s와 평균·관측 최대 GiB. H는 자동 수집, C/E/DRAM은 `--host-residency`. 42의 고정 배치 원자료는 inode 할당을 사용한다. |
+| `host_memory.samples[].residency` | 100 ms마다 memfd별 host node별 bytes. 경계와 이동 직후에도 읽는다. `numa_maps`는 QEMU PTE로 보이는 상주량이고, 같은 표본의 `n0_bytes/n1_bytes`는 각 inode의 할당이다. |
+| `demote_wall_s/cpu_s`, `promote_wall_s/cpu_s` | 명시적 이동 합계. H는 위치 조회·이동·결과 처리의 host wall 및 호출 thread core-초다. C/E demotion은 guest sysfs 호출 wall, 호출자 system CPU와 해당 PV COPY의 host CPU 합이다. 자동 guest promotion의 개별 비용은 NA, H-none의 명시적 promotion은 0이다. |
+| `host_tier.events`, `boundaries.csv` | step별 시각·이동/실패 page·빈 page 교집합. JSON의 `pause_wall_ns`는 동기 정지 구간, `overlap_ns`는 background 이동과 host 명령 해제~종료 marker 구간의 교집합이다. |
+| `kvm_pf_fixed`, `kvm_exits` | `--kvm-stats`가 `sudo -n`으로 VM별 debugfs 값을 각 경계에서 읽는다. 표는 ready–complete 차이이며 원자료는 누적값이다. `pf_fixed`는 KVM이 처리한 fault 수여서 EPT 재채움 외의 fault도 들어간다. TCG·미수집·읽기 실패는 NA다. |
+| `heavy_tax_pct`, `replay_s`, `host_replay_s` | 같은 trace/image/kernel/VM 크기·vCPU 수·가속기의 DRAM 기준에서 CPU ≥ 1초인 명령의 가중 wall tax. 뒤 두 열은 각각 guest와 host의 ready–complete 초다. |
+| `vcpu_s`, `guest_kernel_s`, `pvcopyd_cpu_s`, `host_total_cpu_s` | 앞 세 열은 42 방식의 core-초. 물리 상주를 수집한 실행의 host 합계는 QEMU 전체, daemon, 이동 thread를 포함한 harness, 그 구간에 회수된 계측 자식의 CPU 합이다. `step_end_total_cpu_s`는 같은 CPU를 명령 end~post-demote마다 합산한다. vCPU와 guest CPU는 이 합계에 중복해서 더하지 않는다. |
+
 ## tier.py 제안 patch (소유 세션만 적용)
 
 `tier-ratio-40.patch`는 **39c `tier-ratio.patch`가 이미 적용된 tier.py + 소유 세션의 queue no-lock 수정** 위의 incremental patch다. 최초 요청의 preimage는 `33867af30696600026e2bac4adb4298df34d4ffee25548d80b9e7c321db8db18`이었다. 작업 중 소유 세션이 QMP socket을 짧은 /tmp 경로로 바꿨으므로 그 변경을 보존해 다시 만들었다. **40b 최종 preimage SHA256** (2026-11-25 09:36 확인):
