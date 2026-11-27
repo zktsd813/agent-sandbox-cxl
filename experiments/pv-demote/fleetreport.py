@@ -76,24 +76,26 @@ def replay_cpu(run, boundaries):
 
 def step_cpu(run, end_at_last_command=False):
     boundaries = {(r["idx"],r["phase"]):r for r in run["host_memory"]["boundaries"]}
-    windows, vcpus, all_costs = [], [], []
+    windows, replay_costs, all_costs = [], [], []
     final_idx = run["commands"][-1]["idx"] if end_at_last_command else None
     for demote in run["demotions"]:
         idx = demote["idx"]
         phases = ("pre-handoff", "handoff-demoted") if "handoff" in run else ("end", "post-demote")
         start, stop = (boundaries.get((idx,phase),{}) for phase in phases)
-        cost = vcpu_cost(start, stop, run["vcpus"])
-        all_costs.append(cost)
-        if idx == final_idx and phases[0] == "end":
-            continue  # This demotion begins at the end of the common replay window.
+        cost = None
         if "marker_ns" in start and "marker_ns" in stop:
             windows.append((start["marker_ns"], stop["marker_ns"]))
-        vcpus.append(cost)
-    return (windows if len(windows) == len(vcpus) else None,
-            dict(vcpu_step_core_s=sum_known(vcpus) if vcpus else 0, vcpu_step_intervals=len(vcpus),
-                 vcpu_step_all_core_s=sum_known(all_costs) if all_costs else 0,
-                 vcpu_step_sampled_core_s=sum(x for x in all_costs if x is not None),
-                 vcpu_step_sampled_intervals=sum(x is not None for x in all_costs),
+            cost = vcpu_cost(start, stop, run["vcpus"])
+        all_costs.append(cost)
+        if idx != final_idx or phases[0] != "end":
+            replay_costs.append(cost)
+    sampled = [x for x in all_costs if x is not None]
+    full = sum_known(all_costs) if all_costs else 0
+    return (windows if len(windows) == len(all_costs) else None,
+            dict(vcpu_step_core_s=sum(sampled) if end_at_last_command and sampled else full,
+                 vcpu_step_all_core_s=full, vcpu_step_sampled_intervals=len(sampled),
+                 vcpu_step_replay_core_s=sum_known(replay_costs) if replay_costs else 0,
+                 vcpu_step_replay_intervals=len(replay_costs),
                  demote_steps=len(all_costs)))
 
 
@@ -232,7 +234,8 @@ FLEET_METRICS = {
     "guest_handoff_core_s": "guest bitmap·slab 준비 CPU (core-초)",
     "host_move_thread_core_s": "host 출발·복귀 thread CPU (core-초)",
     "vcpu_replay_core_s": "replay 전체 vCPU CPU (core-초)",
-    "vcpu_step_core_s": "마지막 명령 end까지의 demotion 경계 vCPU CPU (core-초)",
+    "vcpu_step_core_s": "계측된 demotion 구간의 vCPU CPU 합 (core-초)",
+    "vcpu_step_replay_core_s": "마지막 명령 end까지의 demotion 경계 vCPU CPU (core-초)",
     "guest_system_core_s": "replay 전체 guest system CPU (core-초)",
     "heavy_tax_pct": "전체 DRAM CPU 가중 heavy tax (%)",
     "host_node0_avg_gib": "host node 0 평균 사용량 (GiB)",
@@ -268,7 +271,8 @@ def comparison_report(out, fleets, guests, handoffs, cohorts, write_markdown=Tru
              "vCPU는 ready부터 마지막 명령 end까지의 host thread CPU다. end가 비면 같은 명령의 post-demote를 쓴다. "
              "두 경계가 다 비면 정확한 값은 NA다. CSV의 별도 추정 열은 end marker에서 한 tick 이내의 표본을 쓴다. "
              "demotion 경계는 명령 종료부터 post-demote, 방법 1은 명령 전 demote 호출 양끝이다. "
-             "vcpu_step_core_s는 마지막 명령 end까지 끝난 구간의 합이다. 마지막 demotion까지의 합과 표본 수도 CSV에 있다. "
+             "vcpu_step_core_s는 양끝이 측정된 구간의 합이다. 부분합에는 측정한 구간 수를 붙인다. "
+             "vcpu_step_replay_core_s는 마지막 명령 end까지 끝난 모든 demotion을 비교한다. "
              "host thread 전체 CPU는 daemon과 replay vCPU, host 출발·복귀를 더한다. vCPU에는 workload와 guest kernel 실행이 "
              "모두 들어간다. guest system은 /proc/stat의 system tick이다.", "",
              "무거운 명령은 대응 DRAM VM에서 guest CPU 1초 이상인 명령이다. tax는 명령별 wall 증가율을 "
@@ -306,9 +310,16 @@ def comparison_report(out, fleets, guests, handoffs, cohorts, write_markdown=Tru
             for name in names:
                 a, b = (by_run.get((name, rep), {}).get(field) for rep in (1, 2))
                 spread = abs(b - a) if a is not None and b is not None else None
+                display = [a, b]
+                if field == "vcpu_step_core_s":
+                    for i, rep in enumerate((1, 2)):
+                        trial = by_run.get((name, rep))
+                        if trial and trial["vcpu_step_sampled_intervals"] < trial["demote_steps"]:
+                            display[i] = f"{fmt(display[i])} ({trial['vcpu_step_sampled_intervals']}/{trial['demote_steps']})"
+                            spread = None
                 if (name, 2) in by_run:
                     noise.append(dict(campaign=str(cohort[0]), condition=name, metric=field, rep1=a, rep2=b, spread=spread))
-                data.append((name, a, b, spread))
+                data.append((name, *display, spread))
             table(title, ("조건", "1회", "2회", "폭"), data)
         vm_rows = [v for v in guests if cohorts[v["run"]] == cohort]
         table("DRAM과 종료 코드가 달라 제외한 무거운 명령 수", ("조건", "회차", "개"),
@@ -359,9 +370,9 @@ def report(inputs, out, threshold=1.0, *, write_markdown=True):
         if m["state"] == "complete" and m["options"]["mode"] == "dram":
             for v in m["vms"]:
                 run, = pv.load([path/v["directory"]/"result.json"])
-                refs[reference_key(path,m,v)].append({k:run.get(k) for k in (
+                refs[reference_key(path,m,v)].append({k:run[k] for k in (
                     "name","trace_sha256","image","vm_mib","gap_cap","kernel_sha256","kernel","completed",
-                    "commands","node1_mib","pv_condition","qemu_rc","hz")})
+                    "commands","condition","node0_mib","node1_mib","pv_condition","qemu_rc","hz") if k in run})
     references = {k:pv.references(runs, threshold, open_loop=k[0] is not None) for k,runs in refs.items()}
     fleets, guests, heavy, handoffs = [], [], [], []
     cohorts = {}
@@ -397,7 +408,7 @@ def report(inputs, out, threshold=1.0, *, write_markdown=True):
             work = daemon_work(directory/"pvcopyd.jsonl",windows,mode,v["engine"] if condition else None)
             ops = [o for o in run["operations"] if o["operation"]=="demote_all"]
             kernel = (sum(o["guest_kernel_cpu_ns"] for o in ops)/1e9
-                      if len(ops)==len(run["demotions"]) else None)
+                      if [o["idx"] for o in ops] == [d["idx"] for d in run["demotions"]] else None)
             guest = dict(run=str(path),**tag,fleet_state=m["state"],vm=v["directory"],cid=v["cid"],trace=v["name"],engine=v["engine"],
                          heavy_tax_pct=summary["heavy_tax_pct"],heavy_commands=summary["heavy_expected"],
                          heavy_matched=summary["heavy_n"],tax_valid=summary["tax_valid"],
@@ -412,14 +423,18 @@ def report(inputs, out, threshold=1.0, *, write_markdown=True):
                          demote_migrated_pages=sum(d["migrated"] for d in run["demotions"]),
                          demote_failed_pages=sum(d["failed"] for d in run["demotions"]),
                          vcpu_replay_core_s=summary["host_vcpu_s"], **work)
-            guest["step_host_core_s_est"] = sum_known([cpu["vcpu_step_core_s"],work["step_daemon_core_s_est"]])
+            guest["step_host_core_s_est"] = sum_known([cpu["vcpu_step_all_core_s"],work["step_daemon_core_s_est"]])
             guest["accounted_move_core_s"] = sum_known([kernel,work["daemon_service_core_s"]])
             if condition:
+                guest["full_dram_match"] &= len(commands) == min(v["command_count"], opts.get("max_commands") or v["command_count"])
                 guest.update(guest_measurements(run, condition))
                 for field, key in (("demote_pv_bytes", "pv_bytes"), ("demote_dropped_pages", "dropped"),
                                    ("demote_fallback_pages", "fallback_pages")):
                     guest[field] = sum(d[key] for d in run["demotions"])
                 guest["guest_copy_bytes"] = run["pv_stats"]["bytes"]
+                tail = run.get("pvcopyd_after_guest_stats") or {}
+                if guest["guest_copy_bytes"] + tail.get("bytes", 0) != guest["copy_bytes"]:
+                    raise ValueError(f"{directory}: guest PV snapshot and trailing COPY bytes disagree with the VM total")
                 for key in ("pgdemote_kswapd", "pgdemote_direct", "pgdemote_khugepaged"):
                     guest[key] = summary[key]
                 events = run.get("handoff", {}).get("events", [])
@@ -450,7 +465,7 @@ def report(inputs, out, threshold=1.0, *, write_markdown=True):
         for key in ("daemon_service_core_s","guest_demote_kernel_core_s","vcpu_step_core_s","vcpu_replay_core_s",
                     "step_host_core_s_est","accounted_move_core_s","dsa_wait_s","copy_queue_s","copy_requests","copy_bytes","discard_bytes",
                     "demote_migrated_pages","demote_failed_pages","copy_total_bytes","vcpu_step_all_core_s",
-                    "vcpu_step_intervals","vcpu_step_sampled_core_s","vcpu_step_sampled_intervals","demote_steps",
+                    "vcpu_step_replay_intervals","vcpu_step_replay_core_s","vcpu_step_sampled_intervals","demote_steps",
                     "populate_s","punch_s","populate_core_s","punch_core_s","reuse_bytes","populate_bytes"):
             row[key] = sum_known(v[key] for v in vrows)
         row["daemon_total_core_s"] = (sum_known(v["private_daemon_core_s"] for v in vrows) if mode=="legacy" else 0)
@@ -527,6 +542,9 @@ def validate_campaign(path, rows):
         issues.append(f"{path}: missing or extra trials (missing={expected-actual}, extra={actual-expected})")
     for r in rows:
         name = Path(r["run"]).name
+        if Path(r["run"]).resolve().parent != path.resolve().parent:
+            issues.append(f"{name}: trial belongs to a different campaign")
+            continue
         if r["state"] != "complete" or r["k"] != plan["k"] or r["tcg"] != plan["tcg"]:
             issues.append(f"{name}: state={r['state']}, {r['measured_vms']}/{plan['k']} VMs, tcg={r['tcg']} ({r.get('error')})")
             continue
@@ -534,6 +552,8 @@ def validate_campaign(path, rows):
         if not r["heavy_matched"]:
             required.remove("heavy_tax_pct")
         missing = [k for k in required if r.get(k) is None]
+        if r["vcpu_step_sampled_intervals"] < r["demote_steps"]:
+            missing.append(f"demotion vCPU intervals ({r['vcpu_step_sampled_intervals']}/{r['demote_steps']} measured)")
         if not r["full_dram_match"] or r["heavy_commands"] != r["heavy_matched"] + r["heavy_rc_excluded"]:
             missing.append("paired DRAM commands")
         if not r["all_replays_overlap_s"]:

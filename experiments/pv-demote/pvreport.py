@@ -237,7 +237,7 @@ def summarize(run, reference, *, open_loop=False):
         valid = paired and c["rc"] == ref["rc"] and (
             open_loop or (c["rc"] != 137 and c.get("expected_rc") in (None, c["rc"])))
         if valid and ref["heavy"]:
-            weighted += ref["cpu_s"] * c["wall_ns"] / ref["wall_ns"]
+            weighted += ref["cpu_s"] * (c["wall_ns"] / ref["wall_ns"] - 1)
             weight += ref["cpu_s"]
             heavy_n += 1
         host_cpu = c.get("host_vcpu", {})
@@ -256,7 +256,7 @@ def summarize(run, reference, *, open_loop=False):
     tax_valid = bool(row["completed"] and run.get("qemu_rc", 0) == 0 and run.get("pv_valid") is not False
                      and weight and full_pair and included)
     row.update(heavy_n=heavy_n, heavy_expected=heavy_expected, tax_valid=tax_valid,
-               heavy_tax_pct=(weighted / weight - 1) * 100 if tax_valid else None,
+               heavy_tax_pct=100 * weighted / weight if tax_valid else None,
                heavy_matched_cpu_s=weight, full_dram_pair=full_pair,
                replay_s=(span[1] - span[0]) / 1e9 if span else None,
                command_s=sum(b - a for a, b in commands) / 1e9,

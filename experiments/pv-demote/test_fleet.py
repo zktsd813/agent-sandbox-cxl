@@ -47,10 +47,16 @@ class FleetTest(unittest.TestCase):
         bounds = {(b["idx"], b["phase"]): b for b in edges}
         self.assertAlmostEqual(fleetreport.replay_cpu(run, bounds)["vcpu_replay_core_s"], 300e-9)
         windows, cost = fleetreport.step_cpu(run, end_at_last_command=True)
-        self.assertEqual(windows, [(20, 30)])
+        self.assertEqual(windows, [(20, 30), (40, 50)])
         self.assertAlmostEqual(cost["vcpu_step_core_s"], 30e-9)
+        self.assertAlmostEqual(cost["vcpu_step_replay_core_s"], 30e-9)
         self.assertIsNone(cost["vcpu_step_all_core_s"])
         self.assertEqual((cost["vcpu_step_sampled_intervals"], cost["demote_steps"]), (1, 2))
+        bounds[1, "post-demote"]["vcpu_run_ns"]["7"] = 480
+        _, cost = fleetreport.step_cpu(run, end_at_last_command=True)
+        self.assertAlmostEqual(cost["vcpu_step_core_s"], 110e-9)
+        self.assertAlmostEqual(cost["vcpu_step_replay_core_s"], 30e-9)
+        bounds[1, "post-demote"]["vcpu_run_ns"] = {}
         bounds[1, "end"]["vcpu_run_ns"] = {}
         self.assertIsNone(fleetreport.replay_cpu(run, bounds)["vcpu_replay_core_s"])
 
