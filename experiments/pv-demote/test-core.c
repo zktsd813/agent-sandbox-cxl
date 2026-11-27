@@ -62,6 +62,14 @@ static void test_batches(void)
         assert(stats.batches == (n + 1023) / 1024);
         assert(stats.max_inflight_batches == (n > 1024 ? 2 : 1));
     }
+    /* The shared engine can interleave a DAX zero scrub with an ordinary COPY. */
+    void *saved_src = work.src[0];
+    work.src[0] = NULL;
+    prepare_leaves(&queue, work.src, work.dst, entries, 2);
+    assert(queue.leaf[0].opcode == DSA_OPCODE_MEMFILL && queue.leaf[0].pattern == 0);
+    assert(queue.leaf[0].dst_addr == (uintptr_t)work.dst[0] && queue.leaf[0].xfer_size == PVCP_PAGE);
+    assert(queue.leaf[1].opcode == DSA_OPCODE_MEMMOVE);
+    work.src[0] = saved_src;
     /* Partial/error in a later batch stops refill with earlier work pending. */
     struct batch_stats stats = {0};
     prepare_leaves(&queue, work.src, work.dst, entries, 2049);

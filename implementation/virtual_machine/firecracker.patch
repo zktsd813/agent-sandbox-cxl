@@ -4413,7 +4413,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/e2_handoff.rs
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,331 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! The sparse RAM file owns all guest and daemon aliases. Its slot table travels
 +//! in the VM's private metadata extent. The small semantic packet names the table.
@@ -4439,11 +4439,12 @@
 +enum Phase { Idle, Armed, Copied }
 +static PHASE: Mutex<Phase> = Mutex::new(Phase::Idle);
 +
-+fn memop(op:u64, arg:usize) -> io::Result<()> {
-+    if unsafe { libc::ioctl(e2::file()?.as_raw_fd(),op as _,arg) } < 0 {
++fn memop(op:u64, arg:usize) -> io::Result<usize> {
++    let result=unsafe { libc::ioctl(e2::file()?.as_raw_fd(),op as _,arg) };
++    if result < 0 {
 +        return Err(io::Error::last_os_error());
 +    }
-+    Ok(())
++    Ok(result as usize)
 +}
 +fn n0() -> io::Result<Range<usize>> {
 +    let total = number("FC_EPT_DATA_BYTES")? as usize / 4096;
@@ -4488,6 +4489,9 @@
 +    crate::cxl_ram::cache(p as usize,64,false);
 +    Ok(())
 +}
++fn packet_digest(bytes:&[u8], slots:&[u32]) -> u64 {
++    fnv(bytes.iter().copied().chain(slots.iter().flat_map(|s|s.to_le_bytes())))
++}
 +fn words(epoch:u64,host:u64,state:u64,digest:u64) -> io::Result<[u64;8]> {
 +    let id=std::env::var("FC_POOL_VM_ID").map_err(invalid)?;
 +    Ok([MAGIC,number("FC_E2_GENERATION")?,fnv(id.bytes()),epoch,host,state,
@@ -4500,6 +4504,10 @@
 +    }
 +    Ok(())
 +}
++pub(crate) fn check_resume() -> io::Result<()> {
++    if EPOCH.load(Ordering::Acquire) != 0 { owner()?; }
++    Ok(())
++}
 +pub(crate) fn boot(vm:&KvmVm) -> io::Result<()> {
 +    if EPOCH.load(Ordering::Acquire)!=0 || marker()? != [0;8] || !retained() || !crate::noncoherent::active() {
 +        return Err(invalid("sparse boot requires an empty owner marker and retained EPT"));
@@ -4510,7 +4518,7 @@
 +    EPOCH.store(1,Ordering::Release);
 +    Ok(())
 +}
-+pub(crate) fn standby() -> io::Result<()> { memop(STANDBY,0) }
++pub(crate) fn standby() -> io::Result<()> { memop(STANDBY,0).map(|_| ()) }
 +
 +#[derive(Deserialize)]
 +struct Snapshot {version:u64, #[serde(rename="gen")] generation:u64, bitmap_gpa:u64, base_pfn:u64, nbits:u64, bytes:u64, pages:u64}
@@ -4568,11 +4576,12 @@
 +            let vm=vmm.vm.as_kvm().unwrap();
 +            let bitmap=snapshot(vm)?;
 +            let start=Instant::now();
-+            memop(PRECOPY,bitmap.as_ref().map_or(0,|b|b.as_ptr() as usize))?;
++            let cpu=crate::cpu_time::Timer::new();
++            let copied=memop(PRECOPY,bitmap.as_ref().map_or(0,|b|b.as_ptr() as usize))?;
 +            crate::logger::info_unrestricted!("E2_PRECOPY_JSON {}",serde_json::json!({
 +                "source":if bitmap.is_some() {"0010"} else {"faulted"},
 +                "selected_pages":bitmap.as_ref().map(|b|b.iter().map(|x|x.count_ones() as u64).sum::<u64>()),
-+                "wall_ns":start.elapsed().as_nanos()}));
++                "wall_ns":start.elapsed().as_nanos(),"cpu_ns":cpu.elapsed(),"copied_pages":copied}));
 +            *phase=Phase::Copied;
 +            Ok(())
 +        }
@@ -4587,6 +4596,8 @@
 +    if *PHASE.lock().unwrap()!=Phase::Copied || vmm.worker_prepared.is_some() || vmm.worker_restore_failed {
 +        return Err(invalid("sparse export requires completed precopy"));
 +    }
++    let cpu=crate::cpu_time::Timer::new();
++    let start=Instant::now();
 +    vmm.pause_vm().map_err(invalid)?;
 +    vmm.worker_restore_failed=true;
 +    timing.mark("pause");
@@ -4601,7 +4612,7 @@
 +    let ledger=crate::noncoherent::collect(vm)?;
 +    let n=n0()?;
 +    let dirty_pages=ledger.fresh[n.start/64..n.end/64].iter().map(|w|w.count_ones() as u64).sum::<u64>();
-+    memop(FINISH,ledger.fresh.as_ptr() as usize)?;
++    let recopied=memop(FINISH,ledger.fresh.as_ptr() as usize)?;
 +    for chunk in chunks()? {crate::ept_tier::kernel(vm,chunk,0,false)?;}
 +    timing.mark("dirty_recopy");
 +    let VirtioDevices::Mmio(mmio)=&mut vmm.device_manager.virtio_devices else {unreachable!()};
@@ -4621,19 +4632,22 @@
 +        vcpu_states:vm.save_vcpu_states_without_kick().map_err(invalid)?,
 +        kvm_state:vm.kvm().save_state(),vm_state:vm.save_state().map_err(invalid)?};
 +    let epoch=EPOCH.load(Ordering::Acquire).checked_add(1).ok_or_else(||invalid("epoch overflow"))?;
-+    let hash=fnv(slots.iter().flat_map(|w|w.to_le_bytes()));
-+    let marker=words(epoch,number("FC_NONCOHERENT_NODE")?,2,hash)?;
++    let marker=words(epoch,number("FC_NONCOHERENT_NODE")?,2,0)?;
++    let root=ept.base+ept.root;
 +    let packet=bitcode::serialize(&Packet{version:47,marker,node0_start:n.start as u64,
 +        node0_pages:n.len() as u64,ept,state}).map_err(invalid)?;
 +    if packet.len()>=65536 {return Err(invalid("sparse semantic packet exceeds mailbox"));}
++    let mut published=marker;
++    published[7]=packet_digest(&packet,&slots);
 +    memop(DETACH,0)?;
-+    publish(marker)?;
++    publish(published)?;
 +    EPOCH.store(epoch,Ordering::Release);
 +    vmm.ept_retire_epoch=Some(epoch);
 +    *PHASE.lock().unwrap()=Phase::Idle;
 +    crate::logger::info_unrestricted!("E2_EXPORT_JSON {}",serde_json::json!({
-+        "epoch":epoch,"node0_pages":slots[n].iter().filter(|s|**s!=NONE).count(),
-+        "dirty_pages":dirty_pages,"table_bytes":pages*4,"packet_bytes":packet.len()}));
++        "epoch":epoch,"ept_root":root,"node0_pages":slots[n].iter().filter(|s|**s!=NONE).count(),
++        "dirty_pages":dirty_pages,"recopied_pages":recopied,"cpu_ns":cpu.elapsed(),
++        "stopped_wall_ns":start.elapsed().as_nanos(),"table_bytes":pages*4,"packet_bytes":packet.len()}));
 +    Ok(packet)
 +}
 +pub(super) fn receive(vmm:&mut Vmm,events:&mut EventManager,bytes:&[u8]) -> io::Result<()> {
@@ -4645,8 +4659,9 @@
 +    let n=n0()?;
 +    let host=number("FC_NONCOHERENT_NODE")?;
 +    let epoch=p.marker[3];
++    let published=marker()?;
 +    if p.version!=47 || !(1..=2).contains(&host) || epoch<=EPOCH.load(Ordering::Acquire)
-+        || p.marker!=words(epoch,3-host,2,p.marker[7])? || p.marker!=marker()?
++        || p.marker!=words(epoch,3-host,2,0)? || published[..7]!=p.marker[..7]
 +        || (p.node0_start,p.node0_pages)!=(n.start as u64,n.len() as u64)
 +        || p.ept.base!=number("FC_EPT_PHYS")? || p.ept.data_base!=number("FC_EPT_DATA_BASE")?
 +        || p.ept.data_bytes!=number("FC_EPT_DATA_BYTES")? || p.ept.window_bytes!=window_bytes()? {
@@ -4656,7 +4671,7 @@
 +    let ptr=unsafe {meta()?.ptr.cast::<u32>().add(1024)};
 +    crate::cxl_ram::cache(ptr as usize,pages*4,true);
 +    let slots=unsafe {std::slice::from_raw_parts(ptr,pages)}.to_vec();
-+    if fnv(slots.iter().flat_map(|w|w.to_le_bytes()))!=p.marker[7] {return Err(invalid("sparse table checksum"));}
++    if packet_digest(bytes,&slots)!=published[7] {return Err(invalid("sparse packet/table checksum"));}
 +    let vm=vmm.vm.as_kvm().unwrap();
 +    memop(IMPORT,slots.as_ptr() as usize)?;
 +    maintain(&p.ept,true)?;
@@ -4680,7 +4695,7 @@
 +    let count=pending.len();
 +    *PENDING.lock().unwrap()=pending;
 +    if count!=0 {crate::ept_tier::bg_event().write(1)?;}
-+    crate::logger::info_unrestricted!("E2_IMPORT_JSON {}",serde_json::json!({"epoch":epoch,"promote_chunks":count}));
++    crate::logger::info_unrestricted!("E2_IMPORT_JSON {}",serde_json::json!({"epoch":epoch,"ept_root":p.ept.base+p.ept.root,"promote_chunks":count}));
 +    Ok(())
 +}
 +pub(crate) fn promote(vmm:&mut Vmm) -> io::Result<()> {
@@ -4691,6 +4706,7 @@
 +    let batch=std::env::var("FC_BG_PROMOTE_BATCH").unwrap_or_else(|_|"16".into()).parse::<usize>().map_err(invalid)?;
 +    if batch==0 {return Err(invalid("zero sparse promotion batch"));}
 +    let count=pending.len().min(batch);
++    let cpu=crate::cpu_time::Timer::new();
 +    let start=Instant::now();
 +    vmm.pause_vm_inner().map_err(invalid)?;
 +    vmm.worker_restore_failed=true;
@@ -4706,13 +4722,19 @@
 +    vmm.worker_restore_failed=false;
 +    vmm.resume_vm().map_err(invalid)?;
 +    crate::logger::info_unrestricted!("E2_PROMOTE_JSON {}",serde_json::json!({
-+        "chunks":count,"remaining":pending.len(),"wall_ns":start.elapsed().as_nanos()}));
++        "chunks":count,"remaining":pending.len(),"cpu_ns":cpu.elapsed(),"wall_ns":start.elapsed().as_nanos()}));
 +    if !pending.is_empty() {crate::ept_tier::bg_event().write(1)?;}
 +    Ok(())
 +}
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++    #[test]
++    fn digest_covers_both_state_and_physical_slots() {
++        let d=packet_digest(&[1,2], &[5,9]);
++        assert_ne!(d,packet_digest(&[2,1], &[5,9]));
++        assert_ne!(d,packet_digest(&[1,2], &[9,5]));
++    }
 +    #[test]
 +    fn bitmap_offsets_popcount_and_low_firmware() {
 +        let n=512..1024;
@@ -5941,7 +5963,7 @@
 
      /// VM object.
      pub vm: Vm,
-@@ -459,8 +477,90 @@
+@@ -459,8 +477,94 @@
          }
      }
 
@@ -6023,6 +6045,10 @@
 +
      /// Sends a resume command to the vCPUs.
      pub fn resume_vm(&mut self) -> Result<(), VmmError> {
++        #[cfg(target_arch = "x86_64")]
++        if e2::enabled() {
++            ept_adopt::sparse::check_resume().map_err(VmmError::MemoryTier)?;
++        }
 +        crate::cxl_ram::check_execution_owner().map_err(VmmError::MemoryTier)?;
 +        if crate::cxl_ram::mapping_failed() || self.worker_restore_failed {
 +            return Err(VmmError::WorkerRestoreFailed);
@@ -6032,7 +6058,7 @@
          let kvm_vm = self
              .vm
              .as_kvm()
-@@ -468,11 +568,90 @@
+@@ -468,11 +572,90 @@
          self.device_manager.kick_virtio_devices();
          kvm_vm.resume_vcpus()?;
          self.instance_info.state = VmState::Running;
@@ -6123,7 +6149,7 @@
          let kvm_vm = self
              .vm
              .as_kvm()
-@@ -764,6 +943,7 @@
+@@ -764,6 +947,7 @@
 
  impl Drop for Vmm {
      fn drop(&mut self) {
@@ -6131,7 +6157,7 @@
          if let Some(kvm_vm) = self.vm.as_kvm() {
              info!("Killing vCPU threads");
              kvm_vm.shutdown_vcpus();
-@@ -791,6 +971,10 @@
+@@ -791,6 +975,10 @@
      fn process(&mut self, event: Events, _: &mut EventOps) {
          let source = event.fd();
          let event_set = event.event_set();
@@ -6142,7 +6168,7 @@
 
          match &self.vm {
              Vm::Kvm(kvm_vm) => {
-@@ -828,6 +1012,9 @@
+@@ -828,6 +1016,9 @@
      }
 
      fn init(&mut self, ops: &mut EventOps) {
@@ -6152,7 +6178,7 @@
          match &self.vm {
              Vm::Kvm(kvm_vm) => {
                  if let Err(err) = ops.add(Events::new(kvm_vm.vcpus_exit_evt(), EventSet::IN)) {
-@@ -837,3 +1024,5 @@
+@@ -837,3 +1028,5 @@
          }
      }
  }

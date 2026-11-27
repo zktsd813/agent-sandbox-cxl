@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import select
+import shlex
 import signal
 import subprocess
 import sys
@@ -15,7 +16,9 @@ import threading
 import time
 import urllib.request
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
+from contextlib import ExitStack
 
 
 PERF_EVENTS = "{instructions,cycles,cache-references,cache-misses,cpu/event=0xd1,umask=0x20,name=retired_l3_misses/}"
@@ -1166,9 +1169,355 @@ def main():
     print(f"Results: {arguments.output}")
 
 
+class FCHost:
+    """Multiplex independent VM requests over a single host process or SSH session."""
+    def __init__(self, argv, log):
+        self.lock = threading.Lock()
+        self.pending = {}
+        self.sequence = 0
+        with log.open('w') as err:
+            self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=err, text=True, bufsize=1)
+        try:
+            if not json.loads(self.proc.stdout.readline()).get('ready'):
+                raise RuntimeError(f'host startup failed, see {log}')
+        except BaseException:
+            self.proc.stdin.close()
+            self.proc.wait(30)
+            raise
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
+
+    def read(self):
+        failure = RuntimeError('FC host RPC closed')
+        try:
+            for line in self.proc.stdout:
+                msg = json.loads(line)
+                with self.lock:
+                    promise = self.pending.pop(msg['id'])
+                if 'error' in msg:
+                    promise.set_exception(RuntimeError(msg['error']))
+                else:
+                    promise.set_result(msg['result'])
+        except Exception as err:
+            failure = err
+        finally:
+            with self.lock:
+                for promise in self.pending.values():
+                    promise.set_exception(failure)
+                self.pending.clear()
+
+    def call(self, op, **args):
+        with self.lock:
+            self.sequence += 1
+            ident = self.sequence
+            future = Future()
+            self.pending[ident] = future
+            line = json.dumps(dict(id=ident,request=dict(op=op,**args)))
+            self.proc.stdin.write(line+'\n')
+            self.proc.stdin.flush()
+        return future.result(timeout=340)
+
+    def close(self):
+        self.proc.stdin.close()
+        status = self.proc.wait(timeout=360)
+        self.reader.join()
+        self.proc.stdout.close()
+        if status:
+            raise RuntimeError(f'FC host exited with status {status}')
+
+
+def fc_trace(path, vms):
+    if path:
+        rows = json.loads(path.read_text())
+    else:
+        rows = [dict(vm=i,at_s=0,heavy=False,command='test -s /tmp/e2-data') for i in range(vms)]
+        if vms >= 4:
+            rows[0].update(command='sleep 4')
+            rows[1].update(at_s=.75,heavy=True,command='sha256sum /tmp/e2-data')
+            for row in rows[2:]:
+                row['at_s'] = 1
+    if not isinstance(rows,list) or not rows:
+        raise ValueError('trace must be a nonempty JSON array')
+    for row in rows:
+        if (type(row.get('vm')) is not int or not 0 <= row['vm'] < vms or
+            type(row.get('at_s')) not in (int,float) or not math.isfinite(row['at_s']) or row['at_s'] < 0 or
+            type(row.get('heavy')) is not bool or not isinstance(row.get('command'),str) or not row['command'] or
+            type(row.get('expected_rc',0)) is not int):
+            raise ValueError(f'invalid FC trace row {row}')
+    return sorted(rows,key=lambda row:row['at_s'])
+
+
+def fc_place(current, heavy, active, free, reserved, handoff_pages):
+    # Only current observations and the worst-case capacity of this VM are used.
+    if not heavy or free[current] - reserved[current] < handoff_pages:
+        return current
+    candidates = [h for h in active if h == current or free[h] - reserved[h] >= handoff_pages]
+    return min(candidates,key=lambda h:(active[h], h != current, -(free[h]-reserved[h])))
+
+
+def fc_options(argv):
+    p = argparse.ArgumentParser(prog='experiment.py fc-e2',allow_abbrev=False)
+    p.add_argument('--stage',choices=['guest','pool','method1','method2','two-host'],required=True)
+    p.add_argument('--bundle',type=Path,required=True)
+    p.add_argument('--out',type=Path,required=True)
+    p.add_argument('--peer-bundle',type=Path)
+    p.add_argument('--peer-out',type=Path)
+    p.add_argument('--vms',type=int)
+    p.add_argument('--mib',type=int,default=512)
+    p.add_argument('--n0',type=int,default=192)
+    p.add_argument('--pool-mib',type=int,default=2048)
+    p.add_argument('--method',type=int,choices=(1,2))
+    p.add_argument('--engine',choices=('cpu','dsa'),default='dsa')
+    p.add_argument('--shrink',action='store_true')
+    p.add_argument('--trace',type=Path)
+    p.add_argument('--rootfs',help='ext4 filename in each bundle, e.g. swe-{vm}.raw')
+    p.add_argument('--describe',action='store_true')
+    a = p.parse_args(argv)
+    if a.vms is None:
+        a.vms = {'pool':2,'two-host':4}.get(a.stage,1)
+    if not 1 <= a.vms <= 64 or (a.stage=='two-host' and (a.vms<4 or not a.peer_bundle or not a.peer_out)):
+        p.error('two hosts require peer paths and at least four VMs')
+    if a.stage=='guest' and a.vms!=1:
+        p.error('standalone smoke uses one VM')
+    method = 2 if a.stage=='method2' else 1
+    if a.method and a.stage!='two-host' and a.method!=method:
+        p.error('method conflicts with the smoke stage')
+    a.method = a.method or method
+    if not 4 <= a.n0 < a.mib <= 3072 or (a.mib|a.n0)%2 or a.mib-a.n0<128:
+        p.error('guest needs two aligned regions, at least 128 MiB on node 1, below 3 GiB')
+    if not a.mib <= a.pool_mib <= 1<<20 or a.pool_mib%4:
+        p.error('pool MiB must be a multiple of four and cover guest RAM')
+    if a.rootfs and any(Path(a.rootfs.format(vm=i)).name != a.rootfs.format(vm=i)
+                        for i in range(a.vms)):
+        p.error('rootfs is a filename inside each bundle')
+    if a.rootfs:
+        manifest=(a.bundle/'SHA256SUMS').read_text().splitlines()
+        files={line.split(maxsplit=1)[1].removeprefix('./') for line in manifest}
+        for i in range(a.vms):
+            image=a.rootfs.format(vm=i)
+            if image not in files or not (a.bundle/image).is_file():
+                p.error(f'rootfs missing from verified bundle: {image}')
+    return a
+
+
+def fc_experiment(argv):
+    a = fc_options(argv)
+    trace = fc_trace(a.trace,a.vms)
+    if a.describe:
+        # Consumed by root-lab before it touches either host. Trace is validated above.
+        print(a.vms,a.pool_mib)
+        return
+    a.out.mkdir(parents=True,exist_ok=True)
+    generation = time.time_ns()
+    physical = ['A','B'] if a.stage=='two-host' else ['A']
+    hops = a.stage in ('method1','method2','two-host')
+    owner = {i:'B' if len(physical)==2 and i >= (a.vms+1)//2 else 'A' for i in range(a.vms)}
+    hashes = {}
+    hosts = {}
+    rows = []
+    mutex = threading.Lock()
+    origin = time.monotonic()
+    journal = (a.out/'events.jsonl').open('x')
+    def record(kind, **fields):
+        row = dict(event=kind,s=time.monotonic()-origin,**fields)
+        with mutex:
+            journal.write(json.dumps(row)+'\n')
+            journal.flush()
+            rows.append(row)
+    def host(role):
+        return hosts[role if role in physical else 'A']
+    def call(role, vm, op, **args):
+        return host(role).call(op,role=role,vm=vm,**args)
+    def command(role,vm,cmd,rc=0):
+        actual = call(role,vm,'serial',name='run',command=cmd)
+        if actual != rc:
+            raise RuntimeError(f'vm {vm} command returned {actual}, expected {rc}')
+    def handoff(vm,source,dest,claimed=False):
+        start = time.monotonic_ns()
+        if not claimed and not call(source,vm,'reserve'):
+            raise RuntimeError(f'vm {vm} has insufficient node 0 staging capacity')
+        if call(source,vm,'serial',name='demote') != 0:
+            raise RuntimeError('guest demote_all failed')
+        call(source,vm,'action',name='EptAdoptClean')
+        bitmap = call(source,vm,'bitmap',shrink=a.shrink)
+        call(source,vm,'action',name='EptAdoptClean')
+        transfer = time.monotonic_ns()
+        packet = call(source,vm,'send')
+        call(dest,vm,'receive',packet=packet)
+        transport_ns = time.monotonic_ns()-transfer
+        elapsed = time.monotonic_ns()-start
+        if call(dest,vm,'proof') != hashes[vm]:
+            raise RuntimeError(f'vm {vm} hash after {source} to {dest} changed')
+        owner[vm] = dest
+        record('handoff',vm=vm,source=source,dest=dest,bitmap=bitmap,wall_ns=elapsed,export_to_import_ns=transport_ns)
+
+    try:
+        for role in physical:
+            bundle = a.bundle.resolve() if role=='A' else a.peer_bundle
+            out = (a.out if role=='A' else a.peer_out) / ('agent-'+role)
+            argv = ['nice','-n','19','taskset','-c','9-12,73-76','numactl','--membind=0',
+                    'python3','-B',bundle/'e2_host.py','--bundle',bundle,'--out',out,
+                    '--method',a.method,'--generation',generation,'--capacity',a.pool_mib<<20,
+                    '--mib',a.mib,'--n0',a.n0,'--engine',a.engine]
+            argv += ['--standalone'] if a.stage=='guest' else ['--sparse']
+            if a.rootfs:
+                argv.extend(['--rootfs',a.rootfs])
+            argv = list(map(str,argv))
+            if role=='B':
+                argv=['runuser','-u','ijkim','--','ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=10','bud04',
+                      shlex.join(['sudo','-n',*argv])]
+            hosts[role] = FCHost(argv,a.out/f'agent-{role}.stderr')
+        initial_free = {p:hosts[p].call('free') for p in physical} if a.stage!='guest' else {}
+        if a.stage=='pool':
+            record('reuse',**host('A').call('pool'))
+        for vm,source in owner.items():
+            if hops:
+                dest='B' if source=='A' else 'A'
+                call(dest,vm,'boot',standby=True)
+                call(dest,vm,'pause')
+                call(dest,vm,'action',name='EptAdoptInit')
+            ready=call(source,vm,'boot',standby=False)
+            if not ready.startswith('E2_READY 6.12.119 0-1'):
+                raise RuntimeError(f'unexpected guest {ready}')
+            zones=call(source,vm,'zones')
+            if hops:
+                call(source,vm,'pause')
+                call(source,vm,'action',name='MemoryTier')
+                call(source,vm,'resume')
+            token=f'{generation}-{vm}'
+            command(source,vm,f'echo {token} > /tmp/e2-id && dd if=/dev/urandom of=/tmp/e2-data bs=1M count=12')
+            hashes[vm]=call(source,vm,'proof')
+            if len(hashes[vm]) != 2 or hashes[vm][0]!=token or len(bytes.fromhex(hashes[vm][1]))!=32:
+                raise RuntimeError(f'vm {vm} identity/hash missing')
+            record('boot',vm=vm,host=source,zones=zones,sha256=hashes[vm][1])
+        before={p:hosts[p].call('stats') for p in physical}
+        controller_cpu=time.process_time()
+        if a.stage in ('method1','method2'):
+            for vm in owner:
+                handoff(vm,'A','B')
+                handoff(vm,'B','A')
+        active={p:0 for p in physical}
+        reserved={p:0 for p in physical}
+        capacity_lock=threading.Lock()
+        start=time.monotonic()
+        def execute(row):
+            vm=row['vm']
+            arrival=time.monotonic()-start
+            source=owner[vm]
+            with capacity_lock:
+                free={p:hosts[p].call('free') for p in physical} if len(physical)>1 else {'A':0}
+                dest=fc_place(source,row['heavy'],active,free,reserved,a.n0*256) if len(physical)>1 else source
+                if dest!=source and not call(source,vm,'reserve'):
+                    dest=source
+                record('placement',vm=vm,source=source,dest=dest,active=active.copy(),free_pages=free,
+                       reserved_pages=reserved.copy(),heavy=row['heavy'],due_s=row['at_s'],dispatch_s=arrival)
+                active[dest]+=1
+                if dest!=source:
+                    reserved[dest]+=a.n0*256
+            try:
+                if dest!=source:
+                    try:
+                        handoff(vm,source,dest,claimed=True)
+                    finally:
+                        with capacity_lock:
+                            reserved[dest]-=a.n0*256
+                command(dest,vm,row['command'],row.get('expected_rc',0))
+                record('command',vm=vm,host=dest,command=row['command'],finished_s=time.monotonic()-start)
+            finally:
+                with capacity_lock:
+                    active[dest]-=1
+        # Only ready VMs consume a dispatcher slot. Keep FIFO order within a VM
+        # while servicing arrivals and completions from a shared thread pool.
+        queue={vm:deque() for vm in owner}
+        inflight={}
+        busy=set()
+        index=0
+        with ThreadPoolExecutor(max_workers=min(16,a.vms)) as pool:
+            while index<len(trace) or inflight or any(queue.values()):
+                now=time.monotonic()-start
+                while index<len(trace) and trace[index]['at_s']<=now:
+                    row=trace[index]
+                    queue[row['vm']].append(row)
+                    record('arrival',vm=row['vm'],due_s=row['at_s'],actual_s=now)
+                    index+=1
+                for vm,jobs in queue.items():
+                    if jobs and vm not in busy and len(inflight)<16:
+                        inflight[pool.submit(execute,jobs.popleft())]=vm
+                        busy.add(vm)
+                timeout=max(0,start+trace[index]['at_s']-time.monotonic()) if index<len(trace) else None
+                if inflight:
+                    done,_=wait(inflight,timeout=timeout,return_when=FIRST_COMPLETED)
+                    for future in done:
+                        busy.remove(inflight.pop(future))
+                        future.result()
+                elif timeout is not None:
+                    time.sleep(timeout)
+        for vm,p in owner.items():
+            if call(p,vm,'proof')!=hashes[vm]:
+                raise RuntimeError(f'vm {vm} final state changed')
+        after={p:hosts[p].call('stats') for p in physical}
+        controller_cpu=time.process_time()-controller_cpu
+        last_intervals={p:hosts[p].call('seal') for p in physical}
+        receipts={p:hosts[p].call('evidence') for p in physical}
+        cpu={p:{k:after[p][k]-before[p][k] for k in ('fc_cpu_s','daemon_cpu_s','host_runner_cpu_s','allocated_core_busy_s')} for p in physical}
+        cpu['A']['controller_cpu_s']=controller_cpu
+        counters={'copy_bytes':0,'discard_bytes':0,'errors':0}
+        exports={}
+        imports={}
+        for p in physical:
+            intervals=list(last_intervals[p].values())
+            for name,events in receipts[p].items():
+                if name=='engine_bytes':
+                    continue
+                if name=='standalone':
+                    counters['copy_bytes']+=events['request']
+                    counters['discard_bytes']+=events['discard']
+                    counters['errors']+=events['errors']
+                else:
+                    for e in events:
+                        if e['event'] in ('E2_EXPORT','E2_IMPORT'):
+                            d=e['data']
+                            key=(name.split('-')[0], d['epoch'])
+                            roots=exports if e['event']=='E2_EXPORT' else imports
+                            if key in roots or not d['ept_root']: raise RuntimeError('duplicate or empty EPT root')
+                            roots[key]=d['ept_root']
+                    intervals.extend(e['data']['reply']['stats'] for e in events
+                                     if e['event']=='E2_DAEMON' and e['data']['op']=='unregister')
+            for interval in intervals:
+                for key in counters: counters[key]+=interval[key]
+        final_free={p:hosts[p].call('finish') for p in physical}
+        report=dict(method=a.method,stage=a.stage,generation=generation,owners=owner,before=before,after=after,
+                    core_seconds=cpu,pv=counters,receipts=receipts,initial_free=initial_free,final_free=final_free)
+        (a.out/'results.json').write_text(json.dumps(report,indent=2)+'\n')
+        if initial_free and sum(initial_free.values())!=sum(final_free.values()):
+            raise RuntimeError('shared pool failed conservation across all VMs and hosts')
+        if not counters['copy_bytes'] or not counters['discard_bytes'] or counters['errors']:
+            raise RuntimeError(f'PV COPY/DISCARD evidence failed {counters}')
+        hop_count=sum(r['event']=='handoff' for r in rows)
+        if len(exports)!=hop_count or imports!=exports:
+            raise RuntimeError('EPT root/epoch receipts differ from acknowledged hand-offs')
+        if a.stage!='guest' and a.engine=='dsa' and any(not receipts[h]['engine_bytes']['dsa'] for h in physical):
+            raise RuntimeError('no successful DSA COPY on a participating host')
+        if a.stage=='two-host' and not a.trace and not hop_count:
+            raise RuntimeError('builtin trace did not exercise cross-host placement')
+        record('pass',vm_count=a.vms,hops=hop_count,pv=counters,core_seconds=cpu)
+        print(f'{a.stage} PASS, {a.vms} VMs, {hop_count} hand-offs, {a.out}/results.json')
+    except BaseException as error:
+        record('failed',error=str(error))
+        raise
+    finally:
+        journal.close()
+        with ExitStack() as close:
+            for h in hosts.values(): close.callback(h.close)
+
+
 if __name__ == "__main__":
     def interrupt(signum, frame):
         raise KeyboardInterrupt()
 
     signal.signal(signal.SIGTERM, interrupt)
-    main()
+    if sys.argv[1:2] == ['fc-e2']:
+        fc_experiment(sys.argv[2:])
+    else:
+        main()

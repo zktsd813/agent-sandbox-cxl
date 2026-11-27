@@ -7,6 +7,15 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 mount -t tmpfs tmpfs /tmp
+if [ -b /dev/vda ]; then
+    mkdir -p /base /worktree /tmp/upper /tmp/work
+    mount -t ext4 -o ro,noload /dev/vda /base
+    mount -t overlay overlay -o lowerdir=/base,upperdir=/tmp/upper,workdir=/tmp/work /worktree
+    for fs in dev proc sys tmp; do
+        mkdir -p "/worktree/$fs"
+        mount -o bind "/$fs" "/worktree/$fs"
+    done
+fi
 exec </dev/ttyS0 >/dev/ttyS0 2>&1
 stty -echo
 p=/sys/kernel/mm/pv_copy
@@ -31,12 +40,23 @@ echo "E2_READY $(uname -r) $(cat /sys/devices/system/node/node0/cpulist)"
 while read -r seq op payload; do
     rc=0
     case "$op" in
-        run)
-            printf '%s' "$payload" | base64 -d > /tmp/command
-            sh /tmp/command || rc=$?
+        first) printf '%s' "$payload" > /tmp/e2-cmd.b64 ;;
+        part) printf '%s' "$payload" >> /tmp/e2-cmd.b64 ;;
+        run|runfile)
+            if [ "$op" = runfile ]; then
+                base64 -d /tmp/e2-cmd.b64 > /tmp/command
+            else
+                printf '%s' "$payload" | base64 -d > /tmp/command
+            fi
+            if [ -d /worktree ]; then
+                PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin chroot /worktree /bin/sh /tmp/command || rc=$?
+            else
+                sh /tmp/command || rc=$?
+            fi
             echo '0 1 0' > "$d"
             cat "$d"
             ;;
+        proof) echo "E2_PROOF $(cat /tmp/e2-id) $(sha256sum /tmp/e2-data | cut -d' ' -f1)" ;;
         demote) echo '0 1 0' > "$d"; cat "$d" ;;
         bitmap)
             echo "$payload" > /sys/kernel/mm/pv_handoff/prepare

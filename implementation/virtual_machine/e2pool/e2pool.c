@@ -31,15 +31,17 @@ module_param(count, ulong, 0400);
 #define IMPORT  _IO('E', 6) /* import u32 slot per GPA while stopped */
 #define PROMOTE _IO('E', 7) /* node0 chunk, in absolute GPA chunks */
 #define STANDBY _IO('E', 8) /* dispose of disposable destination boot */
+#define RESERVE _IO('E', 11) /* reserve remaining node0 worst-case homes */
+#define FREE_PAGES _IOR('E', 10, __u64) /* host-wide unreserved slots */
 #define USAGE   _IOR('E', 9, __u64[5])
 
 static DEFINE_MUTEX(pool_lock);
 static unsigned long *available, *busy;
 static struct dev_pagemap *pgmap;
-static u32 capacity, cursor, free_pages_count;
+static u32 capacity, cursor, free_pages_count, reserved;
 struct ram {
 	struct mutex lock;
-	u32 pages, n0, n0pages;
+	u32 pages, n0, n0pages, reservation;
 	u32 *slot;
 	struct page **dram;
 	unsigned long *local_chunks;
@@ -61,6 +63,10 @@ static int allocate(struct ram *r, u32 i)
 	if (r->slot[i] != NONE)
 		return 0;
 	mutex_lock(&pool_lock);
+	if (free_pages_count <= reserved && !(node0(r,i) && r->reservation)) {
+		mutex_unlock(&pool_lock);
+		return -ENOSPC;
+	}
 	s = find_next_bit_wrap(available, capacity, cursor);
 	if (s >= capacity) {
 		mutex_unlock(&pool_lock);
@@ -69,6 +75,10 @@ static int allocate(struct ram *r, u32 i)
 	__clear_bit(s, available);
 	__set_bit(s, busy);
 	free_pages_count--;
+	if (node0(r,i) && r->reservation) {
+		r->reservation--;
+		reserved--;
+	}
 	cursor = (s + 1) % capacity;
 	mutex_unlock(&pool_lock);
 	/* Initial free slots may contain bytes left by an earlier lab run. */
@@ -163,7 +173,7 @@ static void drop_dram(struct ram *r)
 			r->dram[i] = NULL;
 		}
 }
-static int copy_local(struct ram *r, unsigned long arg, bool final)
+static int copy_local(struct ram *r, unsigned long arg, bool final, u32 *done)
 {
 	unsigned int n = final ? r->pages : r->n0pages;
 	unsigned long *mask = NULL;
@@ -184,9 +194,16 @@ static int copy_local(struct ram *r, unsigned long arg, bool final)
 		if (ret)
 			break;
 		copy_page(address(r->slot[i]), page_address(r->dram[j]));
+		(*done)++;
 	}
 	kvfree(mask);
 	return ret;
+}
+/* Caller owns pool_lock. Consumed reservations became real busy slots. */
+static void release_reservation(struct ram *r)
+{
+	reserved -= r->reservation;
+	r->reservation = 0;
 }
 static int import_table(struct ram *r, unsigned long arg)
 {
@@ -225,11 +242,22 @@ unlock:
 static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 {
 	struct ram *r = f->private_data;
-	u32 i, begin;
+	u32 i, begin, copied = 0;
 	long ret = 0;
 	u64 usage[5] = {};
 	mutex_lock(&r->lock);
 	switch (op) {
+	case RESERVE:
+		if (r->frozen || r->stopped || r->copied) { ret = -EBUSY; break; }
+		mutex_lock(&pool_lock);
+		if (r->reservation || free_pages_count - reserved < r->n0pages)
+			ret = -ENOSPC;
+		else {
+			r->reservation = r->n0pages;
+			reserved += r->reservation;
+		}
+		mutex_unlock(&pool_lock);
+		break;
 	case USAGE:
 		for (i = 0; i < r->pages; i++)
 			usage[node0(r,i) ? 0 : 1] += r->slot[i] != NONE;
@@ -241,19 +269,22 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 		break;
 	case PRECOPY:
 		if (r->frozen || r->copied || r->stopped) { ret = -EBUSY; break; }
-		ret = copy_local(r,arg,false);
-		if (!ret)
+		ret = copy_local(r,arg,false,&copied);
+		if (!ret) {
 			r->copied = true;
+			ret = copied;
+		}
 		break;
 	case FINISH:
 		if (r->frozen || !r->copied || r->stopped) { ret = -EBUSY; break; }
-		ret = copy_local(r,arg,true);
+		ret = copy_local(r,arg,true,&copied);
 		if (ret) break;
 		unmap_mapping_range(f->f_mapping,(loff_t)r->n0<<PAGE_SHIFT,
 				    (loff_t)r->n0pages<<PAGE_SHIFT,1);
 		drop_dram(r);
 		bitmap_zero(r->local_chunks,r->n0pages/512);
 		r->stopped = true;
+		ret = copied;
 		break;
 	case TABLE:
 		if (!r->stopped || r->frozen) { ret = -EBUSY; break; }
@@ -271,6 +302,7 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 		drop_dram(r);
 		if (op == DETACH) {
 			mutex_lock(&pool_lock);
+			release_reservation(r);
 			for (i = 0; i < r->pages; i++)
 				if (r->slot[i] != NONE) {
 					__clear_bit(r->slot[i],busy);
@@ -313,6 +345,9 @@ static int release(struct inode *inode, struct file *f)
 {
 	struct ram *r = f->private_data;
 	u32 i;
+	mutex_lock(&pool_lock);
+	release_reservation(r);
+	mutex_unlock(&pool_lock);
 	if (r->slot)
 		for (i = 0; i < r->pages; i++) give_back(r,i);
 	if (r->dram) drop_dram(r);
@@ -332,6 +367,13 @@ static long create(struct file *ctl, unsigned int op, unsigned long arg)
 	struct file *f;
 	struct ram *r;
 	int fd;
+	if (op == FREE_PAGES) {
+		u64 free;
+		mutex_lock(&pool_lock);
+		free = free_pages_count - reserved;
+		mutex_unlock(&pool_lock);
+		return copy_to_user((void __user *)arg, &free, sizeof(free)) ? -EFAULT : 0;
+	}
 	if (op != CREATE) return -ENOTTY;
 	if (copy_from_user(g,(void __user *)arg,sizeof(g))) return -EFAULT;
 	if (!g[0] || g[0] > MAX_PAGES || !g[2] || g[2] >= g[0] ||
