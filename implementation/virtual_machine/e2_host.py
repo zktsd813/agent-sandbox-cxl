@@ -4,6 +4,7 @@ import base64
 import ctypes
 import errno
 import fcntl
+import hashlib
 import json
 import mmap
 import os
@@ -369,6 +370,14 @@ class Host:
                     'pvcopy':rpc(self.control,{'op':'stats'}) if self.daemon else {},
                     'pages':{f'{n}-{r}':page_counts(w.fd) for (n,r),w in self.workers.items()} if self.sparse else {}}
         w = self.workers[key]
+        if op == 'profile':
+            rows={}
+            for line in (w.directory/'fc.log').read_text().splitlines():
+                if 'E2_CPU_JSON ' in line:
+                    data=json.loads(line.split('E2_CPU_JSON ',1)[1])
+                    rows[data['vcpu']]=data
+            if set(rows)!={0,1}: raise RuntimeError('missing pre-run KVM CPU contract')
+            return hashlib.sha256(json.dumps(rows,sort_keys=True).encode()).hexdigest()
         if op == 'reserve':
             try:
                 fcntl.ioctl(w.fd,0x450b)

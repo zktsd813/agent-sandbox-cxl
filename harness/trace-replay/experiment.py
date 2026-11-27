@@ -1399,7 +1399,11 @@ def fc_experiment(argv):
             if not ready.startswith('E2_READY 6.12.119 0-1'):
                 raise RuntimeError(f'unexpected guest {ready}')
             zones=call(source,vm,'zones')
+            profile=None
             if hops:
+                profile=call(source,vm,'profile')
+                if profile!=call(dest,vm,'profile'):
+                    raise RuntimeError(f'vm {vm} destination CPUID/MSR/TSC contract differs')
                 call(source,vm,'pause')
                 call(source,vm,'action',name='MemoryTier')
                 call(source,vm,'resume')
@@ -1409,7 +1413,7 @@ def fc_experiment(argv):
             hashes[vm]=call(source,vm,'proof')
             if len(hashes[vm]) != 2 or hashes[vm][0]!=token or len(bytes.fromhex(hashes[vm][1]))!=32:
                 raise RuntimeError(f'vm {vm} identity/hash missing')
-            record('boot',vm=vm,host=source,zones=zones,sha256=hashes[vm][1])
+            record('boot',vm=vm,host=source,zones=zones,cpu_contract=profile,sha256=hashes[vm][1])
         before={p:hosts[p].call('stats') for p in physical}
         controller_cpu=time.process_time()
         if a.stage in ('method1','method2'):

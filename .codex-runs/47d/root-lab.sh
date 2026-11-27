@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Claude's physical test entry. One controller owns both host changes and cleanup.
 set -euo pipefail
+if [[ ${1:-} != --bound ]]; then
+    exec nice -n 19 taskset -c 9-12,73-76 numactl --membind=0 bash "$0" --bound "$@"
+fi
+shift
 stage=$1
 shift
 case $stage in merge|guest|pool|method1|method2|two-host) ;; *) exit 2 ;; esac
@@ -28,12 +32,13 @@ done
 shape=$("${N[@]}" python3 "$repo/harness/trace-replay/experiment.py" fc-e2 "${args[@]}" "$@" --describe)
 read -r vms pool_mib <<< "$shape"
 mkdir -p "$root"
+printf 'Stage %s, results %s\n' "$stage" "$root"
 roles=(A)
 if [[ $stage = two-host ]]; then roles+=(B); fi
 peer_locked=0
 if [[ $stage != guest && $stage != merge ]]; then
     # Keep the peer's local shared locks on a dedicated SSH session until restore.
-    printf -v lock_cmd '%q ' sudo -n bash -c 'set -eu; exec 9<"$1/lab.lock"; flock -xn 9; exec 8<"$1/quiet.lock"; flock -xn 8; echo LOCKED; cat >/dev/null' bash "$locks"
+    printf -v lock_cmd '%q ' sudo -n nice -n 19 taskset -c 9-12,73-76 numactl --membind=0 bash -c 'set -eu; exec 9<"$1/lab.lock"; flock -xn 9; exec 8<"$1/quiet.lock"; flock -xn 8; echo LOCKED; cat >/dev/null' bash "$locks"
     coproc PEER_LOCK { runuser -u ijkim -- ssh -T -o BatchMode=yes bud04 "$lock_cmd"; }
     read -r -t 20 locked <&"${PEER_LOCK[0]}"
     test "$locked" = LOCKED
@@ -70,6 +75,13 @@ precheck() {
     test ! -d /sys/module/pool_memory_module
     test ! -d /sys/module/e2pool
     mountpoint -q /sys/kernel/debug
+    if [[ $stage = two-host ]]; then
+        awk -F: '/^(vendor_id|cpu family|model[[:space:]]*:|stepping|microcode)/ {print $1,$2}' /proc/cpuinfo | sort -u
+        cat /sys/devices/system/cpu/smt/active
+        for m in 9 10 11 12 73 74 75 76; do
+            cat "/sys/devices/system/cpu/cpu$m/topology/"{physical_package_id,core_id}
+        done
+    fi
     test "$(modinfo -F vermagic "$b/modules/e2pool.ko")" = "$(modinfo -F vermagic kvm)"
     if [[ $stage != guest && $stage != merge ]]; then
         python3 -B "$b/configure.py" setup --dry-run --wqs 1 --engines 1 --state-file "$3/dsa.json" >&2
@@ -154,7 +166,12 @@ restore() {
         test "$(cat /sys/module/kvm/refcnt)" = 1 || rc=1
         test "$(cat /sys/module/kvm_intel/refcnt)" = 0 || rc=1
         test "$(ls /sys/module/kvm/holders)" = kvm_intel || rc=1
-        if ((rc==0)); then rm "$state/kvm-touched"; fi
+        if ((rc==0)); then
+            rm "$state/kvm-touched"
+            local dsa=unused
+            if [[ -f $state/pool-touched ]]; then dsa=$(cat /sys/bus/dsa/devices/dsa0/state); fi
+            echo "RESTORED role=${4:-A} kvm=$(cat /sys/module/kvm/srcversion) refcnt=1,0 dsa=$dsa"
+        fi
     fi
     if [[ -d $state && ${4:-A} = B ]]; then chown -R ijkim:ijkim "${state%/state}" || rc=1; fi
     return "$rc"

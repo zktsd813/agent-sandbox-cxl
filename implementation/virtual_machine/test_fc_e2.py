@@ -70,6 +70,23 @@ sys.stdin.read()
         self.assertTrue(all(len(s)<=768 for _,s in parts))
         self.assertEqual(e2_host.base64.b64decode(''.join(s for _,s in parts[:-1])).decode(),command)
 
+    def test_mismatched_cpu_stops_before_memory_or_owner_transfer(self):
+        calls=[]
+        class Host:
+            def __init__(self,argv,log):
+                self.role=log.stem[-1]
+            def call(self,op,**args):
+                calls.append((op,args.get('name')))
+                return {'free':524288,'boot':'E2_READY 6.12.119 0-1','zones':{},'profile':self.role}.get(op)
+            def close(self):
+                pass
+        with tempfile.TemporaryDirectory() as tmp, patch.object(replay,'FCHost',Host):
+            with self.assertRaisesRegex(RuntimeError,'CPUID/MSR/TSC'):
+                replay.fc_experiment(['--stage','two-host','--bundle',tmp,'--out',tmp,
+                                      '--peer-bundle',tmp,'--peer-out',tmp,'--engine','cpu'])
+        self.assertNotIn(('action','MemoryTier'),calls)
+        self.assertNotIn(('send',None),calls)
+
     def test_two_host_entrypoint_uses_current_owner_after_transfer(self):
         class Host:
             def __init__(self,argv,log):
@@ -78,6 +95,7 @@ sys.stdin.read()
                 self.receipts={}
             def call(self,op,vm=0,role='A',**args):
                 if op in ('free','finish'): return 524288
+                if op=='profile': return 'identical-cpu'
                 if op=='reserve': return True
                 if op=='boot': return 'E2_READY 6.12.119 0-1'
                 if op=='zones': return {'cxl':4200,'fixed':2100,'movable':0}

@@ -8025,7 +8025,7 @@
                  .map_err(MicrovmStateError::SignalVcpu)?;
 --- /dev/null
 +++ b/src/vmm/src/worker.rs
-@@ -0,0 +1,597 @@
+@@ -0,0 +1,609 @@
 +// Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +
@@ -8101,11 +8101,23 @@
 +                .map(|entry| (entry.index, entry.data))
 +                .collect()
 +        };
-+        Ok(Self {
++        let contract = Self {
 +            cpuid: cpuid_contract(cpuid),
 +            immutable_msrs,
 +            tsc_khz: vcpu.fd.get_tsc_khz().ok(),
-+        })
++        };
++        if crate::e2::enabled() {
++            let mut msrs = vcpu.snapshot_msr_indices();
++            msrs.sort_unstable();
++            let leaves: Vec<_> = contract.cpuid.as_slice().iter().map(|e| {
++                [e.function, e.index, e.flags, e.eax, e.ebx, e.ecx, e.edx]
++            }).collect();
++            crate::logger::info_unrestricted!("E2_CPU_JSON {}", serde_json::json!({
++                "vcpu":vcpu.index, "cpuid":leaves, "msr_indices":msrs,
++                "immutable":contract.immutable_msrs, "tsc_khz":contract.tsc_khz
++            }));
++        }
++        Ok(contract)
 +    }
 +
 +    pub(crate) fn validate(&self, state: &crate::vstate::vcpu::VcpuState) -> Result<(), String> {

@@ -36,7 +36,7 @@ base42e/build-turnend/.config는 NUMA, ACPI_NUMA, VSOCKETS, VIRTIO_VSOCKETS, VIR
 
 47-PLAN이 가리키는 host-vs-guest-tiering-20261127의 CXL **파일 전체 할당** 평균은 bat/hugo/druid 0.56/1.54/0.64 GiB, 최대는 0.77/2.03/1.55 GiB다. 선형 고정 배치 C의 CXL 크기 1.48/3.00/4.24 GiB에서 뺀 4 KiB 방식의 평균 절약 추정은 0.92/1.46/3.60 GiB다. 2 MiB 방식은 이상적으로 이 값에 근접하고 흩어진 경우 0까지 내려간다. 기존 자료에는 chunk별 분포가 없다. 두 규모가 FC의 3 GiB 단일 slot 제한을 넘으므로 이 값은 QEMU의 사용량에 적용한 외삽이다.
 
-mapper는 host마다 하나의 free 목록을 쓰며 두 host는 서로 겹치지 않는 절반에서 시작한다. 출발이 넘긴 slot은 로컬 할당에서 제외하고 도착이 검증 후 인수한다. 반환 시 모든 VM/daemon alias를 무효화하고 CPU로 zero·flush·fence를 마친 후 free로 게시한다. 소유권·재사용 시점이 한 곳에 있어 DSA fill 대기나 VM별 scrub thread가 필요 없다. 할당량, 반환량, scrub core-초를 FC 지연과 구분한다. EPT는 node 1에 재사용하고 비연속 PFN에 기존 2 MiB direct-fill 산식을 적용하지 않는다. 비일관 host 사이에 mapper가 DMA와 CPU를 포함한 실제 CXL data를 publish/invalidate해야 한다.
+mapper는 host마다 하나의 free 목록을 쓰며 두 host는 서로 겹치지 않는 절반에서 시작한다. 출발이 넘긴 slot은 로컬 할당에서 제외하고 도착이 검증 후 인수한다. 반환 시 모든 VM/daemon alias를 무효화하고 CPU로 zero·flush·fence를 마친 후 free로 게시한다. 소유권·재사용 시점이 한 곳에 있어 DSA fill 대기나 VM별 scrub thread가 필요 없다. mapper는 할당·반환 쪽 수와 scrub 경과 ns를 집계한다. 호출자에서 사용한 kernel CPU는 host별 프로세스 core-초에 들어간다. EPT는 node 1에 재사용하고 비연속 PFN에 기존 2 MiB direct-fill 산식을 적용하지 않는다. 비일관 host 사이에 mapper가 DMA와 CPU를 포함한 실제 CXL data를 publish/invalidate해야 한다.
 
 ## 두 방법
 
@@ -45,7 +45,7 @@ mapper는 host마다 하나의 free 목록을 쓰며 두 host는 서로 겹치�
 
 ## 공유 DSA와 실행기
 
-38에서 1 GiB 예상 전송은 promotion 105 ms, demotion/flush 271 ms였다. shared WQ/ENQCMD는 양쪽 PASID/SVA, host별 queue 설정과 혼잡 시 재제출이 필요하고 FC마다 completion 대기가 생긴다. daemon에 위임하면 dedicated WQ 하나와 sleep을 쓰며 IPC·queue 대기가 붙는다. 47c v1에는 FC 물리 home 간 전송 op가 없다. E2는 guest copy만 shared daemon으로 보내고 hand-off는 1 CPU 경로를 쓴다. 별도 장비 측정에서만 shared WQ 경로를 비교한다. 80% 예상 sleep과 이후 50 µs 확인은 completion wall 대기이며 core-초는 thread CPU clock으로 측정한다. 두 후보 간 CPU 차이의 실측은 없다.
+38에서 1 GiB 예상 전송은 promotion 105 ms, demotion/flush 271 ms였다. shared WQ/ENQCMD는 양쪽 PASID/SVA, host별 queue 설정과 혼잡 시 재제출이 필요하고 FC마다 completion 대기가 생긴다. daemon에 위임하면 dedicated WQ 하나와 sleep을 쓰며 IPC·queue 대기가 붙는다. 47c v1에는 FC 물리 home 간 전송 op가 없다. E2는 guest copy만 shared daemon으로 보내고 hand-off는 1 CPU 경로를 쓴다. 별도 장비 측정에서만 shared WQ 경로를 비교한다. 80% 예상 sleep과 이후 50 µs 확인은 completion wall 대기이며 core-초는 thread CPU clock으로 측정한다. 47c의 K=3 tiny TCG CPU-copy 실행에서 VM별 legacy daemon 합은 0.055777 core-초, 단일 shared-off는 0.051244 core-초였다. 47d에서 512 MiB 논리 memfd를 64회 등록·해제한 idle 중앙값은 각각 37.6/38.5 µs였다. 한 쌍당 daemon CPU는 평균 42.3 µs였다. shared WQ/ENQCMD의 실제 재시도와 sleep CPU를 두 host에서 잰 값은 아직 없다. [47c 실측](</home/ijkim/agent-sandbox-cxl-wt/47c/.codex-runs/47c.report.md>) · [FC 제어 비용](</Serverless/agent-sandbox-cxl/wt47/47d/control-cost.json>)
 
 host별 VM 목록·active 명령 수·pool 잔량을 추적한다. trace에서 관측한 도착 간격을 monotonic 시각으로 재생하고 VM 내부 명령 순서를 보존한다. heavy 요청이 도착하면 현재 active 수와 용량으로 정하고 동률이면 현재 host에 둔다. 예약과 배치 갱신을 한 임계구역에 둔다. hop을 하지 않는 명령도 종료 뒤 demote한다. host별 FC 및 daemon CPU 전체를 한 번만 합산한다. guest vCPU 포함 여부, 예정·실제 시각과 lateness를 기록한다. smoke는 bud05에서, 이후 두 host에서 VM 둘 이상을 실행한다.
 
@@ -58,9 +58,9 @@ bud04 실행 kernel은 6.6.0-rc6-roam-20261127, bg7 bundle의 kvm.ko vermagic은
 
 ## 구현과 비특권 부팅 검증
 
-확정한 입력은 47a e2bbcda, 47b 35a1c7b, 47c 202044a다. Firecracker는 v1 register에 기존 RAM fd 하나와 같은 inode의 두 GPA 범위를 싣는다. 첫 EptAdoptClean은 vCPU pause, unregister 및 device drain 뒤 dirty epoch를 연다. 두 번째 호출은 실행 중 0010의 선택 페이지를 복사한다. export의 정지 구간에서 dirty를 다시 복사하고 node 0의 이전 EPT leaf를 제거한다. node 1의 4 KiB SPTE와 공유 EPT root를 넘긴다. packet과 slot table 양쪽에 대한 checksum, VM id, run 세대, owner와 epoch가 일치한 뒤 import한다. 출발에서 export된 root HPA와 도착에서 채택된 HPA를 실행기가 대조한다.
+확정한 입력은 47a e2bbcda, 47b 35a1c7b, 47c 202044a다. Firecracker는 v1 register에 기존 RAM fd 하나와 같은 inode의 두 GPA 범위를 싣는다. 첫 EptAdoptClean은 vCPU pause, unregister 및 device drain 뒤 dirty epoch를 연다. 두 번째 호출은 실행 중 0010의 선택 페이지를 복사한다. export의 정지 구간에서 dirty를 다시 복사하고 node 0의 이전 EPT leaf를 제거한다. node 1의 4 KiB SPTE와 공유 EPT root를 넘긴다. packet과 slot table 양쪽에 대한 checksum, VM id, run 세대, owner와 epoch가 일치한 뒤 import한다. 실행기는 두 worker가 처음 KVM_RUN에 들어가기 전 기록한 vCPU별 CPUID·MSR·TSC를 사전에 대조한다. 각 hop 뒤 출발이 export한 root HPA와 도착이 채택한 HPA도 대조한다.
 
-방법 2는 47a의 낮은 boot node 1과 높은 hotplug node 0을 따른다. FC의 단일 memslot 계약 안에서 두 범위를 연속 배치한다. 512 MiB 중 node 0이 192 MiB인 구성에서 CXL은 GPA 0–320 MiB, DRAM은 320–512 MiB다. vmlinux ELF entry는 16 MiB이고 initrd의 상한은 320 MiB다. ACPI는 FC의 SYSTEM_MEM_START부터 1 MiB 아래에 쓴다. Linux mm/numa_memblks.c의 numa_clear_kernel_node_hotplug()는 초기 memblock 예약 하나로 node 전체의 hotplug를 해제한다. 이를 재현한 QEMU 공용 BIOS의 상단 예약을 TCG 검사에서는 guest의 두 SRAT 범위 밖에 둔다. 동일 guest의 node 0은 Movable 49,152쪽, 다른 zone 0쪽으로 부팅했다. 0010은 demote 직후에도 남아 있던 2쪽을 검출했다. 방법 2도 이 bitmap과 이후 dirty를 보존한다.
+방법 2는 47a의 낮은 boot node 1과 높은 hotplug node 0을 따른다. FC의 단일 memslot 계약 안에서 두 범위를 연속 배치한다. 512 MiB 중 node 0이 192 MiB인 구성에서 CXL은 GPA 0–320 MiB, DRAM은 320–512 MiB다. vmlinux ELF entry는 16 MiB이고 initrd의 상한은 320 MiB다. ACPI는 FC의 SYSTEM_MEM_START부터 1 MiB 아래에 쓴다. Linux mm/numa_memblks.c의 numa_clear_kernel_node_hotplug()는 초기 memblock 예약 하나로 node 전체의 hotplug를 해제한다. 이를 재현한 QEMU 공용 BIOS의 상단 예약을 TCG 검사에서는 guest의 두 SRAT 범위 밖에 둔다. 동일 guest의 node 0은 Movable 49,152쪽, 다른 zone 0쪽으로 부팅했다. 0010은 demote 직후에도 이전 부팅에서 2쪽, 최종 bundle 재부팅에서 3쪽을 검출했다. 방법 2도 이 bitmap과 이후 dirty를 보존한다.
 
 실행기는 experiment.py fc-e2이며 host마다 e2_host.py 하나가 stdio RPC와 FC·daemon 수명을 맡는다. 커널 mapper가 source의 node 0 크기만큼 staging 용량을 잠시 예약한다. pool allocator가 다른 VM의 fault 및 다른 hand-off를 포함해 이 예약을 지킨다. 예약이 부족하면 현재 host에서 명령을 시작한다. VM별 80 MiB 주소 범위에는 EPT 16 MiB와 metadata 64 MiB가 있다. sparse table은 metadata의 +52 MiB에서 시작하는 4 MiB 안에 들어간다. 이 주소 공간 및 먼저 잡는 용량을 게스트의 실점유량과 별도로 기록한다. Host CPU와 PV 시간은 results.json 및 events.jsonl로 남긴다.
 

@@ -195,6 +195,7 @@ test_sources() {
     fc_cargo test -p vmm ept_adopt::sparse::tests
     fc_cargo test -p vmm e2_initrd_ends_on_the_boot_node
     fc_cargo test -p acpi_tables numa::tests
+    fc_cargo test -p vmm test_guest_numa_
 
 }
 
