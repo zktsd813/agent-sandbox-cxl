@@ -38,10 +38,11 @@ def sum_known(values):
 def vcpu_cost(start, stop, count):
     if "vcpu_run_ns" not in start and "vcpu_run_ns" not in stop:
         return pv.vcpu_delta(start.get("vcpu"), stop.get("vcpu"))
-    a, b = start["vcpu_run_ns"], stop["vcpu_run_ns"]
-    if a.keys() != b.keys() or len(a) != count or any(b[t] < a[t] for t in a):
-        raise ValueError("incomplete vCPU schedstat interval")
-    return sum(b[t] - a[t] for t in a) / 1e9
+    a, b = start.get("vcpu_run_ns") or {}, stop.get("vcpu_run_ns") or {}
+    keys = [t for t in a if a[t] is not None and b.get(t) is not None and b[t] >= a[t]]
+    if len(keys) != count:
+        return None  # incomplete interval (a vCPU thread exited before the boundary was read)
+    return sum(b[t] - a[t] for t in keys) / 1e9
 
 
 def step_cpu(run):
