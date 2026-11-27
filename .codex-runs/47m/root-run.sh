@@ -67,8 +67,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 if [[ $phase == run ]]; then
     [[ -c /dev/kvm && -r /dev/kvm && -w /dev/kvm && -w /dev/vhost-vsock && -d /sys/kernel/debug/kvm ]]
-    rg -q '\[never\]' /sys/kernel/mm/transparent_hugepage/shmem_enabled
-    rg -qx 2 /sys/bus/dax/drivers/kmem/dax*/target_node
+    grep -q '\[never\]' /sys/kernel/mm/transparent_hugepage/shmem_enabled
+    grep -qx 2 /sys/bus/dax/drivers/kmem/dax*/target_node
     if pgrep -a -x 'firecracker|qemu-system-x86|pvcopyd|pvcopyd-fleet'; then
         echo "another VMM or copy daemon is active under the host locks" >&2; exit 1
     fi
