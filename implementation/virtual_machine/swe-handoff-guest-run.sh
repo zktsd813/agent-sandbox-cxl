@@ -1,48 +1,4 @@
 #!/bin/sh
-# A sequential command protocol. Raw workload output never enters the serial protocol.
-set -eu
-trap 'echo TRACE_FATAL_controller' EXIT
-export PATH=/bin:/lab
-B=/bin/busybox
-T=/newroot/trace
-R=$T/results
-mkdir -p "$R"
-read COUNT TIMEOUT < "$T/meta"
-BOOT=$(cat /proc/sys/kernel/random/boot_id)
-NEXT=0
-FD_ORDINAL=0
-printf '%s 0\n' "$BOOT" > "$T/state"
-i=0
-while [ "$i" -lt 4096 ]; do printf 'FD-%s-%s\n' "$BOOT" "$i"; i=$((i + 1)); done > "$T/fd-sentinel"
-exec 9<"$T/fd-sentinel"
-rm "$T/fd-sentinel"
-printf '{"event":"trace_ready","boot_id":"%s","pid":%s,"command_count":%s}\n' "$BOOT" "$$" "$COUNT"
-
-RUNNING=0
-# USER_HZ is 100 in this Linux guest. Keep raw per-CPU counters in the archive.
-cpu_stat() { awk '/^cpu[0-9]+ / {print}' /proc/stat; }
-# Wait for each original command and preserve its actual return code.
-finish_command() {
-    RC=0
-    wait "$COMMAND_PID" || RC=$?
-    kill -KILL "-$WATCHDOG_PID" "$WATCHDOG_PID" 2>/dev/null || true
-    wait "$WATCHDOG_PID" 2>/dev/null || true
-    # A command that leaves children running is not allowed to contaminate the next command.
-    kill -KILL "-$COMMAND_PID" 2>/dev/null || true
-    read END _ < /proc/uptime
-    cat /sys/class/block/vda/stat > "$R/$N.block-after"
-    cpu_stat > "$R/$N.cpu-after"
-    OUT_SHA=$(sha256sum "$R/$N.out"); OUT_SHA=${OUT_SHA%% *}
-    NEXT=$((NEXT + 1))
-    printf '%s %s %s\n' "$BOOT" "$NEXT" "$OUT_SHA" > "$T/state"
-    TIMED_OUT=false; [ ! -e "$R/$N.timeout" ] || TIMED_OUT=true
-    END_EVENT=trace_end
-    printf '{"event":"%s","label":"%s","run_label":"%s","index":%s,"command_sha256":"%s","rc":%s,"start_s":%s,"end_s":%s,"output_sha256":"%s","next_index":%s,"timed_out":%s}\n' "$END_EVENT" "$TOKEN" "$RUN_TOKEN" "$INDEX" "$CMD_SHA" "$RC" "$START" "$END" "$OUT_SHA" "$NEXT" "$TIMED_OUT" > "$R/$N.json"
-    cat "$R/$N.json"
-    if [ "$NEXT" -eq "$COUNT" ]; then printf '{"completed_commands":%s}\n' "$COUNT" > "$R/complete.json"; fi
-    RUNNING=0
-}
-
 # Immutable /lower deliberately excludes trace edits in the overlay upperdir.
 # Bound content reads to tool binaries plus <=64 small module/repo files each.
 disk_prepare() {
@@ -100,6 +56,53 @@ disk_check() {
     fi
     after=$(ext4_count)
     printf '{"event":"trace_disk_check","label":"%s","content_sha256":"%s","metadata_sha256":"%s","equal":%s,"first_ok":%s,"retry_equal":%s,"retry_ok":%s,"retry_content_sha256":"%s","retry_metadata_sha256":"%s","ext4_before":%s,"ext4_errors":%s,"files":%s}\n' "$TOKEN" "$content" "$metadata" "$equal" "$first_ok" "$retry_equal" "$retry_ok" "$retry_content" "$retry_metadata" "$before" "$after" "$(wc -l < "$D/files")"
+}
+
+# The E2 initramfs uses the same on-disk evidence and retry rules.
+if [ "${FC_DISK_FUNCTIONS_ONLY:-0}" = 1 ]; then return 0; fi
+
+# A sequential command protocol. Raw workload output never enters the serial protocol.
+set -eu
+trap 'echo TRACE_FATAL_controller' EXIT
+export PATH=/bin:/lab
+B=/bin/busybox
+T=/newroot/trace
+R=$T/results
+mkdir -p "$R"
+read COUNT TIMEOUT < "$T/meta"
+BOOT=$(cat /proc/sys/kernel/random/boot_id)
+NEXT=0
+FD_ORDINAL=0
+printf '%s 0\n' "$BOOT" > "$T/state"
+i=0
+while [ "$i" -lt 4096 ]; do printf 'FD-%s-%s\n' "$BOOT" "$i"; i=$((i + 1)); done > "$T/fd-sentinel"
+exec 9<"$T/fd-sentinel"
+rm "$T/fd-sentinel"
+printf '{"event":"trace_ready","boot_id":"%s","pid":%s,"command_count":%s}\n' "$BOOT" "$$" "$COUNT"
+
+RUNNING=0
+# USER_HZ is 100 in this Linux guest. Keep raw per-CPU counters in the archive.
+cpu_stat() { awk '/^cpu[0-9]+ / {print}' /proc/stat; }
+# Wait for each original command and preserve its actual return code.
+finish_command() {
+    RC=0
+    wait "$COMMAND_PID" || RC=$?
+    kill -KILL "-$WATCHDOG_PID" "$WATCHDOG_PID" 2>/dev/null || true
+    wait "$WATCHDOG_PID" 2>/dev/null || true
+    # A command that leaves children running is not allowed to contaminate the next command.
+    kill -KILL "-$COMMAND_PID" 2>/dev/null || true
+    read END _ < /proc/uptime
+    cat /sys/class/block/vda/stat > "$R/$N.block-after"
+    cpu_stat > "$R/$N.cpu-after"
+    OUT_SHA=$(sha256sum "$R/$N.out"); OUT_SHA=${OUT_SHA%% *}
+    NEXT=$((NEXT + 1))
+    printf '%s %s %s\n' "$BOOT" "$NEXT" "$OUT_SHA" > "$T/state"
+    TIMED_OUT=false; [ ! -e "$R/$N.timeout" ] || TIMED_OUT=true
+    END_EVENT=trace_end
+    printf '{"event":"%s","label":"%s","run_label":"%s","index":%s,"command_sha256":"%s","rc":%s,"start_s":%s,"end_s":%s,"output_sha256":"%s","next_index":%s,"timed_out":%s}\n' "$END_EVENT" "$TOKEN" "$RUN_TOKEN" "$INDEX" "$CMD_SHA" "$RC" "$START" "$END" "$OUT_SHA" "$NEXT" "$TIMED_OUT" > "$R/$N.json"
+    cat "$R/$N.json"
+    if [ "$NEXT" -eq "$COUNT" ]; then printf '{"completed_commands":%s}\n' "$COUNT" > "$R/complete.json"; fi
+    RUNNING=0
 }
 
 while read -r OP ARG TOKEN EXTRA; do

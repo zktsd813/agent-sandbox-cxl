@@ -16,28 +16,40 @@
 #include <asm/cacheflush.h>
 
 static unsigned long base, bytes, first, count;
+static bool lock_stats;
+module_param(lock_stats, bool, 0400);
 module_param(base, ulong, 0400);  /* physical byte address */
 module_param(bytes, ulong, 0400);
 module_param(first, ulong, 0400); /* initially local slot interval, in pages */
 module_param(count, ulong, 0400);
 
 #define NONE U32_MAX
-#define MAX_PAGES (3U << 18)
+#define MAX_PAGES (8U << 18)
 #define CREATE _IOW('E', 1, __u64[3]) /* pages, first node0 page, node0 pages */
 #define PRECOPY _IO('E', 2) /* node0-relative bitmap pointer, NULL = faulted */
-#define FINISH  _IO('E', 3) /* absolute GPA dirty bitmap */
-#define TABLE   _IO('E', 4) /* export u32 slot per GPA and flush data */
+#define FINISH  _IO('E', 3) /* dirty bitmap in dense file page order */
+#define TABLE   _IO('E', 4) /* export u32 slot per file page and flush data */
 #define DETACH  _IO('E', 5) /* called after KVM has released the shared root */
 #define IMPORT  _IO('E', 6) /* import u32 slot per GPA while stopped */
-#define PROMOTE _IO('E', 7) /* node0 chunk, in absolute GPA chunks */
+#define PROMOTE _IO('E', 7) /* node0 chunk, in dense file chunks */
+#define PROMOTE_CHECK _IO('E', 12) /* stopped copy and compare */
 #define STANDBY _IO('E', 8) /* dispose of disposable destination boot */
 #define RESERVE _IO('E', 11) /* reserve remaining node0 worst-case homes */
 #define FREE_PAGES _IOR('E', 10, __u64) /* host-wide unreserved slots */
+#define LOCK_STATS _IOR('E', 13, __u64[3]) /* calls, contended calls, wait ns */
 #define USAGE   _IOR('E', 9, __u64[5])
 
 static DEFINE_MUTEX(pool_lock);
 static unsigned long *available, *busy;
-static struct dev_pagemap *pgmap;
+/* Keep a reference to each device backing the verified contiguous HPA range. */
+static struct dev_pagemap *pgmaps[64];
+static unsigned int nr_pgmaps;
+
+static void put_maps(void)
+{
+	while (nr_pgmaps)
+		put_dev_pagemap(pgmaps[--nr_pgmaps]);
+}
 static u32 capacity, cursor, free_pages_count, reserved;
 struct ram {
 	struct mutex lock;
@@ -46,7 +58,7 @@ struct ram {
 	struct page **dram;
 	unsigned long *local_chunks;
 	bool frozen, copied, stopped;
-	u64 returned, scrub_ns;
+	u64 returned, scrub_ns, lock_calls, contended, wait_ns;
 };
 
 static bool node0(struct ram *r, u32 i)
@@ -57,12 +69,29 @@ static void *address(u32 s)
 {
 	return __va(base + ((unsigned long)s << PAGE_SHIFT));
 }
+/* Per-file counters for home allocation/return. The VM lock (or last file
+ * release) serializes writers. The normal path has no per-fault clock read. */
+static void lock_home(struct ram *r)
+{
+	u64 start;
+	if (!lock_stats) {
+		mutex_lock(&pool_lock);
+		return;
+	}
+	r->lock_calls++;
+	if (mutex_trylock(&pool_lock))
+		return;
+	start = ktime_get_ns();
+	mutex_lock(&pool_lock);
+	r->contended++;
+	r->wait_ns += ktime_get_ns() - start;
+}
 static int allocate(struct ram *r, u32 i)
 {
 	unsigned long s;
 	if (r->slot[i] != NONE)
 		return 0;
-	mutex_lock(&pool_lock);
+	lock_home(r);
 	if (free_pages_count <= reserved && !(node0(r,i) && r->reservation)) {
 		mutex_unlock(&pool_lock);
 		return -ENOSPC;
@@ -97,7 +126,7 @@ static void give_back(struct ram *r, u32 i)
 	clflush_cache_range(address(s), PAGE_SIZE);
 	r->scrub_ns += ktime_get_ns() - start;
 	r->returned++;
-	mutex_lock(&pool_lock);
+	lock_home(r);
 	__clear_bit(s, busy);
 	__set_bit(s, available);
 	cursor = s;
@@ -215,17 +244,20 @@ static int import_table(struct ram *r, unsigned long arg)
 		return PTR_ERR(slots);
 	seen = bitmap_zalloc(capacity, GFP_KERNEL);
 	if (!seen) { kvfree(slots); return -ENOMEM; }
-	mutex_lock(&pool_lock);
+	/* Parse the dense per-VM table before blocking unrelated VM faults. */
 	for (i = 0; i < r->pages; i++) {
 		u32 s = slots[i];
-		if (s != NONE && (s >= capacity || test_bit(s,available) || test_bit(s,busy) ||
-				  test_and_set_bit(s,seen)))
-			goto unlock;
+		if (s != NONE && (s >= capacity || test_and_set_bit(s, seen)))
+			goto done;
 	}
-	bitmap_or(busy,busy,seen,capacity);
-	ret = 0;
-unlock:
+	mutex_lock(&pool_lock);
+	if (!bitmap_intersects(available, seen, capacity) &&
+	    !bitmap_intersects(busy, seen, capacity)) {
+		bitmap_or(busy, busy, seen, capacity);
+		ret = 0;
+	}
 	mutex_unlock(&pool_lock);
+done:
 	bitmap_free(seen);
 	if (!ret) {
 		for (i = 0; i < r->pages; i++) {
@@ -257,6 +289,13 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 			reserved += r->reservation;
 		}
 		mutex_unlock(&pool_lock);
+		break;
+	case LOCK_STATS:
+		usage[0] = r->lock_calls;
+		usage[1] = r->contended;
+		usage[2] = r->wait_ns;
+		if (copy_to_user((void __user *)arg,usage,3*sizeof(*usage)))
+			ret = -EFAULT;
 		break;
 	case USAGE:
 		for (i = 0; i < r->pages; i++)
@@ -303,12 +342,20 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 		if (op == DETACH) {
 			mutex_lock(&pool_lock);
 			release_reservation(r);
-			for (i = 0; i < r->pages; i++)
-				if (r->slot[i] != NONE) {
-					__clear_bit(r->slot[i],busy);
-					r->slot[i] = NONE;
-				}
 			mutex_unlock(&pool_lock);
+			/* Detached slots never enter the local free map. Other VM
+			 * faults can proceed between 2 MiB chunks of this table. */
+			for (begin = 0; begin < r->pages; begin += 512) {
+				u32 end = min_t(u32, r->pages, begin + 512);
+				mutex_lock(&pool_lock);
+				for (i = begin; i < end; i++)
+					if (r->slot[i] != NONE) {
+						__clear_bit(r->slot[i],busy);
+						r->slot[i] = NONE;
+					}
+				mutex_unlock(&pool_lock);
+				cond_resched();
+			}
 		} else {
 			for (i = 0; i < r->pages; i++) give_back(r,i);
 		}
@@ -316,6 +363,7 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 	case IMPORT:
 		ret = r->frozen ? import_table(r,arg) : -EBUSY;
 		break;
+	case PROMOTE_CHECK:
 	case PROMOTE:
 		if (r->frozen || r->stopped || r->copied ||
 		    arg < r->n0/512 || arg-r->n0/512 >= r->n0pages/512) {
@@ -329,6 +377,11 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 				if (!*p) *p = alloc_page(GFP_KERNEL);
 				if (!*p) { ret = -ENOMEM; break; }
 				copy_page(page_address(*p),address(r->slot[i]));
+				if (op == PROMOTE_CHECK && memcmp(page_address(*p),
+						address(r->slot[i]), PAGE_SIZE)) {
+					ret = -EIO;
+					break;
+				}
 			}
 		if (ret) break;
 		unmap_mapping_range(f->f_mapping,(loff_t)begin<<PAGE_SHIFT,SZ_2M,1);
@@ -403,6 +456,7 @@ static const struct file_operations ctl_ops = { .owner=THIS_MODULE, .unlocked_io
 static struct miscdevice device = { .minor=MISC_DYNAMIC_MINOR,.name="fc-e2pool",.fops=&ctl_ops,.mode=0600 };
 static int __init pool_init(void)
 {
+	unsigned long pos;
 	unsigned int i;
 	int ret = -EXDEV;
 	if (PAGE_SIZE != 4096 || !base || !bytes || !IS_ALIGNED(base|bytes,SZ_2M) ||
@@ -411,12 +465,19 @@ static int __init pool_init(void)
 	capacity = bytes >> PAGE_SHIFT;
 	if (!count || count > capacity || first > capacity-count)
 		return -EINVAL;
-	pgmap = get_dev_pagemap(PHYS_PFN(base), NULL);
-	if (!pgmap) return -EXDEV;
-	if (pgmap->type != MEMORY_DEVICE_GENERIC || pgmap->vmemmap_shift) goto fail;
-	for (i=0; i<pgmap->nr_range; i++)
-		if (base >= pgmap->ranges[i].start && base+bytes-1 <= pgmap->ranges[i].end) break;
-	if (i == pgmap->nr_range) goto fail;
+	for (pos = base; pos < base + bytes; ) {
+		struct dev_pagemap *pgmap;
+		if (nr_pgmaps == ARRAY_SIZE(pgmaps)) goto fail;
+		pgmap = get_dev_pagemap(PHYS_PFN(pos), NULL);
+		if (!pgmap) goto fail;
+		pgmaps[nr_pgmaps++] = pgmap;
+		if (pgmap->type != MEMORY_DEVICE_GENERIC || pgmap->vmemmap_shift) goto fail;
+		for (i = 0; i < pgmap->nr_range; i++)
+			if (pos >= pgmap->ranges[i].start && pos <= pgmap->ranges[i].end)
+				break;
+		if (i == pgmap->nr_range) goto fail;
+		pos = min_t(u64, base + bytes - 1, pgmap->ranges[i].end) + 1;
+	}
 	for (i=0; i<capacity; i++)
 		if (!pfn_valid(PHYS_PFN(base)+i) || !virt_addr_valid(address(i))) goto fail;
 	available=bitmap_zalloc(capacity,GFP_KERNEL);
@@ -427,13 +488,13 @@ static int __init pool_init(void)
 	ret=misc_register(&device);
 	if (!ret) return 0;
 fail:
-	bitmap_free(available); bitmap_free(busy); put_dev_pagemap(pgmap);
+	bitmap_free(available); bitmap_free(busy); put_maps();
 	return ret;
 }
 static void __exit pool_exit(void)
 {
 	misc_deregister(&device);
-	bitmap_free(available); bitmap_free(busy); put_dev_pagemap(pgmap);
+	bitmap_free(available); bitmap_free(busy); put_maps();
 }
 module_init(pool_init);
 module_exit(pool_exit);

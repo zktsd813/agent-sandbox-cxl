@@ -18,7 +18,7 @@
  use zerocopy::little_endian::{U32, U64};
 --- /dev/null
 +++ b/src/acpi-tables/src/numa.rs
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,272 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Two-domain guest NUMA tables (ACPI 6.5, sections 5.2.16 and 5.2.17).
 +
@@ -84,6 +84,18 @@
 +        ram_bytes: u64,
 +        movable_node0: bool,
 +    ) -> Self {
++        let node1_bytes = ram_bytes - node0_bytes;
++        let ranges = if movable_node0 {
++            [(1, 0, node1_bytes, 1), (0, node1_bytes, node0_bytes, 3)]
++        } else {
++            [(0, 0, node0_bytes, 1), (1, node0_bytes, node1_bytes, 1)]
++        };
++        Self::from_ranges(oem_id, oem_table_id, oem_revision, nr_vcpus, &ranges)
++    }
++
++    /// Emit the actual RAM ranges, including discontiguous ranges in one domain.
++    pub fn from_ranges(oem_id: [u8;6], oem_table_id: [u8;8], oem_revision: u32,
++                       nr_vcpus: u8, ranges: &[(u32,u64,u64,u32)]) -> Self {
 +        let mut affinities = Vec::new();
 +        for apic_id in 0..nr_vcpus {
 +            affinities.extend_from_slice(LocalApicAffinity {
@@ -97,13 +109,7 @@
 +                clock_domain: U32::ZERO,
 +            }.as_bytes());
 +        }
-+        let node1_bytes = ram_bytes - node0_bytes;
-+        let ranges = if movable_node0 {
-+            [(1, 0, node1_bytes, 1), (0, node1_bytes, node0_bytes, 3)]
-+        } else {
-+            [(0, 0, node0_bytes, 1), (1, node0_bytes, node1_bytes, 1)]
-+        };
-+        for (domain, base, length_bytes, flags) in ranges {
++        for &(domain, base, length_bytes, flags) in ranges {
 +            affinities.extend_from_slice(MemoryAffinity {
 +                kind: 1,
 +                length: 40,
@@ -1304,10 +1310,10 @@
 +    if node0_bytes % (2 << 20) != 0
 +        || node0_bytes < (4 << 20)
 +        || node0_bytes >= ram_bytes
-+        || ram_bytes > (3 << 30)
++        || ram_bytes > if crate::e2::enabled() { crate::e2::MAX_RAM } else { 3 << 30 }
 +    {
 +        return Err(AcpiError::GuestNuma(format!(
-+            "FC_GUEST_NODE0_BYTES={node0_bytes}: require a 2 MiB multiple, >= 4 MiB and < RAM ({ram_bytes}); RAM must be <= 3 GiB"
++            "FC_GUEST_NODE0_BYTES={node0_bytes}: require a 2 MiB multiple, >= 4 MiB and < RAM ({ram_bytes}); RAM must fit the configured layout"
 +        )));
 +    }
 +    let remote = decimal("FC_GUEST_SLIT_REMOTE", remote.unwrap_or("14"))?;
@@ -1323,7 +1329,7 @@
  /// Helper type that holds the guest memory in which we write the tables in and a resource
  /// allocator for allocating space for the tables
  struct AcpiTableWriter<'a> {
-@@ -134,23 +175,47 @@
+@@ -134,23 +175,50 @@
 
      /// Build the XSDT table for the guest
      ///
@@ -1360,8 +1366,11 @@
 +        let Some((node0_bytes, remote)) = config else {
 +            return Ok(Vec::new());
 +        };
-+        let mut srat = Srat::new(
-+            OEM_ID, *b"FCVMSRAT", OEM_REVISION, nr_vcpus, node0_bytes, ram_bytes, crate::e2::movable(),
++        let high = crate::e2::movable();
++        let ranges: Vec<_> = crate::e2::numa_ranges(ram_bytes,node0_bytes,high).into_iter()
++            .map(|(node,gpa,len,_)|(node,gpa,len,if high && node==0 {3} else {1})).collect();
++        let mut srat = Srat::from_ranges(
++            OEM_ID, *b"FCVMSRAT", OEM_REVISION, nr_vcpus, &ranges,
 +        );
 +        let mut slit = Slit::new(OEM_ID, *b"FCVMSLIT", OEM_REVISION, remote);
 +        Ok(vec![
@@ -1373,7 +1382,7 @@
      /// Build the MCFG table for the guest.
      fn build_mcfg(
          &mut self,
-@@ -190,13 +255,34 @@
+@@ -190,13 +258,34 @@
      resource_allocator: &mut ResourceAllocator,
      vcpus: &[Vcpu],
  ) -> Result<(), AcpiError> {
@@ -1409,7 +1418,7 @@
      writer.build_rsdp(xsdt_addr)
  }
 
-@@ -212,6 +298,83 @@
+@@ -212,6 +301,83 @@
      use crate::vstate::resources::ResourceAllocator;
      use crate::vstate::vm::tests::setup_vm_with_memory;
 
@@ -1495,15 +1504,17 @@
      impl Sdt for MockSdt {
 --- a/src/vmm/src/arch/x86_64/mod.rs
 +++ b/src/vmm/src/arch/x86_64/mod.rs
-@@ -166,7 +166,14 @@
+@@ -166,7 +166,16 @@
  /// Returns the memory address where the initrd could be loaded.
  pub fn initrd_load_addr(guest_mem: &GuestMemoryMmap, initrd_size: usize) -> Option<u64> {
      let first_region = guest_mem.find_region(GuestAddress::new(0))?;
 -    let lowmem_size = u64_to_usize(first_region.len());
-+    let node0_bytes = if crate::e2::movable() {
-+        crate::ept_adopt::number("FC_GUEST_NODE0_BYTES").ok()?
-+    } else { 0 };
-+    initrd_below(first_region.len().checked_sub(node0_bytes)?, initrd_size)
++    let mut limit = first_region.len();
++    if crate::e2::movable() {
++        let total: u64 = guest_mem.iter().map(|r| r.len()).sum();
++        limit = limit.min(total.checked_sub(crate::ept_adopt::number("FC_GUEST_NODE0_BYTES").ok()?)?);
++    }
++    initrd_below(limit, initrd_size)
 +}
 +
 +fn initrd_below(limit: u64, initrd_size: usize) -> Option<u64> {
@@ -1511,7 +1522,7 @@
 
      if lowmem_size < initrd_size {
          return None;
-@@ -178,6 +185,17 @@
+@@ -178,6 +187,17 @@
      ))
  }
 
@@ -4287,7 +4298,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/e2.rs
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,171 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Stable per-VM RAM descriptor and pv-copy registration for the E2 runner.
 +use std::fs::File;
@@ -4323,19 +4334,38 @@
 +pub(crate) fn movable() -> bool {
 +    enabled() && std::env::var("FC_E2_METHOD").as_deref() == Ok("2")
 +}
++// The RAM inode, mapper and wire slot table use dense RAM offsets. Only GPA,
++// KVM chunk IDs and fixed HVA addresses include the x86 MMIO aperture.
++pub(crate) const MAX_RAM: u64 = 8 << 30;
++use crate::arch::x86_64::layout::{MMIO32_MEM_START as LOW, MMIO32_MEM_SIZE as GAP};
++
++pub(crate) fn gpa(offset: u64) -> u64 {
++    if offset < LOW { offset } else { offset + GAP }
++}
++pub(crate) fn offset(gpa: u64) -> Option<u64> {
++    if gpa < LOW { Some(gpa) } else if gpa >= LOW + GAP { Some(gpa - GAP) } else { None }
++}
++pub(crate) fn span(bytes: u64) -> u64 { gpa(bytes - 1) + 1 }
++
++/// (domain, GPA, length, dense file offset), in increasing GPA order.
++pub(crate) fn numa_ranges(bytes: u64, n0: u64, high: bool) -> Vec<(u32,u64,u64,u64)> {
++    let boundary = if high { bytes - n0 } else { n0 };
++    let mut edges = vec![0, boundary, bytes];
++    if bytes > LOW { edges.push(LOW); }
++    edges.sort_unstable();
++    edges.dedup();
++    edges.windows(2).map(|w| {
++        let node = u32::from((w[0] < boundary) == high);
++        (node, gpa(w[0]), w[1]-w[0], w[0])
++    }).collect()
++}
 +fn regions(bytes: u64, n0: u64, high: bool) -> io::Result<Value> {
-+    if n0 == 0 || n0 >= bytes || bytes > 3 << 30 || (n0 | bytes) % (2 << 20) != 0 {
-+        return Err(invalid("E2 requires two chunk-aligned regions below the MMIO hole"));
++    if n0 == 0 || n0 >= bytes || bytes > MAX_RAM || (n0 | bytes) % (2 << 20) != 0 {
++        return Err(invalid("invalid E2 NUMA RAM geometry"));
 +    }
-+    let sizes = if high { [(1, bytes-n0), (0,n0)] } else { [(0,n0), (1,bytes-n0)] };
-+    let mut start = 0;
-+    let mut result = Vec::new();
-+    for (node, size) in sizes {
-+        result.push(json!({"node":node,"gpa":start,"size":size,"fd":0,
-+                           "fd_offset":start,"backing":"memfd"}));
-+        start += size;
-+    }
-+    Ok(Value::Array(result))
++    Ok(Value::Array(numa_ranges(bytes,n0,high).into_iter().map(|(node,gpa,size,offset)|
++        json!({"node":node,"gpa":gpa,"size":size,"fd":0,"fd_offset":offset,"backing":"memfd"})
++    ).collect()))
 +}
 +fn control(mut socket: UnixStream, request: Value, fd: Option<&File>) -> io::Result<Value> {
 +    let timeout = Some(Duration::from_secs(60));
@@ -4395,6 +4425,35 @@
 +        assert!(regions(640<<20,0,false).is_err());
 +    }
 +    #[test]
++    fn swe_regions_span_both_memslots_with_dense_file_offsets() {
++        for mib in [4608u64, 5632] {
++            let size=mib<<20;
++            let n0=size/4;
++            for high in [false,true] {
++                let ranges=numa_ranges(size,n0,high);
++                let mut next=0;
++                let mut totals=[0;2];
++                for &(node,start,len,off) in &ranges {
++                    assert_eq!(off,next);
++                    assert!(start+len<=LOW || start>=LOW+GAP);
++                    for delta in [0,len-4096,len-1] {
++                        assert_eq!(gpa(off+delta),start+delta);
++                        assert_eq!(offset(start+delta),Some(off+delta));
++                    }
++                    assert_eq!(node,u32::from(if high {off<size-n0} else {off>=n0}));
++                    totals[node as usize]+=len;
++                    next+=len;
++                }
++                assert_eq!(totals,[n0,size-n0]);
++                assert_eq!(span(size),size+GAP);
++                assert_eq!(next,size);
++            }
++        }
++        assert_eq!(span(LOW),LOW);
++        assert_eq!(offset(LOW),None);
++        assert_eq!(offset(LOW+GAP-1),None);
++    }
++    #[test]
 +    fn registration_transfers_the_open_description_before_ack() {
 +        use std::io::Read;
 +        let (a,b)=UnixStream::pair().unwrap();
@@ -4413,7 +4472,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/e2_handoff.rs
-@@ -0,0 +1,331 @@
+@@ -0,0 +1,384 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! The sparse RAM file owns all guest and daemon aliases. Its slot table travels
 +//! in the VM's private metadata extent. The small semantic packet names the table.
@@ -4430,6 +4489,7 @@
 +const DETACH: u64 = 0x4505;
 +const IMPORT: u64 = 0x4506;
 +const PROMOTE: u64 = 0x4507;
++const PROMOTE_CHECK: u64 = 0x450c;
 +const STANDBY: u64 = 0x4508;
 +const MAGIC: u64 = 0x4532504f4f4c3437;
 +const NONE: u32 = u32::MAX;
@@ -4449,12 +4509,14 @@
 +fn n0() -> io::Result<Range<usize>> {
 +    let total = number("FC_EPT_DATA_BYTES")? as usize / 4096;
 +    let pages = number("FC_GUEST_NODE0_BYTES")? as usize / 4096;
-+    if pages == 0 || pages >= total || total > 3 << 18 || (pages|total)%512 != 0 {
++    if pages == 0 || pages >= total || total > e2::MAX_RAM as usize/4096 || (pages|total)%512 != 0 {
 +        return Err(invalid("E2 NUMA geometry"));
 +    }
 +    let start = if e2::movable() { total-pages } else { 0 };
 +    Ok(start..start+pages)
 +}
++fn gfn(page: usize) -> usize { (e2::gpa(page as u64 * 4096) / 4096) as usize }
++fn guest_chunk(dense: u64) -> u64 { e2::gpa(dense << 21) >> 21 }
 +fn chunks() -> io::Result<Range<u64>> {
 +    let n = n0()?;
 +    Ok(n.start as u64/512..n.end as u64/512)
@@ -4466,7 +4528,7 @@
 +    static META: OnceLock<crate::cxl_ram::View> = OnceLock::new();
 +    if let Some(v) = META.get() {return Ok(v);}
 +    let offset = number("FC_E2_META_OFFSET")?.checked_add(52<<20).ok_or_else(||invalid("metadata overflow"))?;
-+    let size = 4<<20;
++    let size = 12<<20; // last 12 MiB of this VM’s 64 MiB metadata extent
 +    let (_,dev_size) = crate::cxl_ram::dax_device_geometry(&device())?;
 +    if offset % 4096 != 0 || offset.checked_add(size).is_none_or(|end|end>dev_size) {
 +        return Err(invalid("sparse metadata outside EPT device"));
@@ -4497,6 +4559,26 @@
 +    Ok([MAGIC,number("FC_E2_GENERATION")?,fnv(id.bytes()),epoch,host,state,
 +        number("FC_EPT_DATA_BYTES")?,digest])
 +}
++// Validate the installed shared root even when no vCPU has loaded it yet.
++fn check_slots(vm: &KvmVm, slots: &[u32]) -> io::Result<u64> {
++    let mut q = [slots.as_ptr() as u64, slots.len() as u64, 0];
++    if unsafe { libc::ioctl(vm.fd().as_raw_fd(), 0xc018aef9u32 as _, q.as_mut_ptr()) } < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(q[2])
++}
++fn check_local(vm:&KvmVm, pending:&[u64], phase:&str) -> io::Result<()> {
++    if std::env::var_os("FC_METAL_PROOF").is_none() {return Ok(());}
++    let mut local:std::collections::BTreeSet<_>=chunks()?.map(guest_chunk).collect();
++    for c in pending { local.remove(&guest_chunk(*c)); }
++    crate::ept_tier::verify_ept_hva(vm,&local,phase)
++}
++pub(crate) fn verify_running_owner(vm:&KvmVm) -> io::Result<()> {
++    owner()?;
++    let pending=PENDING.lock().unwrap();
++    if !pending.is_empty() {return Err(invalid("sparse promotion still pending"));}
++    check_local(vm,&pending,"after_guest_work")
++}
 +pub(crate) fn owner() -> io::Result<()> {
 +    let epoch=EPOCH.load(Ordering::Acquire);
 +    if epoch==0 || marker()? != words(epoch,number("FC_NONCOHERENT_NODE")?,1,0)? {
@@ -4504,6 +4586,7 @@
 +    }
 +    Ok(())
 +}
++pub(crate) fn initialized() -> bool { EPOCH.load(Ordering::Acquire)!=0 }
 +pub(crate) fn check_resume() -> io::Result<()> {
 +    if EPOCH.load(Ordering::Acquire) != 0 { owner()?; }
 +    Ok(())
@@ -4513,7 +4596,7 @@
 +        return Err(invalid("sparse boot requires an empty owner marker and retained EPT"));
 +    }
 +    init(vm,false)?;
-+    for chunk in chunks()? {crate::ept_tier::kernel(vm,chunk,1,false)?;}
++    for chunk in chunks()? {crate::ept_tier::kernel(vm,guest_chunk(chunk),1,false)?;}
 +    publish(words(1,number("FC_NONCOHERENT_NODE")?,1,0)?)?;
 +    EPOCH.store(1,Ordering::Release);
 +    Ok(())
@@ -4524,12 +4607,13 @@
 +struct Snapshot {version:u64, #[serde(rename="gen")] generation:u64, bitmap_gpa:u64, base_pfn:u64, nbits:u64, bytes:u64, pages:u64}
 +fn node0_mask(range:Range<usize>, start:usize, bits:usize, data:&[u8], pages:usize) -> io::Result<Vec<u64>> {
 +    let end=start.checked_add(bits).ok_or_else(||invalid("bitmap overflow"))?;
-+    if bits==0 || start<range.start || end>range.end || data.len()!=bits.div_ceil(8) ||
++    if bits==0 || start<gfn(range.start) || end>gfn(range.end-1)+1 || data.len()!=bits.div_ceil(8) ||
 +        data.iter().map(|b|b.count_ones() as usize).sum::<usize>()!=pages {
 +        return Err(invalid("guest bitmap geometry or popcount"));
 +    }
 +    let mut mask=vec![0u64;range.len().div_ceil(64)];
-+    for (j,pfn) in range.enumerate() {
++    for (j,page) in range.enumerate() {
++        let pfn = gfn(page);
 +        // Legacy x86 firmware and boot data can occupy holes in memblock RAM.
 +        if pfn<256 || pfn<start || pfn>=end || data[(pfn-start)/8] & (1<<((pfn-start)%8))!=0 {
 +            mask[j/64]|=1<<(j%64);
@@ -4545,9 +4629,12 @@
 +    let Some(s)=s else {return Ok(None)};
 +    let n=n0()?;
 +    let end=s.bitmap_gpa.checked_add(s.bytes).ok_or_else(||invalid("bitmap GPA overflow"))?;
-+    if s.version!=1 || s.generation==0 || s.bytes!=s.nbits.div_ceil(8) || s.bytes>n.len().div_ceil(8) as u64
-+        || s.bitmap_gpa%4096!=0 || end>number("FC_EPT_DATA_BYTES")?
-+        || (s.bitmap_gpa<(n.end*4096) as u64 && end>(n.start*4096) as u64) {
++    let first=e2::offset(s.bitmap_gpa).ok_or_else(||invalid("bitmap in MMIO hole"))?;
++    let last=end.checked_sub(1).and_then(e2::offset).ok_or_else(||invalid("invalid bitmap end"))?;
++    if s.version!=1 || s.generation==0 || s.bytes==0 || s.bytes!=s.nbits.div_ceil(8)
++        || s.bytes>(gfn(n.end-1)+1-gfn(n.start)).div_ceil(8) as u64
++        || s.bitmap_gpa%4096!=0 || last>=number("FC_EPT_DATA_BYTES")? || last-first+1!=s.bytes
++        || (first<(n.end*4096) as u64 && last>=(n.start*4096) as u64) {
 +        return Err(invalid("47b bitmap must reside in guest node 1"));
 +    }
 +    let mut bytes=vec![0;s.bytes as usize];
@@ -4560,13 +4647,16 @@
 +    let mut phase=PHASE.lock().unwrap();
 +    match *phase {
 +        Phase::Idle => {
-+            PENDING.lock().unwrap().clear();
 +            vmm.pause_vm_inner().map_err(invalid)?;
 +            vmm.worker_restore_failed=true;
 +            e2::registration(false)?;
 +            vmm.device_manager.prepare_memory_remap();
 +            vmm.check_block_snapshot_preparation().map_err(invalid)?;
 +            let vm=vmm.vm.as_kvm().unwrap();
++            let mut pending=PENDING.lock().unwrap();
++            check_local(vm,&pending,"before_demotion")?;
++            pending.clear();
++            crate::ept_tier::proof_window(false);
 +            crate::noncoherent::collect(vm)?;
 +            *phase=Phase::Armed;
 +            vmm.worker_restore_failed=false;
@@ -4613,13 +4703,14 @@
 +    let n=n0()?;
 +    let dirty_pages=ledger.fresh[n.start/64..n.end/64].iter().map(|w|w.count_ones() as u64).sum::<u64>();
 +    let recopied=memop(FINISH,ledger.fresh.as_ptr() as usize)?;
-+    for chunk in chunks()? {crate::ept_tier::kernel(vm,chunk,0,false)?;}
++    for chunk in chunks()? {crate::ept_tier::kernel(vm,guest_chunk(chunk),0,false)?;}
 +    timing.mark("dirty_recopy");
 +    let VirtioDevices::Mmio(mmio)=&mut vmm.device_manager.virtio_devices else {unreachable!()};
 +    mmio.suspend_events(events);
 +    let pages=number("FC_EPT_DATA_BYTES")? as usize/4096;
 +    let mut slots=vec![NONE;pages];
 +    memop(TABLE,slots.as_mut_ptr() as usize)?;
++    let leaves=check_slots(vm,&slots)?;
 +    let ptr=unsafe {meta()?.ptr.cast::<u32>().add(1024)};
 +    unsafe {std::ptr::copy_nonoverlapping(slots.as_ptr(),ptr,pages);}
 +    crate::cxl_ram::cache(ptr as usize,pages*4,false);
@@ -4645,7 +4736,7 @@
 +    vmm.ept_retire_epoch=Some(epoch);
 +    *PHASE.lock().unwrap()=Phase::Idle;
 +    crate::logger::info_unrestricted!("E2_EXPORT_JSON {}",serde_json::json!({
-+        "epoch":epoch,"ept_root":root,"node0_pages":slots[n].iter().filter(|s|**s!=NONE).count(),
++        "epoch":epoch,"ept_root":root,"present_leaves":leaves,"node0_pages":slots[n].iter().filter(|s|**s!=NONE).count(),
 +        "dirty_pages":dirty_pages,"recopied_pages":recopied,"cpu_ns":cpu.elapsed(),
 +        "stopped_wall_ns":start.elapsed().as_nanos(),"table_bytes":pages*4,"packet_bytes":packet.len()}));
 +    Ok(packet)
@@ -4664,10 +4755,10 @@
 +        || p.marker!=words(epoch,3-host,2,0)? || published[..7]!=p.marker[..7]
 +        || (p.node0_start,p.node0_pages)!=(n.start as u64,n.len() as u64)
 +        || p.ept.base!=number("FC_EPT_PHYS")? || p.ept.data_base!=number("FC_EPT_DATA_BASE")?
-+        || p.ept.data_bytes!=number("FC_EPT_DATA_BYTES")? || p.ept.window_bytes!=window_bytes()? {
++        || p.ept.data_bytes!=e2::span(number("FC_EPT_DATA_BYTES")?) || p.ept.window_bytes!=window_bytes()? {
 +        return Err(invalid("sparse packet, owner or geometry mismatch"));
 +    }
-+    let pages=p.ept.data_bytes as usize/4096;
++    let pages=number("FC_EPT_DATA_BYTES")? as usize/4096;
 +    let ptr=unsafe {meta()?.ptr.cast::<u32>().add(1024)};
 +    crate::cxl_ram::cache(ptr as usize,pages*4,true);
 +    let slots=unsafe {std::slice::from_raw_parts(ptr,pages)}.to_vec();
@@ -4676,10 +4767,11 @@
 +    memop(IMPORT,slots.as_ptr() as usize)?;
 +    maintain(&p.ept,true)?;
 +    ioctl(vm,ADOPT,&mut p.ept)?;
++    let leaves=check_slots(vm,&slots)?;
 +    let mut pending=Vec::new();
 +    for c in chunks()? {
 +        if slots[c as usize*512..(c as usize+1)*512].iter().any(|s|*s!=NONE) { pending.push(c); }
-+        else {memop(PROMOTE,c as usize)?; crate::ept_tier::kernel(vm,c,1,false)?;}
++        else {memop(if std::env::var_os("FC_METAL_PROOF").is_some() {PROMOTE_CHECK} else {PROMOTE},c as usize)?; crate::ept_tier::kernel(vm,guest_chunk(c),1,false)?;}
 +    }
 +    publish(words(epoch,host,1,0)?)?;
 +    EPOCH.store(epoch,Ordering::Release);
@@ -4691,11 +4783,12 @@
 +    mmio.resume_events(vm,events).map_err(invalid)?;
 +    e2::registration(true)?;
 +    vmm.worker_restore_failed=false;
-+    vmm.resume_vm().map_err(invalid)?;
 +    let count=pending.len();
++    crate::ept_tier::proof_window(count!=0);
++    vmm.resume_vm().map_err(invalid)?;
 +    *PENDING.lock().unwrap()=pending;
 +    if count!=0 {crate::ept_tier::bg_event().write(1)?;}
-+    crate::logger::info_unrestricted!("E2_IMPORT_JSON {}",serde_json::json!({"epoch":epoch,"ept_root":p.ept.base+p.ept.root,"promote_chunks":count}));
++    crate::logger::info_unrestricted!("E2_IMPORT_JSON {}",serde_json::json!({"epoch":epoch,"ept_root":p.ept.base+p.ept.root,"present_leaves":leaves,"promote_chunks":count}));
 +    Ok(())
 +}
 +pub(crate) fn promote(vmm:&mut Vmm) -> io::Result<()> {
@@ -4714,9 +4807,15 @@
 +    vmm.device_manager.prepare_memory_remap();
 +    vmm.check_block_snapshot_preparation().map_err(invalid)?;
 +    let vm=vmm.vm.as_kvm().unwrap();
-+    for c in pending.drain(..count) {
-+        memop(PROMOTE,c as usize)?;
-+        crate::ept_tier::kernel(vm,c,1,false)?;
++    let batch:Vec<_>=pending.drain(..count).collect();
++    for &c in &batch {
++        memop(if std::env::var_os("FC_METAL_PROOF").is_some() {PROMOTE_CHECK} else {PROMOTE},c as usize)?;
++        crate::ept_tier::kernel(vm,guest_chunk(c),1,false)?;
++    }
++    crate::ept_tier::verify_ept_hva(vm,&batch.into_iter().map(guest_chunk).collect(),"after_batch_install")?;
++    if pending.is_empty() {
++        check_local(vm,&pending,"after_background_promotion")?;
++        crate::ept_tier::proof_window(false);
 +    }
 +    e2::registration(true)?;
 +    vmm.worker_restore_failed=false;
@@ -4736,6 +4835,19 @@
 +        assert_ne!(d,packet_digest(&[1,2], &[9,5]));
 +    }
 +    #[test]
++    fn bitmap_uses_guest_pfns_on_each_side_of_mmio() {
++        let low=3usize<<18;
++        let upper=4usize<<18;
++        let width=upper+3-(low-2);
++        let mut bitmap=vec![0; width.div_ceil(8)];
++        for bit in [1, upper-(low-2)+2] { bitmap[bit/8] |= 1<<(bit%8); }
++        let mask=node0_mask(low-2..low+3,low-2,width,&bitmap,2).unwrap();
++        assert_eq!(mask,[0b10010]);
++        let mask=node0_mask(low+100..low+105,upper+100,5,&[0b10010],2).unwrap();
++        assert_eq!(mask,[0b10010]);
++        assert_eq!(guest_chunk((low/512) as u64),(upper/512) as u64);
++    }
++    #[test]
 +    fn bitmap_offsets_popcount_and_low_firmware() {
 +        let n=512..1024;
 +        let b=node0_mask(n.clone(),513,8,&[0x81],2).unwrap();
@@ -4747,7 +4859,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/ept_adopt.rs
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,369 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! CXL RAM/EPT only. Semantic state enters an ordinary prepared KVM worker.
 +use std::fs::OpenOptions;
@@ -4825,7 +4937,8 @@
 +    cache_view()?;
 +    if baseline() { let mut r=RECEIPT.lock().unwrap();r[6]=1;r[7]=1;return Ok(()); }
 +    let mut q=Ept {base:number("FC_EPT_PHYS")?,data_base:number("FC_EPT_DATA_BASE")?,
-+        data_bytes:number("FC_EPT_DATA_BYTES")?,window_bytes:window_bytes()?,flags:1|if wait {2} else {0},..Default::default()};
++        data_bytes:if crate::e2::enabled() {crate::e2::span(number("FC_EPT_DATA_BYTES")?)} else {number("FC_EPT_DATA_BYTES")?},
++        window_bytes:window_bytes()?,flags:1 | if wait {2} else {0} | if crate::e2::enabled() {16} else {0},..Default::default()};
 +    ioctl(vm,ADOPT,&mut q)
 +}
 +
@@ -5118,7 +5231,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/ept_tier.rs
-@@ -0,0 +1,626 @@
+@@ -0,0 +1,635 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Stopped-owner 2 MiB overlays with node0 homes carried by the RAM manifest.
 +use std::collections::{BTreeMap, BTreeSet};
@@ -5208,7 +5321,7 @@
 +}
 +static BLOCK_WINDOW:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 +pub(crate) fn block_window()->bool {BLOCK_WINDOW.load(std::sync::atomic::Ordering::Relaxed)}
-+fn proof_window(active:bool) {
++pub(crate) fn proof_window(active:bool) {
 +    if std::env::var_os("FC_METAL_PROOF").is_some() {
 +        BLOCK_WINDOW.store(active,std::sync::atomic::Ordering::Relaxed);
 +    }
@@ -5240,18 +5353,24 @@
 +fn leaf_mismatches(ept:&[u64],hva:&[u64])->Vec<usize> {
 +    ept.iter().zip(hva).enumerate().filter_map(|(i,(a,b))|(*a!=u64::MAX && a!=b).then_some(i)).collect()
 +}
-+fn verify_ept_hva(vm:&KvmVm,chunks:&BTreeSet<u64>,phase:&str)->io::Result<()> {
++pub(crate) fn verify_ept_hva(vm:&KvmVm,chunks:&BTreeSet<u64>,phase:&str)->io::Result<()> {
 +    if std::env::var_os("FC_METAL_PROOF").is_none() || chunks.is_empty() {return Ok(())}
 +    use std::os::unix::fs::FileExt;
 +    let pagemap=std::fs::File::open("/proc/self/pagemap")?;
-+    let manifest=crate::cxl_ram::manifest_for_profile().ok_or_else(||invalid("EPT proof manifest absent"))?;
++    let manifest=crate::cxl_ram::manifest_for_profile();
++    if !crate::e2::enabled() && manifest.is_none() {return Err(invalid("EPT proof manifest absent"));}
 +    let vcpus=vm.vcpus_handles().len();
 +    if vcpus==0 {return Err(invalid("EPT proof requires vCPUs"))}
 +    let mut present=0;let mut absent=0;
 +    for chunk in chunks {
 +        let mut bytes=[0u8;4096];
 +        pagemap.read_exact_at(&mut bytes,((0x400000000000u64/4096)+chunk*512)*8)?;
-+        let hva=bytes.chunks_exact(8).map(|b|pagemap_pfn(u64::from_le_bytes(b.try_into().unwrap()))).collect::<io::Result<Vec<_>>>()?;
++        // A sparse DRAM page with no present EPT leaf need never have faulted
++        // in this process. A present local DRAM leaf must have a present HVA.
++        let hva=bytes.chunks_exact(8).map(|b|{
++            let raw=u64::from_le_bytes(b.try_into().unwrap());
++            if crate::e2::enabled() && raw & (1<<63)==0 {Ok(u64::MAX)} else {pagemap_pfn(raw)}
++        }).collect::<io::Result<Vec<_>>>()?;
 +        for vcpu in 0..vcpus {
 +            let mut q=LeafQuery{chunk:*chunk,vcpu:vcpu as u64,root:0,pfns:[u64::MAX;512]};
 +            // _IOWR(0xae,0xfd,4120): private read-only leaf query ABI.
@@ -5260,12 +5379,15 @@
 +            for page in &mismatches {
 +                crate::logger::error_unrestricted!("METAL_EPT_HVA_MISMATCH {}",serde_json::json!({
 +                    "gpa":chunk*2097152+*page as u64*4096,"chunk":chunk,
-+                    "home":PROOF_HOMES.lock().unwrap().get(chunk).copied().or_else(||manifest.homes.get(*chunk as usize).copied()),"ept_pfn":q.pfns[*page],"hva_pfn":hva[*page],
++                    "home":PROOF_HOMES.lock().unwrap().get(chunk).copied().or_else(||manifest.as_ref().and_then(|m|m.homes.get(*chunk as usize).copied())),"ept_pfn":q.pfns[*page],"hva_pfn":hva[*page],
 +                    "vcpu":vcpu,"root":q.root,"phase":phase}));
 +            }
 +            if !mismatches.is_empty() {return Err(invalid("EPT/HVA mismatch; keep guest stopped"))}
 +            let n=q.pfns.iter().filter(|p|**p!=u64::MAX).count();present+=n;absent+=512-n;
 +        }
++    }
++    if phase=="after_guest_work" && crate::e2::enabled() && !crate::e2::movable() && present==0 {
++        return Err(invalid("no present node 0 EPT leaf after guest work"));
 +    }
 +    crate::logger::info_unrestricted!("METAL_EPT_HVA_CHECK_JSON {}",serde_json::json!({
 +        "phase":phase,"chunks":chunks.len(),"present":present,"absent":absent,"equal":true,
@@ -5781,7 +5903,7 @@
          restrictions: Vec<Restriction>,
          eventfd: Option<RawFd>,
      ) -> Result<Self, IoUringError> {
-+        if cfg!(test) || crate::cxl_ram::enabled() {
++        if cfg!(test) || crate::cxl_ram::enabled() || crate::e2::enabled() {
 +            constrain_iowq(num_entries).map_err(IoUringError::Setup)?;
 +        }
          let mut params = io_uring_params {
@@ -5963,7 +6085,7 @@
 
      /// VM object.
      pub vm: Vm,
-@@ -459,8 +477,94 @@
+@@ -459,8 +477,98 @@
          }
      }
 
@@ -6019,7 +6141,11 @@
 +
 +        if e2::enabled() {
 +            self.worker_restore_failed=true;
-+            crate::ept_adopt::sparse::boot(vm).map_err(VmmError::MemoryTier)?;
++            if crate::ept_adopt::sparse::initialized() {
++                crate::ept_adopt::sparse::verify_running_owner(vm).map_err(VmmError::MemoryTier)?;
++            } else {
++                crate::ept_adopt::sparse::boot(vm).map_err(VmmError::MemoryTier)?;
++            }
 +            self.worker_restore_failed=false;
 +            return Ok(());
 +        }
@@ -6058,7 +6184,7 @@
          let kvm_vm = self
              .vm
              .as_kvm()
-@@ -468,11 +572,90 @@
+@@ -468,11 +576,90 @@
          self.device_manager.kick_virtio_devices();
          kvm_vm.resume_vcpus()?;
          self.instance_info.state = VmState::Running;
@@ -6149,7 +6275,7 @@
          let kvm_vm = self
              .vm
              .as_kvm()
-@@ -764,6 +947,7 @@
+@@ -764,6 +951,7 @@
 
  impl Drop for Vmm {
      fn drop(&mut self) {
@@ -6157,7 +6283,7 @@
          if let Some(kvm_vm) = self.vm.as_kvm() {
              info!("Killing vCPU threads");
              kvm_vm.shutdown_vcpus();
-@@ -791,6 +975,10 @@
+@@ -791,6 +979,10 @@
      fn process(&mut self, event: Events, _: &mut EventOps) {
          let source = event.fd();
          let event_set = event.event_set();
@@ -6168,7 +6294,7 @@
 
          match &self.vm {
              Vm::Kvm(kvm_vm) => {
-@@ -828,6 +1016,9 @@
+@@ -828,6 +1020,9 @@
      }
 
      fn init(&mut self, ops: &mut EventOps) {
@@ -6178,7 +6304,7 @@
          match &self.vm {
              Vm::Kvm(kvm_vm) => {
                  if let Err(err) = ops.add(Events::new(kvm_vm.vcpus_exit_evt(), EventSet::IN)) {
-@@ -837,3 +1028,5 @@
+@@ -837,3 +1032,5 @@
          }
      }
  }
@@ -6318,7 +6444,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/noncoherent.rs
-@@ -0,0 +1,862 @@
+@@ -0,0 +1,860 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Opt-in dirty ledger and a stopped-boundary lab oracle. Never enabled by default.
 +use std::fs::{File, OpenOptions};
@@ -6343,21 +6469,30 @@
 +pub(crate) struct Ledger { pub kvm: Vec<u64>, pub device: Vec<u64>, pub union: Vec<u64>, pub fresh: Vec<u64>, pub collect_ns: u64, pub collect_cpu_ns:u64 }
 +
 +
++// Region order is dense file order. Query KVM by the actual slot ID.
++fn dirty_slots(vm: &KvmVm) -> io::Result<(Vec<u64>,Vec<u64>)> {
++    let mem = vm.guest_memory();
++    if !crate::e2::enabled() && mem.num_regions()!=1 {return Err(invalid("ledger requires one RAM region"));}
++    let mut kernel = vm.get_dirty_bitmap().map_err(invalid)?;
++    let (mut kvm, mut device) = (Vec::new(), Vec::new());
++    for region in mem.iter() {
++        let bits = (**region).bitmap().as_ref().ok_or_else(||invalid("dirty tracking absent"))?;
++        let log = kernel.remove(&region.slot_from).ok_or_else(||invalid("dirty slot absent"))?;
++        let dev = bits.get_and_reset();
++        if log.len() != (region.len() as usize/4096).div_ceil(64) || dev.len()!=log.len() {
++            return Err(invalid("dirty slot geometry"));
++        }
++        kvm.extend(log);
++        device.extend(dev);
++    }
++    if !kernel.is_empty() {return Err(invalid("unexpected dirty slots"));}
++    Ok((kvm,device))
++}
++
 +pub(crate) fn collect(vm: &KvmVm) -> io::Result<Ledger> {
 +    if std::env::var("FC_CPU_ACCOUNTING").as_deref()!=Ok("0") {return collect_saving(vm)}
 +    let start = Instant::now();
-+    let mem = vm.guest_memory();
-+    if mem.num_regions() != 1 { return Err(invalid("ledger requires one RAM region")); }
-+    let region = mem.iter().next().unwrap();
-+    let bitmap = (**region).bitmap().as_ref().ok_or_else(|| invalid("dirty tracking absent"))?;
-+    let mut kernel = vm.get_dirty_bitmap().map_err(invalid)?;
-+    let kvm = kernel.remove(&0).ok_or_else(|| invalid("dirty slot 0 absent"))?;
-+    let pages = region.len() as usize / 4096;
-+    if !kernel.is_empty() || kvm.len() != pages.div_ceil(64) { return Err(invalid("dirty log geometry")); }
-+    // AtomicBitmap uses one atomic u64 per 64 GPA pages. The exchange is
-+    // also the reset: a concurrent mark falls in this snapshot or the next.
-+    let device = bitmap.get_and_reset();
-+    if device.len()!=kvm.len() {return Err(invalid("device bitmap geometry"));}
++    let (kvm, device) = dirty_slots(vm)?;
 +    let mut device=device;
 +    let (fresh,union)=harvest(&kvm,&mut device,crate::ept_tier::accumulate);
 +    let collect_ns=start.elapsed().as_nanos() as u64;
@@ -7147,18 +7282,7 @@
 +    let cpu=crate::cpu_time::Timer::new();
 +    let _phase=crate::cpu_time::Phase::new("collect");
 +    let start = Instant::now();
-+    let mem = vm.guest_memory();
-+    if mem.num_regions() != 1 { return Err(invalid("ledger requires one RAM region")); }
-+    let region = mem.iter().next().unwrap();
-+    let bitmap = (**region).bitmap().as_ref().ok_or_else(|| invalid("dirty tracking absent"))?;
-+    let mut kernel = vm.get_dirty_bitmap().map_err(invalid)?;
-+    let kvm = kernel.remove(&0).ok_or_else(|| invalid("dirty slot 0 absent"))?;
-+    let pages = region.len() as usize / 4096;
-+    if !kernel.is_empty() || kvm.len() != pages.div_ceil(64) { return Err(invalid("dirty log geometry")); }
-+    // AtomicBitmap uses one atomic u64 per 64 GPA pages. The exchange is
-+    // also the reset: a concurrent mark falls in this snapshot or the next.
-+    let device = bitmap.get_and_reset();
-+    if device.len()!=kvm.len() {return Err(invalid("device bitmap geometry"));}
++    let (kvm, device) = dirty_slots(vm)?;
 +    let mut device=device;
 +    let (fresh,union)=harvest(&kvm,&mut device,crate::ept_tier::accumulate);
 +    let collect_ns=start.elapsed().as_nanos() as u64;
@@ -7577,7 +7701,7 @@
  /// Creates a GuestMemoryMmap with `size` in MiB backed by a memfd.
  pub fn memfd_backed(
      regions: &[(GuestAddress, usize)],
-@@ -944,12 +1023,51 @@
+@@ -944,12 +1023,63 @@
      )
  }
 
@@ -7593,6 +7717,26 @@
 +    }).transpose()
 +}
 +
++fn e2_regions(file: &File, regions: Vec<(GuestAddress, usize)>, track_dirty_pages: bool,
++              fixed: Option<usize>) -> Result<Vec<GuestRegionMmap>, MemoryError> {
++    let bytes = file.metadata().map_err(MemoryError::FileMetadata)?.len();
++    if bytes == 0 || bytes > crate::e2::MAX_RAM
++        || regions != crate::arch::arch_memory_regions(bytes as usize) {
++        return Err(MemoryError::Dax("E2 RAM fd and memslots disagree".into()));
++    }
++    let mut mapped = Vec::new();
++    for (gpa, size) in regions {
++        let offset = crate::e2::offset(gpa.0).ok_or(MemoryError::OffsetTooLarge)?;
++        let hva = fixed.map(|base| base.checked_add(gpa.0 as usize)
++            .ok_or(MemoryError::OffsetTooLarge)).transpose()?;
++        mapped.push(GuestRegionMmap::allocate_at(gpa, size,
++            libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED,
++            Some(FileOffset::new(file.try_clone().map_err(MemoryError::FileMetadata)?, offset)),
++            track_dirty_pages, hva)?);
++    }
++    Ok(mapped)
++}
++
  /// Creates a GuestMemoryMmap from raw regions.
  pub fn anonymous(
      regions: impl Iterator<Item = (GuestAddress, usize)>,
@@ -7601,19 +7745,11 @@
  ) -> Result<Vec<GuestRegionMmap>, MemoryError> {
 +    if crate::e2::enabled() {
 +        let file = crate::e2::file().map_err(|e| MemoryError::Dax(e.to_string()))?;
-+        let regions = regions.collect::<Vec<_>>();
-+        if regions.len() != 1 || regions[0].0 != GuestAddress(0)
-+            || regions[0].1 as u64 != file.metadata().map_err(MemoryError::FileMetadata)?.len() {
-+            return Err(MemoryError::Dax("E2 requires one matching RAM region".into()));
-+        }
-+        let region = GuestRegionMmap::allocate_at(GuestAddress(0), regions[0].1,
-+            libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED,
-+            Some(FileOffset::new(file.try_clone().map_err(MemoryError::FileMetadata)?, 0)),
-+            track_dirty_pages, fixed_hva()?)?;
++        let mapped = e2_regions(file, regions.collect(), track_dirty_pages, fixed_hva()?)?;
 +        if std::env::var("FC_E2_STANDBY").as_deref() != Ok("1") {
 +            crate::e2::registration(true).map_err(|e| MemoryError::Dax(e.to_string()))?;
 +        }
-+        return Ok(vec![region]);
++        return Ok(mapped);
 +    }
 +    if crate::cxl_ram::enabled() {
 +        if let Some(mut fixed) = fixed_hva()? {
@@ -7629,7 +7765,38 @@
      create(
          regions,
          libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | huge_pages.mmap_flags(),
-@@ -2309,6 +2427,44 @@
+@@ -1287,6 +1417,30 @@
+     use crate::vstate::memory::test_utils::into_region_ext;
+
+     #[test]
++    fn e2_swe_memslots_use_dense_bytes_and_track_both_ends() {
++        use std::os::unix::fs::FileExt;
++        for mib in [4608u64,5632] {
++            let file=TempFile::new().unwrap().into_file();
++            let bytes=mib<<20;
++            file.set_len(bytes).unwrap();
++            let regions=e2_regions(&file,crate::arch::arch_memory_regions(bytes as usize),true,None).unwrap();
++            assert_eq!(regions.len(),2);
++            assert_eq!(regions[1].start_addr(),GuestAddress(4<<30));
++            let mut dense=0;
++            for (i,r) in regions.iter().enumerate() {
++                let last=r.len()-1;
++                r.write_slice(&[0xa0+i as u8],MemoryRegionAddress(last)).unwrap();
++                assert!(r.bitmap().unwrap().dirty_at(last as usize));
++                let mut saved=[0];
++                file.read_exact_at(&mut saved,dense+last).unwrap();
++                assert_eq!(saved[0],0xa0+i as u8);
++                dense+=r.len();
++            }
++            assert_eq!(dense,bytes);
++        }
++    }
++
++    #[test]
+     fn test_anonymous() {
+         for dirty_page_tracking in [true, false] {
+             let region_size = 0x10000;
+@@ -2309,6 +2463,44 @@
      }
 
      #[test]

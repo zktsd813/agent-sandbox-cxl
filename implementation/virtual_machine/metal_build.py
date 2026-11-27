@@ -160,7 +160,7 @@ def package(a):
     (out/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
     (out/'SHA256SUMS').write_text(''.join(f'{sha(path)}  {path.relative_to(out)}\n' for path in sorted(out.rglob('*')) if path.is_file() and path.name!='SHA256SUMS'))
 
-def audit(r):
+def audit(r, module_names=('kvm.ko','kvm-intel.ko')):
     import struct
     def versions(path):
      b=path.read_bytes();off=struct.unpack_from('<Q',b,40)[0];size,n,idx=struct.unpack_from('<HHH',b,58)
@@ -176,10 +176,10 @@ def audit(r):
      return {row[1]:(int(row[0],16),row[2]) for line in path.read_text().splitlines() if len(row:=line.split())>=3}
     core=symvers(r/'build/Module.symvers');kvm=symvers(r/'source/arch/x86/kvm/Module.symvers')
     result={}
-    for name in ['kvm.ko','kvm-intel.ko']:
+    for name in module_names:
      path=r/'modules'/name;v=versions(path);bad={};new=[]
      for symbol,crc in v.items():
-      expected=kvm.get(symbol) if name!='kvm.ko' else None
+      expected=kvm.get(symbol) if name=='kvm-intel.ko' else None
       if expected is not None:new.append(symbol)
       else:expected=core.get(symbol)
       if expected is None or expected[0]!=crc:bad[symbol]=[crc,expected]

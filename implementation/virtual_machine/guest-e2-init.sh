@@ -10,9 +10,9 @@ mount -t tmpfs tmpfs /tmp
 if grep -qw fc_rootfs=1 /proc/cmdline; then
     for i in $(seq 100); do [ -b /dev/vda ] && break; sleep .1; done
     test -b /dev/vda
-    mkdir -p /base /worktree /tmp/upper /tmp/work
-    mount -t ext4 -o ro,noload /dev/vda /base
-    mount -t overlay overlay -o lowerdir=/base,upperdir=/tmp/upper,workdir=/tmp/work /worktree
+    mkdir -p /lower /worktree /tmp/upper /tmp/work
+    mount -t ext4 -o ro,noload /dev/vda /lower
+    mount -t overlay overlay -o lowerdir=/lower,upperdir=/tmp/upper,workdir=/tmp/work /worktree
     for fs in dev proc sys tmp; do
         mkdir -p "/worktree/$fs"
         mount -o bind "/$fs" "/worktree/$fs"
@@ -41,7 +41,9 @@ echo 1 > "$p/enabled"
 echo 2 > /proc/sys/kernel/numa_balancing
 echo 1 > /sys/kernel/mm/numa/demotion_enabled
 echo guest > "$b/mode_node0"
-echo host > "$b/mode_node1"
+# A stable idle target stays in force. Re-enter host mode at command
+# dispatch; demote_all performs the final synchronous headroom update.
+echo guest > "$b/mode_node1"
 echo 0 > "$b/target_node0"
 echo -1 > "$b/node0_after_demote_floor"
 echo 1 > "$b/enabled"
@@ -50,7 +52,9 @@ test -z "$(cat /sys/devices/system/node/node1/cpulist)"
 test "$(cat /sys/devices/system/node/node0/cpulist)" = 0-1
 echo "E2_READY $(uname -r) $(cat /sys/devices/system/node/node0/cpulist)"
 demote() {
+    echo host > "$b/mode_node1"
     echo '0 1 0' > "$d"
+    echo guest > "$b/mode_node1"
     echo "E2_DEMOTE $seq $(cat "$d")"
 }
 while read -r seq op payload; do
@@ -58,18 +62,28 @@ while read -r seq op payload; do
     case "$op" in
         first) printf '%s' "$payload" > /tmp/e2-cmd.b64 ;;
         part) printf '%s' "$payload" >> /tmp/e2-cmd.b64 ;;
-        run|runfile)
-            if [ "$op" = runfile ]; then
+        run|runfile|exec|execfile)
+            echo host > "$b/mode_node1"
+            if [ "$op" = runfile ] || [ "$op" = execfile ]; then
                 base64 -d /tmp/e2-cmd.b64 > /tmp/command
             else
                 printf '%s' "$payload" | base64 -d > /tmp/command
             fi
             if [ -d /worktree ]; then
-                PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin chroot /worktree /bin/sh /tmp/command || rc=$?
+                # Keep workload output off the control tty, including long build logs.
+                PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin chroot /worktree /bin/sh /tmp/command </dev/null >/tmp/e2-command.out 2>&1 || rc=$?
             else
-                sh /tmp/command || rc=$?
+                sh /tmp/command </dev/null || rc=$?
             fi
-            demote
+            case "$op" in run|runfile) demote ;; esac
+            ;;
+        disk)
+            FC_DISK_FUNCTIONS_ONLY=1 . /swe-handoff-guest-run.sh
+            mkdir -p /ram /tmp/disk-check
+            R=/tmp/disk-check
+            TOKEN=$seq
+            EXTRA=$(printf '%s' "$payload" | base64 -d)
+            disk_check
             ;;
         proof) echo "E2_PROOF $(cat /tmp/e2-id) $(sha256sum /tmp/e2-data | cut -d' ' -f1)" ;;
         demote) demote ;;

@@ -12,7 +12,8 @@ fc_cargo() (
         return 1
     }
     # Debian musl packages extracted locally, without installing host packages.
-    local musl_root="${CXL_LAB_MUSL_ROOT:-$lab_dir/.local/musl}"
+    local tools_dir="${CXL_LAB_TOOL_ROOT:-$lab_dir/.local}"
+    local musl_root="${CXL_LAB_MUSL_ROOT:-$tools_dir/musl}"
     if [[ -f "$musl_root/usr/lib/x86_64-linux-musl/musl-gcc.specs" ]]; then
         musl_root="$(cd -- "$musl_root" && pwd)"
         sed "s|/usr/|$musl_root/usr/|g; s|/lib/ld-musl|$musl_root/lib/ld-musl|g" \
@@ -29,15 +30,15 @@ fc_cargo() (
         export CFLAGS_x86_64_unknown_linux_musl="${CFLAGS_x86_64_unknown_linux_musl:-} -isystem $musl_root/uapi"
         export BINDGEN_EXTRA_CLANG_ARGS_x86_64_unknown_linux_musl="${BINDGEN_EXTRA_CLANG_ARGS_x86_64_unknown_linux_musl:-} -isystem $musl_root/usr/include/x86_64-linux-musl -isystem $musl_root/uapi"
     fi
-    if [[ -x "$lab_dir/.local/rust/bin/cargo" ]]; then
-        (cd "$fc_source" && PATH="$lab_dir/.local/rust/bin:$PATH" CARGO_HOME="$lab_dir/.local/cargo" \
-            "$lab_dir/.local/rust/bin/cargo" "$@" \
+    if [[ -x "$tools_dir/rust/bin/cargo" ]]; then
+        (cd "$fc_source" && PATH="$tools_dir/rust/bin:$PATH" CARGO_HOME="$tools_dir/cargo" \
+            "$tools_dir/rust/bin/cargo" "$@" \
             --offline --locked --release --target x86_64-unknown-linux-musl)
         return
     fi
-    if [[ -x "$lab_dir/.local/cargo/bin/cargo" ]]; then
-        (cd "$fc_source" && RUSTUP_HOME="$lab_dir/.local/rustup" CARGO_HOME="$lab_dir/.local/cargo" \
-            "$lab_dir/.local/cargo/bin/cargo" +1.97.0 "$@" \
+    if [[ -x "$tools_dir/cargo/bin/cargo" ]]; then
+        (cd "$fc_source" && RUSTUP_HOME="$tools_dir/rustup" CARGO_HOME="$tools_dir/cargo" \
+            "$tools_dir/cargo/bin/cargo" +1.97.0 "$@" \
             --offline --locked --release --target x86_64-unknown-linux-musl)
         return
     fi
@@ -179,9 +180,6 @@ test_sources() {
     fc_cargo test -p firecracker resident_control_reassembles_fragments_and_rejects_oversized_frames
     fc_cargo test -p vmm test_repeated_restore_retains_registered_buffer_event
     fc_cargo test -p vmm devices::legacy::serial::tests
-    fc_cargo test -p vmm test_prepare_save_
-    fc_cargo test -p vmm io_uring::tests::test_drain_
-    fc_cargo test -p vmm e2::tests
     fc_cargo test -p vmm cpu_time::tests
     fc_cargo test -p vmm dsa::saving_tests
     fc_cargo test -p vmm cxl_ram::saving_tests
@@ -192,6 +190,14 @@ test_sources() {
     fc_cargo test -p vmm metal::tests
     fc_cargo test -p vmm ept_tier::tests
     fc_cargo test -p vmm ept_adopt::tests
+    test_e2
+}
+
+test_e2() {
+    fc_cargo test -p vmm test_prepare_save_
+    fc_cargo test -p vmm io_uring::tests::test_drain_
+    fc_cargo test -p vmm e2::tests
+    fc_cargo test -p vmm e2_swe_memslots
     fc_cargo test -p vmm ept_adopt::sparse::tests
     fc_cargo test -p vmm e2_initrd_ends_on_the_boot_node
     fc_cargo test -p acpi_tables numa::tests
@@ -201,12 +207,13 @@ test_sources() {
 
 usage() {
     cat <<'USAGE'
-Usage: build.sh {firecracker|kernel|qemu [SOURCE]|all|test}
+Usage: build.sh {firecracker|kernel|qemu [SOURCE]|all|test|test-e2}
 
 firecracker  Compile the patched Firecracker sources.
 kernel       Build the DCD lab kernel and stage its modules.
 qemu         Build an isolated QEMU copy (optionally from SOURCE).
 all          Build kernel, QEMU and Firecracker.
+test-e2      Check E2 memory, bitmap, NUMA and registration without KVM.
 test         Check Python/C and the related Firecracker unit tests.
 
 Optional environment: JOBS=16, CXL_EMULATION_TEST=1, KVM_EPT_ADOPT=1.
@@ -218,12 +225,13 @@ USAGE
 }
 
 case "${1:---help}" in
-    firecracker|kernel|test|all)
+    firecracker|kernel|test|test-e2|all)
         [[ $# == 1 ]] || { usage >&2; exit 2; }
         case "$1" in
             firecracker) build_firecracker ;;
             kernel) build_kernel ;;
             test) test_sources ;;
+            test-e2) test_e2 ;;
             all) build_kernel; build_qemu; build_firecracker ;;
         esac
         ;;

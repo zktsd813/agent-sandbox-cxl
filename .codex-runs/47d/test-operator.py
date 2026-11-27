@@ -60,3 +60,21 @@ modprobe() {
     assert not (state/'kvm-touched').exists() and not (state/'dsa.json').exists()
     assert not (sys/'module/e2pool').exists()
     print(proc.stdout.strip())
+
+# Run the real precheck on two ordinary-file HPA mappings, including a gap.
+geometry=script[script.index('lane_geometry() {'):script.index('precheck() {')]
+with tempfile.TemporaryDirectory() as tmp:
+    root=Path(tmp); device=root/'dax1.0'
+    device.mkdir()
+    (device/'driver').symlink_to(root/'device_dax')
+    for name,value in [('align',4096),('size',8192),('resource',0x100000000)]:
+        (device/name).write_text(str(value))
+    for i in range(2):
+        m=device/f'mapping{i}';m.mkdir()
+        for name,value in [('page_offset',i),('start',0x100000000+i*4096),('end',0x100000000+(i+1)*4096-1)]:
+            (m/name).write_text(hex(value))
+    code=geometry.replace('/sys/bus/dax/devices',str(root))+'\nlane_geometry dax1.0\n'
+    subprocess.run(['bash','-e'],input=code,text=True,check=True,capture_output=True)
+    (device/'mapping1/start').write_text(hex(0x100002000))
+    assert subprocess.run(['bash','-e'],input=code,text=True,capture_output=True).returncode!=0
+print('Contiguous device mappings accepted and disjoint HPA rejected')

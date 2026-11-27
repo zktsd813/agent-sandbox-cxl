@@ -62,7 +62,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +struct kvm_ept_adopt_state {
 +    struct dev_pagemap *pgmap;
 +    u64 base, bump, data_base, data_bytes, window_bytes;
-+    bool released, failed;
++    bool released, failed, sparse;
 +    spinlock_t lock;
 +    atomic_t pending_callbacks;
 +    struct list_head pages;
@@ -266,7 +266,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 @@ -1370 +1547 @@
 -	sp = __tdp_mmu_alloc_sp_for_split(GFP_KERNEL_ACCOUNT);
 +	sp = __tdp_mmu_alloc_sp_for_split(kvm, GFP_KERNEL_ACCOUNT);
-@@ -1817,0 +1995,600 @@
+@@ -1817,0 +1995,651 @@
 +
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +/* Walk only non-leaf tables. Leaf contents never participate in adoption. */
@@ -326,11 +326,11 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +        !IS_ALIGNED(q->data_base, PAGE_SIZE) || !q->data_bytes ||
 +        !IS_ALIGNED(q->data_bytes, SZ_2M) ||
 +        !IS_ALIGNED(q->window_bytes, SZ_2M) ||
-+        q->window_bytes < q->data_bytes ||
++        (!(q->flags & KVM_EPT_ADOPT_SPARSE) && q->window_bytes < q->data_bytes) ||
 +        q->data_bytes > (64ULL << 30) ||
 +        check_add_overflow(q->base, KVM_EPT_ADOPT_BYTES - 1, &end))
 +        return -EINVAL;
-+    if (kvm_ept_adopt_mapped(kvm, q->data_bytes))
++    if (kvm_ept_adopt_mapped(kvm, q->data_bytes, q->flags & KVM_EPT_ADOPT_SPARSE))
 +        return -EXDEV;
 +    pgmap = get_dev_pagemap(q->base >> PAGE_SHIFT, NULL);
 +    if (!pgmap)
@@ -360,6 +360,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    s->data_base = q->data_base;
 +    s->data_bytes = q->data_bytes;
 +    s->window_bytes = q->window_bytes;
++    s->sparse = !!(q->flags & KVM_EPT_ADOPT_SPARSE);
 +    s->released = !!(q->flags & KVM_EPT_ADOPT_WAIT);
 +    spin_lock_init(&s->lock);
 +    INIT_LIST_HEAD(&s->pages);
@@ -651,6 +652,56 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    return -EAGAIN;
 +}
 +
++/* Compare reachable leaves with the dense mapper table. After ADOPT there
++ * is a shared root but vCPUs have not loaded it yet. Do not fault in RAM. */
++int kvm_ept_sparse_check(struct kvm *kvm, unsigned long arg)
++{
++    struct kvm_ept_sparse_check q;
++    struct kvm_ept_adopt_state *s;
++    struct kvm_mmu_page *root;
++    struct tdp_iter iter;
++    u64 span, first, window;
++    const u64 low = (3ULL << 30) >> PAGE_SHIFT, high = (4ULL << 30) >> PAGE_SHIFT;
++    u32 *slots;
++    int ret = -EINVAL;
++
++    if (!capable(CAP_SYS_ADMIN)) return -EPERM;
++    if (copy_from_user(&q, (void __user *)arg, sizeof(q))) return -EFAULT;
++    mutex_lock(&kvm->slots_lock);
++    s = kvm->arch.ept_adopt;
++    if (!s || !s->sparse || s->failed || s->released) goto out;
++    span = s->data_bytes >> PAGE_SHIFT;
++    if (q.pages != span - (span > low ? high-low : 0)) goto out;
++    slots = vmemdup_user(u64_to_user_ptr(q.slots), q.pages * sizeof(*slots));
++    if (IS_ERR(slots)) { ret = PTR_ERR(slots); goto out; }
++    first = s->data_base >> PAGE_SHIFT;
++    window = s->window_bytes >> PAGE_SHIFT;
++    q.present = 0;
++    read_lock(&kvm->mmu_lock);
++    rcu_read_lock();
++    if (!list_is_singular(&kvm->arch.tdp_mmu_roots)) goto unlock;
++    root = list_first_entry(&kvm->arch.tdp_mmu_roots, struct kvm_mmu_page, link);
++    if (root->role.invalid || root->ept_adopt != s) goto unlock;
++    tdp_root_for_each_leaf_pte(iter, root, 0, span) {
++        u64 i = iter.gfn;
++        if (i >= high) i -= high-low;
++        else if (i >= low) goto unlock;
++        if (iter.level != PG_LEVEL_4K || i >= q.pages || slots[i] == U32_MAX ||
++            slots[i] >= window || spte_to_pfn(iter.old_spte) != first + slots[i])
++            goto unlock;
++        q.present++;
++    }
++    ret = 0;
++unlock:
++    rcu_read_unlock();
++    read_unlock(&kvm->mmu_lock);
++    kvfree(slots);
++    if (!ret && copy_to_user((void __user *)arg, &q, sizeof(q))) ret = -EFAULT;
++out:
++    mutex_unlock(&kvm->slots_lock);
++    return ret;
++}
++
 +/* Query the actual reachable root, never the allocation metadata list. */
 +int kvm_ept_leaf_query_ioctl(struct kvm *kvm, unsigned long arg)
 +{
@@ -707,7 +758,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    mutex_lock(&kvm->slots_lock);
 +    nr = atomic_read(&kvm->online_vcpus);
 +    if (!s || s->failed || s->released || q.chunk >= s->data_bytes >> 21 ||
-+        q.dram > 2 || q.flags & ~7ULL || ((q.flags & 4) && q.dram) ||
++        q.dram > 2 || q.flags & ~7ULL || (s->sparse && q.flags) || ((q.flags & 4) && q.dram) ||
 +        nr < 1 || nr > KVM_EPT_MAX_VCPUS) goto out;
 +    for (i = 0; i < nr; i++) {
 +        vcpus[i] = kvm_get_vcpu(kvm, i);
@@ -726,7 +777,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +        read_unlock(&kvm->mmu_lock);
 +        ret = 0; goto result;
 +    }
-+    ret = kvm_ept_adopt_mapped(kvm, s->data_bytes);
++    ret = kvm_ept_adopt_mapped(kvm, s->data_bytes, s->sparse);
 +    if (ret) goto failed;
 +    write_lock(&kvm->mmu_lock);
 +    rcu_read_lock();
@@ -814,14 +865,14 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +            goto out;
 +    s = kvm->arch.ept_adopt;
 +    if (cmd == KVM_EPT_ADOPT && q.flags & KVM_EPT_ADOPT_INIT) {
-+        if (q.flags & ~(KVM_EPT_ADOPT_INIT | KVM_EPT_ADOPT_WAIT))
++        if (q.flags & ~(KVM_EPT_ADOPT_INIT | KVM_EPT_ADOPT_WAIT | KVM_EPT_ADOPT_SPARSE))
 +            goto out;
 +    } else if (!s || s->failed ||
 +               (cmd == KVM_EPT_RELEASE ? s->released : !s->released)) {
 +        ret = -EIO; goto out;
 +    }
 +    if (!(cmd == KVM_EPT_ADOPT && q.flags & KVM_EPT_ADOPT_INIT)) {
-+        ret = kvm_ept_adopt_mapped(kvm, s->data_bytes);
++        ret = kvm_ept_adopt_mapped(kvm, s->data_bytes, s->sparse);
 +        if (ret) goto out;
 +        ret = -EINVAL;
 +    }
@@ -870,8 +921,10 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -6783,0 +6784,9 @@
+@@ -6783,0 +6784,11 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
++    case KVM_EPT_SPARSE_CHECK:
++        return kvm_ept_sparse_check(kvm, arg);
 +    case KVM_EPT_LEAF_QUERY:
 +        return kvm_ept_leaf_query_ioctl(kvm, arg);
 +    case KVM_EPT_TIER:
@@ -880,7 +933,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +    case KVM_EPT_ADOPT:
 +        return kvm_ept_adopt_ioctl(kvm, ioctl, arg);
 +#endif
-@@ -11107 +11116,4 @@
+@@ -11107 +11118,4 @@
 -
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (!kvm_ept_adopt_can_run(vcpu->kvm) && !kvm_run->immediate_exit)
@@ -889,7 +942,7 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 diff --git a/include/linux/kvm_dax.h b/include/linux/kvm_dax.h
 --- /dev/null
 +++ b/include/linux/kvm_dax.h
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,17 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef __LINUX_KVM_DAX_H
 +#define __LINUX_KVM_DAX_H
@@ -900,7 +953,8 @@ diff --git a/include/linux/kvm_dax.h b/include/linux/kvm_dax.h
 +struct kvm_ept_adopt_state;
 +int kvm_ept_adopt_ioctl(struct kvm *kvm, unsigned int cmd, unsigned long arg);
 +bool kvm_ept_adopt_can_run(struct kvm *kvm);
-+int kvm_ept_adopt_mapped(struct kvm *kvm, u64 bytes);
++int kvm_ept_adopt_mapped(struct kvm *kvm, u64 bytes, bool sparse);
++int kvm_ept_sparse_check(struct kvm *kvm, unsigned long arg);
 +int kvm_ept_leaf_query_ioctl(struct kvm *kvm, unsigned long arg);
 +int kvm_ept_tier_ioctl(struct kvm *kvm, unsigned long arg);
 +void kvm_ept_adopt_nested_sync(u64 root);
@@ -914,7 +968,7 @@ diff --git a/include/linux/kvm_host.h b/include/linux/kvm_host.h
 diff --git a/include/uapi/linux/kvm_dax.h b/include/uapi/linux/kvm_dax.h
 --- /dev/null
 +++ b/include/uapi/linux/kvm_dax.h
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,39 @@
 +/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 +#ifndef _UAPI_LINUX_KVM_DAX_H
 +#define _UAPI_LINUX_KVM_DAX_H
@@ -922,6 +976,9 @@ diff --git a/include/uapi/linux/kvm_dax.h b/include/uapi/linux/kvm_dax.h
 +#include <linux/ioctl.h>
 +/* Private EPT laboratory ABI. All VM objects and bookkeeping are local. */
 +#define KVM_EPT_MAX_VCPUS 8
++/* Sparse only: data_bytes is the GPA span, including the x86 MMIO hole.
++ * The physical window and dense RAM file have independent lengths. */
++#define KVM_EPT_ADOPT_SPARSE 16
 +#define KVM_EPT_ADOPT_INIT 1
 +#define KVM_EPT_ADOPT_WAIT 2
 +#define KVM_EPT_RELEASE_RCU_WAITED 4
@@ -948,25 +1005,38 @@ diff --git a/include/uapi/linux/kvm_dax.h b/include/uapi/linux/kvm_dax.h
 +    __u64 pfns[512];
 +};
 +#define KVM_EPT_LEAF_QUERY _IOWR(0xae, 0xfd, struct kvm_ept_leaf_query)
++struct kvm_ept_sparse_check { __u64 slots, pages, present; };
++#define KVM_EPT_SPARSE_CHECK _IOWR(0xae, 0xf9, struct kvm_ept_sparse_check)
 +#endif
 diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
 --- a/virt/kvm/kvm_main.c
 +++ b/virt/kvm/kvm_main.c
-@@ -6266,0 +6267,17 @@
+@@ -6266,0 +6267,28 @@
 +
 +#ifdef CONFIG_KVM_EPT_ADOPT
-+/* One linear memslot may span multiple devdax and local-overlay VMAs.
-+ * Userspace owns the cooperative lease; KVM validates actual fault PFNs. */
-+int kvm_ept_adopt_mapped(struct kvm *kvm, u64 bytes)
++/* The fixed HVA is base + GPA on both hosts. Sparse RAM above 3 GiB
++ * skips the entire x86 MMIO hole; slot enumeration order is unspecified. */
++int kvm_ept_adopt_mapped(struct kvm *kvm, u64 bytes, bool sparse)
 +{
 +    struct kvm_memory_slot *slot;
-+    int bkt, count = 0;
++    const u64 low = (3ULL << 30) >> PAGE_SHIFT, high = (4ULL << 30) >> PAGE_SHIFT;
++    const u64 end = bytes >> PAGE_SHIFT;
++    bool split = sparse && end > low;
++    unsigned int found = 0;
++    int bkt;
++
++    if (split && end <= high)
++        return -EXDEV;
 +    kvm_for_each_memslot(slot, bkt, kvm_memslots(kvm)) {
-+        count++;
-+        if (slot->base_gfn || slot->npages != (bytes >> PAGE_SHIFT) ||
-+            slot->userspace_addr != 0x400000000000ULL)
++        if (slot->userspace_addr != 0x400000000000ULL + (slot->base_gfn << PAGE_SHIFT))
++            return -EXDEV;
++        if (!(found & 1) && !slot->base_gfn && slot->npages == (split ? low : end))
++            found |= 1;
++        else if (split && !(found & 2) && slot->base_gfn == high && slot->npages == end-high)
++            found |= 2;
++        else
 +            return -EXDEV;
 +    }
-+    return count == 1 ? 0 : -EXDEV;
++    return found == (split ? 3 : 1) ? 0 : -EXDEV;
 +}
 +#endif

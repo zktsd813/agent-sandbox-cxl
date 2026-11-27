@@ -35,6 +35,9 @@ typedef uint64_t u64, __u64;
 #define kvfree free
 #define ktime_get_ns() 0
 #define mutex_lock(p) ((void)(p))
+#define mutex_trylock(p) 1
+#define cond_resched() ((void)0)
+#define min_t(t,a,b) ((a)<(b)?(a):(b))
 #define mutex_unlock(p) ((void)(p))
 #define clflush_cache_range(p,s) ((void)(p))
 #define unmap_mapping_range(m,o,n,c) ((void)(m))
@@ -49,6 +52,7 @@ struct file { void *private_data,*f_mapping; loff_t size; };
 #define i_size_read(f) ((f)->size)
 struct mutex {int dummy;};
 static struct mutex pool_lock;
+static bool lock_stats=true;
 static unsigned long *available,*busy;
 static u32 capacity,cursor,free_pages_count,reserved;
 static unsigned char memory[2048][PAGE_SIZE];
@@ -62,6 +66,10 @@ static u32 find_next_bit_wrap(unsigned long *w,u32 n,u32 start) {
 }
 static unsigned long *bitmap_zalloc(u32 n,int gfp) {return calloc(BITS_TO_LONGS(n),8);}
 static void bitmap_zero(unsigned long *w,u32 n) {memset(w,0,BITS_TO_LONGS(n)*8);}
+static bool bitmap_intersects(unsigned long *a,unsigned long *b,u32 n) {
+    for(u32 i=0;i<BITS_TO_LONGS(n);i++) if(a[i]&b[i]) return true;
+    return false;
+}
 static void bitmap_or(unsigned long *w,unsigned long *a,unsigned long *b,u32 n) {
     for(u32 i=0;i<BITS_TO_LONGS(n);i++)w[i]=a[i]|b[i];
 }
@@ -95,18 +103,21 @@ static void round_trip(bool high) {
     available=avail[1]; busy=occupied[1]; free_pages_count=1024; cursor=1024;
     assert(!ram_ioctl(&bf,STANDBY,0));
     assert(!ram_ioctl(&bf,IMPORT,(unsigned long)table));
-    assert(!ram_ioctl(&bf,PROMOTE,start/512));
+    assert(!ram_ioctl(&bf,PROMOTE_CHECK,start/512));
     assert(b_pages[0]->data[0]=='X' && b_pages[1]->data[0]=='Y' && !b_pages[2] && b_pages[3]->data[0]=='4');
     assert(punch(&bf,3,(loff_t)start*PAGE_SIZE,PAGE_SIZE)==-EINVAL);
     assert(memory[table[cxl]][0]=='C' && !punch(&bf,3,(loff_t)cxl*PAGE_SIZE,PAGE_SIZE));
     for(u32 i=0;i<PAGE_SIZE;i++)assert(!memory[table[cxl]][i]);
     assert(source_free+free_pages_count==capacity && b.returned==4);
+    u64 metrics[3]={};
+    assert(!ram_ioctl(&bf,LOCK_STATS,(unsigned long)metrics));
+    assert(metrics[0]==4 && !metrics[1]);
     drop_dram(&b);
 }
 int main(void) {round_trip(false);round_trip(true);return 0;}
 '''
 body=(section('#define NONE','static DEFINE_MUTEX')+section('struct ram {','static void *address')+
-      section('static int allocate','static vm_fault_t ram_fault')+section('static long punch','static int release('))
+      section('static void lock_home','static vm_fault_t ram_fault')+section('static long punch','static int release('))
 with tempfile.TemporaryDirectory() as tmp:
     exe=Path(tmp)/'pool'
     subprocess.run(['cc','-x','c','-std=gnu11','-O2','-Wall','-Werror','-o',exe,'-'],

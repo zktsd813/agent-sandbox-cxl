@@ -20,15 +20,15 @@
       "base_sha256": "89ef9181bab9d9fc7acfbb67c4bbfbd967dd33da7d823de2f07bd9c3b8db621b"
     },
     "arch/x86/kvm/mmu/tdp_mmu.c": {
-      "patched_sha256": "c7b4a33ecd37b879a7274c92ca71bc17d20251283591cc150049bb93175d1c3e",
+      "patched_sha256": "8beac923970291d2e4c8b177ae2a9d7da58172b9a02c434fa68203fe3dd2153d",
       "base_sha256": "416eb7932f2e3e12a039293eba4a958e173046ec62d786aa69f8b96217fb293a"
     },
     "arch/x86/kvm/x86.c": {
-      "patched_sha256": "4ac47dfa8413003a43edc86b2b9d31a6719739f27ee7228cf69c415c6d51deaa",
+      "patched_sha256": "806738e3a322bb1f902125b5c388280cd400ba2fb435891cb1d7a0bf2627c218",
       "base_sha256": "fe9ae905263db74ef5876a2ae49e0ce1d82a6e15866703b64fd6586c39eed2a4"
     },
     "include/linux/kvm_dax.h": {
-      "patched_sha256": "71988f6b757543f2a73c8ba0228e0ac40900d167276b1a3deeae800bafd836f9",
+      "patched_sha256": "b8a7debb51733934edd0770f1e71be75b41dc292cf35925ec1a442bf11248759",
       "new": true
     },
     "include/linux/kvm_host.h": {
@@ -36,11 +36,11 @@
       "base_sha256": "166219e363e1462216d5b753032bd8179b6a639b9e63ef966f9923cc51aa83f6"
     },
     "include/uapi/linux/kvm_dax.h": {
-      "patched_sha256": "690d112abbc89ba0ce10e41810e7ac207f631d8b15dad60f47a6297ce028f8c6",
+      "patched_sha256": "e233377d85c53a3ccfc8e84997d4409c84857abe58ca14ff742445fc1c322e04",
       "new": true
     },
     "virt/kvm/kvm_main.c": {
-      "patched_sha256": "9c05e348a557a251b69274b3c8845b962d976c193fb17ad4074b760cd6c96ebf",
+      "patched_sha256": "65c09037a87665bbc56eef4ae8b9e0d48a71f872ffc928636fe1e62138d69f0d",
       "base_sha256": "0f70d265644639479a3fc4c7ecfccd3adb44134b4fe682612f236cae16f3dcf3"
     }
   },
@@ -48,10 +48,12 @@
     "ioctls": [
       "KVM_EPT_RELEASE",
       "KVM_EPT_ADOPT",
-      "KVM_EPT_TIER"
+      "KVM_EPT_TIER",
+      "KVM_EPT_SPARSE_CHECK"
     ],
     "extent_bytes": 16777216,
     "nested_lab_option": "dax_nested_root_sync (default off)"
   },
-  "debug_abi": "KVM_EPT_LEAF_QUERY _IOWR(0xae,0xfd,4120 bytes) = 0xd018aefd; root-only, read-only, per-vCPU root; absent PFN=UINT64_MAX"
+  "debug_abi": "KVM_EPT_LEAF_QUERY _IOWR(0xae,0xfd,4120 bytes) = 0xd018aefd; root-only, read-only, per-vCPU root; absent PFN=UINT64_MAX",
+  "sparse_abi": "INIT|16: fixed HVA=0x400000000000+GPA, one or two RAM slots around x86 MMIO. SPARSE_CHECK _IOWR(0xae,0xf9,24) checks shared-root leaves against the dense u32 physical slot table."
 }

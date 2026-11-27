@@ -94,6 +94,10 @@ def page_counts(fd):
     return struct.unpack('=5Q', fcntl.ioctl(fd, USAGE, bytes(40)))
 
 
+def lock_counts(fd):
+    values = struct.unpack('=3Q',fcntl.ioctl(fd,0x8018450d,bytes(24)))
+    return dict(zip(('calls','contended','wait_ns'),values))
+
 def free_pages():
     with open('/dev/fc-e2pool','rb+',buffering=0) as ctl:
         return struct.unpack('=Q',fcntl.ioctl(ctl,0x8008450a,bytes(8)))[0]
@@ -104,6 +108,7 @@ def pool_smoke():
     # verify that both the retained VMA and a different VM see the new backing.
     fds = []
     maps = []
+    alias = None
     try:
         for _ in range(2):
             fds.append(memory(1024,512,False,True))
@@ -117,17 +122,37 @@ def pool_smoke():
             if not value >> 63 or not value % (1<<55):
                 raise RuntimeError('PFN unavailable during physical scrub proof')
             return value % (1<<55)
+        # Keep a daemon-like mapping in a second mm across punch and reuse.
+        code="""import mmap,sys
+with mmap.mmap(int(sys.argv[1]),4096,offset=512*4096) as view:
+    print(int(view[:]==b'Q'*4096),flush=True)
+    if sys.stdin.buffer.readline(): print(int(view[:]==bytes(4096)),flush=True)
+"""
+        alias=subprocess.Popen([sys.executable,'-Bc',code,str(fds[0])],pass_fds=(fds[0],),
+                               stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+        if alias.stdout.readline()!=b'1\n':
+            raise RuntimeError('second process did not fault the source page')
         old=pfn(a)
         libc=ctypes.CDLL(None,use_errno=True)
+        start, cpu = time.monotonic_ns(), time.thread_time_ns()
         if libc.fallocate(fds[0],3,ctypes.c_longlong(512*PAGE),ctypes.c_longlong(PAGE)):
             raise OSError(ctypes.get_errno(),'pool punch')
+        wall_ns, cpu_ns = time.monotonic_ns()-start, time.thread_time_ns()-cpu
         if page_counts(fds[0])[1] or b[:] != bytes(PAGE) or pfn(b) != old:
             raise RuntimeError('4 KiB return/reuse/zero proof failed')
         b[:] = b'B'*PAGE
+        alias.stdin.write(b'check\n')
+        alias.stdin.flush()
+        if alias.stdout.readline()!=b'1\n' or alias.wait(5)!=0:
+            raise RuntimeError('daemon-like PTE still addresses the reassigned slot')
         if a[:] != bytes(PAGE) or pfn(a) == old or b[:] != b'B'*PAGE:
             raise RuntimeError('old VMA still aliases the returned page')
-        return {'returned_bytes':PAGE,'same_pfn':True,'zero_errors':0,'old_aliases':0}
+        return {'returned_bytes':PAGE,'same_pfn':True,'punch_wall_ns':wall_ns,'punch_cpu_ns':cpu_ns,'zero_errors':0,'old_aliases':0,'file_mapped_processes':2}
     finally:
+        if alias:
+            stop(alias)
+            alias.stdin.close()
+            alias.stdout.close()
         for m in maps: m.close()
         for fd in fds: os.close(fd)
 
@@ -148,7 +173,8 @@ def proc_seconds(proc):
 
 
 class Worker:
-    def __init__(self, host, ident, role, legacy=False):
+    def __init__(self, host, ident, role, shape, legacy=False):
+        self.mib, self.n0, self.rootfs = shape["mib"], shape["n0"], shape.get("rootfs")
         self.host = host
         self.role = role
         self.vm = f'vm-{ident}'
@@ -160,7 +186,7 @@ class Worker:
         self.vsock = self.short / 'vsock'
         (self.directory/'api.sock').symlink_to(self.api_sock)
         self.proc = self.single = None
-        self.fd = None if legacy else memory(host.mib*256, host.n0*256, host.method == 2, host.sparse)
+        self.fd = None if legacy else memory(self.mib*256, self.n0*256, host.method == 2, host.sparse)
         self.cid = ident + 30
         self.seq = 0
         self.pos = 0
@@ -170,7 +196,7 @@ class Worker:
         fd = str(self.fd)
         env = {k:v for k,v in os.environ.items() if not k.startswith('FC_')}
         if self.fd is not None:
-            env.update(FC_E2_RAM_FD=fd, FC_GUEST_NODE0_BYTES=str(h.n0*MIB),
+            env.update(FC_E2_RAM_FD=fd, FC_GUEST_NODE0_BYTES=str(self.n0*MIB),
                    FC_POOL_VM_ID=self.vm, FC_E2_METHOD=str(h.method), FC_E2_CID=str(self.cid),
                    FC_E2_VSOCK=str(self.vsock), FC_E2_CONTROL=str(h.control),
                    FC_E2_STANDBY=str(int(standby)), FC_DAX_FIXED_HVA='0x400000000000')
@@ -179,7 +205,10 @@ class Worker:
             data = f'/proc/self/fd/{fd}'
             address = str(self.vsock)+'_9407'
             ctl = str(self.vsock)+'.ctl'
-            cmd = [h.bundle/'pvcopyd','--cid',str(self.cid),'--map',f'0:{h.mib*MIB}:{data}:0',
+            maps = ['--map',f'0:{min(self.mib,3072)*MIB}:{data}:0']
+            if self.mib > 3072:
+                maps += ['--map',f'{4096*MIB}:{(self.mib-3072)*MIB}:{data}:{3072*MIB}']
+            cmd = [h.bundle/'pvcopyd','--cid',str(self.cid),*maps,
                    '--listen','unix:'+address,'--control','unix:'+ctl,'--populate','none',
                    '--engine','cpu','--log',self.directory/'pv.jsonl']
             self.single = subprocess.Popen(['setpriv','--pdeathsig','TERM','--',*cmd],pass_fds=(self.fd,),stderr=sys.stderr,stdout=sys.stderr)
@@ -192,18 +221,20 @@ class Worker:
                 if not sock.recv(128).startswith(b'ok'):
                     raise RuntimeError('standalone headroom failed')
         if h.sparse:
-            ept_offset = ident*80*MIB
-            data_phys, ept_phys = h.geometry()
+            meta_devices=h.ept.split(',')
+            ept=meta_devices[ident%len(meta_devices)]
+            ept_offset=(ident//len(meta_devices))*80*MIB
+            data_phys, ept_phys = h.geometry(ept)
             env.update(FC_EPT_ADOPT='1',FC_NONCOHERENT='1',FC_DIRTY_LEDGER='1',
                        FC_NONCOHERENT_NODE='1' if self.role == 'A' else '2',
-                       FC_EPT_DEVICE=h.ept,FC_EPT_OFFSET=str(ept_offset),
+                       FC_EPT_DEVICE=ept,FC_EPT_OFFSET=str(ept_offset),
                        FC_EPT_PHYS=str(ept_phys+ept_offset),FC_EPT_DATA_BASE=str(data_phys),
-                       FC_EPT_DATA_BYTES=str(h.mib*MIB),FC_CXL_WINDOW_BYTES=str(h.capacity),
+                       FC_EPT_DATA_BYTES=str(self.mib*MIB),FC_CXL_WINDOW_BYTES=str(h.capacity),
                        FC_EPT_PACKET=str(self.directory/'packet'),FC_E2_META_OFFSET=str(ept_offset+16*MIB),
                        FC_E2_GENERATION=str(h.generation),FC_E2_BITMAP=str(self.directory/'bitmap.json'),
-                       FC_BG_PROMOTE='1',FC_RESTORE_TIMING='1')
-        if h.rootfs:
-            image = h.bundle / h.rootfs.format(vm=ident)
+                       FC_BG_PROMOTE='1',FC_RESTORE_TIMING='1',FC_METAL_PROOF='1')
+        if self.rootfs:
+            image = h.bundle / self.rootfs.format(vm=ident)
             if not image.is_file():
                 raise FileNotFoundError(image)
             (self.directory/'data.raw').symlink_to(image)
@@ -214,18 +245,18 @@ class Worker:
                                         stdout=serial,stderr=err,env=env,cwd=self.directory,pass_fds=() if self.fd is None else (self.fd,))
         wait_socket(self.proc,self.api_sock)
         args = 'console=ttyS0 reboot=k panic=1 pci=off rdinit=/init nokaslr nmi_watchdog=0'
-        if h.rootfs:
+        if self.rootfs:
             args += ' fc_rootfs=1'
         if self.fd is None:
             args += ' fc_legacy=1'
         elif h.method == 2:
             args += ' movable_node'
-        api(self.directory,'/machine-config','PUT',dict(vcpu_count=2,mem_size_mib=h.mib,track_dirty_pages=True))
+        api(self.directory,'/machine-config','PUT',dict(vcpu_count=2,mem_size_mib=self.mib,track_dirty_pages=True))
         api(self.directory,'/boot-source','PUT',dict(kernel_image_path=str(h.bundle/'vmlinux'),
             initrd_path=str(h.bundle/'initramfs.cpio'),boot_args=args))
-        if h.rootfs:
+        if self.rootfs:
             api(self.directory,'/drives/data','PUT',dict(drive_id='data',is_root_device=False,
-                is_read_only=True,path_on_host='data.raw',io_engine='Sync'))
+                is_read_only=True,path_on_host='data.raw',io_engine=h.io_engine))
         if self.fd is not None:
             api(self.directory,'/vsock','PUT',dict(guest_cid=self.cid,uds_path=str(self.vsock)))
         self.action('InstanceStart')
@@ -259,11 +290,13 @@ class Worker:
 
     def serial(self, op, command='', timeout=300):
         payload = base64.b64encode(command.encode()).decode()
-        if op=='run' and len(payload)>768:
+        if op=='upload' or (op in ('run','exec') and len(payload)>768):
             for i in range(0,len(payload),768):
-                if self.serial_line('part' if i else 'first',payload[i:i+768]):
+                if self.serial_line('part' if i else 'first',payload[i:i+768],timeout):
                     raise RuntimeError('guest command upload failed')
-            return self.serial_line('runfile','0',timeout)
+            return 0 if op=='upload' else self.serial_line(op+'file','0',timeout)
+        if op=='execfile':
+            return self.serial_line(op,'0',timeout)
         return self.serial_line(op,payload,timeout)
 
     def serial_line(self, op, payload, timeout=300):
@@ -276,8 +309,34 @@ class Worker:
             fields=('scanned','isolated','migrated','remaining','dropped','wall_ns','requests',
                     'bytes','host_wall_ns','host_cpu_ns','fallback_pages')
             demote=dict(zip(fields,map(int,row),strict=True))
-        rc=int(self.wait(f'E2_DONE {self.seq} ',300).split()[-1])
+        rc=int(self.wait(f'E2_DONE {self.seq} ',timeout).split()[-1])
         return {'rc':rc,'demote':demote} if demote is not None else rc
+
+    def wait_promotion(self, offset):
+        path = self.directory/'fc.log'
+        end = time.monotonic()+300
+        with changes(path,self.proc) as until, path.open() as stream:
+            stream.seek(offset)
+            partial = ''
+            while time.monotonic()<end and self.proc.poll() is None:
+                lines = (partial+stream.read()).split('\n')
+                partial = lines.pop()
+                for line in lines:
+                    for tag,field in [('E2_IMPORT_JSON ','promote_chunks'),('E2_PROMOTE_JSON ','remaining')]:
+                        if tag in line and json.loads(line.split(tag,1)[1])[field]==0:
+                            return
+                until(end)
+        raise RuntimeError(f'promotion did not finish: {path}')
+
+    def disk_check(self, expected, timeout):
+        self.seq += 1
+        payload=base64.b64encode(expected.encode()).decode()
+        self.proc.stdin.write(f'{self.seq} disk {payload}\n'.encode())
+        self.proc.stdin.flush()
+        row=json.loads(self.wait('{"event":"trace_disk_check"',timeout))
+        if self.wait(f'E2_DONE {self.seq} ',timeout).split()[-1]!='0':
+            raise RuntimeError('guest disk check failed')
+        return row
 
     def close(self):
         with ExitStack() as close:
@@ -308,12 +367,14 @@ class Host:
                 stop(self.daemon)
                 raise
 
-    def geometry(self):
+    def geometry(self, ept):
         def resource(path):
             return int((Path('/sys/bus/dax/devices')/Path(path).name/'resource').read_text(),0)
-        return resource(self.data), resource(self.ept)
+        return resource(self.data), resource(ept)
 
     def call(self, op, vm=0, role='A', **args):
+        if op == 'dram':
+            return int(next(line.split()[3] for line in Path('/sys/devices/system/node/node0/meminfo').read_text().splitlines() if 'MemFree:' in line)) // 1024
         if op == 'free':
             return free_pages()
         if op == 'finish':
@@ -323,7 +384,7 @@ class Host:
             return pool_smoke()
         key = vm,role
         if op == 'boot':
-            w = Worker(self,vm,role,args.get('legacy',False))
+            w = Worker(self,vm,role,args['shape'],args.get('legacy',False))
             self.workers[key] = w
             return w.start(vm,args['standby'])
         if op == 'seal':
@@ -340,11 +401,11 @@ class Host:
             for (ident,r), w in self.workers.items():
                 with (w.directory/'serial.log').open(errors='replace') as serial:
                     for line in serial:
-                        if re.search(r'EXT4-fs (error|warning).*checksum|EXT4-fs error|Buffer I/O error|Kernel panic',line):
+                        if re.search(r'EXT4-fs (error|warning)|Buffer I/O error|Kernel panic',line):
                             raise RuntimeError(f'{w.directory}/serial.log: {line.strip()}')
                 rows = []
                 for line in (w.directory/'fc.log').read_text().splitlines():
-                    match = re.search(r'(E2_[A-Z]+)_JSON (\{.*\})',line)
+                    match = re.search(r'(E2_[A-Z]+|METAL_EPT_HVA_CHECK|METAL_BLOCK_IO|METAL_BLOCK_DRAIN_RETRY|METAL_PROMOTION_WINDOW)_JSON (\{.*\})',line)
                     if match:
                         rows.append(dict(event=match[1],data=json.loads(match[2])))
                 receipts[f'{ident}-{r}'] = rows
@@ -363,12 +424,19 @@ class Host:
                             counts[row['engine']]+=row['bytes']
                 receipts['engine_bytes']=counts
             return receipts
-        if op == 'stats':
-            return {'fc_cpu_s':sum(proc_seconds(w.proc) for w in self.workers.values()),
-                    'daemon_cpu_s':proc_seconds(self.daemon) if self.daemon else sum(proc_seconds(w.single) for w in self.workers.values() if w.single),
-                    'host_runner_cpu_s':time.process_time(), 'allocated_core_busy_s':core_seconds(),
-                    'pvcopy':rpc(self.control,{'op':'stats'}) if self.daemon else {},
-                    'pages':{f'{n}-{r}':page_counts(w.fd) for (n,r),w in self.workers.items()} if self.sparse else {}}
+        if op in ('stats','cpu'):
+            cpu = {'fc_cpu_s':sum(proc_seconds(w.proc) for w in self.workers.values()),
+                   'daemon_cpu_s':proc_seconds(self.daemon) if self.daemon else sum(proc_seconds(w.single) for w in self.workers.values() if w.single),
+                   'host_runner_cpu_s':time.process_time()}
+            if op == 'cpu':
+                if self.daemon:
+                    registered=rpc(self.control,{'op':'stats'})['vms']
+                    cpu['sync_requests']=sum(v['sync_requests'] for v in registered.values())
+                return cpu
+            return dict(cpu, allocated_core_busy_s=core_seconds(),
+                        pvcopy=rpc(self.control,{'op':'stats'}) if self.daemon else {},
+                        pool_lock={f'{n}-{r}':lock_counts(w.fd) for (n,r),w in self.workers.items()} if self.sparse else {},
+                        pages={f'{n}-{r}':page_counts(w.fd) for (n,r),w in self.workers.items()} if self.sparse else {})
         w = self.workers[key]
         if op == 'profile':
             rows={}
@@ -393,6 +461,11 @@ class Host:
             return api(w.directory,'/vm','PATCH',dict(state='Paused'))
         if op == 'resume':
             return api(w.directory,'/vm','PATCH',dict(state='Resumed'))
+        if op == 'disk':
+            return w.disk_check(args['expected'],args['command_timeout'])
+        if op == 'settle':
+            w.wait_promotion(w.import_offset)
+            return
         if op == 'proof':
             w.seq += 1
             w.proc.stdin.write(f'{w.seq} proof 0\n'.encode())
@@ -430,6 +503,7 @@ class Host:
             return base64.b64encode(data).decode()
         if op == 'receive':
             (w.directory/'packet').write_bytes(base64.b64decode(args['packet'],validate=True))
+            w.import_offset=(w.directory/'fc.log').stat().st_size
             return w.action('EptAdoptImport')
         raise ValueError(op)
 
@@ -447,9 +521,8 @@ def serve():
     p.add_argument('--out',type=Path,required=True)
     p.add_argument('--method',type=int,choices=[1,2],required=True)
     p.add_argument('--generation',type=int,required=True)
-    p.add_argument('--rootfs',help='bundle-relative ext4 image name, optionally containing {vm}')
-    p.add_argument('--mib',type=int,default=512)
-    p.add_argument('--n0',type=int,default=192)
+    p.add_argument('--io-engine',choices=('Sync','Async'),default='Async')
+    p.add_argument('--vms',type=int,required=True)
     p.add_argument('--capacity',type=int,default=2<<30)
     p.add_argument('--data',default='/dev/dax62.0')
     p.add_argument('--ept',default='/dev/dax63.0')
@@ -457,8 +530,6 @@ def serve():
     p.add_argument('--standalone',action='store_true')
     p.add_argument('--sparse',action='store_true')
     args=p.parse_args()
-    if not 0 < args.n0 < args.mib <= 3072 or (args.n0|args.mib)%2:
-        p.error('two even MiB NUMA regions below the MMIO hole required')
     if args.sparse and args.standalone:
         p.error('sparse hand-off requires the shared daemon')
     write_lock=threading.Lock()
@@ -473,9 +544,8 @@ def serve():
                 print(json.dumps(dict(result,id=msg['id'])),flush=True)
         try:
             print('{"ready":true}',flush=True)
-            # The dispatcher runs up to 16 commands. Keep a slot for control
-            # requests even when all 16 guest serial waits are asleep.
-            with ThreadPoolExecutor(max_workers=17) as executor:
+            # One extra worker for control while command readers sleep.
+            with ThreadPoolExecutor(max_workers=args.vms+1) as executor:
                 for line in sys.stdin:
                     executor.submit(handle,json.loads(line))
         finally:
