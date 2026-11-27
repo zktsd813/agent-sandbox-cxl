@@ -1,0 +1,286 @@
+"""One host process owns FC workers, their RAM fds and the shared pv-copy daemon."""
+import argparse
+import base64
+import ctypes
+import fcntl
+import json
+import mmap
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from metal import api
+
+MIB = 1 << 20
+PAGE = 4096
+CREATE = 0x40184501
+USAGE = 0x80284509
+
+
+def wait_socket(proc, path):
+    end = time.monotonic() + 15
+    while not path.is_socket():
+        if proc.poll() is not None or time.monotonic() >= end:
+            raise RuntimeError(f"{path} did not become ready, process status {proc.poll()}")
+        time.sleep(.02)
+
+
+def stop(proc):
+    if proc.poll() is None:
+        proc.terminate()
+    try:
+        proc.wait(10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def rpc(path, request):
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(60)
+        sock.connect(str(path))
+        sock.sendall(json.dumps(request).encode() + b'\n')
+        with sock.makefile('rb') as reader:
+            reply = json.loads(reader.readline())
+    if not reply.get('ok'):
+        raise RuntimeError(str(reply))
+    return reply
+
+
+def memory(pages, n0, high, sparse):
+    if sparse:
+        with open('/dev/fc-e2pool', 'rb+', buffering=0) as control:
+            return fcntl.ioctl(control, CREATE, struct.pack('=3Q', pages, pages-n0 if high else 0, n0))
+    fd = os.memfd_create('fc-e2-smoke')
+    os.ftruncate(fd, pages*PAGE)
+    return fd
+
+
+def page_counts(fd):
+    return struct.unpack('=5Q', fcntl.ioctl(fd, USAGE, bytes(40)))
+
+
+def proc_seconds(proc):
+    data = Path(f'/proc/{proc.pid}/stat').read_text().rsplit(')', 1)[1].split()
+    return (int(data[11]) + int(data[12])) / os.sysconf('SC_CLK_TCK')
+
+
+class Worker:
+    def __init__(self, host, ident, role, standby):
+        self.host = host
+        self.role = role
+        self.vm = f'vm-{ident}'
+        self.directory = host.out / (self.vm + '-' + role)
+        self.directory.mkdir()
+        self.short = host.short / (self.vm + '-' + role)
+        self.short.mkdir()
+        self.api_sock = self.short / 'fc.sock'
+        self.vsock = self.short / 'vsock'
+        (self.directory/'api.sock').symlink_to(self.api_sock)
+        self.proc = self.single = None
+        self.fd = memory(host.mib*256, host.n0*256, host.method == 2, host.sparse)
+        self.cid = ident + 30
+        self.seq = 0
+        self.pos = 0
+
+    def start(self, ident, standby):
+        h = self.host
+        fd = str(self.fd)
+        env = {k:v for k,v in os.environ.items() if not k.startswith('FC_')}
+        env.update(FC_E2_RAM_FD=fd, FC_GUEST_NODE0_BYTES=str(h.n0*MIB),
+                   FC_POOL_VM_ID=self.vm, FC_E2_METHOD=str(h.method), FC_E2_CID=str(self.cid),
+                   FC_E2_VSOCK=str(self.vsock), FC_E2_CONTROL=str(h.control),
+                   FC_E2_STANDBY=str(int(standby)), FC_DAX_FIXED_HVA='0x400000000000')
+        if h.standalone:
+            env['FC_E2_STANDALONE'] = '1'
+            data = f'/proc/self/fd/{fd}'
+            address = str(self.vsock)+'_9407'
+            ctl = str(self.vsock)+'.ctl'
+            cmd = [h.bundle/'pvcopyd','--cid',str(self.cid),'--map',f'0:{h.mib*MIB}:{data}:0',
+                   '--listen','unix:'+address,'--control','unix:'+ctl,'--populate','none',
+                   '--engine','cpu','--log',self.directory/'pv.jsonl']
+            self.single = subprocess.Popen(cmd,pass_fds=(self.fd,),stderr=sys.stderr,stdout=sys.stderr)
+            wait_socket(self.single,Path(address))
+            wait_socket(self.single,Path(ctl))
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.settimeout(10)
+                sock.connect(ctl)
+                sock.sendall(f'headroom {self.cid} 1 8192\n'.encode())
+                if not sock.recv(128).startswith(b'ok'):
+                    raise RuntimeError('standalone headroom failed')
+        if h.sparse:
+            ept_offset = ident*80*MIB
+            data_phys, ept_phys = h.geometry()
+            env.update(FC_EPT_ADOPT='1',FC_NONCOHERENT='1',FC_DIRTY_LEDGER='1',
+                       FC_NONCOHERENT_NODE='1' if self.role == 'A' else '2',
+                       FC_EPT_DEVICE=h.ept,FC_EPT_OFFSET=str(ept_offset),
+                       FC_EPT_PHYS=str(ept_phys+ept_offset),FC_EPT_DATA_BASE=str(data_phys),
+                       FC_EPT_DATA_BYTES=str(h.mib*MIB),FC_CXL_WINDOW_BYTES=str(h.capacity),
+                       FC_EPT_PACKET=str(self.directory/'packet'),FC_E2_META_OFFSET=str(ept_offset+16*MIB),
+                       FC_E2_GENERATION=str(h.generation),FC_E2_BITMAP=str(self.directory/'bitmap.json'),
+                       FC_BG_PROMOTE='1')
+        with (self.directory/'serial.log').open('wb') as serial, (self.directory/'stderr').open('wb') as err:
+            self.proc = subprocess.Popen([h.bundle/'firecracker','--no-seccomp','--api-sock',self.api_sock,
+                                         '--log-path',self.directory/'fc.log'], stdin=subprocess.PIPE,
+                                        stdout=serial,stderr=err,env=env,pass_fds=(self.fd,))
+        wait_socket(self.proc,self.api_sock)
+        args = 'console=ttyS0 reboot=k panic=1 pci=off rdinit=/init nokaslr nmi_watchdog=0'
+        if h.method == 2:
+            args += ' movable_node'
+        api(self.directory,'/machine-config','PUT',dict(vcpu_count=2,mem_size_mib=h.mib,track_dirty_pages=True))
+        api(self.directory,'/boot-source','PUT',dict(kernel_image_path=str(h.bundle/'vmlinux'),
+            initrd_path=str(h.bundle/'initramfs.cpio'),boot_args=args))
+        api(self.directory,'/vsock','PUT',dict(guest_cid=self.cid,uds_path=str(self.vsock)))
+        self.action('InstanceStart')
+        return self.wait('E2_READY ',120)
+
+    def wait(self, marker, timeout):
+        end = time.monotonic() + timeout
+        with (self.directory/'serial.log').open('rb') as f:
+            f.seek(self.pos)
+            text = b''
+            while time.monotonic() < end:
+                text += f.read()
+                lines = text.split(b'\n')
+                for line in lines[:-1]:
+                    self.pos += len(line)+1
+                    line = line.decode(errors='replace').strip('\r')
+                    if line.startswith(marker):
+                        return line
+                text = lines[-1]
+                if self.proc.poll() is not None:
+                    break
+                time.sleep(.025)
+        raise RuntimeError(f'{self.vm}/{self.role} missed {marker}, see {self.directory}')
+
+    def action(self, name):
+        return api(self.directory,'/actions','PUT',{'action_type':name})
+
+    def serial(self, op, command=''):
+        self.seq += 1
+        payload = base64.b64encode(command.encode()).decode()
+        self.proc.stdin.write(f'{self.seq} {op} {payload}\n'.encode())
+        self.proc.stdin.flush()
+        reply = self.wait(f'E2_DONE {self.seq} ',300)
+        return int(reply.split()[-1])
+
+    def close(self):
+        if self.proc:
+            stop(self.proc)
+            self.proc.stdin.close()
+        if self.single:
+            stop(self.single)
+        os.close(self.fd)
+
+
+class Host:
+    def __init__(self, args, short):
+        self.__dict__.update(vars(args))
+        self.short = Path(short)
+        self.control = self.short/'copy.sock'
+        self.workers = {}
+        self.daemon = None
+        self.out.mkdir(parents=True,exist_ok=False)
+        if not self.standalone:
+            cmd = [self.bundle/'pvcopyd-fleet','--control',self.control,'--engine',self.engine,
+                   '--log',self.out/'pv.jsonl']
+            if self.engine == 'dsa':
+                cmd += ['--wq','/dev/dsa/wq0.0']
+            self.daemon = subprocess.Popen(cmd,stdout=sys.stderr,stderr=sys.stderr)
+            try:
+                wait_socket(self.daemon,self.control)
+            except BaseException:
+                stop(self.daemon)
+                raise
+
+    def geometry(self):
+        def resource(path):
+            return int((Path('/sys/bus/dax/devices')/Path(path).name/'resource').read_text(),0)
+        return resource(self.data), resource(self.ept)
+
+    def call(self, op, vm=0, role='A', **args):
+        key = vm,role
+        if op == 'boot':
+            w = Worker(self,vm,role,args['standby'])
+            self.workers[key] = w
+            return w.start(vm,args['standby'])
+        if op == 'stats':
+            return {'fc_cpu_s':sum(proc_seconds(w.proc) for w in self.workers.values()),
+                    'daemon_cpu_s':proc_seconds(self.daemon) if self.daemon else 0,
+                    'pvcopy':rpc(self.control,{'op':'stats'}) if self.daemon else {},
+                    'pages':{f'{n}-{r}':page_counts(w.fd) for (n,r),w in self.workers.items()} if self.sparse else {}}
+        w = self.workers[key]
+        if op == 'action':
+            return w.action(args['name'])
+        if op == 'serial':
+            return w.serial(args['name'],args.get('command',''))
+        if op == 'pause':
+            return api(w.directory,'/vm','PATCH',dict(state='Paused'))
+        if op == 'resume':
+            return api(w.directory,'/vm','PATCH',dict(state='Resumed'))
+        if op == 'send':
+            w.action('EptAdoptExport')
+            data = (w.directory/'packet').read_bytes()
+            w.action('EptAdoptRetire')
+            return base64.b64encode(data).decode()
+        if op == 'receive':
+            (w.directory/'packet').write_bytes(base64.b64decode(args['packet'],validate=True))
+            return w.action('EptAdoptImport')
+        raise ValueError(op)
+
+    def close(self):
+        for w in self.workers.values():
+            w.close()
+        if self.daemon:
+            stop(self.daemon)
+
+
+def serve():
+    p=argparse.ArgumentParser()
+    p.add_argument('--bundle',type=Path,required=True)
+    p.add_argument('--out',type=Path,required=True)
+    p.add_argument('--method',type=int,choices=[1,2],required=True)
+    p.add_argument('--generation',type=int,required=True)
+    p.add_argument('--mib',type=int,default=512)
+    p.add_argument('--n0',type=int,default=192)
+    p.add_argument('--capacity',type=int,default=2<<30)
+    p.add_argument('--data',default='/dev/dax62.0')
+    p.add_argument('--ept',default='/dev/dax63.0')
+    p.add_argument('--engine',choices=['cpu','dsa'],default='dsa')
+    p.add_argument('--standalone',action='store_true')
+    p.add_argument('--sparse',action='store_true')
+    args=p.parse_args()
+    if not 0 < args.n0 < args.mib <= 3072 or (args.n0|args.mib)%2:
+        p.error('two even MiB NUMA regions below the MMIO hole required')
+    if args.sparse and args.standalone:
+        p.error('sparse hand-off requires the shared daemon')
+    write_lock=threading.Lock()
+    with tempfile.TemporaryDirectory(prefix='fc47-') as short:
+        host=Host(args,short)
+        def handle(msg):
+            try:
+                result={'result':host.call(**msg['request'])}
+            except Exception as err:
+                result={'error':str(err)}
+            with write_lock:
+                print(json.dumps(dict(result,id=msg['id'])),flush=True)
+        try:
+            print('{"ready":true}',flush=True)
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                for line in sys.stdin:
+                    executor.submit(handle,json.loads(line))
+        finally:
+            host.close()
+
+
+if __name__ == '__main__':
+    serve()

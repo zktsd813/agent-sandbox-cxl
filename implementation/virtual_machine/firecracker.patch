@@ -3026,13 +3026,21 @@
  }
 
  /// Holds the states of the non-virtio (platform) devices connected over the MMIO transport.
-@@ -266,6 +266,27 @@
+@@ -266,6 +266,35 @@
      }
  }
 
 +impl MMIOVirtioDevices {
 +    pub(crate) fn restore_worker(&mut self, mem: &GuestMemoryMmap, state: &DeviceStates) -> Result<(), String> {
-+        if self.virtio_devices.len() != state.block_devices.len() {
++        if let Some(s) = &state.vsock_device {
++            let dev = self.virtio_devices.get(&(VirtioDeviceType::Vsock,s.device_id.clone())).ok_or("resident vsock missing")?;
++            if !crate::e2::enabled() || dev.resources != s.device_info { return Err("resident vsock MMIO mismatch".into()); }
++            let mut transport = dev.inner.lock().unwrap();
++            transport.locked_device().as_mut_any().downcast_mut::<Vsock<VsockUnixBackend>>()
++                .ok_or("resident vsock type")?.restore_worker(mem,&s.device_state)?;
++            transport.restore_worker(&s.transport_state);
++        }
++        if self.virtio_devices.len() != state.block_devices.len() + usize::from(state.vsock_device.is_some()) {
 +            return Err("resident device count mismatch".into());
 +        }
 +        for s in &state.block_devices {
@@ -3754,6 +3762,34 @@
  impl Persist<'_> for MmioTransport {
      type State = MmioTransportState;
      type ConstructorArgs = MmioTransportConstructorArgs;
+--- a/src/vmm/src/devices/virtio/vsock/persist.rs
++++ b/src/vmm/src/devices/virtio/vsock/persist.rs
+@@ -83,6 +83,25 @@
+     }
+ }
+
++impl Vsock<VsockUnixBackend> {
++    pub(crate) fn restore_worker(&mut self, mem: &GuestMemoryMmap, saved: &VsockState) -> Result<(), String> {
++        let front = &saved.frontend;
++        let state = &front.virtio_state;
++        if self.cid() != front.cid || !state.activated || !front.pending_event_ack
++            || state.avail_features != self.avail_features || state.acked_features != self.acked_features {
++            return Err("resident vsock feature, CID or transport reset mismatch".into());
++        }
++        self.queues = state.build_queues_checked(mem, VirtioDeviceType::Vsock,
++            defs::VSOCK_NUM_QUEUES, FIRECRACKER_MAX_QUEUE_SIZE).map_err(|e|e.to_string())?;
++        for event in &self.queue_events { while event.read().is_ok() {} }
++        self.backend.reset();
++        self.backend.local_port_last = saved.backend.local_port_last;
++        self.backend.activate().map_err(|e|e.to_string())?;
++        self.pending_event_ack = true;
++        Ok(())
++    }
++}
++
+ impl<B> Persist<'_> for Vsock<B>
+ where
+     B: VsockBackend + 'static + Debug,
 --- /dev/null
 +++ b/src/vmm/src/dsa.rs
 @@ -0,0 +1,416 @@
@@ -4174,8 +4210,134 @@
 +    batch_ok(done,leaves,descriptors,n) && leaves[..n].iter().zip(&descriptors[..n]).all(|(c,d)|d.0[7]!=0x20 || c.completed()==0)
 +}
 --- /dev/null
++++ b/src/vmm/src/e2.rs
+@@ -0,0 +1,123 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Stable per-VM RAM descriptor and pv-copy registration for the E2 runner.
++use std::fs::File;
++use std::io::{self, BufRead, BufReader, Write};
++use std::os::fd::{AsRawFd, BorrowedFd};
++use std::os::unix::net::UnixStream;
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++use serde_json::{Value, json};
++use vmm_sys_util::sock_ctrl_msg::ScmSocket;
++
++pub(crate) fn enabled() -> bool {
++    std::env::var_os("FC_E2_RAM_FD").is_some()
++}
++fn invalid(msg: impl ToString) -> io::Error {
++    io::Error::other(msg.to_string())
++}
++fn env(name: &str) -> io::Result<String> {
++    std::env::var(name).map_err(invalid)
++}
++pub(crate) fn file() -> io::Result<&'static File> {
++    static FILE: OnceLock<File> = OnceLock::new();
++    if let Some(f) = FILE.get() { return Ok(f); }
++    let fd: i32 = env("FC_E2_RAM_FD")?.parse().map_err(invalid)?;
++    if fd < 3 { return Err(invalid("E2 RAM descriptor")); }
++    // The runner passes this open file description through exec. Reopening a
++    // procfs path could lose the fault mapper's per-file operations.
++    let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
++    let _ = FILE.set(File::from(owned));
++    Ok(FILE.get().unwrap())
++}
++pub(crate) fn movable() -> bool {
++    std::env::var("FC_E2_METHOD").as_deref() == Ok("2")
++}
++fn regions(bytes: u64, n0: u64, high: bool) -> io::Result<Value> {
++    if n0 == 0 || n0 >= bytes || bytes > 3 << 30 || (n0 | bytes) % (2 << 20) != 0 {
++        return Err(invalid("E2 requires two chunk-aligned regions below the MMIO hole"));
++    }
++    let sizes = if high { [(1, bytes-n0), (0,n0)] } else { [(0,n0), (1,bytes-n0)] };
++    let mut start = 0;
++    let mut result = Vec::new();
++    for (node, size) in sizes {
++        result.push(json!({"node":node,"gpa":start,"size":size,"fd":0,
++                           "fd_offset":start,"backing":"memfd"}));
++        start += size;
++    }
++    Ok(Value::Array(result))
++}
++fn control(mut socket: UnixStream, request: Value, fd: Option<&File>) -> io::Result<Value> {
++    let timeout = Some(Duration::from_secs(60));
++    socket.set_read_timeout(timeout)?;
++    socket.set_write_timeout(timeout)?;
++    let mut line = serde_json::to_vec(&request)?;
++    line.push(b'\n');
++    let sent = if let Some(f) = fd {
++        socket.send_with_fd(line.as_slice(), f.as_raw_fd()).map_err(invalid)?
++    } else { 0 };
++    socket.write_all(&line[sent..])?;
++    let mut reply = String::new();
++    BufReader::new(socket).read_line(&mut reply)?;
++    let value: Value = serde_json::from_str(&reply)?;
++    if value["ok"] != true { return Err(invalid(reply)); }
++    Ok(value)
++}
++static REGISTERED: Mutex<bool> = Mutex::new(false);
++pub(crate) fn registration(register: bool) -> io::Result<()> {
++    let mut live = REGISTERED.lock().unwrap();
++    if *live == register { return Ok(()); }
++    // The standalone daemon owns the listener throughout the boot-only smoke.
++    if std::env::var("FC_E2_STANDALONE").as_deref() == Ok("1") {
++        if !register { return Err(invalid("standalone daemon supports single-host boot")); }
++        *live = true;
++        return Ok(());
++    }
++    let vm = env("FC_POOL_VM_ID")?;
++    let op = if register { "register" } else { "unregister" };
++    let mut req = json!({"op":op,"vm":vm});
++    let fd = if register {
++        let f = file()?;
++        req["guest"] = json!({"transport":"firecracker","uds_path":env("FC_E2_VSOCK")?,
++                              "cid":crate::ept_adopt::number("FC_E2_CID")?,"port":9407});
++        req["regions"] = regions(f.metadata()?.len(), crate::ept_adopt::number("FC_GUEST_NODE0_BYTES")?, movable())?;
++        req["policy"] = json!({"headroom_pages":8192});
++        Some(f)
++    } else { None };
++    let start = Instant::now();
++    let reply = control(UnixStream::connect(env("FC_E2_CONTROL")?)?, req, fd)?;
++    *live = register;
++    crate::logger::info_unrestricted!("E2_DAEMON_JSON {}", json!({
++        "vm":vm,"op":op,"wall_ns":start.elapsed().as_nanos(),"reply":reply}));
++    Ok(())
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn regions_follow_the_guest_srat_and_one_file() {
++        for high in [false,true] {
++            let r=regions(640<<20,256<<20,high).unwrap();
++            assert_eq!(r[0]["node"],u64::from(high));
++            assert_eq!(r[1]["fd_offset"],r[0]["size"]);
++            assert_eq!(r[1]["gpa"],r[1]["fd_offset"]);
++        }
++        assert!(regions(640<<20,0,false).is_err());
++    }
++    #[test]
++    fn registration_transfers_the_open_description_before_ack() {
++        use std::io::Read;
++        let (a,b)=UnixStream::pair().unwrap();
++        let f=std::fs::File::open("/etc/passwd").unwrap();
++        let thread=std::thread::spawn(move || {
++            let mut buf=[0u8;256];
++            let (n,fd)=b.recv_with_fd(&mut buf).unwrap();
++            assert!(buf[..n].ends_with(b"\n"));
++            let mut data=[0u8;1];
++            fd.unwrap().read_exact(&mut data).unwrap();
++            (&b).write_all(b"{\"ok\":true}\n").unwrap();
++        });
++        control(a,json!({"op":"register"}),Some(&f)).unwrap();
++        thread.join().unwrap();
++    }
++}
+--- /dev/null
 +++ b/src/vmm/src/ept_adopt.rs
-@@ -0,0 +1,361 @@
+@@ -0,0 +1,362 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! CXL RAM/EPT only. Semantic state enters an ordinary prepared KVM worker.
 +use std::fs::OpenOptions;
@@ -4222,7 +4384,8 @@
 +pub(crate) fn devices_ok(state: &DevicesState) -> bool {
 +    if !enabled() { return false; }
 +    let VirtioDevicesState::Mmio(s) = &state.virtio_state else {return false;};
-+    s.net_devices.is_empty() && s.vsock_device.is_none() && s.balloon_device.is_none()
++    s.net_devices.is_empty() && (s.vsock_device.is_none() ||
++        crate::e2::enabled() && s.vsock_device.as_ref().is_some_and(|v|v.device_state.frontend.virtio_state.activated)) && s.balloon_device.is_none()
 +        && s.entropy_device.is_none() && s.pmem_devices.is_empty() && s.memory_device.is_none()
 +        && s.mmds.is_none() && s.block_devices.iter().all(|d| match &d.device_state {
 +            crate::devices::virtio::block::persist::BlockState::Virtio(b) =>
@@ -5344,7 +5507,7 @@
          slab: &mut slab::Slab<T>,
 --- a/src/vmm/src/lib.rs
 +++ b/src/vmm/src/lib.rs
-@@ -81,6 +81,13 @@
+@@ -81,6 +81,14 @@
  /// Emulates virtual and hardware devices.
  #[allow(missing_docs)]
  pub mod devices;
@@ -5352,13 +5515,14 @@
 +pub(crate) mod cxl_ram;
 +pub mod dsa;
 +pub(crate) mod cpu_time;
++mod e2;
 +pub(crate) mod worker;
 +pub(crate) mod ept_adopt;
 +pub(crate) mod ept_tier;
  /// minimalist HTTP/TCP/IPv4 stack named DUMBO
  pub mod dumbo;
  /// Support for GDB debugging the guest
-@@ -217,6 +224,12 @@
+@@ -217,6 +225,12 @@
  /// have permissions to open the KVM fd).
  #[derive(Debug, thiserror::Error, displaydoc::Display)]
  pub enum VmmError {
@@ -5371,7 +5535,7 @@
      #[cfg(target_arch = "aarch64")]
      /// Invalid command line error.
      Cmdline,
-@@ -303,6 +316,10 @@
+@@ -303,6 +317,10 @@
      pub machine_config: MachineConfig,
      boot_source_config: BootSourceConfig,
      shutdown_exit_code: Option<FcExitCode>,
@@ -5382,7 +5546,7 @@
 
      /// VM object.
      pub vm: Vm,
-@@ -459,8 +476,84 @@
+@@ -459,8 +477,84 @@
          }
      }
 
@@ -5467,7 +5631,7 @@
          let kvm_vm = self
              .vm
              .as_kvm()
-@@ -468,11 +561,90 @@
+@@ -468,11 +562,90 @@
          self.device_manager.kick_virtio_devices();
          kvm_vm.resume_vcpus()?;
          self.instance_info.state = VmState::Running;
@@ -5558,7 +5722,7 @@
          let kvm_vm = self
              .vm
              .as_kvm()
-@@ -764,6 +936,7 @@
+@@ -764,6 +937,7 @@
 
  impl Drop for Vmm {
      fn drop(&mut self) {
@@ -5566,7 +5730,7 @@
          if let Some(kvm_vm) = self.vm.as_kvm() {
              info!("Killing vCPU threads");
              kvm_vm.shutdown_vcpus();
-@@ -791,6 +964,10 @@
+@@ -791,6 +965,10 @@
      fn process(&mut self, event: Events, _: &mut EventOps) {
          let source = event.fd();
          let event_set = event.event_set();
@@ -5577,7 +5741,7 @@
 
          match &self.vm {
              Vm::Kvm(kvm_vm) => {
-@@ -828,6 +1005,9 @@
+@@ -828,6 +1006,9 @@
      }
 
      fn init(&mut self, ops: &mut EventOps) {
@@ -5587,7 +5751,7 @@
          match &self.vm {
              Vm::Kvm(kvm_vm) => {
                  if let Err(err) = ops.add(Events::new(kvm_vm.vcpus_exit_evt(), EventSet::IN)) {
-@@ -837,3 +1017,5 @@
+@@ -837,3 +1018,5 @@
          }
      }
  }
@@ -6986,7 +7150,7 @@
  /// Creates a GuestMemoryMmap with `size` in MiB backed by a memfd.
  pub fn memfd_backed(
      regions: &[(GuestAddress, usize)],
-@@ -944,12 +1023,35 @@
+@@ -944,12 +1023,51 @@
      )
  }
 
@@ -7008,6 +7172,22 @@
      track_dirty_pages: bool,
      huge_pages: HugePageConfig,
  ) -> Result<Vec<GuestRegionMmap>, MemoryError> {
++    if crate::e2::enabled() {
++        let file = crate::e2::file().map_err(|e| MemoryError::Dax(e.to_string()))?;
++        let regions = regions.collect::<Vec<_>>();
++        if regions.len() != 1 || regions[0].0 != GuestAddress(0)
++            || regions[0].1 as u64 != file.metadata().map_err(MemoryError::FileMetadata)?.len() {
++            return Err(MemoryError::Dax("E2 requires one matching RAM region".into()));
++        }
++        let region = GuestRegionMmap::allocate_at(GuestAddress(0), regions[0].1,
++            libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED,
++            Some(FileOffset::new(file.try_clone().map_err(MemoryError::FileMetadata)?, 0)),
++            track_dirty_pages, fixed_hva()?)?;
++        if std::env::var("FC_E2_STANDBY").as_deref() != Ok("1") {
++            crate::e2::registration(true).map_err(|e| MemoryError::Dax(e.to_string()))?;
++        }
++        return Ok(vec![region]);
++    }
 +    if crate::cxl_ram::enabled() {
 +        if let Some(mut fixed) = fixed_hva()? {
 +            let mut result=Vec::new();
@@ -7022,7 +7202,7 @@
      create(
          regions,
          libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | huge_pages.mmap_flags(),
-@@ -2309,6 +2411,44 @@
+@@ -2309,6 +2427,44 @@
      }
 
      #[test]

@@ -181,6 +181,7 @@ test_sources() {
     fc_cargo test -p vmm devices::legacy::serial::tests
     fc_cargo test -p vmm test_prepare_save_
     fc_cargo test -p vmm io_uring::tests::test_drain_
+    fc_cargo test -p vmm e2::tests
     fc_cargo test -p vmm cpu_time::tests
     fc_cargo test -p vmm dsa::saving_tests
     fc_cargo test -p vmm cxl_ram::saving_tests
