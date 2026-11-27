@@ -1,0 +1,194 @@
+{
+  "branch": "codex47d-fc-e2",
+  "base": "07dc584",
+  "merge37": "28048d1",
+  "pv44": "46f2de2",
+  "bitmap47b": "35a1c7b",
+  "daemon47c": "202044a",
+  "fc_patch": {
+    "upstream": "95f868c8",
+    "files": 43,
+    "equal": true,
+    "sha256": "8cf303a41d205dbae10a1c5a81ba28575c93be2e9ac92a962109b7c92e4dd62b"
+  },
+  "nonprivileged": {
+    "fc_python": 112,
+    "pv_python": 37,
+    "rust_passes": 79,
+    "rust_unique": 77,
+    "mapper": "Both node-zero layouts passed bitmap, dirty recopy, transfer, promotion, scrub and pool conservation",
+    "fleet": {
+      "pending_at_unregister": 1,
+      "drained_copy_bytes": 16777216,
+      "max_waiting_vms": 3,
+      "mixed_cpu_rounds": 4095,
+      "reused_bytes": 4096
+    },
+    "tcg_guest": [
+      {
+        "method": 0,
+        "nodes": 1,
+        "srat": false
+      },
+      {
+        "method": 1,
+        "zones": {
+          "movable": 0,
+          "fixed": 40865,
+          "cxl": 80631
+        },
+        "bitmap": {
+          "version": 1,
+          "gen": 1,
+          "bitmap_gpa": 201359360,
+          "base_pfn": 1,
+          "nbits": 49151,
+          "bytes": 6144,
+          "ram_pages": 49054,
+          "pages": 10291,
+          "chunks": 27,
+          "slab": 1004,
+          "pgtable": 15,
+          "stack": 310,
+          "reserved": 8189,
+          "other": 773,
+          "sreclaim_before": 95,
+          "sreclaim_after": 95,
+          "dentries": 0,
+          "inodes": 0,
+          "shrink_ns": 0,
+          "shrink_cpu_ns": 0,
+          "scan_ns": 1353948,
+          "scan_cpu_ns": 1307403
+        },
+        "demote": [
+          536,
+          536,
+          536,
+          0,
+          0,
+          15035691,
+          1,
+          2195456,
+          0,
+          0,
+          536
+        ]
+      },
+      {
+        "method": 2,
+        "zones": {
+          "movable": 49152,
+          "fixed": 0,
+          "cxl": 72344
+        },
+        "bitmap": {
+          "version": 1,
+          "gen": 1,
+          "bitmap_gpa": 62300160,
+          "base_pfn": 81920,
+          "nbits": 49152,
+          "bytes": 6144,
+          "ram_pages": 49152,
+          "pages": 3,
+          "chunks": 1,
+          "slab": 0,
+          "pgtable": 0,
+          "stack": 0,
+          "reserved": 0,
+          "other": 3,
+          "sreclaim_before": 0,
+          "sreclaim_after": 0,
+          "dentries": 0,
+          "inodes": 0,
+          "shrink_ns": 0,
+          "shrink_cpu_ns": 0,
+          "scan_ns": 955423,
+          "scan_cpu_ns": 907196
+        },
+        "demote": [
+          535,
+          535,
+          535,
+          0,
+          0,
+          14101550,
+          1,
+          2191360,
+          0,
+          0,
+          535
+        ]
+      }
+    ],
+    "pv_c_core": "core: wire, map, NT copy, drained fallback, overlap equivalence, DSA split/refill/records, prefault before submission, headroom, sleep PASS",
+    "operator_restore_fixture": "RESTORED role=A kvm=stock-kvm refcnt=1,0 dsa=disabled",
+    "idle_memfd_control": {
+      "rounds": 64,
+      "register_median_ns": 37587.0,
+      "unregister_median_ns": 38493.0,
+      "daemon_pair_mean_cpu_ns": 42261.859375,
+      "client_pair_mean_cpu_ns": 44466.078125
+    },
+    "tcg_bzimage_sha256": "74c1ee83c674a51e04726bc569fdbec6eab2eed69e4b9433303f4f7e3ed23030",
+    "tcg_initramfs_sha256": "2d3423584d54a6fd74728861f2eb51f161a274b91ecf642cd006b2456d20ee68",
+    "final_verified_logs": [
+      "verified-test.log",
+      "final-python.log",
+      "bundle-verify.log",
+      "mapper-tests.log",
+      "operator-test.log",
+      "fleet-tests.log",
+      "pv-tests.log",
+      "tcg/summary.json"
+    ]
+  },
+  "bundle": {
+    "manifest_sha256": "c5957bf9820b73a7fe027f15e89abbde7c6a502c4db43d6c7a958165a8389bb8",
+    "files": {
+      "./configure.py": "dee9df81a5a2b1732cea988da21fabef4fbe054740fd8ead764996cd392d572b",
+      "./e2_host.py": "30d192bd4d4d34eedff8fc926ad4db0c26d36421802b7d2405682cbb1e0a7365",
+      "./experiment_sources.py": "ca88913a08e919b90880a1bbda643c8f5e54015e5da900653659f9a19045be89",
+      "./firecracker": "73eff19bdea61a9e3496fcfc69076fb489994a77a6dd52e84f68298444051031",
+      "./guest.config": "51038539c0bd2aeb18c30e1b630794ec8f663ea14a185a74d1f469bf0ff4f4f6",
+      "./handoff_bench.py": "a80c2d4a3c8ea08f7a8a7d4f8468a848713328ef85a576cfe17570dcb1f56cba",
+      "./initramfs.cpio": "2d3423584d54a6fd74728861f2eb51f161a274b91ecf642cd006b2456d20ee68",
+      "./lab.py": "1ddc7a98e16a9e256cbbad44e402960929a4e060a7f15438d7a7464cd7bfb3ad",
+      "./metal-probe": "70fddfb1716baf711a24b29717be746aab8abf3b3efc1d80f1b4d9316fcce2a7",
+      "./metal.py": "fe8390c8ac4bfd1a30a4596b423e716f29d7d7fb3aa6c86fa3ed2725e2081e66",
+      "./modules/e2pool.ko": "1214418c469c3bd79666c4b04b18562969d79113ec6c92db7eceee335856dde2",
+      "./modules/kvm-intel.ko": "4a9b422521be23df316ad169f8f299a5a5ee2ebea866551f913a1c95a5854924",
+      "./modules/kvm.ko": "92050a21db1a3d3d8134df67a183d3e7819cfe32c34603ede5dfef3a78d0d43f",
+      "./nfs_bench.py": "65920c5d539599c42c34554a16afbc5704153e66447ef69c4f35073caf074eee",
+      "./pvcopyd": "63036bbec9e5f76dba2066d5df7726704f86a6f0ca5a0bfd73e6e5172782ce68",
+      "./pvcopyd-fleet": "0960bee5b9414219d2724da6815c4c6782c8de7c2347eb5255ec5c79bd7814ff",
+      "./vmlinux": "6b81183b24c49ddb938a341d1cef2091a05437dfa0e0b51ab305a356e50276a4"
+    }
+  },
+  "hosts": {
+    "bud05": {
+      "release": "6.6.0-rc6-niagara-lreclaim-20260923",
+      "dax_align": 4096,
+      "config_sha256": "8af28cb015171fa23609634222120d971fd543e2e44885779d65b4f536a8b412",
+      "stock_kvm_zst_sha256": "d9647d0f360359e6d10697df9496a092abced9d85913b752bba2a69e343db2a2"
+    },
+    "bud04": {
+      "release": "6.6.0-rc6-roam-20261127",
+      "dax_align": 2097152,
+      "glibc": "2.35",
+      "config_sha256": "197180c9be2e0a2c930c0f54b0bcfeba7f9ac177b9c8973742a086284c9ad1d8",
+      "stock_kvm_zst_sha256": "cf105115206874479a592adca187030defd50f3499d6ecce2e6dc222b4d1778c",
+      "python_syntax_check": "3.10.12 via stdin, no peer output files"
+    }
+  },
+  "physical": "Claude operator runs pending. Guest-only boots use QEMU TCG and CPU fallback. Peer HPA needs privileged geometry and bidirectional cache maintenance on the lane.",
+  "upstream_file_sha256": {
+    "kernel/0010-node0-handoff-bitmap.patch": "b96de70a89a0fe581553473a9e4eabdd631d129c2fdb257372128d76f9dc96e5",
+    "DAEMON_API.md": "e7062958932f2bd9fc98af1b4ff59afefe37ad21309fd920ff63a9007780240d",
+    "Makefile": "4bbbd8a71fa2182b05df869a81a0c6417b714cf33ccd314167df25d8ca5d82ff",
+    "pvcopy-core.h": "7bb07bd69f950d9d6384b5de32b04c4e686040d4562557064320982f62dc00f8",
+    "pvcopyd.c": "25caf5333bddea35816cea798d71b29ac52930e25b9a65a0059b1cb5f277a4ea",
+    "pvcopyd-fleet.cpp": "75d196439ff600d245532cb5013c65bc047935bc3924aa13663c1eedafef4899",
+    "test-core.c": "4c026b4e98e89c55a686a9f6651b3d15360c1a4b89996b4cf826463a08334564"
+  }
+}
