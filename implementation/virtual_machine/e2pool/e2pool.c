@@ -1,0 +1,399 @@
+// SPDX-License-Identifier: GPL-2.0
+/* 4 KiB data-file faults. The operator dedicates one contiguous device-dax
+ * window to this module; metadata and EPT extents must be outside it. */
+#include <linux/bitmap.h>
+#include <linux/falloc.h>
+#include <linux/file.h>
+#include <linux/fs.h>
+#include <linux/memremap.h>
+#include <linux/miscdevice.h>
+#include <linux/mm.h>
+#include <linux/module.h>
+#include <linux/pfn_t.h>
+#include <linux/shmem_fs.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+#include <asm/cacheflush.h>
+
+static unsigned long base, bytes, first, count;
+module_param(base, ulong, 0400);  /* physical byte address */
+module_param(bytes, ulong, 0400);
+module_param(first, ulong, 0400); /* initially local slot interval, in pages */
+module_param(count, ulong, 0400);
+
+#define NONE U32_MAX
+#define MAX_PAGES (3U << 18)
+#define CREATE _IOW('E', 1, __u64[3]) /* pages, first node0 page, node0 pages */
+#define PRECOPY _IO('E', 2) /* node0-relative bitmap pointer, NULL = faulted */
+#define FINISH  _IO('E', 3) /* absolute GPA dirty bitmap */
+#define TABLE   _IO('E', 4) /* export u32 slot per GPA and flush data */
+#define DETACH  _IO('E', 5) /* called after KVM has released the shared root */
+#define IMPORT  _IO('E', 6) /* import u32 slot per GPA while stopped */
+#define PROMOTE _IO('E', 7) /* node0 chunk, in absolute GPA chunks */
+#define STANDBY _IO('E', 8) /* dispose of disposable destination boot */
+#define USAGE   _IOR('E', 9, __u64[5])
+
+static DEFINE_MUTEX(pool_lock);
+static unsigned long *available, *busy;
+static struct dev_pagemap *pgmap;
+static u32 capacity, cursor, free_pages_count;
+struct ram {
+	struct mutex lock;
+	u32 pages, n0, n0pages;
+	u32 *slot;
+	struct page **dram;
+	unsigned long *local_chunks;
+	bool frozen, copied, stopped;
+	u64 returned, scrub_ns;
+};
+
+static bool node0(struct ram *r, u32 i)
+{
+	return i >= r->n0 && i - r->n0 < r->n0pages;
+}
+static void *address(u32 s)
+{
+	return __va(base + ((unsigned long)s << PAGE_SHIFT));
+}
+static int allocate(struct ram *r, u32 i)
+{
+	unsigned long s;
+	if (r->slot[i] != NONE)
+		return 0;
+	mutex_lock(&pool_lock);
+	s = find_next_bit_wrap(available, capacity, cursor);
+	if (s >= capacity) {
+		mutex_unlock(&pool_lock);
+		return -ENOSPC;
+	}
+	__clear_bit(s, available);
+	__set_bit(s, busy);
+	free_pages_count--;
+	cursor = (s + 1) % capacity;
+	mutex_unlock(&pool_lock);
+	/* Initial free slots may contain bytes left by an earlier lab run. */
+	clear_page(address(s));
+	r->slot[i] = s;
+	return 0;
+}
+static void give_back(struct ram *r, u32 i)
+{
+	u32 s = r->slot[i];
+	u64 start;
+	if (s == NONE)
+		return;
+	start = ktime_get_ns();
+	clear_page(address(s));
+	clflush_cache_range(address(s), PAGE_SIZE);
+	r->scrub_ns += ktime_get_ns() - start;
+	r->returned++;
+	mutex_lock(&pool_lock);
+	__clear_bit(s, busy);
+	__set_bit(s, available);
+	cursor = s;
+	free_pages_count++;
+	mutex_unlock(&pool_lock);
+	r->slot[i] = NONE;
+}
+static vm_fault_t ram_fault(struct vm_fault *vmf)
+{
+	struct ram *r = vmf->vma->vm_file->private_data;
+	unsigned long i = vmf->pgoff;
+	vm_fault_t ret = VM_FAULT_SIGBUS;
+	mutex_lock(&r->lock);
+	if (i >= r->pages || r->frozen || r->stopped)
+		goto out;
+	if (node0(r, i) && test_bit((i-r->n0)/512, r->local_chunks)) {
+		struct page **p = &r->dram[i-r->n0];
+		if (!*p)
+			*p = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		ret = *p ? vmf_insert_page(vmf->vma, vmf->address, *p) : VM_FAULT_OOM;
+	} else if (!allocate(r, i)) {
+		pfn_t pfn = phys_to_pfn_t(base + ((unsigned long)r->slot[i] << PAGE_SHIFT),
+					  PFN_DEV | PFN_MAP);
+		ret = vmf_insert_mixed(vmf->vma, vmf->address, pfn);
+	}
+out:
+	mutex_unlock(&r->lock);
+	return ret;
+}
+static const struct vm_operations_struct vmops = { .fault = ram_fault };
+static int ram_mmap(struct file *f, struct vm_area_struct *vma)
+{
+	struct ram *r = f->private_data;
+	if (!(vma->vm_flags & VM_SHARED) || vma->vm_pgoff >= r->pages ||
+	    vma_pages(vma) > r->pages - vma->vm_pgoff)
+		return -EINVAL;
+	vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTDUMP | VM_NOHUGEPAGE);
+	vma->vm_ops = &vmops;
+	return 0;
+}
+static long punch(struct file *f, int mode, loff_t off, loff_t len)
+{
+	struct ram *r = f->private_data;
+	unsigned long i, end;
+	if (mode != (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE))
+		return -EOPNOTSUPP;
+	if (off < 0 || len <= 0 || (off | len) & (PAGE_SIZE-1) ||
+	    off > i_size_read(file_inode(f)) - len)
+		return -EINVAL;
+	i = off >> PAGE_SHIFT;
+	end = (off + len) >> PAGE_SHIFT;
+	if (i < r->n0+r->n0pages && end > r->n0)
+		return -EINVAL;
+	mutex_lock(&r->lock);
+	if (r->frozen || r->stopped) {
+		mutex_unlock(&r->lock);
+		return -EBUSY;
+	}
+	/* Notifies KVM as well as unmapping every alias of this logical inode.
+	 * The caller holds the balloon pages and serializes COPY and DISCARD. */
+	unmap_mapping_range(f->f_mapping, off, len, 1);
+	for (; i < end; i++)
+		give_back(r, i);
+	mutex_unlock(&r->lock);
+	return 0;
+}
+static void drop_dram(struct ram *r)
+{
+	u32 i;
+	for (i = 0; i < r->n0pages; i++)
+		if (r->dram[i]) {
+			put_page(r->dram[i]);
+			r->dram[i] = NULL;
+		}
+}
+static int copy_local(struct ram *r, unsigned long arg, bool final)
+{
+	unsigned int n = final ? r->pages : r->n0pages;
+	unsigned long *mask = NULL;
+	u32 j;
+	int ret = 0;
+	if (arg) {
+		mask = vmemdup_user((void __user *)arg, BITS_TO_LONGS(n) * sizeof(unsigned long));
+		if (IS_ERR(mask))
+			return PTR_ERR(mask);
+	} else if (final) {
+		return -EINVAL;
+	}
+	for (j = 0; j < r->n0pages; j++) {
+		u32 i = r->n0+j;
+		if (!r->dram[j] || (mask && !test_bit(final ? i : j, mask)))
+			continue;
+		ret = allocate(r, i);
+		if (ret)
+			break;
+		copy_page(address(r->slot[i]), page_address(r->dram[j]));
+	}
+	kvfree(mask);
+	return ret;
+}
+static int import_table(struct ram *r, unsigned long arg)
+{
+	u32 *slots, i;
+	unsigned long *seen;
+	int ret = -EINVAL;
+	slots = vmemdup_user((void __user *)arg, array_size(r->pages,sizeof(*slots)));
+	if (IS_ERR(slots))
+		return PTR_ERR(slots);
+	seen = bitmap_zalloc(capacity, GFP_KERNEL);
+	if (!seen) { kvfree(slots); return -ENOMEM; }
+	mutex_lock(&pool_lock);
+	for (i = 0; i < r->pages; i++) {
+		u32 s = slots[i];
+		if (s != NONE && (s >= capacity || test_bit(s,available) || test_bit(s,busy) ||
+				  test_and_set_bit(s,seen)))
+			goto unlock;
+	}
+	bitmap_or(busy,busy,seen,capacity);
+	ret = 0;
+unlock:
+	mutex_unlock(&pool_lock);
+	bitmap_free(seen);
+	if (!ret) {
+		for (i = 0; i < r->pages; i++) {
+			r->slot[i] = slots[i];
+			if (slots[i] != NONE)
+				clflush_cache_range(address(slots[i]), PAGE_SIZE);
+		}
+		bitmap_zero(r->local_chunks,r->n0pages/512);
+		r->frozen = r->stopped = r->copied = false;
+	}
+	kvfree(slots);
+	return ret;
+}
+static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
+{
+	struct ram *r = f->private_data;
+	u32 i, begin;
+	long ret = 0;
+	u64 usage[5] = {};
+	mutex_lock(&r->lock);
+	switch (op) {
+	case USAGE:
+		for (i = 0; i < r->pages; i++)
+			usage[node0(r,i) ? 0 : 1] += r->slot[i] != NONE;
+		usage[2] = READ_ONCE(free_pages_count);
+		usage[3] = r->returned;
+		usage[4] = r->scrub_ns;
+		if (copy_to_user((void __user *)arg,usage,sizeof(usage)))
+			ret = -EFAULT;
+		break;
+	case PRECOPY:
+		if (r->frozen || r->copied || r->stopped) { ret = -EBUSY; break; }
+		ret = copy_local(r,arg,false);
+		if (!ret)
+			r->copied = true;
+		break;
+	case FINISH:
+		if (r->frozen || !r->copied || r->stopped) { ret = -EBUSY; break; }
+		ret = copy_local(r,arg,true);
+		if (ret) break;
+		unmap_mapping_range(f->f_mapping,(loff_t)r->n0<<PAGE_SHIFT,
+				    (loff_t)r->n0pages<<PAGE_SHIFT,1);
+		drop_dram(r);
+		bitmap_zero(r->local_chunks,r->n0pages/512);
+		r->stopped = true;
+		break;
+	case TABLE:
+		if (!r->stopped || r->frozen) { ret = -EBUSY; break; }
+		for (i = 0; i < r->pages; i++)
+			if (r->slot[i] != NONE)
+				clflush_cache_range(address(r->slot[i]),PAGE_SIZE);
+		if (copy_to_user((void __user *)arg,r->slot,r->pages*sizeof(u32)))
+			ret = -EFAULT;
+		break;
+	case DETACH:
+	case STANDBY:
+		if (r->frozen || (op == DETACH && !r->stopped)) { ret = -EBUSY; break; }
+		r->frozen = true;
+		unmap_mapping_range(f->f_mapping,0,0,1);
+		drop_dram(r);
+		if (op == DETACH) {
+			mutex_lock(&pool_lock);
+			for (i = 0; i < r->pages; i++)
+				if (r->slot[i] != NONE) {
+					__clear_bit(r->slot[i],busy);
+					r->slot[i] = NONE;
+				}
+			mutex_unlock(&pool_lock);
+		} else {
+			for (i = 0; i < r->pages; i++) give_back(r,i);
+		}
+		break;
+	case IMPORT:
+		ret = r->frozen ? import_table(r,arg) : -EBUSY;
+		break;
+	case PROMOTE:
+		if (r->frozen || r->stopped || r->copied ||
+		    arg < r->n0/512 || arg-r->n0/512 >= r->n0pages/512) {
+			ret = -EINVAL; break;
+		}
+		begin = arg*512;
+		if (test_bit((begin-r->n0)/512,r->local_chunks)) break;
+		for (i = begin; i < begin+512; i++)
+			if (r->slot[i] != NONE) {
+				struct page **p = &r->dram[i-r->n0];
+				if (!*p) *p = alloc_page(GFP_KERNEL);
+				if (!*p) { ret = -ENOMEM; break; }
+				copy_page(page_address(*p),address(r->slot[i]));
+			}
+		if (ret) break;
+		unmap_mapping_range(f->f_mapping,(loff_t)begin<<PAGE_SHIFT,SZ_2M,1);
+		for (i = begin; i < begin+512; i++) give_back(r,i);
+		__set_bit((begin-r->n0)/512,r->local_chunks);
+		break;
+	default:
+		ret = -ENOTTY;
+	}
+	mutex_unlock(&r->lock);
+	return ret;
+}
+static int release(struct inode *inode, struct file *f)
+{
+	struct ram *r = f->private_data;
+	u32 i;
+	if (r->slot)
+		for (i = 0; i < r->pages; i++) give_back(r,i);
+	if (r->dram) drop_dram(r);
+	kvfree(r->dram);
+	kvfree(r->slot);
+	bitmap_free(r->local_chunks);
+	kfree(r);
+	return 0;
+}
+static const struct file_operations ram_ops = {
+	.owner = THIS_MODULE, .mmap = ram_mmap, .unlocked_ioctl = ram_ioctl,
+	.fallocate = punch, .release = release, .llseek = noop_llseek,
+};
+static long create(struct file *ctl, unsigned int op, unsigned long arg)
+{
+	u64 g[3];
+	struct file *f;
+	struct ram *r;
+	int fd;
+	if (op != CREATE) return -ENOTTY;
+	if (copy_from_user(g,(void __user *)arg,sizeof(g))) return -EFAULT;
+	if (!g[0] || g[0] > MAX_PAGES || !g[2] || g[2] >= g[0] ||
+	    ((g[0]|g[1]|g[2]) & 511) || (g[1] && g[1] != g[0]-g[2]))
+		return -EINVAL;
+	r = kzalloc(sizeof(*r),GFP_KERNEL);
+	if (!r) return -ENOMEM;
+	f = shmem_file_setup("fc-e2-ram", g[0]<<PAGE_SHIFT, VM_NORESERVE);
+	if (IS_ERR(f)) { kfree(r); return PTR_ERR(f); }
+	mutex_init(&r->lock);
+	r->pages = g[0]; r->n0 = g[1]; r->n0pages = g[2];
+	f->private_data = r;
+	__module_get(THIS_MODULE);
+	replace_fops(f,&ram_ops);
+	r->slot = kvmalloc_array(r->pages,sizeof(u32),GFP_KERNEL);
+	if (r->slot) memset(r->slot,0xff,r->pages*sizeof(u32));
+	r->dram = kvcalloc(r->n0pages,sizeof(struct page *),GFP_KERNEL);
+	r->local_chunks = bitmap_zalloc(r->n0pages/512,GFP_KERNEL);
+	if (!r->slot || !r->dram || !r->local_chunks) { fput(f); return -ENOMEM; }
+	bitmap_fill(r->local_chunks,r->n0pages/512);
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0) { fput(f); return fd; }
+	fd_install(fd,f);
+	return fd;
+}
+static const struct file_operations ctl_ops = { .owner=THIS_MODULE, .unlocked_ioctl=create };
+static struct miscdevice device = { .minor=MISC_DYNAMIC_MINOR,.name="fc-e2pool",.fops=&ctl_ops,.mode=0600 };
+static int __init pool_init(void)
+{
+	unsigned int i;
+	int ret = -EXDEV;
+	if (PAGE_SIZE != 4096 || !base || !bytes || !IS_ALIGNED(base|bytes,SZ_2M) ||
+	    bytes >> PAGE_SHIFT >= NONE || base+bytes < base)
+		return -EINVAL;
+	capacity = bytes >> PAGE_SHIFT;
+	if (!count || count > capacity || first > capacity-count)
+		return -EINVAL;
+	pgmap = get_dev_pagemap(PHYS_PFN(base), NULL);
+	if (!pgmap) return -EXDEV;
+	if (pgmap->type != MEMORY_DEVICE_GENERIC || pgmap->vmemmap_shift) goto fail;
+	for (i=0; i<pgmap->nr_range; i++)
+		if (base >= pgmap->ranges[i].start && base+bytes-1 <= pgmap->ranges[i].end) break;
+	if (i == pgmap->nr_range) goto fail;
+	for (i=0; i<capacity; i++)
+		if (!pfn_valid(PHYS_PFN(base)+i) || !virt_addr_valid(address(i))) goto fail;
+	available=bitmap_zalloc(capacity,GFP_KERNEL);
+	busy=bitmap_zalloc(capacity,GFP_KERNEL);
+	if (!available || !busy) { ret=-ENOMEM; goto fail; }
+	bitmap_set(available,first,count);
+	free_pages_count=count;
+	ret=misc_register(&device);
+	if (!ret) return 0;
+fail:
+	bitmap_free(available); bitmap_free(busy); put_dev_pagemap(pgmap);
+	return ret;
+}
+static void __exit pool_exit(void)
+{
+	misc_deregister(&device);
+	bitmap_free(available); bitmap_free(busy); put_dev_pagemap(pgmap);
+}
+module_init(pool_init);
+module_exit(pool_exit);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Experiment 47d sparse device-DAX E2 RAM files");

@@ -69,6 +69,39 @@ def page_counts(fd):
     return struct.unpack('=5Q', fcntl.ioctl(fd, USAGE, bytes(40)))
 
 
+def pool_smoke():
+    # The allocator prefers the last returned slot. Inspect the real PFN and
+    # verify that both the retained VMA and a different VM see the new backing.
+    fds = []
+    maps = []
+    try:
+        for _ in range(2):
+            fds.append(memory(1024,512,False,True))
+            maps.append(mmap.mmap(fds[-1],PAGE,offset=512*PAGE))
+        a,b = maps
+        a[:] = b'Q'*PAGE
+        def pfn(view):
+            va=ctypes.addressof(ctypes.c_char.from_buffer(view))
+            with open('/proc/self/pagemap','rb',buffering=0) as f:
+                value=struct.unpack('=Q',os.pread(f.fileno(),8,(va//PAGE)*8))[0]
+            if not value >> 63 or not value % (1<<55):
+                raise RuntimeError('PFN unavailable during physical scrub proof')
+            return value % (1<<55)
+        old=pfn(a)
+        libc=ctypes.CDLL(None,use_errno=True)
+        if libc.fallocate(fds[0],3,ctypes.c_longlong(512*PAGE),ctypes.c_longlong(PAGE)):
+            raise OSError(ctypes.get_errno(),'pool punch')
+        if page_counts(fds[0])[1] or b[:] != bytes(PAGE) or pfn(b) != old:
+            raise RuntimeError('4 KiB return/reuse/zero proof failed')
+        b[:] = b'B'*PAGE
+        if a[:] != bytes(PAGE) or pfn(a) == old or b[:] != b'B'*PAGE:
+            raise RuntimeError('old VMA still aliases the returned page')
+        return {'returned_bytes':PAGE,'same_pfn':True,'zero_errors':0,'old_aliases':0}
+    finally:
+        for m in maps: m.close()
+        for fd in fds: os.close(fd)
+
+
 def proc_seconds(proc):
     data = Path(f'/proc/{proc.pid}/stat').read_text().rsplit(')', 1)[1].split()
     return (int(data[11]) + int(data[12])) / os.sysconf('SC_CLK_TCK')
@@ -208,6 +241,8 @@ class Host:
         return resource(self.data), resource(self.ept)
 
     def call(self, op, vm=0, role='A', **args):
+        if op == 'pool':
+            return pool_smoke()
         key = vm,role
         if op == 'boot':
             w = Worker(self,vm,role,args['standby'])
