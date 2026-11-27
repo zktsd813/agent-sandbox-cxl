@@ -583,3 +583,37 @@ nice -n 19 taskset -c 24-31 numactl --membind=0   python3 "$PV/test_40.py" --tie
 TCG VM은 384/256 MiB, 2 vCPU, HMAT 119/661 ns·116G/10G, distance 14, shared memfd 두 개 모두 **host node0**, -accel tcg다. anon/shmem/ext4 각 4 MiB의 매 byte와 placement, track=0 B demotion 뒤 bitmap 미할당, track=1 node0 131,072 page 해제 중 기록 불변, node1 victim 해제의 GONE 증가, OFF/재ON 때 bitmap 보존, 실제 PFN 재사용 1,024 page, untracked node1 불변, moved/gone skip, cap, 공간 부족 후 재시도, 집합 reset, P-bg overlap을 확인한다. 40b 최종 raw evidence는 `.local/40/check40b-*`, 분석 fixture는 `.local/40/fixtures*`에 있다. 실제 patched tier.replay도 개인 snapshot에서 TCG로 실행했다(`check40b-tier/`). 이 기능 fixture는 QEMU 생성과 image/trace 입력만 작은 로컬 자료로 대체하고, production replay/CPU·mincore worker/daemon 수명/추출/parser/report를 그대로 실행한다. network는 쓰지 않고 offload engine만 host CPU로 강제해 DSA device를 열지 않는다.
 
 기존 wire LE 24/24/48 byte, CID 2/port 9407, share/GPA 검증, DSA close/drain 후 CPU fallback 및 불명확한 응답의 guest destination quarantine은 유지한다. daemon은 진행 중 강제 종료/reset하지 않는다. 기존 `kvm-dsa-smoke.sh`는 39 계열 root operator용이며 40 세션에서는 실행하지 않는다. 40에서 sudo/module/KVM/DAX/DSA device/host sysfs 쓰기/host NUMA1/push는 수행하지 않는다.
+
+## 47c. 여러 VM: 공유 daemon과 실행기
+
+`fleetvm.py`는 VM마다 실제 SWE trace 하나를 재생한다. 기본 조건은 공유 daemon을 쓰는 E2다. QEMU는 두 memfd를 `prealloc=off`로 열고, guest는 비운 node 1 페이지를 4 KiB 단위로 반납한다. host에는 epoll 요청 스레드와 dedicated DSA WQ가 하나씩 있다. daemon은 COPY와 DISCARD를 기본 1 MiB씩 나눠 VM들을 순회하고, 여러 VM의 복사 descriptor를 한 batch에 담는다. QEMU는 peer CID와 port로, Firecracker는 VM별 Unix listener로 식별한다. 등록할 때 넘긴 fd와 영역이 VM의 접근 범위를 정한다. [등록·정책·drain API](DAEMON_API.md)
+
+이미 실행 중인 host daemon에 개인 tier 실행을 붙일 때는 tier의 `--shared-control PATH --shared-log FILE`에 제어 socket과 daemon의 `--log` 파일을 지정한다. tier는 해당 VM을 등록하고 종료 시 unregister의 최종 통계와 로그를 받아 기존 결과 형식으로 쓴다.
+
+bud05의 47c worktree에서 다음 명령으로 TCG 기능 시험을 재현할 수 있다. `--out`은 새 디렉터리여야 한다. 실행기가 공유 quiet lock을 잡는다. 빌드에는 C++17과 Boost.JSON 헤더가 필요하다.
+
+```bash
+cd /home/ijkim/agent-sandbox-cxl-wt/47c
+big=/Serverless/agent-sandbox-cxl/wt47/47c
+mkdir -p "$big/build"
+test -e experiments/pv-demote/.local || ln -s "$big/build" experiments/pv-demote/.local
+prefix=(nice -n 19 taskset -c 6-8,70-72 numactl --membind=0)
+"${prefix[@]}" make -C experiments/pv-demote fleet check-fleet
+"${prefix[@]}" python3 experiments/pv-demote/fleetvm.py --k 3 --tcg --traces tiny \
+    --cpus 6-8,70-72 --vcpus 2 --vm-mib 512 --cxl-mib 256 --upper-gib 1 \
+    --stagger-s .01 --tuned --quantum-kib 4 --align-first-demote \
+    --out "$big/tcg-$(date -u +%Y%m%dT%H%M%S)"
+```
+
+- **Trace와 시간**. `--list-traces`는 trace와 준비된 rootfs의 경로, 과거 CPU 측정값을 출력한다. 기본 묶음은 pv40의 무거운 세션과 core-trace의 가벼운 세션을 번갈아 배치한다. hugo부터 시작하고 seed 47을 사용한다. 모든 guest가 준비된 뒤 시작을 최대 5초 엇갈리게 한다. 기록된 명령 간 대기의 기본 상한은 20초다. `--traces`, `--stagger-s`, `--gap-cap`, `--seed`로 바꿀 수 있다. tier.py는 지정된 44 사본에서 47c의 개인 경로로 복사해 패치를 적용한다. [tier 패치](tier-ratio-47c.patch)
+- **CPU와 용량**. 기본은 VM당 4 vCPU로 전체 host CPU 집합을 공유한다. `--pinned`는 vCPU마다 host CPU 하나를 배정한다. KVM에서 guest 총 RAM은 trace별 기준값이고, 그중 VM당 기본 768 MiB가 host node 2에 있다. 실행 직전 요청 합계가 node 2의 MemFree를 넘으면 manifest에 사유를 기록하고 시작을 거부한다. TCG는 두 guest node 모두 host node 0에 만든다.
+- **비교 조건**. `--mode shared`가 기본이다. `--mode legacy`는 VM별 daemon을 사용하며 KVM에서 첫 VM만 DSA를 연다. `--mode dram`은 같은 trace 묶음의 명령 시간 기준을 구한다. E2의 기본 headroom은 VM당 32 MiB, pressure hold는 1000 ms다. `--tuned`는 headroom을 8 MiB로 줄이고 `--reuse-populated`와 `--priority`를 켠다. 각각 따로 시험할 수 있고 `--headroom-mib`와 `--pressure-hold-ms`로 값을 정할 수 있다.
+- **populate와 경합**. 재사용 플래그는 현재 VM이 이미 쓰기 가능하게 만든 CXL memfd 페이지를 기록해 중복 populate를 생략한다. DISCARD가 그 기록을 지운다. devdax는 기존 extent에 복사하며 반납 때 DSA MEMFILL로 scrub한다. 우선순위 플래그는 다음 명령 시각이 지난 VM을 먼저 서비스하고 한 라운드에 최대 두 quantum을 준다. `--align-first-demote`는 첫 step 끝을 맞춰 경합을 재현하는 시험 옵션이다.
+- **출력**. `vm-*/result.json`은 tier 결과다. `manifest.json`은 trace·이미지·배치·실제 시작·완료를 기록하고 `host.jsonl`은 1초마다 host, daemon, QEMU, vCPU CPU tick과 node 0·2 사용량, VM별 DSA 대기를 기록한다. `pvcopyd.jsonl`에는 요청별 CPU·대기, `vm-*/daemon-stats.json`에는 공유 daemon의 drain 시점 누계가 있다. `fleetreport.py CAMPAIGN --out CAMPAIGN/analysis`는 host 합계, VM별 비용, 무거운 명령별 tax를 각각 CSV로 쓴다. [실행기](fleetvm.py) · [분석기](fleetreport.py)
+
+Claude의 bud05 root 실측은 아래 명령으로 실행한다. K=1·4·8에서 공유 E2와 대응하는 DRAM을 돌리고 K=8에서 VM별 daemon, 공유 E2의 다듬기 on/off를 비교한다. 결과는 `/Serverless/agent-sandbox-cxl/wt47/47c/runs/` 아래에 쌓인다. [TCG 측정과 지표 정의](../../.codex-runs/47c.report.md)
+
+```bash
+cd /home/ijkim/agent-sandbox-cxl-wt/47c
+bash .codex-runs/47c/root-run.sh --cpus 16-31 --cxl-mib 768 --seed 47
+```

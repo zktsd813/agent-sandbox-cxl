@@ -181,3 +181,7 @@ python harness/trace-replay/analyze.py harness/trace-replay/results/full264
 - 제출 내용 일치는 SWE 정답 채점 결과가 아니다. 이 replay만으로 DSec의 운영 sandbox 생성 burst나 CXL 효과를 검증했다고 해석하지 않는다.
 
 원본 harness 참고용 checkout은 mini-swe-agent `04d809ceab9df28f9adaed044884180159172930`, SWE-agent `3ea751c087f32b16e039a2233dd6eefecef325d5`였다. 구현 참고가 필요할 때 각 upstream 저장소에서 해당 commit을 확인한다.
+
+## 47c. 여러 VM: 공유 daemon과 실행기
+
+한 host의 복사 daemon과 DSA WQ를 여러 VM이 공유하면서 실제 SWE trace를 동시에 재생한다. E2 실행 조건, K=3 TCG 재현 명령, bud05 실측 방법은 실험 README에 있다. [47c 실행 안내](experiments/pv-demote/README.md#47c-여러-vm-공유-daemon과-실행기)

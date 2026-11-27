@@ -64,6 +64,9 @@ if [ "$PV_BALLOON" = 1 ]; then
   echo "$PV_BALLOON_MODE1" > "$BAL/mode_node1" || pv_fail
   echo 0 > "$BAL/target_node0" || pv_fail
   echo "$PV_BALLOON_NODE0_FLOOR" > "$BAL/node0_after_demote_floor" || pv_fail
+  if [ -f $J/pressure-hold-ms ]; then
+    $B cat $J/pressure-hold-ms > "$BAL/pressure_hold_ms" || pv_fail
+  fi
   echo 1 > "$BAL/enabled" || pv_fail
 fi
 if [ -f $J/pv-42 ] && [ -r "$BAL/enabled" ]; then
@@ -165,6 +168,12 @@ if [ -f $J/host-tier ]; then
   $B stty -echo <&3 || pv_fail
 fi
 $J/trx hz > $J/out/clock-ticks.txt
+if [ -f $J/fleet ]; then
+  exec 3</dev/ttyS0
+  $B stty -echo <&3 || pv_fail
+  echo SWE_FLEET_READY
+  IFS= read -r go <&3 && [ "$go" = go ] || pv_fail
+fi
 $J/trx boundary -1 ready $J/out/boundaries.tsv
 if [ -f $J/pv-42 ]; then
   echo 'SWE_MEM_BOUNDARY -1 ready'
@@ -195,6 +204,10 @@ while [ "$i" -lt "$COUNT" ]; do
   fi
   TRX_GAP_S="$gap" $J/trx run "$i" "$($B cat $J/cmd/$n.timeout)" "$J/cmd/$n.sh" || pv_fail
   [ ! -f $J/pv-42 ] || balloon_snap "$i" end 0
+  if [ "$i" = 0 ] && [ -f $J/fleet-align ]; then
+    echo SWE_FLEET_DEMOTE
+    IFS= read -r go <&3 && [ "$go" = go ] || pv_fail
+  fi
   if [ "$ALL" = 1 ]; then
     $J/trx demote-all "$i" "$ALL_FROM" "$ALL_TO" "$ALL_DROP" $J/out/demote-all.tsv > /dev/null || {
       echo SWE_DEMOTE_FAILED
