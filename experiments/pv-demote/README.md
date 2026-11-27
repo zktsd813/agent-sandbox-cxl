@@ -583,3 +583,30 @@ nice -n 19 taskset -c 24-31 numactl --membind=0   python3 "$PV/test_40.py" --tie
 TCG VM은 384/256 MiB, 2 vCPU, HMAT 119/661 ns·116G/10G, distance 14, shared memfd 두 개 모두 **host node0**, -accel tcg다. anon/shmem/ext4 각 4 MiB의 매 byte와 placement, track=0 B demotion 뒤 bitmap 미할당, track=1 node0 131,072 page 해제 중 기록 불변, node1 victim 해제의 GONE 증가, OFF/재ON 때 bitmap 보존, 실제 PFN 재사용 1,024 page, untracked node1 불변, moved/gone skip, cap, 공간 부족 후 재시도, 집합 reset, P-bg overlap을 확인한다. 40b 최종 raw evidence는 `.local/40/check40b-*`, 분석 fixture는 `.local/40/fixtures*`에 있다. 실제 patched tier.replay도 개인 snapshot에서 TCG로 실행했다(`check40b-tier/`). 이 기능 fixture는 QEMU 생성과 image/trace 입력만 작은 로컬 자료로 대체하고, production replay/CPU·mincore worker/daemon 수명/추출/parser/report를 그대로 실행한다. network는 쓰지 않고 offload engine만 host CPU로 강제해 DSA device를 열지 않는다.
 
 기존 wire LE 24/24/48 byte, CID 2/port 9407, share/GPA 검증, DSA close/drain 후 CPU fallback 및 불명확한 응답의 guest destination quarantine은 유지한다. daemon은 진행 중 강제 종료/reset하지 않는다. 기존 `kvm-dsa-smoke.sh`는 39 계열 root operator용이며 40 세션에서는 실행하지 않는다. 40에서 sudo/module/KVM/DAX/DSA device/host sysfs 쓰기/host NUMA1/push는 수행하지 않는다.
+
+## 47b. node 0 잔여 page의 host 이동(방법 1)
+
+`E2-hm1`과 `E2-hm1s`는 E2의 lazy memfd, node 0 floor −1, node 1 balloon과 COPY를 쓴다. 선택한 명령의 gap이 지난 뒤 같은 `demote_all 0 1 0`을 한 번 호출한다. hm1s는 이어서 node 0의 dentry와 inode를 회수한다. guest가 bitmap을 게시하면 host가 QMP로 VM을 멈추고, m0의 선택된 상주 backing을 `move_pages`로 host node 2에 옮긴다. GPA와 memfd offset은 유지된다. 재개하고 명령을 풀면 임시 worker가 같은 집합을 host node 0으로 되돌린다. 다음 hand-off와 VM 종료에서만 이전 worker를 기다린다.
+
+| 조건 또는 옵션 | 동작 |
+|---|---|
+| E2 | 기존대로 매 명령 종료 시 guest demote |
+| E2-hm1 / E2-hm1s | 선택 경계 직전 guest demote, 필요시 축소, bitmap, 정지 이동, 재개와 background 복귀 |
+| `--handoff-at heavy --heavy-idx 1,4` | 0부터 센 명령 1과 4 직전. heavy가 기본이며 실측 스크립트는 같은 캠페인의 DRAM 명령 CPU ≥ 1 core-s에서 목록을 만든다 |
+| `--handoff-at N` | N번째 명령마다. N=2이면 index 1, 3, 5 직전. 일치하는 명령이 없는 VM의 hand-off는 0회 |
+| `--nokaslr` | 비교하는 모든 VM에서 부팅 kernel image 위치를 고정한다 |
+
+**47d가 사용하는 guest ABI.** base42e에 `0010-node0-handoff-bitmap.patch`를 적용한다. `/sys/kernel/mm/pv_handoff/prepare`에 `0` 또는 `1`(slab 축소)을 동기 write한 뒤 같은 파일에서 공백으로 구분한 `key=value` 한 줄을 읽는다. sysfs를 택해 QEMU와 Firecracker의 기존 guest 제어 채널로 이 한 줄만 전달하며 `pvcp.h`의 COPY·balloon 프로토콜을 공유한다.
+
+- `version=1 gen=G bitmap_gpa=A base_pfn=P nbits=N bytes=B`. host는 guest node 1의 GPA A부터 B=⌈N/8⌉바이트를 읽는다. byte `i/8`의 하위부터 `i%8`번째 bit가 1이면 GPA는 `(P+i)*4096`이다. 주소는 VM별 memslot에서 변환한다. VM별 요청을 직렬화하고 다음 write 전에 해당 세대의 bitmap을 소비한다. 첫 write 전에 read하면 `ENODATA`다.
+- `ram_pages`는 memblock 폐기 전에 기억한 node 0 RAM이다. BIOS·PCI hole을 건너뛰며 boot 예약 RAM, kernel image와 struct page의 실제 backing을 포함한다. 각 zone의 PCP를 drain한 뒤 zone lock 아래 전체 buddy 블록을 지운다. 이후 다시 PCP로 풀린 page는 보수적으로 포함될 수 있다. boot RAM 구성이 hotplug로 바뀌면 새 요청은 `ESTALE`이다.
+- `pages`는 set bit 수, `chunks`는 서로 다른 `GPA >> 21` 수다. `slab pgtable stack reserved other`의 합이 pages다. reserved가 우선하며 stack은 살아 있는 thread와 idle task의 stack PFN을 대조한다. 해제되어 캐시된 stack과 별도 IRQ stack 등은 other에 남을 수 있다.
+- `sreclaim_before/after`는 node 0의 SReclaimable을 4 KiB page로 센 값이다. `dentries/inodes`는 슈퍼블록별 VFS shrinker의 node 0 LRU에서 격리한 객체 수다. memcg별 sublist도 순회한다. `shrink_ns/scan_ns`는 경과시간, `shrink_cpu_ns/scan_cpu_ns`는 요청 task의 CPU 시간이다. shrink wall에는 지연 해제의 RCU 대기가 들어간다.
+
+**실제 hand-off의 마지막 쓰기 수집.** 47d VMM은 guest에 prepare를 보내기 **전** node 0의 모든 RAM memslot에 `KVM_MEM_LOG_DIRTY_PAGES`를 켜고, 기존 dirty log를 수집·초기화해 추적을 재무장한다. manual protect 모드에서는 `KVM_CLEAR_DIRTY_LOG`까지 완료한 뒤 요청한다. 이때부터 vCPU의 쓰기를 누적한다. VMM의 virtio 쓰기, vhost의 logged writes, pvcopyd/DSA의 destination GPA도 같은 세대의 별도 dirty 집합에 기록한다. [KVM dirty log ABI](https://docs.kernel.org/virt/kvm/api.html#kvm-get-dirty-log) · [manual protect](https://docs.kernel.org/virt/kvm/api.html#kvm-cap-manual-dirty-log-protect2)
+
+47d는 게시된 bitmap의 set bit를 먼저 복사할 수 있다. 마지막에는 vCPU를 모두 exit시키고 장치와 daemon의 새 작업을 차단한 뒤 진행 중인 DMA·COPY·DISCARD 완료를 기다린다. memslot별 최종 dirty bit를 GPA로 변환하고 소프트웨어 dirty 집합과 합친다. 초기 bitmap 밖의 새 page도 home을 확보해 복사하며 이미 복사한 dirty page도 다시 읽는다. 2 MiB home은 합집합에 해당하는 chunk를 최종 상태로 완성하고 DSA 완료와 필요한 flush 후 homes table을 넘긴다. 공유 전 새 home의 미사용 바이트는 0으로 초기화한다. QEMU proxy는 한 호스트의 동일 shmem을 계속 사용한다. proxy의 정지 시간에는 두 호스트의 dirty 재복사와 FC home 설치 비용이 들어가지 않는다.
+
+**관측.** `result.json → handoff.events`와 `handoff-IDX.bin`이 원자료다. set bit 중 실제 backing이 있는 page만 제출하며 `SEEK_DATA`로 sparse hole과 swap entry를 구분한다. 출발·복귀 각각의 4 KiB 위치를 재조회하고 `numa_maps`와 대조한다. 출발 때는 멈춘 m0의 N2 증가량까지 확인한다. `pvmem.py RUN --out ANALYSIS`의 `handoffs.csv`가 hand-off 한 번당 page 종류별 수, MiB, ms, core-s, 명령의 DRAM 대비 지연, 복귀와 명령 구간별 VM `pf_fixed`, DSA 추정을 낸다.
+
+실측은 4 KiB shmem과 권한 있는 MOVE_ALL을 사용한다. 비특권 TCG에서는 정지 중 CPU daemon이 자기 MAP_SHARED PTE를 해제한 뒤 host가 MOVE를 쓴다. TCG 정지 시간에는 선택한 전체 바이트의 전후 SHA-256 검사가 포함된다. 복귀 후에는 node 0에 실린 kernel rodata page의 해시와 guest 작업 파일의 내용도 검사한다. [TCG 결과와 실측 명령](../../.codex-runs/47b.report.md)
