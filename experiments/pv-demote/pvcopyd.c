@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "pvcp.h"
+#include "pvcopy-core.h"
 #include <cpuid.h>
 #include <endian.h>
 #include <errno.h>
@@ -31,29 +31,8 @@
 #include <unistd.h>
 
 #define MAX_VMS 32
-#define MAX_MAPS 128
 #define MAX_LISTEN 32
 #define MAX_CLIENTS 64
-#define CHUNK (2u * 1024 * 1024)
-struct mapping {
-    uint64_t gpa, len, offset;
-    dev_t dev;
-    ino_t inode;
-    int fd;
-    unsigned first_map; /* slices of the same backend share its first map's fd */
-    void *ptr;
-};
-enum target_mode { TARGET_NONE, TARGET_SET, TARGET_HEADROOM };
-struct balloon_node {
-    uint64_t free_pages, held_pages, total_pages, rule_pages;
-    enum target_mode mode;
-};
-struct vm {
-    uint32_t cid;
-    unsigned nmap, nnodes;
-    struct mapping maps[MAX_MAPS];
-    struct balloon_node nodes[PVCP_MAX_NODES];
-};
 struct listener { int fd, vm; const char *address; bool control; };
 struct wire_reply {
     struct pvcp_resp header;
@@ -96,10 +75,8 @@ struct queue {
     unsigned max_batch, slots, next_entry, inflight;
     uint64_t inflight_bytes;
 };
-struct batch_stats { unsigned batches, max_inflight_batches; };
 /* fd -1 denotes a daemon virtual address. Other intervals are file offsets
  * on the canonical backend fd, even across several FlatView slices. */
-struct interval { uint64_t start, end; int fd; };
 /* One copy thread: reuse validation storage across clients/requests. */
 static struct { void **src, **dst; struct interval *ranges; } work;
 _Static_assert(sizeof(struct dsa_hw_desc) == 64, "DSA descriptor ABI");
@@ -114,7 +91,7 @@ static struct control_client controls[MAX_CLIENTS];
 static unsigned nvms, nlisten, max_entries = PVCP_MAX;
 static bool dsa, spin, dsa_broken, populate_all = true, eager_dsa_ready;
 static const char *wq;
-static uint64_t account_ms;
+static uint64_t account_ms, account_cpu_ns;
 static int account_timer, shutdown_fd;
 static pthread_t account_thread;
 static unsigned test_discard_fail_after = PVCP_MAX + 1;
@@ -153,7 +130,7 @@ static bool overlaps(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen)
 {
     return a < b + blen && b < a + alen;
 }
-static bool valid_header(const struct pvcp_req_hdr *h)
+bool valid_header(const struct pvcp_req_hdr *h)
 {
     unsigned op = le16toh(h->op), n = le32toh(h->n);
     return le32toh(h->magic) == PVCP_MAGIC && le16toh(h->version) == PVCP_VERSION &&
@@ -161,7 +138,7 @@ static bool valid_header(const struct pvcp_req_hdr *h)
            (((op == PVCP_COPY || op == PVCP_DISCARD) && n <= max_entries) ||
             (op == PVCP_SYNC && n <= PVCP_MAX_NODES));
 }
-static struct mapping *map_for(struct vm *vm, uint64_t gpa, uint64_t len)
+struct mapping *map_for(struct vm *vm, uint64_t gpa, uint64_t len)
 {
     if (!len || gpa > UINT64_MAX - len) return NULL;
     for (unsigned i = 0; i < vm->nmap; i++) {
@@ -182,7 +159,7 @@ static int interval_order(const void *a, const void *b)
     if (x->fd != y->fd) return (x->fd > y->fd) - (x->fd < y->fd);
     return (x->start > y->start) - (x->start < y->start);
 }
-static bool validate_ranges(struct vm *vm, unsigned op, const struct pvcp_entry *entries,
+bool validate_ranges(struct vm *vm, unsigned op, const struct pvcp_entry *entries,
                             unsigned n, uint64_t *bytes)
 {
     struct interval *ranges = work.ranges;
@@ -393,8 +370,11 @@ static void descriptor(struct dsa_hw_desc *desc, struct completion *completion,
     desc->opcode = opcode;
     desc->flags = IDXD_OP_FLAG_CRAV | IDXD_OP_FLAG_RCR; /* CC=0, BOF=0 */
     desc->completion_addr = (uintptr_t)&completion->r;
-    if (opcode == DSA_OPCODE_MEMMOVE) {
-        desc->src_addr = (uintptr_t)src; desc->dst_addr = (uintptr_t)dst; desc->xfer_size = len;
+    if (opcode == DSA_OPCODE_MEMMOVE || opcode == DSA_OPCODE_MEMFILL) {
+        /* For MEMFILL the src_addr union is a zero pattern. */
+        desc->src_addr = (uintptr_t)src;
+        desc->dst_addr = (uintptr_t)dst;
+        desc->xfer_size = len;
     }
 }
 static unsigned completion_status(const struct completion *c)
@@ -426,7 +406,7 @@ static void prepare_leaves(struct queue *queue, void **src, void **dst,
     queue->next_entry = queue->inflight = 0; queue->inflight_bytes = 0;
     memset(queue->batches, 0, queue->slots * sizeof(*queue->batches));
     for (unsigned i = 0; i < n; i++)
-        descriptor(&queue->leaf[i], &queue->completed[i], DSA_OPCODE_MEMMOVE,
+        descriptor(&queue->leaf[i], &queue->completed[i], src[i] ? DSA_OPCODE_MEMMOVE : DSA_OPCODE_MEMFILL,
                    src[i], dst[i], le64toh(entries[i].len));
     if (n % queue->max_batch == 1)
         descriptor(&queue->leaf[n], &queue->completed[n], DSA_OPCODE_NOOP, NULL, NULL, 0);
@@ -518,25 +498,18 @@ static bool run_dsa(void **src, void **dst, const struct pvcp_entry *entries,
     dsa_broken = true;
     return false;
 }
-struct range_result {
-    unsigned calls, done;
-    uint64_t bytes, start, ns;
-    int error;
-};
-enum range_action { POPULATE_WRITE, POPULATE_READ, PUNCH };
-
 /* The scratch intervals are sorted. Merge adjacent ranges, including shared
  * sources for DSA reads and contiguous offsets across slices of one memfd. */
-static struct range_result apply_ranges(enum range_action action, unsigned n)
+struct range_result apply_sorted_ranges(enum range_action action, const struct interval *ranges, unsigned n)
 {
     struct range_result r = {.start = now(CLOCK_MONOTONIC)};
     unsigned limit = n;
     if (action == PUNCH && test_discard_fail_after < n) limit = test_discard_fail_after;
     while (r.done < limit) {
-        struct interval span = work.ranges[r.done];
+        struct interval span = ranges[r.done];
         unsigned next = r.done + 1;
-        while (next < limit && work.ranges[next].fd == span.fd && work.ranges[next].start <= span.end) {
-            if (span.end < work.ranges[next].end) span.end = work.ranges[next].end;
+        while (next < limit && ranges[next].fd == span.fd && ranges[next].start <= span.end) {
+            if (span.end < ranges[next].end) span.end = ranges[next].end;
             next++;
         }
         uint64_t len = span.end - span.start;
@@ -559,6 +532,11 @@ static struct range_result apply_ranges(enum range_action action, unsigned n)
     }
     r.ns = now(CLOCK_MONOTONIC) - r.start;
     return r;
+}
+
+static struct range_result apply_ranges(enum range_action action, unsigned n)
+{
+    return apply_sorted_ranges(action, work.ranges, n);
 }
 
 struct copy_stats {
@@ -599,7 +577,7 @@ static unsigned copy_request(const struct pvcp_entry *entries, unsigned n, struc
     return 0;
 }
 
-static uint64_t node_target(const struct balloon_node *node)
+uint64_t node_target(const struct balloon_node *node)
 {
     if (node->mode == TARGET_NONE) return 0;
     if (node->mode == TARGET_SET) return node->rule_pages;
@@ -608,7 +586,7 @@ static uint64_t node_target(const struct balloon_node *node)
     return node->held_pages + extra;
 }
 
-static void sync_nodes(struct vm *vm, const struct pvcp_sync_node *entries,
+void sync_nodes(struct vm *vm, const struct pvcp_sync_node *entries,
                        struct pvcp_sync_target *targets, unsigned n)
 {
     vm->nnodes = n;
@@ -1022,7 +1000,7 @@ static void *account_loop(void *arg)
     struct pollfd p[] = {{.fd = shutdown_fd, .events = POLLIN}, {.fd = account_timer, .events = POLLIN}};
     for (;;) {
         if (poll(p, 2, -1) < 0) { if (errno == EINTR) continue; die("account poll: %s", strerror(errno)); }
-        if (p[0].revents) return NULL;
+        if (p[0].revents) { account_cpu_ns = now(CLOCK_THREAD_CPUTIME_ID); return NULL; }
         uint64_t ticks;
         ssize_t rc = read(account_timer, &ticks, sizeof(ticks));
         if (rc < 0 && errno == EINTR) continue;
@@ -1045,13 +1023,45 @@ static void start_accounting(void)
     if (rc) die("account thread: %s", strerror(rc));
 }
 
-int main(int argc, char **argv)
+static void allocate_workspace(void)
 {
-    parse(argc, argv);
     work.src = calloc(max_entries, sizeof(*work.src));
     work.dst = calloc(max_entries, sizeof(*work.dst));
     work.ranges = calloc(max_entries, sizeof(*work.ranges));
     if (!work.src || !work.dst || !work.ranges) die("allocate validation workspace");
+}
+
+#ifdef PVCOPY_FLEET
+void fleet_engine_open(const char *wq_path)
+{
+    allocate_workspace();
+    wq = wq_path;
+    dsa = wq != NULL;
+    if (dsa && !open_queue()) die("cannot acquire dedicated DSA WQ %s", wq);
+}
+unsigned fleet_batch_size(void) { return q.max_batch; }
+void fleet_engine_close(void)
+{
+    close_queue();
+    free(work.src); free(work.dst); free(work.ranges);
+}
+bool fleet_copy(void **src, void **dst, const struct pvcp_entry *entries, unsigned n,
+                uint64_t *wait_ns, struct batch_stats *stats)
+{
+    if (dsa && run_dsa(src, dst, entries, n, wait_ns, stats)) return true;
+    for (unsigned i = 0; i < n; i++) {
+        size_t len = le64toh(entries[i].len);
+        if (src[i]) nt_copy(src[i], dst[i], len);
+        else memset(dst[i], 0, len);
+    }
+    return false;
+}
+#endif
+
+int main(int argc, char **argv)
+{
+    parse(argc, argv);
+    allocate_workspace();
     shutdown_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (shutdown_fd < 0) die("shutdown event: %s", strerror(errno));
     struct sigaction sa = {.sa_handler = stop};
@@ -1101,9 +1111,10 @@ int main(int argc, char **argv)
     }
     fprintf(logfile, "{\"kind\":\"total\",\"requests\":%" PRIu64 ",\"rejected\":%" PRIu64
             ",\"errors\":%" PRIu64 ",\"entries\":%" PRIu64 ",\"bytes\":%" PRIu64
-            ",\"fallback\":%" PRIu64 ",\"wall_ns\":%" PRIu64 ",\"cpu_ns\":%" PRIu64 ",\"wait_ns\":%" PRIu64 "}\n",
+            ",\"fallback\":%" PRIu64 ",\"wall_ns\":%" PRIu64 ",\"cpu_ns\":%" PRIu64 ",\"wait_ns\":%" PRIu64 ",\"daemon_cpu_ns\":%" PRIu64 "}\n",
             totals.requests, totals.rejected, totals.errors, totals.entries, totals.bytes,
-            totals.fallback, totals.wall, totals.cpu, totals.wait);
+            totals.fallback, totals.wall, totals.cpu, totals.wait,
+            now(CLOCK_THREAD_CPUTIME_ID) + account_cpu_ns);
     fclose(logfile);
     close(shutdown_fd);
     return 0;
