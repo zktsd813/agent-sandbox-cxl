@@ -167,6 +167,7 @@ if [[ $phase == run ]]; then
     fi
     [[ $(<"$wq/state") == enabled && $(<"$wq/mode") == dedicated && $(<"$wq/clients") == 0 && -w /dev/dsa/wq0.0 ]]
 fi
+failed=()
 while read -r condition rep directory; do
     opts=()
     if [[ $phase == tcg && $condition == E2-hm1 ]]; then opts+=(--align-handoff); fi
@@ -174,7 +175,8 @@ while read -r condition rep directory; do
     python3 "$pv/fleetvm.py" "${common[@]}" --locks-held --expected-plan "$campaign/slots.json" \
         --condition "$condition" --rep "$rep" "${opts[@]}" --out "$campaign/$directory" > "$campaign/$directory.log" 2>&1 &
     active=$!
-    if wait "$active"; then active=; else rc=$?; active=; cat "$campaign/$directory.log" >&2; exit "$rc"; fi
+    if wait "$active"; then active=; else rc=$?; active=; failed+=("$directory:$rc"); tail -20 "$campaign/$directory.log" >&2; fi
 done < <(jq -r '.runs[] | [.condition,.rep,.directory] | @tsv' "$campaign/campaign.json")
+((${#failed[@]} == 0)) || echo "failed fleets: ${failed[*]}" | tee "$campaign/failed.txt" >&2
 python3 "$pv/fleetreport.py" "$campaign" --campaign-plan "$campaign/campaign.json" --out "$campaign/analysis" \
     > "$campaign/analysis.jsonl"
