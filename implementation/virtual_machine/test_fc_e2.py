@@ -60,15 +60,16 @@ sys.stdin.read()
     def test_long_guest_command_stays_below_serial_line_limit(self):
         worker=object.__new__(e2_host.Worker)
         parts=[]
-        def receipt(op,text):
-            parts.append((op,text))
+        def receipt(op,text,timeout=300):
+            parts.append((op,text,timeout))
             return 0
         worker.serial_line=receipt
         command="printf '여러 VM'\n"*900
-        self.assertEqual(worker.serial('run',command),0)
+        self.assertEqual(worker.serial('run',command,1800),0)
+        self.assertEqual(parts[-1][2],1800)
         self.assertEqual((parts[0][0],parts[-1][0]),('first','runfile'))
-        self.assertTrue(all(len(s)<=768 for _,s in parts))
-        self.assertEqual(e2_host.base64.b64decode(''.join(s for _,s in parts[:-1])).decode(),command)
+        self.assertTrue(all(len(s)<=768 for _,s,_ in parts))
+        self.assertEqual(e2_host.base64.b64decode(''.join(s for _,s,_ in parts[:-1])).decode(),command)
 
     def test_mismatched_cpu_stops_before_memory_or_owner_transfer(self):
         calls=[]

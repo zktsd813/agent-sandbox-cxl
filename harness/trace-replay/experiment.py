@@ -1216,7 +1216,7 @@ class FCHost:
             line = json.dumps(dict(id=ident,request=dict(op=op,**args)))
             self.proc.stdin.write(line+'\n')
             self.proc.stdin.flush()
-        return future.result(timeout=340)
+        return future.result(timeout=340 + args.get('command_timeout', 0))
 
     def close(self):
         self.proc.stdin.close()
@@ -1271,9 +1271,12 @@ def fc_options(argv):
     p.add_argument('--engine',choices=('cpu','dsa'),default='dsa')
     p.add_argument('--shrink',action='store_true')
     p.add_argument('--trace',type=Path)
+    p.add_argument('--command-timeout',type=int,default=300,help='Seconds allowed for one guest command and its demote')
     p.add_argument('--rootfs',help='ext4 filename in each bundle, e.g. swe-{vm}.raw')
     p.add_argument('--describe',action='store_true')
     a = p.parse_args(argv)
+    if a.command_timeout <= 0:
+        p.error('command timeout must be positive')
     if a.vms is None:
         a.vms = {'pool':2,'two-host':4}.get(a.stage,1)
     if not 1 <= a.vms <= 64 or (a.stage=='two-host' and (a.vms<4 or not a.peer_bundle or not a.peer_out)):
@@ -1330,7 +1333,7 @@ def fc_experiment(argv):
     def call(role, vm, op, **args):
         return host(role).call(op,role=role,vm=vm,**args)
     def command(role,vm,cmd,rc=0):
-        result = call(role,vm,'serial',name='run',command=cmd)
+        result = call(role,vm,'serial',name='run',command=cmd,command_timeout=a.command_timeout)
         actual=result['rc']
         record('demote',vm=vm,host=role,cause='command',**result['demote'])
         if actual != rc:

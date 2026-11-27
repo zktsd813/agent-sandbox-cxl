@@ -257,22 +257,22 @@ class Worker:
     def action(self, name):
         return api(self.directory,'/actions','PUT',{'action_type':name})
 
-    def serial(self, op, command=''):
+    def serial(self, op, command='', timeout=300):
         payload = base64.b64encode(command.encode()).decode()
         if op=='run' and len(payload)>768:
             for i in range(0,len(payload),768):
                 if self.serial_line('part' if i else 'first',payload[i:i+768]):
                     raise RuntimeError('guest command upload failed')
-            return self.serial_line('runfile','0')
-        return self.serial_line(op,payload)
+            return self.serial_line('runfile','0',timeout)
+        return self.serial_line(op,payload,timeout)
 
-    def serial_line(self, op, payload):
+    def serial_line(self, op, payload, timeout=300):
         self.seq += 1
         self.proc.stdin.write(f'{self.seq} {op} {payload}\n'.encode())
         self.proc.stdin.flush()
         demote=None
         if op in ('run','runfile','demote'):
-            row=self.wait(f'E2_DEMOTE {self.seq} ',300).split()[2:]
+            row=self.wait(f'E2_DEMOTE {self.seq} ',timeout).split()[2:]
             fields=('scanned','isolated','migrated','remaining','dropped','wall_ns','requests',
                     'bytes','host_wall_ns','host_cpu_ns','fallback_pages')
             demote=dict(zip(fields,map(int,row),strict=True))
@@ -388,7 +388,7 @@ class Host:
         if op == 'action':
             return w.action(args['name'])
         if op == 'serial':
-            return w.serial(args['name'],args.get('command',''))
+            return w.serial(args['name'],args.get('command',''),args.get('command_timeout',300))
         if op == 'pause':
             return api(w.directory,'/vm','PATCH',dict(state='Paused'))
         if op == 'resume':
@@ -473,7 +473,9 @@ def serve():
                 print(json.dumps(dict(result,id=msg['id'])),flush=True)
         try:
             print('{"ready":true}',flush=True)
-            with ThreadPoolExecutor(max_workers=8) as executor:
+            # The dispatcher runs up to 16 commands. Keep a slot for control
+            # requests even when all 16 guest serial waits are asleep.
+            with ThreadPoolExecutor(max_workers=17) as executor:
                 for line in sys.stdin:
                     executor.submit(handle,json.loads(line))
         finally:
