@@ -25,7 +25,11 @@ elif [[ $phase == tcg ]]; then
 fi
 [[ $(hostname -s) == bud05 || " $(hostname -I) " == *" 143.248.188.122 "* ]]
 mkdir -p "$big/runs" "$big/native"
-campaign=$(mktemp -d "$big/runs/$phase-$(date -u +%Y%m%dT%H%M%SZ)-XXXX")
+if [[ -n ${REUSE_CAMPAIGN:-} ]]; then
+    campaign=$REUSE_CAMPAIGN  # rerun selected fleets (ONLY_RUNS) into an existing campaign
+else
+    campaign=$(mktemp -d "$big/runs/$phase-$(date -u +%Y%m%dT%H%M%SZ)-XXXX")
+fi
 chmod 755 "$campaign"
 echo "$campaign"
 wq=/sys/bus/dsa/devices/wq0.0
@@ -170,6 +174,7 @@ fi
 failed=()
 while read -r condition rep directory; do
     opts=()
+    if [[ -n ${ONLY_RUNS:-} && " $ONLY_RUNS " != *" $directory "* ]]; then continue; fi
     if [[ $phase == tcg && $condition == E2-hm1 ]]; then opts+=(--align-handoff); fi
     echo "$directory"
     python3 "$pv/fleetvm.py" "${common[@]}" --locks-held --expected-plan "$campaign/slots.json" \
