@@ -455,7 +455,8 @@ def main():
     pressure_fixture = (args.mode == "balloon" and 6400 <= args.cid <= 6499
                         and 9900 <= args.port <= 9999)
     cpus = os.sched_getaffinity(0)
-    guest_opt_cpus = args.accel == "tcg" and cpus <= {13, 14, 15, 77, 78, 79}
+    merge_fixture = (args.scan or args.hint_promote) and cpus <= (set(range(9)) | set(range(64, 73)))
+    guest_opt_cpus = args.accel == "tcg" and (cpus <= {13, 14, 15, 77, 78, 79} or merge_fixture)
     if args.hint_promote and (args.accel != "tcg" or args.mode not in ("cpu", "daemon") or args.promote or args.replay_policy):
         parser.error("--hint-promote needs the TCG CPU copy fixture")
     if args.hint_promote == "retry" and args.huge:
@@ -490,7 +491,7 @@ def main():
         parser.error("vsock port must be in 1..4294967294")
     if (not (cpus <= set(range(24, 32)) or guest_opt_cpus) or
             os.getpriority(os.PRIO_PROCESS, 0) < 19):
-        parser.error("use nice 19, host node 0 and the allocated legacy or 47e CPUs")
+        parser.error("use nice 19, host node 0 and the allocated fixture CPUs")
     if args.accel == "tcg" and (args.host_node1 != 0 or args.engine != "cpu"):
         parser.error("TCG checks use only host node 0 and CPU engine")
     if args.accel == "kvm" and os.geteuid() != 0:

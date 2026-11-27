@@ -265,11 +265,12 @@ class HostTier(MemfdPages):
 
 class Handoff(MemfdPages):
     """One frozen move and one transient return thread per selected boundary."""
-    def __init__(self, qemu, qmp, sampler, maps, single, cpus, out, verify_data, drop_ptes, align=None):
+    def __init__(self, qemu, qmp, sampler, maps, single, cpus, out, verify_data, drop_ptes, align=None, reserve=None):
         super().__init__(qemu, sampler, single)
         self.qmp, self.cpus, self.out = qmp, cpus, out
         self.verify_data, self.drop_ptes = verify_data, drop_ptes
         self.align = align
+        self.reserve = reserve
         shmem = Path("/sys/kernel/mm/transparent_hugepage/shmem_enabled")
         if shmem.exists() and "[never]" not in shmem.read_text():
             raise ValueError("4 KiB hand-off requires shmem THP disabled on this host")
@@ -445,12 +446,15 @@ class Handoff(MemfdPages):
             end = self.fixed()
             if start is not None:
                 row.update(return_pf_fixed=end - start, resume_to_return_pf_fixed=end - row["resume_pf_fixed"])
-            row.update(return_cpu_ns=time.thread_time_ns()-cpu, return_done_ns=time.monotonic_ns())
+            row["return_done_ns"] = time.monotonic_ns()
             if "ro_index" in row:
                 ro = row["ro_index"]
                 move["ro_data_equal"] = (ro in indices and
                                          row["ro_sha256"] == self.digest(np.array([ro])))
             row["return"] = move
+            if self.reserve:
+                self.reserve(0)
+            row["return_cpu_ns"] = time.thread_time_ns() - cpu
         except Exception as exc:
             self.error = exc
 
@@ -473,12 +477,16 @@ class Handoff(MemfdPages):
             self.qemu.stdin.flush()
         elif phase == "start" and idx in self.rows:
             row = self.rows[idx]
+            cpu = time.thread_time_ns()
+            if self.reserve:
+                self.reserve(row["guest"]["pages"])
             indices = self.depart(row)
             row["release_ns"] = time.monotonic_ns()
             self.qemu.stdin.write(f"go {idx} start\n")
             self.qemu.stdin.flush()
             self.worker = threading.Thread(target=self.promote, args=(row, indices), name="handoff-return")
             self.worker.start()
+            row["depart_total_cpu_ns"] = time.thread_time_ns() - cpu
 
     def close(self):
         try:

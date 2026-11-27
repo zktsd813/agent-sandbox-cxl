@@ -488,11 +488,16 @@ static int isolated_slow_page(unsigned char *page)
 
 	if (pm < 0 || kf < 0 || pread(pm, &pte, sizeof(pte), (uintptr_t)page / 4096 * 8) != 8)
 		die("read pagemap");
+	close(pm);
+	/* Migration can install a swap-like entry between the load and pagemap read. */
+	if (!(pte & (1ULL << 63))) {
+		close(kf);
+		return 0;
+	}
 	if (pread(kf, &flags, sizeof(flags), (pte & ((1ULL << 55) - 1)) * 8) != 8)
 		die("read page flags");
-	close(pm);
 	close(kf);
-	if (!(pte & (1ULL << 63)) || (flags & (1ULL << KPF_LRU)) || location(page) != 1)
+	if ((flags & (1ULL << KPF_LRU)) || location(page) != 1)
 		return 0;
 	*(volatile unsigned char *)page = byte ^ 1;
 	*(volatile unsigned char *)page = byte;

@@ -200,8 +200,10 @@ def catalog(tier, names, prepared_only):
             hz = result.get("guest_clock_hz") or 100
             cpus = [command_cpu(c, hz) for c in result["commands"]]
             mismatches = sum(c.get("expected_rc") not in (None,c["rc"]) for c in result["commands"])
+        replay = tier.sb.replay.load_trace(str(trace))
         traces[name] = dict(name=name, trace=str(trace), image=str(image / "rootfs.ext4"),
-                            trace_sha256=hashlib.sha256(trace.read_bytes()).hexdigest(),
+                            image_digest=json.loads((image / "image.json").read_text()).get("repo_digest"),
+                            trace_sha256=replay["sha256"], command_count=replay["command_count"],
                             vm_mib=sizes.get(name, entry.get("memory_mib",512)), pv40_reference=str(ref) if cpus else None,
                             reference_commands=len(cpus) if cpus else entry.get("commands"),
                             heavy_commands=sum(v >= 1 for v in cpus) if cpus else None,
@@ -251,10 +253,27 @@ def plan(args, tier):
 
 
 def workload_key(options, vms):
-    bundle = tuple((v["trace_sha256"], v["image"], v["vm_mib"], v["vcpu_cpus"], v["offset_s"]) for v in vms)
-    settings = tuple(options.get(k) for k in ("cpus", "vcpus", "tcg", "pinned", "seed", "gap_cap",
+    bundle = tuple((v["trace_sha256"], v["image"], v.get("image_digest"), v["vm_mib"], v["vcpu_cpus"],
+                    v["offset_s"], v.get("gap_cap_s", options["gap_cap"])) for v in vms)
+    settings = tuple(options.get(k) for k in ("cpus", "vcpus", "tcg", "pinned", "seed", "gap_cap", "cxl_mib",
                                               "max_commands", "align_first_demote", "timeout", "upper_gib"))
     return bundle, settings
+
+
+def reserve_handoff(path, cid, pages):
+    """Keep the full slow-tier allocation available while simultaneous m0 transfers run."""
+    with path.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        pool = json.loads(path.read_text())
+        owners = pool["reserved_kib"]
+        if pages:
+            demand = 4 * pages
+            if cid in owners or sum(owners.values()) + demand > pool["limit_kib"]:
+                raise ValueError(f"node 2 hand-off capacity exceeded: VM {cid} needs {demand} KiB, pool {pool}")
+            owners[cid] = demand
+        else:
+            del owners[cid]
+        save(path, pool)
 
 
 def select_handoffs(args, manifest):
@@ -276,17 +295,18 @@ def select_handoffs(args, manifest):
         run, = pvreport.load([matches[0].parent / vm["directory"] / "result.json"])
         issue = replay_issue(run)
         if (issue or not run["completed"] or run["qemu_rc"] or not run["pv_42_configured"] or
-                not pvreport.is_dram(run) or run["trace_sha256"] != vm["trace_sha256"]):
+                not pvreport.is_dram(run) or run["trace_sha256"] != vm["trace_sha256"] or run["image"] != vm["image_digest"]):
             raise ValueError(f"{vm['directory']}: invalid DRAM reference: {issue}")
         vm["heavy_idx"] = [c["idx"] for c in run["commands"] if pvreport.command_cpu(c, run["hz"]) >= 1]
         if args.align_handoff and not vm["heavy_idx"]:
             raise ValueError("the TCG hand-off barrier requires a selected command in every VM")
-    manifest["dram_reference"] = str(matches[0])
+    manifest["dram_reference"] = str(matches[0].resolve())
 
 
-def sample(pids, seen, tier, shared, sock, backends, legacy, on_cxl):
+def sample(pids, seen, tier, shared, sock, backends, legacy, on_cxl, physical=False):
     # /proc/PID/stat includes vCPUs. Keep final observations of exited tasks across samples.
     t = time.monotonic_ns()
+    mapped = {"0": 0, "2": 0}
     for role, pid in pids:
         try:
             fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
@@ -297,6 +317,10 @@ def sample(pids, seen, tier, shared, sock, backends, legacy, on_cxl):
         pids[role,pid] = fields[19]
         seen[role,pid,fields[19]] = role, int(fields[11]) + int(fields[12])
         if role == "qemu":
+            if physical:
+                pages = tier.numa_maps(pid)
+                for node in mapped:
+                    mapped[node] += pages.get(node, 0)
             for tid, v in tier.vcpu_snapshot(pid, all_tasks=True)["threads"].items():
                 vcpu = v["comm"].startswith("CPU ") and v["comm"].endswith(("/KVM","/TCG"))
                 seen["task",int(tid),v["start_ticks"]] = ("vcpu" if vcpu else "qemu_other",
@@ -327,6 +351,9 @@ def sample(pids, seen, tier, shared, sock, backends, legacy, on_cxl):
         memfd_bytes[node] = None
     row.update(n0_memfd_bytes=memfd_bytes[0], n1_memfd_bytes=memfd_bytes[1],
                fleet_cxl_bytes=memfd_bytes[1] if on_cxl else 0)
+    if physical:
+        row.update({f"fleet_node{n}_mapped_bytes": p * os.sysconf("SC_PAGE_SIZE") for n, p in mapped.items()})
+        row["fleet_cxl_bytes"] = row["fleet_node2_mapped_bytes"]
     if legacy:
         # Sample completed waits from the legacy daemon log; it has no queue-admission counter.
         wait = {}
@@ -354,13 +381,13 @@ def tier_command(args, vm, epoch, sock, log):
            "--vm-mib", str(vm["vm_mib"]), "--node0-mib", str(vm["node0_mib"]),
            "--vcpus", str(args.vcpus), "--vcpu-cpus", vm["vcpu_cpus"], "--pv-cpus", args.cpus,
            "--vmm-cpus", args.cpus, "--guest-cid", str(vm["cid"]), "--pv-port", str(vm["port"]),
-           "--pv-wq", args.wq, "--gap-cap", str(args.gap_cap), "--timeout", str(args.timeout),
+           "--pv-wq", args.wq, "--gap-cap", str(vm.get("gap_cap_s", args.gap_cap)), "--timeout", str(args.timeout),
            "--run-limit", str(args.run_limit), "--upper-gib", str(args.upper_gib),
            "--fleet-epoch", str(epoch), "--fleet-offset", str(vm["offset_s"])]
     if args.tcg:
         cmd += ["--tcg", "--node1-dram"]
     if args.condition:
-        cmd += ["--nokaslr", "--host-residency", "--kernel-layout", "--rep", str(args.rep)]
+        cmd += ["--nokaslr", "--host-residency", "--kernel-layout", "--fleet-samples", "--rep", str(args.rep)]
         if not args.tcg:
             cmd.append("--kvm-stats")
     if args.mode != "dram":
@@ -373,6 +400,8 @@ def tier_command(args, vm, epoch, sock, log):
         cmd += ["--handoff-at", "heavy", "--heavy-idx", ",".join(map(str, vm["heavy_idx"]))]
         if args.tcg:
             cmd.append("--host-move-single")
+        else:
+            cmd += ["--handoff-capacity", str(args.out / "handoff-capacity.json")]
         if args.align_handoff:
             cmd.append("--align-handoff")
     if args.mode == "shared":
@@ -464,6 +493,9 @@ def run(args, tier, vms):
         try:
             if args.condition in HANDOFF:
                 select_handoffs(args, manifest)
+                if not args.tcg:
+                    manifest["handoff_headroom_kib"] = free - required
+                    save(out / "handoff-capacity.json", dict(limit_kib=free-required, reserved_kib={}))
             if args.mode == "shared":
                 cmd = [str(HERE/".local/pvcopyd-fleet"), "--engine", vms[0]["engine"], "--control",str(sock),
                        "--wq", args.wq, "--log", str(log), "--account-ms","100","--quantum-kib",str(args.quantum_kib)]
@@ -524,6 +556,11 @@ def run(args, tier, vms):
                                 vm["valid"] &= vm["commands"] == min(args.max_commands or 2,2) and vm["command_rc_matches"] == vm["commands"]
                             if args.condition:
                                 vm["valid"] &= vm["command_rc_matches"] == vm["commands"]
+                                vm["valid"] &= vm["commands"] == min(vm["command_count"], args.max_commands or vm["command_count"])
+                                vm["valid"] &= result["trace_sha256"] == vm["trace_sha256"]
+                                vm["valid"] &= result["image"] == vm["image_digest"]
+                                vm["valid"] &= result["kernel_sha256"] == manifest["kernel_sha256"]
+                                vm["valid"] &= result["accelerator"] == ("tcg" if args.tcg else "kvm")
                                 vm["valid"] &= result["node1_mib"] == vm["node1_mib"]
                                 vm["valid"] &= bool(result.get("node0_movable")) == (args.condition == "E2-mov")
                             if args.condition in HANDOFF:
@@ -548,7 +585,7 @@ def run(args, tier, vms):
                     now = time.monotonic()
                     finished = all(p.returncode is not None for p in workers)
                     if now >= next_sample or finished:
-                        row = sample(pids, seen, tier, daemon, sock, backends, legacy, not args.tcg)
+                        row = sample(pids, seen, tier, daemon, sock, backends, legacy, not args.tcg, bool(args.condition))
                         series.write(json.dumps(row, separators=(",",":"))+"\n")
                         while next_sample <= now:
                             next_sample += 1
@@ -563,6 +600,9 @@ def run(args, tier, vms):
                                                         max(v["ready_ns"] for v in vms))/1e9)
             if args.align_handoff:
                 manifest["handoff_isolation"] = handoff_isolation(out, vms)
+            if args.condition in HANDOFF and not args.tcg:
+                if json.loads((out / "handoff-capacity.json").read_text())["reserved_kib"]:
+                    raise ValueError("a completed VM still holds hand-off capacity")
             manifest["state"] = "complete"
         except BaseException as exc:
             manifest.update(state="failed", error=f"{type(exc).__name__}: {exc}")
@@ -592,7 +632,8 @@ def main():
     ap.add_argument("--dram-reference", type=Path, help="matching DRAM run for per-slot hand-off boundaries")
     ap.add_argument("--align-handoff", action="store_true", help="TCG only: synchronize the first stopped transfer")
     ap.add_argument("--plan", action="store_true", help="show the selected VM geometry without launching processes")
-    ap.add_argument("--tcg", action="store_true", help="node 0 RAM and CPU copy only")
+    ap.add_argument("--expected-plan", type=Path, help="require the workload and CXL geometry of this shared-mode --plan")
+    ap.add_argument("--tcg", action="store_true", help="CPU copy and node 0 RAM; hand-off tests move m0 backing to node 2 temporarily")
     ap.add_argument("--cpus", default="16-31")
     ap.add_argument("--vcpus", type=int, default=4)
     ap.add_argument("--pinned", action="store_true")
@@ -624,7 +665,9 @@ def main():
     if args.condition and len(args.condition) != 1:
         ap.error("choose one condition; movable node 0 and a leftover hand-off cannot be combined")
     args.condition = args.condition[0] if args.condition else None
-    if args.condition is None and not (args.mode or args.tuned or args.priority or args.reuse_populated):
+    custom_policy = args.pressure_hold_ms != 1000 or args.quantum_kib != 1024
+    if args.condition is None and not (args.mode or args.tuned or args.priority or args.reuse_populated or
+                                       custom_policy or args.headroom_mib not in (None, 32)):
         args.condition = "E2"
     if args.condition:
         mode = "dram" if args.condition == "DRAM" else "shared"
@@ -632,6 +675,8 @@ def main():
             ap.error(f"{args.condition} requires --mode {mode}")
         if args.condition != "E2-opt" and (args.tuned or args.priority or args.reuse_populated):
             ap.error("use E2-opt for tuned replay or --mode shared for the 47c tuning controls")
+        if custom_policy or args.headroom_mib not in (None, 8 if args.condition == "E2-opt" else 32):
+            ap.error("named conditions have fixed E2 policies; use --mode shared for custom policy settings")
         args.mode = mode
         args.tuned = args.condition == "E2-opt"
     args.mode = args.mode or "shared"
@@ -655,6 +700,16 @@ def main():
     args.tier = args.tier.resolve()
     tier = read_tier(args.tier)
     vms, entries = plan(args, tier)
+    if args.expected_plan:
+        expected = json.loads(args.expected_plan.read_text())
+        keys = ("slot", "name", "trace_sha256", "image", "image_digest", "vm_mib", "vcpu_cpus", "offset_s", "cid", "port")
+        if len(expected) != len(vms) or any(any(v[k] != e[k] for k in keys) or
+                (args.mode != "dram" and v["node1_mib"] != e["node1_mib"]) for v, e in zip(vms, expected)):
+            ap.error("workload differs from the planned fleet")
+        for vm, slot in zip(vms, expected):
+            vm["gap_cap_s"] = slot.get("gap_cap_s", args.gap_cap)
+            if not 0 <= vm["gap_cap_s"] <= args.gap_cap:
+                ap.error("planned gap cap outside the requested range")
     if args.list_traces or args.plan:
         print(json.dumps(vms if args.plan else entries, indent=2))
         return

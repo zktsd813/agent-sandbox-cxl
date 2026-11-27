@@ -36,9 +36,9 @@ The global snapshot also contains cumulative `queue_wait_ns`, `copy_queue_wait_n
 
 Errors use `{"ok":false,"error":"EINVAL","message":"..."}`. Codes include EINVAL (malformed, missing field, range, invalid fd or backing), EEXIST (id/CID, overlapping backing or listener conflict), ENOENT (unknown VM), EBUSY (VM draining) and EIO (OS operation failed). A failed registration exposes no guest endpoint or region. Binary guest errors keep the original PVCP status (1 invalid, 2 operation failed).
 
-## Change history
-
 The TCG harness can send `{"op":"tcg-drop-ptes","vm":"ID"}` after stopping that VM. The CPU engine releases its node 0 memfd PTEs with MADV_DONTNEED so unprivileged move_pages can migrate the shared backing. The VM's memory contents and registration survive. An unfinished request for this VM returns EBUSY.
+
+## Change history
 
 * 2026-11-27 — v1 published for 47c/47d, before implementation.
 * 2026-11-27 — Additive implementation update. Added the optional deadline hint, queue, mixed-batch and populate/punch counters and specified the devdax scrub engine. The v1 register and drain messages are unchanged.
