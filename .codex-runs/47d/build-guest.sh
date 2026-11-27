@@ -11,11 +11,11 @@ if [[ ! -e "$src/fs/pv_handoff.c" ]]; then
 fi
 (cd "$src" && git apply --reverse --check "$bitmap_patch")
 ln -sfn "$src" "$out/source"
-"$src/scripts/config" --file "$out/.config" --enable PV_HANDOFF --enable VIRTIO_MMIO --enable VIRTIO_MMIO_CMDLINE_DEVICES
+"$src/scripts/config" --file "$out/.config" --enable MEMORY_HOTREMOVE --enable PV_HANDOFF --enable VIRTIO_MMIO --enable VIRTIO_MMIO_CMDLINE_DEVICES
 make -C "$src" O="$out" olddefconfig
-for opt in PV_HANDOFF VIRTIO_MMIO VIRTIO_MMIO_CMDLINE_DEVICES VIRTIO_VSOCKETS X86_64_ACPI_NUMA MEMORY_HOTPLUG; do
+for opt in PV_HANDOFF VIRTIO_MMIO VIRTIO_MMIO_CMDLINE_DEVICES VIRTIO_VSOCKETS X86_64_ACPI_NUMA MEMORY_HOTPLUG MEMORY_HOTREMOVE; do
     grep -qx "CONFIG_${opt}=y" "$out/.config"
 done
-make -C "$src" O="$out" -j4 vmlinux
+make -C "$src" O="$out" -j4 vmlinux bzImage
 file "$out/vmlinux"
 sha256sum "$out/vmlinux" "$out/.config"

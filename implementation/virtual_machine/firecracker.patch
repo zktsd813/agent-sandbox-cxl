@@ -18,7 +18,7 @@
  use zerocopy::little_endian::{U32, U64};
 --- /dev/null
 +++ b/src/acpi-tables/src/numa.rs
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,266 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Two-domain guest NUMA tables (ACPI 6.5, sections 5.2.16 and 5.2.17).
 +
@@ -82,6 +82,7 @@
 +        nr_vcpus: u8,
 +        node0_bytes: u64,
 +        ram_bytes: u64,
++        movable_node0: bool,
 +    ) -> Self {
 +        let mut affinities = Vec::new();
 +        for apic_id in 0..nr_vcpus {
@@ -96,10 +97,13 @@
 +                clock_domain: U32::ZERO,
 +            }.as_bytes());
 +        }
-+        for (domain, base, length_bytes) in [
-+            (0, 0, node0_bytes),
-+            (1, node0_bytes, ram_bytes - node0_bytes),
-+        ] {
++        let node1_bytes = ram_bytes - node0_bytes;
++        let ranges = if movable_node0 {
++            [(1, 0, node1_bytes, 1), (0, node1_bytes, node0_bytes, 3)]
++        } else {
++            [(0, 0, node0_bytes, 1), (1, node0_bytes, node1_bytes, 1)]
++        };
++        for (domain, base, length_bytes, flags) in ranges {
 +            affinities.extend_from_slice(MemoryAffinity {
 +                kind: 1,
 +                length: 40,
@@ -108,7 +112,7 @@
 +                base: U64::new(base),
 +                length_bytes: U64::new(length_bytes),
 +                reserved2: U32::ZERO,
-+                flags: U32::new(1),
++                flags: U32::new(flags),
 +                reserved3: U64::ZERO,
 +            }.as_bytes());
 +        }
@@ -212,7 +216,7 @@
 +        for cpus in [1, 2, 32, 255] {
 +            for node0 in [4 << 20, 256 << 20, 1 << 30] {
 +                let ram = 2 << 30;
-+                let data = bytes(&mut Srat::new(*b"FIRECK", *b"FCVMSRAT", 0, cpus, node0, ram));
++                let data = bytes(&mut Srat::new(*b"FIRECK", *b"FCVMSRAT", 0, cpus, node0, ram, false));
 +                assert_eq!(&data[..4], b"SRAT");
 +                assert_eq!(data[8], 3);
 +                assert_eq!(data.len(), 48 + cpus as usize * 16 + 80);
@@ -250,6 +254,22 @@
 +                }
 +                assert_eq!(end, ram);
 +            }
++        }
++    }
++
++    #[test]
++    fn movable_srat_keeps_cpu_domain_zero_and_marks_only_high_ram_hotpluggable() {
++        let s = bytes(&mut Srat::new(*b"FIRECK", *b"FCVMSRAT", 0, 2, 192<<20, 512<<20, true));
++        for cpu in s[48..80].chunks_exact(16) {
++            assert_eq!(cpu[2], 0);
++        }
++        for (entry, (domain, start, size, flags)) in s[80..].chunks_exact(40).zip([
++            (1u32, 0u64, 320u64<<20, 1u32), (0, 320<<20, 192<<20, 3),
++        ]) {
++            assert_eq!(entry[2..6], domain.to_le_bytes());
++            assert_eq!(entry[8..16], start.to_le_bytes());
++            assert_eq!(entry[16..24], size.to_le_bytes());
++            assert_eq!(entry[28..32], flags.to_le_bytes());
 +        }
 +    }
 +
@@ -1341,7 +1361,7 @@
 +            return Ok(Vec::new());
 +        };
 +        let mut srat = Srat::new(
-+            OEM_ID, *b"FCVMSRAT", OEM_REVISION, nr_vcpus, node0_bytes, ram_bytes,
++            OEM_ID, *b"FCVMSRAT", OEM_REVISION, nr_vcpus, node0_bytes, ram_bytes, crate::e2::movable(),
 +        );
 +        let mut slit = Slit::new(OEM_ID, *b"FCVMSLIT", OEM_REVISION, remote);
 +        Ok(vec![
@@ -1473,6 +1493,42 @@
      struct MockSdt(Vec<u8>);
 
      impl Sdt for MockSdt {
+--- a/src/vmm/src/arch/x86_64/mod.rs
++++ b/src/vmm/src/arch/x86_64/mod.rs
+@@ -166,7 +166,14 @@
+ /// Returns the memory address where the initrd could be loaded.
+ pub fn initrd_load_addr(guest_mem: &GuestMemoryMmap, initrd_size: usize) -> Option<u64> {
+     let first_region = guest_mem.find_region(GuestAddress::new(0))?;
+-    let lowmem_size = u64_to_usize(first_region.len());
++    let node0_bytes = if crate::e2::movable() {
++        crate::ept_adopt::number("FC_GUEST_NODE0_BYTES").ok()?
++    } else { 0 };
++    initrd_below(first_region.len().checked_sub(node0_bytes)?, initrd_size)
++}
++
++fn initrd_below(limit: u64, initrd_size: usize) -> Option<u64> {
++    let lowmem_size = u64_to_usize(limit);
+
+     if lowmem_size < initrd_size {
+         return None;
+@@ -178,6 +185,17 @@
+     ))
+ }
+
++#[cfg(test)]
++#[test]
++fn e2_initrd_ends_on_the_boot_node() {
++    let limit = 320 << 20;
++    let len = (3 << 20) + 7;
++    let addr = initrd_below(limit, len).unwrap();
++    assert_eq!(addr % 4096, 0);
++    assert!(addr + len as u64 <= limit);
++    assert!(initrd_below(limit, limit as usize + 1).is_none());
++}
++
+ /// Configures the vCPUs for booting Linux.
+ ///
+ /// KVM determines support for CPUID-dependent MSRs from guest CPUID. Install
 --- a/src/vmm/src/arch/x86_64/vcpu.rs
 +++ b/src/vmm/src/arch/x86_64/vcpu.rs
 @@ -16,6 +16,7 @@
@@ -4265,7 +4321,7 @@
 +    Ok(FILE.get().unwrap())
 +}
 +pub(crate) fn movable() -> bool {
-+    std::env::var("FC_E2_METHOD").as_deref() == Ok("2")
++    enabled() && std::env::var("FC_E2_METHOD").as_deref() == Ok("2")
 +}
 +fn regions(bytes: u64, n0: u64, high: bool) -> io::Result<Value> {
 +    if n0 == 0 || n0 >= bytes || bytes > 3 << 30 || (n0 | bytes) % (2 << 20) != 0 {

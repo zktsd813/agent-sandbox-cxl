@@ -2,7 +2,7 @@
 # Serial commands are supplied by the E2 trace runner.
 set -eu
 export PATH=/bin
-busybox --install -s /bin
+/bin/busybox --install -s /bin
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
@@ -26,6 +26,7 @@ echo -1 > "$b/node0_after_demote_floor"
 echo 1 > "$b/enabled"
 test "$(cat /sys/devices/system/node/online)" = 0-1
 test -z "$(cat /sys/devices/system/node/node1/cpulist)"
+test "$(cat /sys/devices/system/node/node0/cpulist)" = 0-1
 echo "E2_READY $(uname -r) $(cat /sys/devices/system/node/node0/cpulist)"
 while read -r seq op payload; do
     rc=0
@@ -41,7 +42,13 @@ while read -r seq op payload; do
             echo "$payload" > /sys/kernel/mm/pv_handoff/prepare
             echo "E2_BITMAP $(cat /sys/kernel/mm/pv_handoff/prepare)"
             ;;
-        zones) awk '/^Node / {node=$2; zone=$4} /managed +[1-9]/ {print node, zone, $2}' /proc/zoneinfo ;;
+        zones)
+            awk '/^Node / {n=$2+0; z=$4} $1=="managed" {
+                if (n==0 && z=="Movable") movable+=$2
+                if (n==0 && z!="Movable") fixed+=$2
+                if (n==1) cxl+=$2
+            } END {printf "E2_ZONES movable=%d fixed=%d cxl=%d\n",movable,fixed,cxl}' /proc/zoneinfo
+            ;;
         *) exit 1 ;;
     esac
     echo "E2_DONE $seq $rc"

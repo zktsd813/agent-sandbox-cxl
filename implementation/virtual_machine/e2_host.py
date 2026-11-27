@@ -262,6 +262,17 @@ class Host:
             return api(w.directory,'/vm','PATCH',dict(state='Paused'))
         if op == 'resume':
             return api(w.directory,'/vm','PATCH',dict(state='Resumed'))
+        if op == 'zones':
+            w.seq += 1
+            w.proc.stdin.write(f'{w.seq} zones 0\n'.encode())
+            w.proc.stdin.flush()
+            line = w.wait('E2_ZONES ',30)
+            zones = {k:int(v) for k,v in (x.split('=') for x in line.split()[1:])}
+            if w.wait(f'E2_DONE {w.seq} ',30).split()[-1] != '0' or not zones['cxl']:
+                raise RuntimeError(f'invalid NUMA zones {zones}')
+            if self.method == 2 and (not zones['movable'] or zones['fixed']):
+                raise RuntimeError(f'node 0 has permanent allocations {zones}')
+            return zones
         if op == 'bitmap':
             w.seq += 1
             w.proc.stdin.write(f"{w.seq} bitmap {int(bool(args.get('shrink')))}\n".encode())
