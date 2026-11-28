@@ -36,6 +36,15 @@ def cpus(request=None):
 
 if __name__ == "__main__":
     mask = cpus()
+    if sys.argv[1:2] == ["--single-vm"]:
+        # Compatibility runners need distinct vCPU, VMM and copy lists.
+        ids = sorted(cpu_ids(mask))
+        n = int(sys.argv[2])
+        if n < 1:
+            raise ValueError("a guest needs at least one vCPU")
+        roles = (ids[:n], ids[n:n+2] or ids[-1:], ids[n+2:] or ids[-1:])
+        print(mask, *[",".join(map(str, role)) for role in roles])
+        sys.exit(0)
     if len(sys.argv) > 1:
         os.execvp("nice", ["nice", "-n", "19", "taskset", "-c", mask, "numactl", "--membind=0", *sys.argv[1:]])
     print(mask)

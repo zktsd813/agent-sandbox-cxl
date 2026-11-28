@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+if [[ ${1:-} != --bound ]]; then
+    exec python3 -B "$repo/implementation/virtual_machine/e2_cpus.py" bash "$0" --bound "$@"
+fi
 D=${E2_BUILD_ROOT:-/Serverless/agent-sandbox-cxl/wt48/48}
 src=$D/base42e/linux-6.12.119
 out=$D/base42e/build-turnend
-repo=$(cd "$(dirname "$0")/../.." && pwd)
 origin=/Serverless/agent-sandbox-cxl/kbuild/base42e
 mkdir -p "$D"
 if [[ ! -d $src ]]; then cp -a --reflink=auto "$origin" "$D/"; fi

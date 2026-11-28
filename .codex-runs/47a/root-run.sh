@@ -4,16 +4,17 @@ set -euo pipefail
 umask 022
 [[ $EUID == 0 ]] || { echo 'Run as root on bud05.' >&2; exit 1; }
 [[ $(hostname -s) == bud05 || " $(hostname -I) " == *" 143.248.188.122 "* ]] || { echo 'Expected bud05.' >&2; exit 1; }
-if [[ ${1:-} != --bound ]]; then
-    exec nice -n 19 taskset -c 20-31 numactl --membind=0 bash "$0" --bound
-fi
 wt=$(cd "$(dirname "$0")/../.." && pwd)
+if [[ ${1:-} != --bound ]]; then
+    exec python3 -B "$wt/implementation/virtual_machine/e2_cpus.py" bash "$0" --bound
+fi
+read -r cpus vcpus vmm daemon_cpu < <(python3 -B "$wt/implementation/virtual_machine/e2_cpus.py" --single-vm 8)
 pv=$wt/experiments/pv-demote
 data=/Serverless/agent-sandbox-cxl/wt47/47a
 kernel=$data/out/bzImage
 old=/home/ijkim/agent-sandbox-cxl-wt/44/.local
 cache=$old/tier44-live/experiments/tier-ratio/.local
-config=/home/ijkim/agent-sandbox-cxl-wt/31e/experiments/dsa-bench/configure.py
+config=$wt/implementation/virtual_machine/e2pool/configure.py
 locks=/home/ijkim/agent-sandbox-cxl-latest/.codex-runs
 export PV_DEMOTE_DIR=$pv PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1
 unset PV_FORCE_ENGINE
@@ -82,8 +83,8 @@ for spec in 'sharkdp__bat-562 2048 536' 'gohugoio__hugo-12579 4608 1536' 'apache
         opts=(--kernel-layout)
         if [[ $cond == E2-mov ]]; then opts+=(--node0-movable); fi
         run=$out/$trace/$cond
-        setsid taskset -c 31 python3 "$r/tier.py" run "$trace" --kernel "$kernel" --pv-dir "$pv" \
-            --vm-mib "$total" --node0-mib "$fast" --vcpu-cpus 20-27 --vmm-cpus 28-29 --pv-cpus 30 \
+        setsid taskset -c "$vmm" python3 "$r/tier.py" run "$trace" --kernel "$kernel" --pv-dir "$pv" \
+            --vm-mib "$total" --node0-mib "$fast" --vcpu-cpus "$vcpus" --vmm-cpus "$vmm" --pv-cpus "$daemon_cpu" \
             --pv-condition E2 --pv-42 --pv-wait sleep --pv-wq /dev/dsa/wq0.0 --headroom-mib 32 \
             --guest-cid 7471 --pv-port 10471 --host-residency --kvm-stats --no-lock "${opts[@]}" --out "$run" &
         child=$!

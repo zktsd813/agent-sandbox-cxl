@@ -2,7 +2,7 @@
 # bud05 operator entrypoint. Hold both host locks through the last WQ drain and restore.
 set -euo pipefail
 args=("$@")
-cpus=16-31
+cpus=${E2_CPUS:-}
 cxl_mib=768
 seed=47
 while (($#)); do
@@ -10,10 +10,12 @@ while (($#)); do
         --cpus) cpus=$2; shift 2 ;;
         --cxl-mib) cxl_mib=$2; shift 2 ;;
         --seed) seed=$2; shift 2 ;;
-        --help|-h) echo "root-run.sh [--cpus 16-31] [--cxl-mib 768] [--seed 47]"; exit 0 ;;
+        --help|-h) echo "root-run.sh [--cpus LIST] [--cxl-mib 768] [--seed 47]"; exit 0 ;;
         *) echo "unknown argument $1" >&2; exit 2 ;;
     esac
 done
+root=$(cd "$(dirname "$0")/../.." && pwd)
+cpus=$(E2_CPUS="$cpus" python3 -B "$root/implementation/virtual_machine/e2_cpus.py")
 if [[ ${FLEET47_LOCKED:-0} != 1 ]]; then
     [[ $EUID == 0 ]] || { echo "run from a root shell on bud05" >&2; exit 1; }
     exec nice -n 19 taskset -c "$cpus" numactl --membind=0 \
@@ -21,11 +23,10 @@ if [[ ${FLEET47_LOCKED:-0} != 1 ]]; then
         flock -x /home/ijkim/agent-sandbox-cxl-latest/.codex-runs/quiet.lock \
         env FLEET47_LOCKED=1 bash "$0" "${args[@]}"
 fi
-root=$(cd "$(dirname "$0")/../.." && pwd)
 pv=$root/experiments/pv-demote
 big=/Serverless/agent-sandbox-cxl/wt47/47c
 campaign=$big/runs/$(date -u +%Y%m%dT%H%M%SZ)-$$
-configure=/home/ijkim/agent-sandbox-cxl-wt/31e/experiments/dsa-bench/configure.py
+configure=$root/implementation/virtual_machine/e2pool/configure.py
 state=$campaign/dsa-state.json
 export PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1
 mkdir -p "$big/runs"

@@ -9,7 +9,7 @@ action=${2:-run}
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 big=/Serverless/agent-sandbox-cxl/wt47/47b
 locks=/home/ijkim/agent-sandbox-cxl-latest/.codex-runs
-cpus=20-31,84-95
+read -r cpus vcpus vmm daemon_cpu < <(python3 -B "$repo/implementation/virtual_machine/e2_cpus.py" --single-vm 6)
 if [[ $action == run && ${HM47_LOCKED:-0} != 1 ]]; then
     [[ $EUID == 0 ]] || { echo 'Run on bud05 as root.' >&2; exit 1; }
     exec nice -n 19 taskset -c "$cpus" numactl --membind=0 \
@@ -36,12 +36,12 @@ tier=$tierdir/tier.py
 mkdir -p "$pv" "$tierdir/.local"
 export PV_DEMOTE_DIR=$pv PYTHONPATH="$pv:$repo/implementation/virtual_machine"
 # Writable builds, initrd stamps and output stay under this campaign.
-for name in Makefile pvcp.h balloon-stats.h trx3.c pvcopyd.c tier-init3.sh pvmap.py hosttier.py pvmem.py pvreport.py; do
+for name in Makefile pvcp.h pvcopy-core.h balloon-stats.h trx3.c pvcopyd.c tier-init3.sh pvmap.py hosttier.py pvmem.py pvreport.py; do
     cp "$source_pv/$name" "$pv/"
 done
 sh -n "$pv/tier-init3.sh"
 if [[ $stage == fleet ]]; then
-    for name in fleetvm.py pvcopyd-fleet.cpp pvcopy-core.h; do cp "$source_pv/$name" "$pv/"; done
+    for name in fleetvm.py pvcopyd-fleet.cpp; do cp "$source_pv/$name" "$pv/"; done
     make -C "$pv" -j3 fleet > "$campaign/build.log"
 else
     make -C "$pv" -j3 .local/trx3 .local/pvcopyd > "$campaign/build.log"
@@ -83,7 +83,7 @@ PY
 )
 [[ $action != prepare ]] || exit 0
 
-configure=/home/ijkim/agent-sandbox-cxl-wt/31e/experiments/dsa-bench/configure.py
+configure=$repo/implementation/virtual_machine/e2pool/configure.py
 state=$campaign/dsa-state.json
 wq=/sys/bus/dsa/devices/wq0.0
 active=
@@ -146,8 +146,8 @@ single() {
                 opts+=(--handoff-at heavy --heavy-idx "$(jq -er --arg t "$trace" '.[$t]' "$campaign/heavy.json")")
             fi
         fi
-        run_child taskset -c 26 python3 -c "$tier_run" "$tier" run "$trace" --pv-dir "$pv" --kernel "$kernel" \
-            --vm-mib "$vm" --node0-mib "$n0" --vcpu-cpus 20-25 --vmm-cpus 26-27 --pv-cpus 28-31 \
+        run_child taskset -c "$vmm" python3 -c "$tier_run" "$tier" run "$trace" --pv-dir "$pv" --kernel "$kernel" \
+            --vm-mib "$vm" --node0-mib "$n0" --vcpu-cpus "$vcpus" --vmm-cpus "$vmm" --pv-cpus "$daemon_cpu" \
             --no-lock --pv-42 --nokaslr --host-residency --kvm-stats --pv-wait sleep --gap-cap 2 \
             --guest-cid 7747 --pv-port 10472 --pv-wq /dev/dsa/wq0.0 --headroom-mib 32 \
             "${opts[@]}" --out "$campaign/$cond/$trace" > "$campaign/$cond-$trace.log" 2>&1

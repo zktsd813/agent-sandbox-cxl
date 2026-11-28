@@ -5,15 +5,16 @@ repo=$(cd "$(dirname "$0")/../.." && pwd)
 big=/Serverless/agent-sandbox-cxl/wt47/47b
 lock=/home/ijkim/agent-sandbox-cxl-latest/.codex-runs/quiet.lock
 if [[ ${HM47_TCG_BOUND:-0} != 1 ]]; then
-    exec nice -n 19 taskset -c 3-5,67-69 numactl --membind=0 env HM47_TCG_BOUND=1 bash "$0"
+    exec python3 -B "$repo/implementation/virtual_machine/e2_cpus.py" env HM47_TCG_BOUND=1 bash "$0"
 fi
+read -r cpus vcpus vmm daemon_cpu < <(python3 -B "$repo/implementation/virtual_machine/e2_cpus.py" --single-vm 2)
 work=$(mktemp -d "$big/tcg-check.XXXXXX")
 echo "$work"
 p=$repo/experiments/pv-demote
 pv=$work/experiments/pv-demote
 t=$work/experiments/tier-ratio
 mkdir -p "$pv" "$t/.local" "$work/runs"
-cp "$p"/{Makefile,trx3.c,pvcopyd.c,pvcp.h,balloon-stats.h,tier-init3.sh,hosttier.py,pvmap.py} "$pv/"
+cp "$p"/{Makefile,trx3.c,pvcopyd.c,pvcp.h,pvcopy-core.h,balloon-stats.h,tier-init3.sh,hosttier.py,pvmap.py} "$pv/"
 make -s -C "$pv" -j3 .local/trx3 .local/pvcopyd
 ln -s "$repo/experiments/contention" "$work/experiments/contention"
 cp /home/ijkim/agent-sandbox-cxl-wt/44/.local/tier-ref/tier.py "$t/"
@@ -33,7 +34,7 @@ for cond in DRAM E2 E2-hm1 every none H-bulk split; do
         *) opts=(--pv-condition "$cond" --host-move-single --handoff-at heavy --heavy-idx 1) ;;
     esac
     flock -s "$lock" python3 tier.py run tiny --tcg --nokaslr --pv-42 --host-residency --no-lock \
-        --vm-mib "$vm" --node0-mib "$n0" --vcpu-cpus 3-4 --vmm-cpus 5,69 --pv-cpus 67 \
+        --vm-mib "$vm" --node0-mib "$n0" --vcpu-cpus "$vcpus" --vmm-cpus "$vmm" --pv-cpus "$daemon_cpu" \
         --kernel "${KERNEL47:-$big/kbuild/out/bzImage}" --pv-dir "$pv" --upper-gib 1 \
         --guest-cid 7747 --pv-port 10472 --timeout 40 --run-limit 100 \
         "${opts[@]}" --out "$work/runs/$cond" > "$work/$cond.log" 2>&1

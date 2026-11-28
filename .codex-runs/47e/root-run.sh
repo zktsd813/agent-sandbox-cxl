@@ -10,14 +10,10 @@ kernel=${GUEST_KERNEL:-$big/base42e/build-turnend/arch/x86/boot/bzImage}
 live=/home/ijkim/agent-sandbox-cxl-wt/44/.local/tier44-live/experiments/tier-ratio
 pv=$repo/experiments/pv-demote
 wq=${DSA_WQ:-/dev/dsa/wq0.0}
-configure=/home/ijkim/agent-sandbox-cxl-wt/31e/experiments/dsa-bench/configure.py
-cpus=20-31,84-95
-vcpus=20-25
-vmm=26-27
-daemon_cpu=28
-if [[ $phase == tiny* ]]; then
-    cpus=13-15,77-79; vcpus=13-14; vmm=15; daemon_cpu=77
-fi
+configure=$repo/implementation/virtual_machine/e2pool/configure.py
+n=6
+if [[ $phase == tiny* ]]; then n=2; fi
+read -r cpus vcpus vmm daemon_cpu < <(python3 -B "$repo/implementation/virtual_machine/e2_cpus.py" --single-vm "$n")
 if [[ ${GUEST47E_BOUND:-0} != 1 ]]; then
     exec nice -n 19 taskset -c "$cpus" numactl --membind=0 env GUEST47E_BOUND=1 "$0" "$phase"
 fi
@@ -115,7 +111,7 @@ if [[ $phase == *fleet ]]; then
 fi
 patch -s --fuzz=0 "$tier/tier.py" "$pv/tier-ratio-47e.patch"
 export PV_DEMOTE_DIR="$guest"
-export PYTHONPATH="$guest"
+export PYTHONPATH="$guest:$repo/implementation/virtual_machine"
 cp "$live"/.local/overlay-initrd.* "$tier/.local/"
 if [[ $phase == tiny* ]]; then
     (cd "$tier" && python3 -c 'import tier, test_tier42; test_tier42.make_input(tier, True)')
@@ -139,7 +135,14 @@ fi
     { echo "CXL_MIB must leave at least 64 MiB in both guest nodes" >&2; exit 1; }
 echo "47e $phase results in $run"
 for opt in DRAM E2 E2-scan E2-promote E2-both; do
-    export PV_GUEST_OPT=$opt
+    # Keep the historical result directory names and their measured settings.
+    case $opt in
+        DRAM) export PV_GUEST_OPT=DRAM ;;
+        E2|E2-promote) export PV_GUEST_OPT=E2-noscan ;;
+        *) export PV_GUEST_OPT=E2 ;;
+    esac
+    export PV_BATCH_PROMOTION=0
+    if [[ $opt == E2-promote || $opt == E2-both ]]; then export PV_BATCH_PROMOTION=1; fi
     if [[ $phase == *fleet ]]; then
         mode=shared
         [[ $opt != DRAM ]] || mode=dram

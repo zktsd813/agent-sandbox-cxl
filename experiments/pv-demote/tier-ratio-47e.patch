@@ -6,9 +6,9 @@
      shutil.copy2(pv_dir / ".local/trx3" if pv_dir else TRX, job / "trx")
 +    guest_opt = os.environ.get("PV_GUEST_OPT")
 +    if guest_opt is not None:
-+        if guest_opt not in ("DRAM", "E2", "E2-scan", "E2-promote", "E2-both"):
++        if guest_opt not in ("DRAM", "E2", "E2-noscan"):
 +            raise ValueError("unknown PV_GUEST_OPT condition")
-+        (job / "guest-opt").write_text(guest_opt + "\n")
++        (job / "guest-opt").write_text(guest_opt + " " + os.environ.get("PV_BATCH_PROMOTION", "0") + "\n")
      (job / "net").write_text(NET + "\n")
      (job / "numa").write_text(f"{mode} {1 if mode == 2 else 0}\n")
      if turnend:

@@ -30,7 +30,8 @@ def summarize(run, campaign, reference):
     expected = [opt, "Y" if opt in ("E2-scan", "E2-both") else "N",
                 "1" if opt in ("E2-promote", "E2-both") else "0"]
     knobs = (out / "guest-opt.txt").read_text().splitlines()
-    if knobs[0].split() != expected:
+    condition = "DRAM" if opt == "DRAM" else "E2" if expected[1] == "Y" else "E2-noscan"
+    if knobs[0].split() not in (expected, [condition, *expected[1:]]):
         raise ValueError(f"{directory}: guest knob readback {knobs[0]}")
     stats = {}
     for line in (out / "hint-stats.txt").read_text().splitlines():
