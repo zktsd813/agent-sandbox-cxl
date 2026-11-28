@@ -223,8 +223,9 @@ restore() {
                 if [[ $(cat /sys/module/$m/refcnt) = 0 ]]; then rmmod "$m" || rc=1; else rc=1; fi
             fi
         done
+        # kvm_intel resolves kvm.pi_inject_timer (-1 -> 0/1) at load, so compare after both are in.
+        for m in kvm kvm_intel; do modprobe "$m" || rc=1; done
         for m in kvm kvm_intel; do
-            modprobe "$m" || rc=1
             test "$(cat /sys/module/$m/srcversion)" = "$(cat "$state/$m.stock")" || rc=1
             while IFS= read -r line; do
                 p=${line%%=*}
