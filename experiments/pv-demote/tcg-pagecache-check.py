@@ -200,8 +200,9 @@ def main():
     parser.add_argument("--local", type=Path, default=Path(".local/39a"))
     args = parser.parse_args()
     pagecache = args.mode.startswith("pagecache-")
-    if not set(os.sched_getaffinity(0)) <= set(range(24, 32)):
-        raise RuntimeError("run with taskset -c 24-31")
+    cpus = os.sched_getaffinity(0)
+    if not (cpus <= set(range(24, 32)) or cpus <= {13, 14, 15, 77, 78, 79}):
+        raise RuntimeError("run on CPUs 24-31 or 47e CPUs 13-15,77-79")
     directory = (args.local / (f"tcg-{args.mode}" + ("-huge" if args.huge else ""))).resolve()
     directory.mkdir(parents=True, exist_ok=True)
     make_initrd(directory, (args.local / "out").resolve(),

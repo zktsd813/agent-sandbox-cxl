@@ -150,6 +150,21 @@ class ReportTest(unittest.TestCase):
         self.assertFalse(row["tax_valid"])
         self.assertIsNone(row["heavy_tax_pct"])
 
+    def test_open_loop_pairs_actual_rc_and_requires_the_same_commands(self):
+        dram = next(r for r in self.runs if report.is_dram(r))
+        run = next(r for r in self.runs if not report.is_dram(r))
+        dram["commands"][0]["rc"] = run["commands"][0]["rc"] = 1  # both differ from the recording
+        run["commands"][1]["rc"] = 2  # differs from DRAM
+        ref = report.references([dram], 1, open_loop=True)[report.identity(dram)]
+        row, commands = report.summarize(run, ref, open_loop=True)
+        self.assertEqual([c["comparable"] for c in commands], [True, False])
+        self.assertEqual((row["heavy_expected"], row["heavy_n"], row["heavy_matched_cpu_s"]), (2, 1, 1.5))
+        self.assertAlmostEqual(row["heavy_tax_pct"], 25)
+        run["commands"].pop()
+        row, _ = report.summarize(run, ref, open_loop=True)
+        self.assertFalse(row["full_dram_pair"])
+        self.assertIsNone(row["heavy_tax_pct"])
+
     def test_cpu_tid_reuse_is_not_counted(self):
         run = next(r for r in self.runs if not report.is_dram(r))
         run["host"]["vcpu_at_complete"]["threads"]["1"]["start_ticks"] += 1

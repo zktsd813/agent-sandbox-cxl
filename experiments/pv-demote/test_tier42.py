@@ -41,7 +41,7 @@ def private_tier(root, source, pv_dir):
     return tier
 
 
-def make_input(tier, heavy):
+def make_input(tier, heavy, dentries=0):
     image = tier.LOCAL / "images/tiny"
     image.mkdir(parents=True)
     root = image / "lower"
@@ -59,6 +59,9 @@ def make_input(tier, heavy):
         "/microvm/busybox dd if=/microvm/busybox of=/job/pattern bs=64k && /microvm/busybox sync",
         "/microvm/busybox cmp /job/pattern /microvm/busybox && /microvm/busybox sleep 0.25",
     ]
+    if dentries:
+        commands[0] += (f' && i=0 && while [ "$i" -lt {dentries} ]; do '
+                        ': > "/job/dentry-$i" || exit 1; i=$((i+1)); done && /microvm/busybox sync')
     if heavy:
         digest = hashlib.sha256((root / "microvm/busybox").read_bytes()).hexdigest()
         commands[1] = (f"echo '{digest}  /job/pattern' > /job/checksum && "

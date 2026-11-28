@@ -1,0 +1,295 @@
+--- a/experiments/tier-ratio/tier.py
++++ b/experiments/tier-ratio/tier.py
+@@ -32,6 +32,7 @@
+ import re
+ import shlex
+ import shutil
++import signal
+ import socket
+ import subprocess
+ import sys
+@@ -76,8 +77,11 @@
+     if (LOCAL / "images" / (key + "-warm") / "image.json").exists():
+         return LOCAL / "images" / (key + "-warm")  # dependency caches from a warm-up run (tier.py warm)
+     for root in IMAGE_ROOTS:
+-        if (root / key / "image.json").exists():
++        if (root / key / "image.json").exists() and (root / key / "rootfs.ext4").is_file():
+             return root / key
++    core_image = Path("/Serverless/agent-sandbox-cxl/core-trace/images") / key
++    if (core_image / "rootfs.ext4").is_file():
++        return core_image
+     return IMAGE_ROOTS[0] / key
+
+
+@@ -163,7 +167,7 @@
+ PAGECACHE_LAYOUT = '  echo "pagecache_promotion $($B cat /sys/kernel/mm/numa/pagecache_promotion 2>/dev/null)"'
+
+
+-def make_job(entry, image, directory, gap_cap, timeout, mode, max_commands=None, turnend=0, heavy=(), pv_condition=None, drop_clean=0, pv_dir=None, promote_max_pages=0, pagecache_promotion=0, mapfile_promotion=0, pv_42=False, balloon_set="auto"):
++def make_job(entry, image, directory, gap_cap, timeout, mode, max_commands=None, turnend=0, heavy=(), pv_condition=None, drop_clean=0, pv_dir=None, promote_max_pages=0, pagecache_promotion=0, mapfile_promotion=0, pv_42=False, balloon_set="auto", fleet=False, pressure_hold_ms=None, align_first_demote=False):
+     trace = sb.replay.load_trace(str(trace_path(entry)))
+     environment = trace["environment"]
+     env = dict(item.split("=", 1) for item in image["env"])
+@@ -210,6 +214,12 @@
+     if pv_condition in PV_ELASTIC:
+         floor_pages = 4096 if pv_condition == "E1" else -1  # 16 MiB in 4 KiB pages
+         (job / "pv-balloon").write_text(f"1 {floor_pages} guest host {balloon_set}\n")
++    if fleet:
++        (job / "fleet").touch()
++    if align_first_demote:
++        (job / "fleet-align").touch()
++    if pressure_hold_ms is not None:
++        (job / "pressure-hold-ms").write_text(f"{pressure_hold_ms}\n")
+     commands = []
+     for b, batch in enumerate(trace["batches"]):
+         for a, action in enumerate(batch["actions"]):
+@@ -323,7 +333,7 @@
+ def qemu_command(args, directory, base, job_disk, upper):
+     n0, n1 = node_sizes(args)
+     total = n0 + n1
+-    vcpus = len(cpu_ids(args.vcpu_cpus))
++    vcpus = args.vcpus or len(cpu_ids(args.vcpu_cpus))
+     command = [QEMU, "-name", "tier,debug-threads=on", "-nodefaults", "-display", "none", "-no-reboot",
+                "-serial", "stdio", "-monitor", "none", "-cpu", "host", "-smp", str(vcpus), "-m", f"{total}M",
+                "-kernel", str(args.kernel or KERNEL), "-initrd", str(sb.overlay_initrd()),
+@@ -369,7 +379,9 @@
+ class MemfdSampler:
+     """One open fd per QEMU memory object, including when PCI holes split its GPA maps."""
+
+-    def __init__(self, physical=False, kvm_stats=False):
++    def __init__(self, physical=False, kvm_stats=False, fleet=False):
++        self.fleet = fleet
++        self.shared = None
+         self.physical = physical
+         self.kvm_stats = kvm_stats
+         self.starts = {}
+@@ -441,7 +453,7 @@
+         if self.kvm_stats:
+             from hosttier import kvm_counters
+             row["kvm"] = kvm_counters(qemu_pid)
+-        if phase in ("ready", "complete"):
++        if phase in ("ready", "complete") or (self.fleet and phase in ("end", "post-demote")):
+             row["vcpu"] = vcpu_snapshot(qemu_pid)
+         if self.physical or phase in ("ready", "complete"):
+             processes = {"daemon_ticks": self.daemon_pid}
+@@ -460,6 +472,12 @@
+                         row[key] = int(fields[11]) + int(fields[12])
+                     except FileNotFoundError:
+                         pass
++        if self.shared and phase in ("ready", "complete"):
++            from fleetvm import control
++            path, vm = self.shared
++            cost = control(path, dict(op="stats", vm=vm))["stats"]["cpu_ns"]
++            row.update(daemon_vm_cpu_ns=cost, daemon_ticks=cost*os.sysconf("SC_CLK_TCK")//10**9,
++                       daemon_ticks_source="shared VM request thread CPU")
+         self.boundaries.append(row)
+
+     def close(self):
+@@ -523,7 +541,9 @@
+     qmp, daemon = QMP(qmp_path), None
+     try:
+         if args.pv_condition in PV_OFFLOAD or sampler is not None:
+-            maps = discover(qmp, qemu.pid)  # includes qom-get share=true
++            backend_names = {}
++            maps = (discover(qmp, qemu.pid, backend_names=backend_names) if args.shared_control
++                    else discover(qmp, qemu.pid))  # includes qom-get share=true
+             sb.save_json(directory / "pv-maps.json", maps)
+             if sampler is not None:
+                 sampler.start(qmp, qemu.pid, maps, node_sizes(args))
+@@ -531,7 +551,12 @@
+                 from hosttier import HostTier
+                 sampler.mover = HostTier(qemu, qmp, sampler, maps, args.pv_condition,
+                                          args.host_move_single, cpu_ids(args.pv_cpus), commands)
+-        if args.pv_condition in PV_OFFLOAD:
++        if args.shared_control:
++            from fleetvm import SharedRegistration
++            daemon = SharedRegistration(args, directory, maps, backend_names)
++            if sampler is not None:
++                sampler.shared = args.shared_control, daemon.vm
++        elif args.pv_condition in PV_OFFLOAD:
+             command = daemon_command(args, directory, maps, control_path)
+             (directory / "pvcopyd.cmd").write_text(shlex.join(command) + "\n")
+             stderr_path = directory / "pvcopyd.stderr"
+@@ -546,6 +571,13 @@
+                 sampler.daemon_pid = daemon.pid
+             if args.pv_condition in PV_ELASTIC:
+                 set_headroom(args, control_path)
++        if args.fleet_epoch:
++            from fleetvm import save
++            # The existing tier observer owns these fds through sampling teardown.
++            observed = [dict(b, fd=f"/proc/{os.getpid()}/fd/{sampler.files[b['node']].fileno()}")
++                        for b in sampler.backends]
++            save(directory / "processes.json", dict(qemu=qemu.pid, backends=observed,
++                 daemon=daemon.pid if daemon and not args.shared_control else None))
+         qmp.call("cont")
+         return daemon
+     except BaseException:
+@@ -557,7 +589,9 @@
+
+
+ def stop_pv(daemon):
+-    if daemon is not None:
++    if hasattr(daemon, "unregister"):
++        daemon.unregister()
++    elif daemon is not None:
+         daemon.terminate()
+         # Wait for an in-flight batch and dedicated-WQ drain before releasing
+         # lab locks or letting the operator reset dsa0. Never force-kill it.
+@@ -708,6 +742,16 @@
+     if not 3 <= args.guest_cid < 0xffffffff:
+         raise ValueError("guest CID must be in 3..4294967294")
+     kernel_sha256 = hashlib.sha256(Path(args.kernel or KERNEL).read_bytes()).hexdigest()
++    if args.fleet_epoch:
++        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
++    if args.fleet_priority and not args.shared_control:
++        raise ValueError("fleet priority requires the shared daemon")
++    if args.shared_control and args.pv_condition not in PV_OFFLOAD:
++        raise ValueError("shared registration requires a guest PV offload condition")
++    if args.pressure_hold_ms is not None and args.pressure_hold_ms < 0:
++        raise ValueError("negative pressure hold")
++    if args.vcpus is not None and (args.vcpus < 1 or not args.pool_vcpus and args.vcpus > len(cpu_ids(args.vcpu_cpus))):
++        raise ValueError("invalid vCPU count for affinity")
+     kvm = kvm_state()
+     entry = find_entry(args.name)
+     image = json.loads((image_dir(entry) / "image.json").read_text())
+@@ -716,7 +760,8 @@
+                                          args.max_commands, args.turnend,
+                                          {int(x) for x in args.heavy_idx.split(",") if x} if args.heavy_idx else (),
+                                          args.pv_condition, args.drop_clean, args.pv_dir, args.promote_max_pages,
+-                                         args.pagecache_promotion, args.mapfile_promotion, measured, args.balloon_set)
++                                         args.pagecache_promotion, args.mapfile_promotion, measured, args.balloon_set,
++                                         bool(args.fleet_epoch), args.pressure_hold_ms, args.align_first_demote)
+     upper = directory / "upper.ext4"
+     sb.run(["truncate", "-s", f"{args.upper_gib}G", upper])
+     sb.run(["mkfs.ext4", "-q", "-F", "-L", "swe-upper", upper])
+@@ -744,10 +789,10 @@
+
+     overlay_reader = threading.Thread(target=sample_overlay, daemon=True)
+     overlay_reader.start()
+-    sampler = MemfdSampler(args.host_residency or host_tier, args.kvm_stats) if measured else None
++    sampler = MemfdSampler(args.host_residency or host_tier, args.kvm_stats, bool(args.fleet_epoch)) if measured else None
+     if args.pv_condition or measured:
+         qmp_socket(directory).unlink(missing_ok=True)
+-    process = subprocess.Popen(command, stdin=subprocess.PIPE if host_tier else subprocess.DEVNULL,
++    process = subprocess.Popen(command, stdin=subprocess.PIPE if host_tier or args.fleet_epoch else subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, errors="replace")
+
+@@ -756,6 +801,10 @@
+         for line in process.stdout:
+             now = time.monotonic_ns()
+             serial.write(f"{now}\t{line}")
++            if args.fleet_epoch and line.strip() in ("SWE_FLEET_READY", "SWE_FLEET_DEMOTE"):
++                from fleetvm import release_guest
++                release_guest(args, directory, process, demote=line.strip() == "SWE_FLEET_DEMOTE")
++
+             if sampler is not None:
+                 if line.startswith("SWE_"):
+                     line = serial_marker(line)
+@@ -767,6 +816,11 @@
+                     phase = phase.removeprefix("SWE_CMD_").lower()
+                 if phase is not None:
+                     idx = int(idx)
++                    if args.fleet_priority and phase in ("start", "end"):
++                        from fleetvm import control
++                        due = (now + round(commands[idx + 1]["gap_s"] * 1e9)
++                               if phase == "end" and idx + 1 < len(commands) else 0)
++                        control(args.shared_control, dict(op="deadline", vm=str(args.guest_cid), at_ns=due))
+                     if sampler.mover:
+                         sampler.mover.boundary(idx, phase, now)
+                     sampler.boundary(idx, phase, now, process.pid)
+@@ -811,7 +865,7 @@
+     pv_daemon = None
+     control_dir = None
+     try:
+-        if args.pv_condition in PV_ELASTIC:
++        if args.pv_condition in PV_ELASTIC and not args.shared_control:
+             control_dir = tempfile.TemporaryDirectory(prefix="tier-pv-", dir="/tmp")
+         if args.pv_condition or measured:
+             control_path = Path(control_dir.name) / "control" if control_dir else None
+@@ -822,16 +876,17 @@
+                 raise RuntimeError("guest serial reader exited before completion")
+             if (now - started) / 1e9 > args.run_limit:
+                 raise TimeoutError(f"run exceeded {args.run_limit}s")
+-            if len(pinned) < len(vcpu_cpus) and process.poll() is None:
++            if len(pinned) < (args.vcpus or len(vcpu_cpus)) and process.poll() is None:
+                 for task in Path(f"/proc/{process.pid}/task").iterdir():
+                     try:
+                         comm = (task / "comm").read_text().strip()
+                     except OSError:
+                         continue
+                     if comm.startswith("CPU ") and comm.endswith(("/KVM", "/TCG")) and int(task.name) not in pinned:
+-                        cpu = vcpu_cpus[int(comm.split()[1].split("/")[0])]
+-                        os.sched_setaffinity(int(task.name), {cpu})
+-                        pinned[int(task.name)] = cpu
++                        index = int(comm.split()[1].split("/")[0])
++                        allowed = vcpu_cpus if args.pool_vcpus else [vcpu_cpus[index]]
++                        os.sched_setaffinity(int(task.name), allowed)
++                        pinned[int(task.name)] = allowed if args.pool_vcpus else allowed[0]
+             if "maps_ready" not in host and any(m.startswith("SWE_READY") for _, m in markers):
+                 host["maps_ready"] = numa_maps(process.pid)
+             node2.append((now, node_meminfo(2)["MemFree"]))
+@@ -847,7 +902,10 @@
+             raise reader_errors[0]
+         time.sleep(0.5)
+     finally:
+-        stop_pv(pv_daemon)
++        try:
++            stop_pv(pv_daemon)
++        except Exception as error:
++            reader_errors.append(error)
+         if control_dir is not None:
+             control_dir.cleanup()
+         if process.stdin is not None:
+@@ -873,6 +931,8 @@
+         serial.close()
+         if not args.keep_upper:
+             upper.unlink(missing_ok=True)
++    if reader_errors:
++        raise reader_errors[0]
+     if sampler is not None and sampler.sample_error is not None:
+         raise sampler.sample_error
+     host["node0_after"], host["node2_after"] = node_meminfo(0), node_meminfo(2)
+@@ -889,7 +949,7 @@
+     post = parse_post_demote(out)
+     add_fairness(rows, cache_events, post, directory)
+     result = {"name": args.name, "condition": condition(args), "vm_mib": args.vm_mib, "node0_mib": args.node0_mib,
+-              "mode": args.mode, "node1_dram": args.node1_dram, "rep": args.rep, "vcpus": len(vcpu_cpus),
++              "mode": args.mode, "node1_dram": args.node1_dram, "rep": args.rep, "vcpus": args.vcpus or len(vcpu_cpus),
+               "vcpu_cpus": args.vcpu_cpus, "vmm_cpus": args.vmm_cpus, "gap_cap": args.gap_cap, "timeout": args.timeout,
+               "trace_sha256": trace["sha256"], "image": image.get("repo_digest"), "kernel": str(args.kernel or KERNEL),
+               "turnend": args.turnend, "turns": parse_turns(out),
+@@ -1017,7 +1077,7 @@
+     return rows
+
+
+-def vcpu_snapshot(pid):
++def vcpu_snapshot(pid, all_tasks=False):
+     """utime/stime are fields 14/15; parse comm with ')' before splitting."""
+     threads = {}
+     try:
+@@ -1029,7 +1089,7 @@
+             text = (task / "stat").read_text()
+             left, right = text.index("("), text.rindex(")")
+             comm, fields = text[left + 1:right], text[right + 2:].split()
+-            if comm.startswith("CPU ") and (comm.endswith("/KVM") or comm.endswith("/TCG")):
++            if all_tasks or (comm.startswith("CPU ") and comm.endswith(("/KVM", "/TCG"))):
+                 threads[task.name] = dict(comm=comm, user_ticks=int(fields[11]),
+                                           sys_ticks=int(fields[12]), start_ticks=int(fields[19]), nice=int(fields[16]))
+         except (FileNotFoundError, ProcessLookupError):
+@@ -1263,6 +1323,15 @@
+     p.add_argument("--node1-full", action="store_true", help="give node 1 vm_mib of address space in addition to node 0")
+     p.add_argument("--rep", type=int, default=0)
+     p.add_argument("--vcpu-cpus", default="20-27")
++    p.add_argument("--vcpus", type=int, help="vCPU count independent of the allowed CPU pool")
++    p.add_argument("--pool-vcpus", action="store_true", help="give each vCPU the full --vcpu-cpus mask")
++    p.add_argument("--shared-control", type=Path, help="register in this host daemon")
++    p.add_argument("--shared-log", type=Path, help="shared daemon JSONL (default: pvcopyd.jsonl beside control)")
++    p.add_argument("--fleet-epoch", type=Path, help="wait at guest replay start for fleet host monotonic epoch")
++    p.add_argument("--align-first-demote", action="store_true", help="release first demotions together for contention check")
++    p.add_argument("--fleet-offset", type=float, default=0)
++    p.add_argument("--fleet-priority", action="store_true", help="send next command's host deadline")
++    p.add_argument("--pressure-hold-ms", type=int, help="guest balloon pressure hold interval")
+     p.add_argument("--vmm-cpus", default="28-29")
+     p.add_argument("--gap-cap", type=float, default=2.0)
+     p.add_argument("--timeout", type=int, default=900)

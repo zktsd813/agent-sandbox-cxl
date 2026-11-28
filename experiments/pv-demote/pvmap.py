@@ -125,7 +125,7 @@ def backend_fd(pid, block, size, maps):
     return str(min(candidates, key=lambda p: int(p.name))), base_offset
 
 
-def discover(qmp, pid):
+def discover(qmp, pid, *, backend_names=None):
     # Bind the supplied QMP socket to the PID: a live vCPU thread ID must belong
     # to this process. Prevents quietly mapping another VM with similar IDs.
     threads = qmp.call("query-cpus-fast")
@@ -147,6 +147,8 @@ def discover(qmp, pid):
         if len(aliases) != 1:
             raise ValueError(f"{name}: cannot identify RAMBlock")
         fd, offset = backend_fd(pid, blocks[aliases[0]], size, maps)
+        if backend_names is not None:
+            backend_names[fd] = name
         for alias in (name, path):
             backends[alias] = (fd, offset, size)
     result = []

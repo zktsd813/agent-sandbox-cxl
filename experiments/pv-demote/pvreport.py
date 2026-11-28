@@ -103,7 +103,7 @@ def load(paths):
     return runs
 
 
-def references(runs, threshold):
+def references(runs, threshold, *, open_loop=False):
     groups = defaultdict(list)
     for run in runs:
         if is_dram(run) and run.get("completed") and run.get("qemu_rc", 0) == 0:
@@ -113,7 +113,7 @@ def references(runs, threshold):
         commands = defaultdict(list)
         for run in group:
             for command in run["commands"]:
-                if command["rc"] != 137 and command.get("expected_rc") in (None, command["rc"]):
+                if open_loop or (command["rc"] != 137 and command.get("expected_rc") in (None, command["rc"])):
                     commands[command["idx"]].append((command, run["hz"]))
         reference = {}
         for idx, pairs in commands.items():
@@ -121,7 +121,7 @@ def references(runs, threshold):
             pairs = [(c, hz) for c, hz in pairs if c["rc"] == rc]
             cpu = median(command_cpu(c, hz) for c, hz in pairs)
             reference[idx] = dict(wall_ns=median(c["wall_ns"] for c, _ in pairs), cpu_s=cpu,
-                                  rc=rc, command=pairs[0][0].get("command"),
+                                  rc=rc, command=pairs[0][0].get("command"), gap_s=pairs[0][0].get("gap_s"),
                                   heavy=cpu is not None and cpu >= threshold)
         result[key] = reference
     return result
@@ -216,7 +216,7 @@ def vcpu_delta(start, end):
     return delta / start["hz"] if delta >= 0 else None
 
 
-def summarize(run, reference):
+def summarize(run, reference, *, open_loop=False):
     span, commands, waits = replay_windows(run)
     row = dict(trace=run["name"], condition="DRAM" if is_dram(run) else run.get("condition", run.get("pv_condition")),
                vm_mib=run.get("vm_mib"), node0_mib=run.get("node0_mib"), rep=run.get("rep", 0),
@@ -230,27 +230,34 @@ def summarize(run, reference):
     heavy_expected = sum(c["heavy"] for c in reference.values()) if reference else 0
     for c in run["commands"]:
         ref = reference.get(c["idx"]) if reference else None
-        valid = bool(ref and c["rc"] == ref["rc"] and c["rc"] != 137 and
-                     c.get("expected_rc") in (None, c["rc"]) and ref["wall_ns"] > 0 and
-                     c.get("command") == ref.get("command"))
+        paired = bool(ref and ref["wall_ns"] > 0 and c.get("command") == ref.get("command"))
+        if open_loop:
+            paired = bool(paired and c["wall_ns"] > 0 and finite(ref["cpu_s"])
+                          and c.get("gap_s") == ref.get("gap_s"))
+        valid = paired and c["rc"] == ref["rc"] and (
+            open_loop or (c["rc"] != 137 and c.get("expected_rc") in (None, c["rc"])))
         if valid and ref["heavy"]:
-            weighted += ref["cpu_s"] * c["wall_ns"] / ref["wall_ns"]
+            weighted += ref["cpu_s"] * (c["wall_ns"] / ref["wall_ns"] - 1)
             weight += ref["cpu_s"]
             heavy_n += 1
         host_cpu = c.get("host_vcpu", {})
         per_command.append(dict(trace=row["trace"], condition=row["condition"], rep=row["rep"],
             node0_mib=row["node0_mib"], idx=c["idx"], rc=c["rc"], wall_s=c["wall_ns"] / 1e9,
-            guest_cpu_s=command_cpu(c, run["hz"]), heavy=bool(ref and ref["heavy"]), comparable=valid,
+            guest_cpu_s=command_cpu(c, run["hz"]), heavy=bool(ref and ref["heavy"]), paired=paired, comparable=valid,
             tax_pct=(c["wall_ns"] / ref["wall_ns"] - 1) * 100 if valid else None,
             host_vcpu_s=(host_cpu["user_s"] + host_cpu["sys_s"]) if host_cpu.get("complete") else None,
             host_pvcopyd_cpu_s=c.get("host_pvcopyd", {}).get("cpu_ns", 0) / 1e9 if "host_pvcopyd" in c else None,
             host_pvcopyd_wall_s=c.get("host_pvcopyd", {}).get("wall_ns", 0) / 1e9 if "host_pvcopyd" in c else None,
             **{f: c.get(f) for f in (*CPU_FIELDS, "cpu_iowait_ticks")},
             **{key: c.get("vmstat", {}).get(key) for key in VM_FIELDS}))
-    tax_valid = bool(row["completed"] and run.get("qemu_rc", 0) == 0 and run.get("pv_valid") is not False and weight and heavy_n == heavy_expected and
-                     len(run["commands"]) == len(reference) and all(c["comparable"] for c in per_command))
+    full_pair = bool(reference and len(per_command) == len(reference) and
+                     {c["idx"] for c in per_command} == reference.keys() and all(c["paired"] for c in per_command))
+    included = open_loop or (heavy_n == heavy_expected and all(c["comparable"] for c in per_command))
+    tax_valid = bool(row["completed"] and run.get("qemu_rc", 0) == 0 and run.get("pv_valid") is not False
+                     and weight and full_pair and included)
     row.update(heavy_n=heavy_n, heavy_expected=heavy_expected, tax_valid=tax_valid,
-               heavy_tax_pct=(weighted / weight - 1) * 100 if tax_valid else None,
+               heavy_tax_pct=100 * weighted / weight if tax_valid else None,
+               heavy_matched_cpu_s=weight, full_dram_pair=full_pair,
                replay_s=(span[1] - span[0]) / 1e9 if span else None,
                command_s=sum(b - a for a, b in commands) / 1e9,
                llm_wait_s=sum(b - a for a, b in waits) / 1e9,

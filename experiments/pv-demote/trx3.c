@@ -43,8 +43,10 @@ static const char *VMSTAT[] = {
     "kswapd_high_wmark_hit_quickly", "allocstall_normal", "allocstall_movable", "allocstall_dma32", "compact_stall",
     "numa_hit", "pgpgin", "pgpgout", "disk_reads", "disk_read_sectors", "disk_read_ms", NULL};
 #define NV ((int)(sizeof(VMSTAT) / sizeof(VMSTAT[0])) - 1)
-static const char *MEMF[] = {"MemFree:", "FilePages:", "AnonPages:", "Shmem:", "SUnreclaim:", "PageTables:", "MemTotal:", "Used:", NULL};
+static const char *MEMF[] = {"MemFree:", "FilePages:", "AnonPages:", "Shmem:", "SUnreclaim:", "PageTables:",
+                             "MemTotal:", "Used:", "Slab:", "KernelStack:", NULL};
 #define NM ((int)(sizeof(MEMF) / sizeof(MEMF[0])) - 1)
+static int mem_fields = 8;  /* Original sampler schema ends at Used. */
 
 static long long now_ns(void) {
   struct timespec ts;
@@ -109,7 +111,7 @@ static void nodemem(int node, long long *m) {
     long long val;
     int nd;
     if (sscanf(line, "Node %d %63s %lld", &nd, key, &val) == 3)
-      for (int i = 0; MEMF[i]; i++)
+      for (int i = 0; i < mem_fields; i++)
         if (!strcmp(key, MEMF[i])) { m[i] = val; break; }
     line = nl ? nl + 1 : NULL;
   }
@@ -164,7 +166,7 @@ static void sample_line(FILE *out) {
   cpu_ticks(cpu);
   fprintf(out, "%lld", t);
   for (int n = 0; n < 2; n++)
-    for (int i = 0; i < NM; i++) fprintf(out, "\t%lld", m[n][i]);
+    for (int i = 0; i < mem_fields; i++) fprintf(out, "\t%lld", m[n][i]);
   for (int i = 0; i < NV; i++) fprintf(out, "\t%lld", v[i]);
   for (int i = 0; i < NC; i++) fprintf(out, "\t%lld", cpu[i]);
   fprintf(out, "\n");
@@ -384,7 +386,54 @@ static int free_map(int idx) {
   return fclose(out) != 0;
 }
 
+static int save_proc(int idx, const char *name, const char *data, int size) {
+  char path[96];
+  snprintf(path, sizeof(path), "/job/out/%s-%d", name, idx);
+  FILE *out = fopen(path, "wb");
+  if (!out) return -1;
+  int ok = fwrite(data, 1, size, out) == (size_t)size;
+  return fclose(out) || !ok ? -1 : 0;
+}
+
+static int prepare_handoff(int idx, const char *shrink) {
+  const char *zoneinfo = "/proc/zoneinfo";
+  char descriptor[1024], node[4096];
+  unsigned long rodata = 0;
+  int check = access("/job/handoff-check", F_OK) == 0;
+  if (check && slurp(zoneinfo) <= 0) return 1; /* fault in the observer buffer first */
+  if (sysfs_op("/sys/kernel/mm/pv_handoff/prepare", shrink, descriptor, sizeof(descriptor)) < 0) {
+    perror("pv_handoff/prepare"); return 1;
+  }
+  if (check) {
+    /* Same live task for both samples. Don't fork cat or allocate output
+       disk blocks between the kernel snapshot and the independent counts. */
+    if (slurp("/proc/sys/vm/stat_refresh") < 0) return 1;
+    int n = slurp("/sys/devices/system/node/node0/meminfo");
+    if (n <= 0 || (size_t)n >= sizeof(node)) return 1;
+    memcpy(node, buf, n);
+    int z = slurp(zoneinfo);
+    if (z <= 0 || (size_t)z == sizeof(buf)-1 || save_proc(idx, "zoneinfo", buf, z)
+        || save_proc(idx, "node0", node, n)) return 1;
+    /* A read-only kernel page can be checked again while the VM runs. */
+    if (slurp("/proc/iomem") <= 0) return 1;
+    for (char *line = strtok(buf, "\n"); line; line = strtok(NULL, "\n")) {
+      unsigned long lo, hi;
+      if (strstr(line, ": Kernel rodata") && sscanf(line, "%lx-%lx", &lo, &hi) == 2) {
+        unsigned long aligned = (lo + 4095) & ~4095UL;
+        if (aligned + 4095 <= hi) rodata = aligned;
+        break;
+      }
+    }
+  }
+  printf("SWE_HANDOFF %d %s", idx, descriptor);
+  if (check) printf(" check_ro_gpa=%#lx", rodata);
+  putchar('\n');
+  return 0;
+}
+
 int main(int argc, char **argv) {
+  if (getenv("TRX_KERNEL_LAYOUT")) mem_fields = NM;
+  if (argc == 4 && !strcmp(argv[1], "prepare-handoff")) return prepare_handoff(atoi(argv[2]), argv[3]);
   if (argc == 3 && !strcmp(argv[1], "free-map")) return free_map(atoi(argv[2]));
   if (argc >= 2 && !strcmp(argv[1], "balloon-set")) return balloon_main(argc, argv, 1);
   if (argc >= 2 && !strcmp(argv[1], "balloon-stat")) return balloon_main(argc, argv, 0);
@@ -400,7 +449,7 @@ int main(int argc, char **argv) {
     if (!out) return 1;
     fprintf(out, "t_ns");
     for (int n = 0; n < 2; n++)
-      for (int i = 0; i < NM; i++) {
+      for (int i = 0; i < mem_fields; i++) {
         char k[64];
         snprintf(k, sizeof(k), "%s", MEMF[i]);
         k[strlen(k) - 1] = 0;

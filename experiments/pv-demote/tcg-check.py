@@ -271,7 +271,7 @@ def serve(listener, ready, state, mode, directory):
 
 
 def make_initrd(directory, binaries, enabled, huge, workload_mib, promote=False,
-                bulk_pages=0, max_entries=1024, inflight=1, kswapd=False, balloon=False):
+                bulk_pages=0, max_entries=1024, inflight=1, kswapd=False, balloon=False, scan=None, hint_promote=False):
     root = directory / "initrd"
     for name in ("bin", "dev", "proc", "sys", "tmp", "disk"):
         (root / name).mkdir(parents=True, exist_ok=True)
@@ -285,7 +285,12 @@ def make_initrd(directory, binaries, enabled, huge, workload_mib, promote=False,
     (root / "job/out").mkdir(parents=True)
     (root / "job/run").write_text('#!/bin/sh\nexec /bin/sh "$1"\n')
     (root / "job/run").chmod(0o755)
+    if scan:
+        (root / "job/demote-scan").write_text(scan)
+    if hint_promote:
+        (root / "job/hint-promote").write_text(hint_promote)
     (root / "job/check.sh").write_text(
+        ('echo $$ > /tmp/cg/workload/cgroup.procs || exit 1\n' if scan else '') +
         f'/guest-check {enabled} {"huge" if huge else "base"} {workload_mib} {"promote" if promote else "balloon" if balloon else ""}\n'
         'rc=$?\n' + ('if [ "$rc" = 0 ]; then /guest-kswapd; rc=$?; fi\n' if kswapd else '') +
         'echo TEST_EXIT=$rc\nexit "$rc"\n')
@@ -295,6 +300,10 @@ $B mount -t devtmpfs devtmpfs /dev
 $B mount -t proc proc /proc
 $B mount -t sysfs sysfs /sys
 $B mount -t tmpfs tmpfs /tmp
+if [ -f /job/demote-scan ]; then
+    $B mkdir /tmp/cg && $B mount -t cgroup2 none /tmp/cg &&
+        echo +memory > /tmp/cg/cgroup.subtree_control && $B mkdir /tmp/cg/workload || exit 1
+fi
 for port in /sys/class/virtio-ports/*; do
     [ -r "$port/name" ] && [ "$($B cat "$port/name")" = pv-phase ] && $B ln -s "/dev/${{port##*/}}" /tmp/pv-phase
 done
@@ -433,6 +442,10 @@ def main():
     parser.add_argument("--reply-before-disconnect", type=int, default=0)
     parser.add_argument("--tcg-notify", action="store_true",
                         help="invalidate TCG code after Python shared-RAM writes via QEMU GDB")
+    parser.add_argument("--scan", choices=("pfn", "lru"), help="compare node-0 PFN sets and check scan counters")
+    parser.add_argument("--hint-promote", nargs="?", choices=("batch", "sync", "retry"), const="batch",
+                        help="exercise batched or synchronous hint promotion, or retry with a held page")
+    parser.add_argument("--shared-control", type=Path, help="47c CPU daemon control socket beside pvcopyd.jsonl")
     parser.add_argument("--kswapd", action="store_true", help="run the actual guest-kswapd pressure binary")
     parser.add_argument("--promote", action="store_true", help="40 return-set, PFN reuse, space, background tests")
     parser.add_argument("--replay-policy", choices=("sync", "bg"), help="40 actual tier-init3 replay integration")
@@ -441,6 +454,17 @@ def main():
     args = parser.parse_args()
     pressure_fixture = (args.mode == "balloon" and 6400 <= args.cid <= 6499
                         and 9900 <= args.port <= 9999)
+    cpus = os.sched_getaffinity(0)
+    merge_fixture = (args.scan or args.hint_promote) and cpus <= (set(range(9)) | set(range(64, 73)))
+    guest_opt_cpus = args.accel == "tcg" and (cpus <= {13, 14, 15, 77, 78, 79} or merge_fixture)
+    if args.hint_promote and (args.accel != "tcg" or args.mode not in ("cpu", "daemon") or args.promote or args.replay_policy):
+        parser.error("--hint-promote needs the TCG CPU copy fixture")
+    if args.hint_promote == "retry" and args.huge:
+        parser.error("the retry fixture holds one 4 KiB page")
+    if args.scan and args.replay_policy:
+        parser.error("--scan needs the guest-check workload")
+    if args.shared_control and (args.accel != "tcg" or args.mode != "daemon"):
+        parser.error("--shared-control needs the TCG daemon fixture")
     if args.mode == "balloon":
         if args.accel != "tcg" or args.gate_requests != 1 or args.replay_policy or args.huge or args.promote:
             parser.error("balloon uses its own TCG workload and synchronous control records")
@@ -465,9 +489,9 @@ def main():
         parser.error("kswapd requires cpu without promote/huge/replay-policy")
     if not 1 <= args.port < 0xffffffff:
         parser.error("vsock port must be in 1..4294967294")
-    if (not set(os.sched_getaffinity(0)) <= set(range(24, 32)) or
+    if (not (cpus <= set(range(24, 32)) or guest_opt_cpus) or
             os.getpriority(os.PRIO_PROCESS, 0) < 19):
-        parser.error("run with nice -n 19 taskset -c 24-31 numactl --membind=0")
+        parser.error("use nice 19, host node 0 and the allocated fixture CPUs")
     if args.accel == "tcg" and (args.host_node1 != 0 or args.engine != "cpu"):
         parser.error("TCG checks use only host node 0 and CPU engine")
     if args.accel == "kvm" and os.geteuid() != 0:
@@ -479,7 +503,7 @@ def main():
     # 42e stages and runs on the invoking TCG CPUs. Earlier fixtures stage
     # on their build CPUs and then restore the TCG affinity.
     tcg_cpus = os.sched_getaffinity(0)
-    if not pressure_fixture:
+    if not (pressure_fixture or guest_opt_cpus):
         os.sched_setaffinity(0, range(8, 16))
     try:
         (directory / "preparation-status.json").write_text(json.dumps(dict(
@@ -491,7 +515,7 @@ def main():
         else:
             make_initrd(directory, args.binaries.resolve(), 0 if args.mode == "disabled" else 1,
                         args.huge, args.workload_mib, args.promote, args.bulk_pages, args.max_entries, args.inflight,
-                        args.kswapd, args.mode == "balloon")
+                        args.kswapd, args.mode == "balloon", args.scan, args.hint_promote)
         disk = directory / "disk.ext4"
         with disk.open("wb") as file:
             file.truncate(max(64, args.workload_mib + 128) << 20)
@@ -502,6 +526,7 @@ def main():
     command = qemu_command(args, directory, disk)
     (directory / "qemu.json").write_text(json.dumps(command, indent=2))
     listener, server, process, daemon, qmp = None, None, None, None, None
+    shared = None
     ready = threading.Event()
     state = dict(cid=args.cid, stop=False, maps=[], error=None, gate_requests=args.gate_requests,
                  status_request=args.status_request, close_after=args.close_after,
@@ -552,7 +577,15 @@ def main():
                                     nice=os.getpriority(os.PRIO_PROCESS, int(t.name)))
                        for t in Path(f"/proc/{process.pid}/task").iterdir()}
             (directory / "host-affinity.json").write_text(json.dumps(threads, indent=2))
-            if args.mode == "daemon":
+            if args.shared_control:
+                from fleetvm import SharedRegistration
+                from pvmap import flat_ram
+                backends = {mapping.split(":")[2]: name.removeprefix("/objects/")
+                            for mapping, (_, _, name, _) in zip(maps, flat_ram(mtree), strict=True)}
+                registration = argparse.Namespace(shared_control=args.shared_control.resolve(), shared_log=None,
+                                                  guest_cid=args.cid, pv_port=args.port, headroom_mib=32)
+                shared = SharedRegistration(registration, directory, maps, backends)
+            elif args.mode == "daemon":
                 argv = [str(args.binaries.resolve() / "pvcopyd"), "--listen", f"vsock:{args.port}",
                         "--cid", str(args.cid), "--engine", args.engine, "--wait", "sleep",
                         "--log", str(directory / "pvcopyd.jsonl")]
@@ -571,11 +604,13 @@ def main():
                     time.sleep(.05)
             qmp.call("cont")
             process.wait(timeout=args.timeout)
-        if daemon:
+        if shared:
+            shared.unregister()
+        elif daemon:
             daemon.terminate()
             daemon.wait()  # never SIGKILL a potentially active DSA writer
         output = (directory / "serial.txt").read_text()
-        log_path = directory / ("pvcopyd.jsonl" if daemon else "server.jsonl")
+        log_path = directory / ("pvcopyd.jsonl" if args.mode == "daemon" else "server.jsonl")
         rows = [json.loads(line) for line in log_path.read_text().splitlines()] if log_path.exists() else []
         if state["error"]:
             raise RuntimeError(state["error"])
@@ -649,21 +684,22 @@ def main():
             counters = {key: command[key] for key in ("disk_read_sectors", "pgpgin")}
             success = success and command["rc"] == 0 and counters["disk_read_sectors"] > 0 and counters["pgpgin"] > 0
             result["command_vmstat"] = counters
-        if daemon:
+        if daemon or shared:
+            rc = (daemon or shared).returncode
             total = next((row for row in reversed(rows) if row.get("kind") == "total"), {})
             guest = dict(zip(("requests", "entries", "bytes", "host_wall_ns", "host_cpu_ns", "guest_wait_ns",
                               "fallback_batches", "fallback_pages"), stats[-1] if stats else []))
-            requests = [row for row in rows if row.get("kind") != "total"]
+            requests = [row for row in rows if row.get("kind") == "request"]
             matched = bool(total.get("requests") and all(guest.get(key) == total.get(key) for key in
                            ("requests", "entries", "bytes")) and
                            guest.get("host_wall_ns") == total.get("wall_ns") and
                            guest.get("host_cpu_ns") == total.get("cpu_ns"))
-            success = (success and matched and daemon.returncode == 0 and
+            success = (success and matched and rc == 0 and
                        not any(total.get(key, 0) for key in ("fallback", "errors", "rejected")) and
                        not guest.get("fallback_pages") and not guest.get("fallback_batches") and
                        all(row.get("engine") == args.engine for row in requests))
             result.update(daemon_total=total, pv_stats=guest, counters_match=matched,
-                          daemon_rc=daemon.returncode)
+                          daemon_rc=rc)
         elif args.mode in ("cpu", "reconnect"):
             success = success and bool(rows) and all(row["status"] in (0, "disconnect") for row in rows)
         if args.mode == "cpu":
@@ -703,6 +739,38 @@ def main():
             success = success and matched
         if args.gate_requests > 1:
             success = success and state["max_received_burst"] == args.gate_requests
+        if args.scan:
+            compared = re.search(r"SCAN_SET common=(\d+) pfn_only=(\d+) lru_only=(\d+)", output)
+            work = re.search(r"/demote_scan_work: (\d+) (\d+)", output)
+            if compared and work:
+                common, pfn_only, lru_only = map(int, compared.groups())
+                probes, visits = map(int, work.groups())
+                result["scan"] = dict(mode=args.scan, common=common, pfn_only=pfn_only, lru_only=lru_only,
+                                      probes=probes, lru_visits=visits)
+                success = success and common > 0 and not (pfn_only or lru_only) and probes > 0
+                success = success and (visits > 0) == (args.scan == "lru")
+            else:
+                success = False
+        if args.hint_promote == "sync":
+            sync = re.search(r"HINT_SYNC requests=(\d+) vmstat=(\d+) hot=(\d+)", output)
+            if sync:
+                requests, moved, hot = map(int, sync.groups())
+                result["hint_sync"] = dict(requests=requests, pages=moved, hot=hot)
+                success = success and requests == 0 and moved >= hot > 0
+            else:
+                success = False
+        elif args.hint_promote:
+            hint = re.search(r"HINT_COPY start=(\d+) end=(\d+) requests=(\d+) moved=(\d+)", output)
+            if hint:
+                first, last, requests, moved = map(int, hint.groups())
+                copy = [row for row in rows if row.get("kind", "request") == "request" and first < row["seq"] <= last]
+                copied = sum(r["bytes"] for r in copy)
+                result["hint_copy"] = dict(requests=requests, pages=moved, bytes=copied,
+                                           largest_bytes=max((r["bytes"] for r in copy), default=0))
+                success = (success and len(copy) == requests > 0 and copied == moved * 4096 and
+                           any(r["bytes"] > 4096 for r in copy))
+            else:
+                success = False
         if args.kswapd:
             match = re.search(r"KSWAPD_OFFLOAD requests_before=(\d+) requests_after=(\d+) demoted_pages=(\d+).*content=PASS", output)
             if match:
@@ -743,6 +811,11 @@ def main():
         result["error"] = repr(error)
     finally:
         state["stop"] = True
+        if shared and shared.returncode is None:
+            try:
+                shared.unregister()
+            except (OSError, ValueError, RuntimeError) as error:
+                result.update(passed=False, unregister_error=str(error))
         if daemon and daemon.poll() is None:
             daemon.terminate()
             daemon.wait()

@@ -1,0 +1,93 @@
+--- a/experiments/tier-ratio/tier.py
++++ b/experiments/tier-ratio/tier.py
+@@ -320,6 +320,21 @@
+     return n0, args.vm_mib if args.node1_full else args.vm_mib - n0
+
+
++def movable_hmat():
++    """ACPI 6.3 HMAT payload. QEMU 8.2 emits zero locality values for a sole initiator at PXM 1."""
++    import struct
++    table = bytearray(4)  # reserved after the QEMU-supplied ACPI header
++    for pxm in (0, 1):
++        table += struct.pack("<HHIHHII20x", 0, 0, 40, 1, 0, 1, pxm)  # attached initiator 1
++    # Targets in PXM order are CXL then DRAM. Units are 1000 ps and 1024 MiB/s.
++    cxl, dram = HMAT[1], HMAT[0]
++    for kind, unit, values in ((0, 1000, (cxl[0], dram[0])),
++                               (3, 1024, (int(cxl[1][:-1]), int(dram[1][:-1])))):
++        table += struct.pack("<HHIBBHIIIQ", 1, 0, 48, 0, kind, 0, 1, 2, 0, unit)
++        table += struct.pack("<IIIHH", 1, 0, 1, *values)
++    return table
++
++
+ def qemu_command(args, directory, base, job_disk, upper):
+     n0, n1 = node_sizes(args)
+     total = n0 + n1
+@@ -343,6 +358,22 @@
+     if not n1:
+         command += ["-machine", "q35,accel=kvm", "-object", mem.format(0, total, 0),
+                     "-numa", f"node,nodeid=0,cpus=0-{vcpus - 1},memdev=m0"]
++    elif args.node0_movable:
++        # Q35 8.2 describes the DIMM window in the last PXM. Linux numbers the
++        # CPU PXM first, so PXM 1 is guest node 0. m0 and m1 keep their guest IDs.
++        above_4g_mib = max(0, n1 - 2048)
++        dimm_gib = 4 + (above_4g_mib + 1023) // 1024  # first 1 GiB boundary after boot RAM
++        command[command.index("-m") + 1] = f"{n1}M,slots=1,maxmem={total}M"
++        command[command.index("-append") + 1] += f" movable_node memmap={n0}M@{dimm_gib}G"
++        hmat = directory / "movable.hmat"
++        hmat.write_bytes(movable_hmat())
++        command += ["-machine", "q35,accel=kvm,max-ram-below-4g=2G",
++                    "-object", mem.format(0, n0, 0), "-object", mem.format(1, n1, host1),
++                    "-numa", "node,nodeid=0,memdev=m1",
++                    "-numa", f"node,nodeid=1,cpus=0-{vcpus - 1}",
++                    "-numa", f"dist,src=0,dst=1,val={SLIT_01}",
++                    "-device", f"pc-dimm,id=dram,memdev=m0,node=1,addr={dimm_gib << 30:#x}",
++                    "-acpitable", f"sig=HMAT,rev=2,data={hmat}"]
+     else:
+         command += ["-machine", "q35,accel=kvm,hmat=on",
+                     "-object", mem.format(0, n0, 0), "-object", mem.format(1, n1, host1),
+@@ -673,6 +704,8 @@
+
+ def replay(args, directory):
+     measured = measure_memory(args)
++    if args.node0_movable and (args.pv_condition != "E2" or not 0 < args.node0_mib <= args.vm_mib):
++        raise ValueError("--node0-movable requires E2 and a positive node 0 split")
+     host_tier = args.pv_condition in PV_HOST
+     if (args.host_move_single or args.host_reclaim_dsa or args.host_prealloc == "on") and not host_tier:
+         raise ValueError("host migration options require an H condition")
+@@ -712,6 +745,9 @@
+     entry = find_entry(args.name)
+     image = json.loads((image_dir(entry) / "image.json").read_text())
+     directory.mkdir(parents=True)
++    if args.kernel_layout or args.node0_movable:
++        (directory / "job").mkdir()
++        (directory / "job/kernel-layout").write_text(f"{args.node0_mib if args.node0_movable else 0}\n")
+     trace, commands, job_disk = make_job(entry, image, directory, args.gap_cap, args.timeout, args.mode,
+                                          args.max_commands, args.turnend,
+                                          {int(x) for x in args.heavy_idx.split(",") if x} if args.heavy_idx else (),
+@@ -968,6 +1004,8 @@
+                                   and result["completed"] and pv_daemon is not None and pv_daemon.returncode == 0)
+     if args.tcg or host_tier or args.host_residency or args.kvm_stats:
+         result["accelerator"] = "tcg" if args.tcg else "kvm"
++    if args.node0_movable:
++        result["node0_movable"] = True
+     if host_tier:
+         mover = sampler.mover
+         mover.finish(out)
+@@ -1117,6 +1155,8 @@
+     tag = f"n0-{args.node0_mib}m-nb{args.mode}"
+     te = "-teh" if args.turnend < 0 else (f"-te{args.turnend}" if args.turnend else "")
+     pv = f"-{args.pv_condition}-drop{args.drop_clean}" if args.pv_condition else ""
++    if args.node0_movable:
++        pv = f"-E2-mov-drop{args.drop_clean}"
+     cap = f"-pb{args.promote_max_pages}" if args.promote_max_pages else ""
+     pc = "-pc1" if getattr(args, "pagecache_promotion", 0) else ""
+     pc += "-mf1" if getattr(args, "mapfile_promotion", 0) else ""
+@@ -1260,6 +1300,8 @@
+     p.add_argument("--node0-mib", type=int, required=True)
+     p.add_argument("--mode", type=int, default=2, help="guest kernel.numa_balancing (2 = tiering)")
+     p.add_argument("--node1-dram", action="store_true", help="back node 1 with host DRAM (control)")
++    p.add_argument("--node0-movable", action="store_true", help="E2 with boot RAM on guest node 1 and a movable node 0")
++    p.add_argument("--kernel-layout", action="store_true", help="sample kernel memory and zones (automatic with --node0-movable)")
+     p.add_argument("--node1-full", action="store_true", help="give node 1 vm_mib of address space in addition to node 0")
+     p.add_argument("--rep", type=int, default=0)
+     p.add_argument("--vcpu-cpus", default="20-27")

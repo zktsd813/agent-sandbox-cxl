@@ -1,5 +1,7 @@
 # Guest demotion, explicit promote-back, bulk copy와 node balloon
 
+47m의 여러 VM 실험은 `fleetvm.py --condition`으로 선택한다. 기본값은 E2다. 실행기는 전용 tier.py에 42·44·47 통합 patch를 순서대로 적용한다. [8개 조건, 검증 결과와 bud05 실행 명령](../../.codex-runs/47m.report.md)
+
 ## 42a–42e. 4 KiB node balloon
 
 0001–0005 다음에 `0006-mm-pv-balloon.patch`, `0007-mm-pv-reclaim-workqueues.patch`, `0008-mm-pv-balloon-pressure.patch`를 순서대로 적용한다. 단위는 4 KiB page다.
@@ -477,6 +479,31 @@ taskset -c 0-7 nice -n 19 numactl --membind=0 python3 "$P/pvmem.py" "$OUT" --out
 | `heavy_tax_pct`, `replay_s`, `host_replay_s` | 같은 trace/image/kernel/VM 크기·vCPU 수·가속기의 DRAM 기준에서 CPU ≥ 1초인 명령의 가중 wall tax. 뒤 두 열은 각각 guest와 host의 ready–complete 초다. |
 | `vcpu_s`, `guest_kernel_s`, `pvcopyd_cpu_s`, `host_total_cpu_s` | 앞 세 열은 42 방식의 core-초. 물리 상주를 수집한 실행의 host 합계는 QEMU 전체, daemon, 이동 thread를 포함한 harness, 그 구간에 회수된 계측 자식의 CPU 합이다. `step_end_total_cpu_s`는 같은 CPU를 명령 end~post-demote마다 합산한다. vCPU와 guest CPU는 이 합계에 중복해서 더하지 않는다. |
 
+## 47a. node 0 movable(방법 2)
+
+`--pv-condition E2 --node0-movable`은 guest node 0의 DRAM 전체를 `ZONE_MOVABLE`로 부팅한다. 커널 이미지와 unmovable 할당은 guest node 1의 CXL을 쓴다. 이 조건을 E2-mov라고 한다. 플래그 기본값은 off다. E2와 E2-mov 모두 두 memfd를 `prealloc=off,share=on,policy=bind`로 열고, 명령 끝에 `demote_all 0 1`을 실행한다. E2 balloon은 node 1에만 hole을 낸다.
+
+개인 사본의 44 harness에 47a patch를 적용한다. QEMU 8.2의 q35에서는 CXL `m1`을 boot RAM(PXM 0)으로, DRAM `m0`를 cold-plug pc-dimm(PXM 1)으로 기술한다. vCPU를 전부 PXM 1에 두면 Linux가 이를 guest node 0으로 번호 매긴다. `movable_node`와 DIMM 실크기만큼의 `memmap=SIZE@GPA`를 함께 넘긴다. PXM 1이 유일한 initiator인 HMAT를 공급해 기존 DRAM/CXL 거리와 자동 demotion 대상도 보존한다. base42e의 6.12.119에 `CONFIG_MEMORY_HOTREMOVE=y`를 켜서 빌드한 이미지는 `/Serverless/agent-sandbox-cxl/wt47/47a/out/bzImage`에 있다. [harness patch](tier-ratio-47a.patch) · [부팅 및 커널 빌드 근거](../../.codex-runs/47a.report.md#부팅-구성)
+
+E2-mov는 부팅 때 zone 용량, vCPU 위치, tier 순서를 검사한다. 비교할 E2에는 `--kernel-layout`을 준다. 두 조건에 같은 guest kernel과 계측을 쓴다.
+
+| 원자료 | 내용 |
+|---|---|
+| `out/post-demote.tsv` | 기존 형식의 step 번호, node 0 free KiB, `MemTotal − MemFree` KiB |
+| `out/kernel-memory.tsv` | boot, ready, 매 post-demote, complete에서 node별 total/free, Slab, PageTables, KernelStack, anon/file KiB |
+| `out/zones.tsv` | 같은 시점의 zone별 present, managed, present − managed, per-CPU free list 수량. 단위는 4 KiB 페이지 |
+| `out/samples.tsv` | 100 ms 간격의 node별 Slab, PageTables, KernelStack을 포함한 replay 표본 |
+| `out/zoneinfo-boot.txt`, `nodes-boot.txt`, `iomem-boot.txt`, `SRAT.bin`, `dmesg.txt` | boot의 원본 zoneinfo, node meminfo, 커널 GPA, SRAT CPU affinity, zone과 tier 로그. 모두 `out/`에 있다. |
+
+bud05에서 Claude가 아래 명령을 실행하면 bat, hugo, druid 각각의 E2와 E2-mov를 KVM·DSA로 순차 측정한다. vCPU는 20–27이고, 비교 기준은 runs44의 같은 trace DRAM이다. 날짜별 결과와 표는 `/Serverless/agent-sandbox-cxl/wt47/47a/runs/` 아래에 생긴다. [실측 스크립트](../../.codex-runs/47a/root-run.sh)
+
+```bash
+cd /home/ijkim/agent-sandbox-cxl-wt/47a
+sudo bash .codex-runs/47a/root-run.sh
+```
+
+`node0mov.py`는 `runs.csv`, `placement.csv`, `summary.md`를 쓴다. DRAM의 heavy 명령을 기준으로 CPU 가중 wall tax를 구하고, replay wall, guest system time, 명령 끝 demotion의 CPU·양, CXL kernel 메모리를 표로 낸다. step별 node 0 잔여량은 원래 값과 per-CPU free list를 차감한 값을 함께 남긴다. tiny TCG에서는 E2-mov의 차감 후 잔여가 두 step에서 136·92 KiB였고 node 0의 세 kernel 카운터와 예약량이 모두 0이었다. [분석기](node0mov.py) · [TCG 결과 및 리스크](../../.codex-runs/47a.report.md)
+
 ## tier.py 제안 patch (소유 세션만 적용)
 
 `tier-ratio-40.patch`는 **39c `tier-ratio.patch`가 이미 적용된 tier.py + 소유 세션의 queue no-lock 수정** 위의 incremental patch다. 최초 요청의 preimage는 `33867af30696600026e2bac4adb4298df34d4ffee25548d80b9e7c321db8db18`이었다. 작업 중 소유 세션이 QMP socket을 짧은 /tmp 경로로 바꿨으므로 그 변경을 보존해 다시 만들었다. **40b 최종 preimage SHA256** (2026-11-25 09:36 확인):
@@ -583,3 +610,107 @@ nice -n 19 taskset -c 24-31 numactl --membind=0   python3 "$PV/test_40.py" --tie
 TCG VM은 384/256 MiB, 2 vCPU, HMAT 119/661 ns·116G/10G, distance 14, shared memfd 두 개 모두 **host node0**, -accel tcg다. anon/shmem/ext4 각 4 MiB의 매 byte와 placement, track=0 B demotion 뒤 bitmap 미할당, track=1 node0 131,072 page 해제 중 기록 불변, node1 victim 해제의 GONE 증가, OFF/재ON 때 bitmap 보존, 실제 PFN 재사용 1,024 page, untracked node1 불변, moved/gone skip, cap, 공간 부족 후 재시도, 집합 reset, P-bg overlap을 확인한다. 40b 최종 raw evidence는 `.local/40/check40b-*`, 분석 fixture는 `.local/40/fixtures*`에 있다. 실제 patched tier.replay도 개인 snapshot에서 TCG로 실행했다(`check40b-tier/`). 이 기능 fixture는 QEMU 생성과 image/trace 입력만 작은 로컬 자료로 대체하고, production replay/CPU·mincore worker/daemon 수명/추출/parser/report를 그대로 실행한다. network는 쓰지 않고 offload engine만 host CPU로 강제해 DSA device를 열지 않는다.
 
 기존 wire LE 24/24/48 byte, CID 2/port 9407, share/GPA 검증, DSA close/drain 후 CPU fallback 및 불명확한 응답의 guest destination quarantine은 유지한다. daemon은 진행 중 강제 종료/reset하지 않는다. 기존 `kvm-dsa-smoke.sh`는 39 계열 root operator용이며 40 세션에서는 실행하지 않는다. 40에서 sudo/module/KVM/DAX/DSA device/host sysfs 쓰기/host NUMA1/push는 수행하지 않는다.
+
+## 47c. 여러 VM: 공유 daemon과 실행기
+
+`fleetvm.py`는 VM마다 실제 SWE trace 하나를 재생한다. 기본 조건은 공유 daemon을 쓰는 E2다. QEMU는 두 memfd를 `prealloc=off`로 열고, guest는 비운 node 1 페이지를 4 KiB 단위로 반납한다. host에는 epoll 요청 스레드와 dedicated DSA WQ가 하나씩 있다. daemon은 COPY와 DISCARD를 기본 1 MiB씩 나눠 VM들을 순회하고, 여러 VM의 복사 descriptor를 한 batch에 담는다. QEMU는 peer CID와 port로, Firecracker는 VM별 Unix listener로 식별한다. 등록할 때 넘긴 fd와 영역이 VM의 접근 범위를 정한다. [등록·정책·drain API](DAEMON_API.md)
+
+이미 실행 중인 host daemon에 개인 tier 실행을 붙일 때는 tier의 `--shared-control PATH --shared-log FILE`에 제어 socket과 daemon의 `--log` 파일을 지정한다. tier는 해당 VM을 등록하고 종료 시 unregister의 최종 통계와 로그를 받아 기존 결과 형식으로 쓴다.
+
+bud05의 47c worktree에서 다음 명령으로 TCG 기능 시험을 재현할 수 있다. `--out`은 새 디렉터리여야 한다. 실행기가 공유 quiet lock을 잡는다. 빌드에는 C++17과 Boost.JSON 헤더가 필요하다.
+
+```bash
+cd /home/ijkim/agent-sandbox-cxl-wt/47c
+big=/Serverless/agent-sandbox-cxl/wt47/47c
+mkdir -p "$big/build"
+test -e experiments/pv-demote/.local || ln -s "$big/build" experiments/pv-demote/.local
+prefix=(nice -n 19 taskset -c 6-8,70-72 numactl --membind=0)
+"${prefix[@]}" make -C experiments/pv-demote fleet check-fleet
+"${prefix[@]}" python3 experiments/pv-demote/fleetvm.py --k 3 --tcg --traces tiny \
+    --cpus 6-8,70-72 --vcpus 2 --vm-mib 512 --cxl-mib 256 --upper-gib 1 \
+    --stagger-s .01 --tuned --quantum-kib 4 --align-first-demote \
+    --out "$big/tcg-$(date -u +%Y%m%dT%H%M%S)"
+```
+
+- **Trace와 시간**. `--list-traces`는 trace와 준비된 rootfs의 경로, 과거 CPU 측정값을 출력한다. 기본 묶음은 pv40의 무거운 세션과 core-trace의 가벼운 세션을 번갈아 배치한다. hugo부터 시작하고 seed 47을 사용한다. 모든 guest가 준비된 뒤 시작을 최대 5초 엇갈리게 한다. 기록된 명령 간 대기의 기본 상한은 20초다. `--traces`, `--stagger-s`, `--gap-cap`, `--seed`로 바꿀 수 있다. tier.py는 지정된 44 사본에서 47c의 개인 경로로 복사해 패치를 적용한다. [tier 패치](tier-ratio-47c.patch)
+- **CPU와 용량**. 기본은 VM당 4 vCPU로 전체 host CPU 집합을 공유한다. `--pinned`는 vCPU마다 host CPU 하나를 배정한다. KVM에서 guest 총 RAM은 trace별 기준값이고, 그중 VM당 기본 768 MiB가 host node 2에 있다. 실행 직전 요청 합계가 node 2의 MemFree를 넘으면 manifest에 사유를 기록하고 시작을 거부한다. TCG는 두 guest node 모두 host node 0에 만든다.
+- **비교 조건**. `--mode shared`가 기본이다. `--mode legacy`는 VM별 daemon을 사용하며 KVM에서 첫 VM만 DSA를 연다. `--mode dram`은 같은 trace 묶음의 명령 시간 기준을 구한다. E2의 기본 headroom은 VM당 32 MiB, pressure hold는 1000 ms다. `--tuned`는 headroom을 8 MiB로 줄이고 `--reuse-populated`와 `--priority`를 켠다. 각각 따로 시험할 수 있고 `--headroom-mib`와 `--pressure-hold-ms`로 값을 정할 수 있다.
+- **populate와 경합**. 재사용 플래그는 현재 VM이 이미 쓰기 가능하게 만든 CXL memfd 페이지를 기록해 중복 populate를 생략한다. DISCARD가 그 기록을 지운다. devdax는 기존 extent에 복사하며 반납 때 DSA MEMFILL로 scrub한다. 우선순위 플래그는 다음 명령 시각이 지난 VM을 먼저 서비스하고 한 라운드에 최대 두 quantum을 준다. `--align-first-demote`는 첫 step 끝을 맞춰 경합을 재현하는 시험 옵션이다.
+- **출력**. `vm-*/result.json`은 tier 결과다. `manifest.json`은 trace·이미지·배치·실제 시작·완료를 기록하고 `host.jsonl`은 1초마다 host, daemon, QEMU, vCPU CPU tick과 node 0·2 사용량, VM별 DSA 대기를 기록한다. `pvcopyd.jsonl`에는 요청별 CPU·대기, `vm-*/daemon-stats.json`에는 공유 daemon의 drain 시점 누계가 있다. `fleetreport.py CAMPAIGN --out CAMPAIGN/analysis`는 host 합계, VM별 비용, 무거운 명령별 tax를 각각 CSV로 쓴다. [실행기](fleetvm.py) · [분석기](fleetreport.py)
+
+Claude의 bud05 root 실측은 아래 명령으로 실행한다. K=1·4·8에서 공유 E2와 대응하는 DRAM을 돌리고 K=8에서 VM별 daemon, 공유 E2의 다듬기 on/off를 비교한다. 결과는 `/Serverless/agent-sandbox-cxl/wt47/47c/runs/` 아래에 쌓인다. [TCG 측정과 지표 정의](../../.codex-runs/47c.report.md)
+
+```bash
+cd /home/ijkim/agent-sandbox-cxl-wt/47c
+bash .codex-runs/47c/root-run.sh --cpus 16-31 --cxl-mib 768 --seed 47
+```
+
+## 47b. node 0 잔여 page의 host 이동(방법 1)
+
+`E2-hm1`과 `E2-hm1s`는 E2의 lazy memfd, node 0 floor −1, node 1 balloon과 COPY를 쓴다. 선택한 명령의 gap이 지난 뒤 같은 `demote_all 0 1 0`을 한 번 호출한다. hm1s는 이어서 node 0의 dentry와 inode를 회수한다. guest가 bitmap을 게시하면 host가 QMP로 VM을 멈추고, m0의 선택된 상주 backing을 `move_pages`로 host node 2에 옮긴다. GPA와 memfd offset은 유지된다. 재개하고 명령을 풀면 임시 worker가 같은 집합을 host node 0으로 되돌린다. 다음 hand-off와 VM 종료에서만 이전 worker를 기다린다.
+
+| 조건 또는 옵션 | 동작 |
+|---|---|
+| E2 | 기존대로 매 명령 종료 시 guest demote |
+| E2-hm1 / E2-hm1s | 선택 경계 직전 guest demote, 필요시 축소, bitmap, 정지 이동, 재개와 background 복귀 |
+| `--handoff-at heavy --heavy-idx 1,4` | 0부터 센 명령 1과 4 직전. heavy가 기본이며 실측 스크립트는 같은 캠페인의 DRAM 명령 CPU ≥ 1 core-s에서 목록을 만든다 |
+| `--handoff-at N` | N번째 명령마다. N=2이면 index 1, 3, 5 직전. 일치하는 명령이 없는 VM의 hand-off는 0회 |
+| `--nokaslr` | 비교하는 모든 VM에서 부팅 kernel image 위치를 고정한다 |
+
+**47d가 사용하는 guest ABI.** base42e에 `0010-node0-handoff-bitmap.patch`를 적용한다. `/sys/kernel/mm/pv_handoff/prepare`에 `0` 또는 `1`(slab 축소)을 동기 write한 뒤 같은 파일에서 공백으로 구분한 `key=value` 한 줄을 읽는다. sysfs를 택해 QEMU와 Firecracker의 기존 guest 제어 채널로 이 한 줄만 전달하며 `pvcp.h`의 COPY·balloon 프로토콜을 공유한다.
+
+- `version=1 gen=G bitmap_gpa=A base_pfn=P nbits=N bytes=B`. host는 guest node 1의 GPA A부터 B=⌈N/8⌉바이트를 읽는다. byte `i/8`의 하위부터 `i%8`번째 bit가 1이면 GPA는 `(P+i)*4096`이다. 주소는 VM별 memslot에서 변환한다. VM별 요청을 직렬화하고 다음 write 전에 해당 세대의 bitmap을 소비한다. 첫 write 전에 read하면 `ENODATA`다.
+- `ram_pages`는 memblock 폐기 전에 기억한 node 0 RAM이다. BIOS·PCI hole을 건너뛰며 boot 예약 RAM, kernel image와 struct page의 실제 backing을 포함한다. 각 zone의 PCP를 drain한 뒤 zone lock 아래 전체 buddy 블록을 지운다. 이후 다시 PCP로 풀린 page는 보수적으로 포함될 수 있다. boot RAM 구성이 hotplug로 바뀌면 새 요청은 `ESTALE`이다.
+- `pages`는 set bit 수, `chunks`는 서로 다른 `GPA >> 21` 수다. `slab pgtable stack reserved other`의 합이 pages다. reserved가 우선하며 stack은 살아 있는 thread와 idle task의 stack PFN을 대조한다. 해제되어 캐시된 stack과 별도 IRQ stack 등은 other에 남을 수 있다.
+- `sreclaim_before/after`는 node 0의 SReclaimable을 4 KiB page로 센 값이다. `dentries/inodes`는 슈퍼블록별 VFS shrinker의 node 0 LRU에서 격리한 객체 수다. memcg별 sublist도 순회한다. `shrink_ns/scan_ns`는 경과시간, `shrink_cpu_ns/scan_cpu_ns`는 요청 task의 CPU 시간이다. shrink wall에는 지연 해제의 RCU 대기가 들어간다.
+
+**실제 hand-off의 마지막 쓰기 수집.** 47d VMM은 guest에 prepare를 보내기 **전** node 0의 모든 RAM memslot에 `KVM_MEM_LOG_DIRTY_PAGES`를 켜고, 기존 dirty log를 수집·초기화해 추적을 재무장한다. manual protect 모드에서는 `KVM_CLEAR_DIRTY_LOG`까지 완료한 뒤 요청한다. 이때부터 vCPU의 쓰기를 누적한다. VMM의 virtio 쓰기, vhost의 logged writes, pvcopyd/DSA의 destination GPA도 같은 세대의 별도 dirty 집합에 기록한다. [KVM dirty log ABI](https://docs.kernel.org/virt/kvm/api.html#kvm-get-dirty-log) · [manual protect](https://docs.kernel.org/virt/kvm/api.html#kvm-cap-manual-dirty-log-protect2)
+
+47d는 게시된 bitmap의 set bit를 먼저 복사할 수 있다. 마지막에는 vCPU를 모두 exit시키고 장치와 daemon의 새 작업을 차단한 뒤 진행 중인 DMA·COPY·DISCARD 완료를 기다린다. memslot별 최종 dirty bit를 GPA로 변환하고 소프트웨어 dirty 집합과 합친다. 초기 bitmap 밖의 새 page도 home을 확보해 복사하며 이미 복사한 dirty page도 다시 읽는다. 2 MiB home은 합집합에 해당하는 chunk를 최종 상태로 완성하고 DSA 완료와 필요한 flush 후 homes table을 넘긴다. 공유 전 새 home의 미사용 바이트는 0으로 초기화한다. QEMU proxy는 한 호스트의 동일 shmem을 계속 사용한다. proxy의 정지 시간에는 두 호스트의 dirty 재복사와 FC home 설치 비용이 들어가지 않는다.
+
+**관측.** `result.json → handoff.events`와 `handoff-IDX.bin`이 원자료다. set bit 중 실제 backing이 있는 page만 제출하며 `SEEK_DATA`로 sparse hole과 swap entry를 구분한다. 출발·복귀 각각의 4 KiB 위치를 재조회하고 `numa_maps`와 대조한다. 출발 때는 멈춘 m0의 N2 증가량까지 확인한다. `pvmem.py RUN --out ANALYSIS`의 `handoffs.csv`가 hand-off 한 번당 page 종류별 수, MiB, ms, core-s, 명령의 DRAM 대비 지연, 복귀와 명령 구간별 VM `pf_fixed`, DSA 추정을 낸다.
+
+실측은 4 KiB shmem과 권한 있는 MOVE_ALL을 사용한다. 비특권 TCG에서는 정지 중 CPU daemon이 자기 MAP_SHARED PTE를 해제한 뒤 host가 MOVE를 쓴다. TCG 정지 시간에는 선택한 전체 바이트의 전후 SHA-256 검사가 포함된다. 복귀 후에는 node 0에 실린 kernel rodata page의 해시와 guest 작업 파일의 내용도 검사한다. [TCG 결과와 실측 명령](../../.codex-runs/47b.report.md)
+
+## 47e
+
+명령 끝의 `demote_all`과 실행 중 NUMA hint fault 승격을 각각 전환할 수 있다. 기본값은 PFN 순회와 동기 승격이다. 두 기능은 Linux 6.12.119의 0001–0008 위에 적용하며 47b의 0010도 두 패치 앞에 적용할 수 있다. [0011 LRU scan](kernel/0011-mm-demote-lru-scan.patch) · [0012 hint promotion](kernel/0012-mm-batch-numa-hint-promotion.patch)
+
+### node 0 후보와 경계 계수
+
+`/sys/module/page_idle/parameters/demote_lru`에 1을 쓰면 각 memcg에서 출발 node의 active/inactive anon·file 목록과 MGLRU generation 목록을 순회한다. 6.12에서 mlock된 unevictable folio는 목록에 연결되지 않으므로 LRU에 드나들 때 별도 색인에 기록한다. 시험은 보통의 node 0 → 1 명령인 `echo '0 1 0' > /sys/kernel/mm/page_idle/demote_all`을 그대로 쓴다.
+
+후보는 folio head PFN으로 잠시 저장한다. 실제 처리 때 원래의 LRU·node·head 검사를 다시 거친다. mapped file과 THP의 migration, `drop_clean=1`일 때 깨끗하고 unmapped인 파일 folio의 eviction, isolate 실패와 추가 참조가 있는 페이지의 반환은 0002와 0005 경로가 맡는다. 임시 PFN 배열은 LRU 사용량에 따라 자라며 각 memcg 목록을 복사하는 동안 해당 LRU lock을 잡는다.
+
+| guest 파일 | 한 번의 읽기가 돌려주는 값 |
+|---|---|
+| `/sys/kernel/mm/page_idle/demote_all` | 직전 호출의 scanned, isolated, migrated, failed, dropped (4 KiB page), kernel wall (ns), PV 요청 수, bytes, host wall·CPU (ns), fallback page |
+| `/sys/kernel/mm/page_idle/demote_scan_work` | 직전 호출에서 검사한 PFN 수, 목록에서 방문한 head 수. LRU 모드에서는 첫 값이 재검사한 후보 수다. 배열을 늘려 다시 순회하면 방문 수에 포함한다. |
+| `/sys/kernel/mm/page_idle/demote_compare` | node 0에서 두 선택기가 공통으로 찾은 head 수, PFN에만 있는 수, LRU에만 있는 수. 정지한 workload의 검증용으로 읽으면 완전한 PFN 순회를 한 번 수행한다. |
+
+### 비동기 hint promotion
+
+`/sys/kernel/mm/pv_promote/` 아래에서 설정한다. PTE와 THP PMD fault는 커널의 hotness·rate limit과 isolate 검사를 거친 뒤 원래 매핑을 복구하고 돌아간다. VM당 `kpromoted` 하나가 목적 node별 목록을 모아 `migrate_pages(MR_NUMA_MISPLACED)`로 넘긴다. 평소에는 잠들어 있다. node별 대기열은 8개 batch 분량으로 제한하며 마지막 THP를 통째로 받는다. 포화된 후보는 LRU로 돌려보내 이후 hint에서 다시 선택할 수 있다. 실제 이주가 시작된 뒤 같은 페이지를 다시 접근하면 커널의 migration PTE 대기가 적용된다.
+
+| 파일 | 기본값 및 의미 |
+|---|---|
+| `enabled` | 0 동기, 1 비동기. 0으로 전환하거나 step의 demotion을 시작하면 앞서 수락한 작업을 비운다. |
+| `batch_pages` | 64. 범위 1–512, 단위 4 KiB page. THP는 나누지 않고 한 번에 처리한다. |
+| `delay_ms` | 2. 범위 0–1000 ms. 첫 enqueue부터 묶음을 채우기 위해 기다릴 시간이다. 이미 처리 중인 복사와 스케줄링 지연은 별도다. |
+| `retries` | 1. 범위 0–8. 첫 호출에서 남은 folio만 한 tick 쉰 뒤 다시 시도한다. |
+| `account` | 0. 1이면 동기 기준 조건에서도 slow-tier hint fault의 task CPU를 잰다. 비동기를 켜면 자동 계측한다. |
+| `stats` | 누적 slow-tier fault 수, queued·skipped·moved·failed·pending page, batch 호출 수, 그중 재시도 수, 승격용 PV COPY 요청 수, kthread CPU ns, fault task CPU ns 순서다. pending은 처리 중인 page를 포함한다. |
+
+승격 성공은 실제 migration 시 소유 memcg와 목적 node의 `pgpromote_success`에 반영한다. PV copy를 켠 E2에서는 0001의 COPY v1이 source GPA, destination GPA, byte 길이를 전달한다. 기존 pvcopyd와 47c 공유 daemon이 같은 frame을 받는다. 후보 집합과 내용은 `tcg-check.py disabled --scan lru`, 지연 중 쓰기와 실제 승격은 `tcg-check.py daemon --scan lru --hint-promote`로 검증한다. `--hint-promote sync`는 동기 기준, `--hint-promote retry`는 한 페이지의 추가 참조를 유지한 재시도 시험이다.
+
+### bud05 재현
+
+worktree 루트에서 실행한다. `single`은 bat·hugo·druid를 순서대로, `fleet`은 47c 실행기로 기본 3개 VM을 함께 돌린다. 양쪽 모두 DRAM 기준과 E2, E2-scan, E2-promote, E2-both를 실행한다. 단일·다중 VM의 trace별 총 RAM과 CXL 크기를 맞췄다. 게스트당 CXL 기본값은 1536 MiB다. `tiny`와 `tiny-fleet`은 일반 계정에서 TCG와 host node 0의 CPU 복사로 실행한다. [측정 스크립트](../../.codex-runs/47e/root-run.sh)
+
+```bash
+cd /home/ijkim/agent-sandbox-cxl-wt/47e
+sudo -n ./.codex-runs/47e/root-run.sh single
+sudo -n ./.codex-runs/47e/root-run.sh fleet
+```
+
+결과는 `/Serverless/agent-sandbox-cxl/wt47/47e/runs/`의 새 하위 디렉터리에 쓴다. `metrics.csv`의 demotion wall, QEMU vCPU schedstat, 승격 page와 fault·kthread CPU, daemon CPU, DRAM 대비 heavy tax의 정의와 이번 TCG 수치는 보고서에 있다. [47e 실험 보고서](../../.codex-runs/47e.report.md)
