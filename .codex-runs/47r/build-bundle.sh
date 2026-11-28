@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Stage the reviewed FC/host paths with the exact 47d guest and shared daemon.
+# Stage the reviewed FC/host paths, the 47d guest and this worktree's daemon.
 set -euo pipefail
 if [[ ${1:-} != --bound ]]; then
-    exec nice -n 19 taskset -c 9-15,73-79 numactl --membind=0 bash "$0" --bound "$@"
+    exec nice -n 19 taskset -c "${E2_LOCAL_CPUS:-9-15,73-79}" numactl --membind=0 bash "$0" --bound "$@"
 fi
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 v=$repo/implementation/virtual_machine
@@ -10,10 +10,10 @@ d=${E2_BUILD_ROOT:-/Serverless/agent-sandbox-cxl/wt47/47r}
 base=${E2_47D_ROOT:-/Serverless/agent-sandbox-cxl/wt47/47d}
 release=$(uname -r)
 mods=$d/modules-$release
-b=$d/bundle
+b=${E2_BUNDLE:-$d/bundle}
 mkdir -p "$b/modules"
 if [[ ! -s $mods/build-inputs.sha256 ]] || ! (cd "$v" && sha256sum --status -c "$mods/build-inputs.sha256"); then
-    bash "$repo/.codex-runs/47r/build-modules.sh"
+    bash "$repo/.codex-runs/47r/build-modules.sh" --bound
 fi
 (cd "$mods" && sha256sum --strict -c SHA256SUMS)
 (cd "$base/bundle" && sha256sum --strict -c SHA256SUMS)
@@ -30,10 +30,13 @@ patch --dry-run --batch -R --fuzz=0 -s -p1 -d "$d/fc" -i "$v/firecracker.patch"
 bash "$v/build.sh" firecracker
 cp "$d/fc/build/cargo_target/x86_64-unknown-linux-musl/release/firecracker" "$b/"
 cp "$mods/"*.ko "$b/modules/"
-cp "$base/bundle/"{configure.py,vmlinux,guest.config,pvcopyd,pvcopyd-fleet,metal-probe} "$b/"
+cp "$base/bundle/"{configure.py,vmlinux,guest.config,metal-probe} "$b/"
 cp "$v/"{e2_host,metal,handoff_bench,lab,nfs_bench,experiment_sources}.py "$b/"
-image=$(mktemp -d "$d/initrd.XXXXXXXX")
-trap 'rm -rf -- "$image"' EXIT
+tmp=$(mktemp -d "$(dirname "$b")/build-bundle.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+make -C "$repo/experiments/pv-demote" OUT="$tmp/pv" LDFLAGS=-static -j2 "$tmp/pv/pvcopyd" "$tmp/pv/pvcopyd-fleet"
+cp "$tmp/pv/"{pvcopyd,pvcopyd-fleet} "$b/"
+image=$(mktemp -d "$tmp/initrd.XXXXXXXX")
 mkdir -p "$image/"{bin,dev,sys,proc,tmp}
 install -m755 /bin/busybox "$image/bin/busybox"
 install -m755 "$v/guest-e2-init.sh" "$image/init"

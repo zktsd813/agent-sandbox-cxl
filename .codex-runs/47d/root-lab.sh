@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Claude's physical test entry. One controller owns both host changes and cleanup.
 set -euo pipefail
+local_cpus=${E2_LOCAL_CPUS:-9-15,73-79}
 if [[ ${1:-} != --bound ]]; then
-    exec nice -n 19 taskset -c 9-15,73-79 numactl --membind=0 bash "$0" --bound "$@"
+    exec nice -n 19 taskset -c "$local_cpus" numactl --membind=0 bash "$0" --bound "$@"
 fi
 shift
 stage=$1
@@ -14,12 +15,12 @@ export PYTHONDONTWRITEBYTECODE=1
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 bundle=${E2_BUNDLE:-/Serverless/agent-sandbox-cxl/wt47/47r/bundle}
 remote_bundle=${E2_PEER_BUNDLE:-/home/ijkim/agent-sandbox-cxl-metal/47r/bundle}
-root="/Serverless/agent-sandbox-cxl/wt47/47r/runs/$(date -u +%Y%m%dT%H%M%SZ)-$$-$stage"
+root="${E2_RUNS_ROOT:-/Serverless/agent-sandbox-cxl/wt47/47r/runs}/$(date -u +%Y%m%dT%H%M%SZ)-$$-$stage"
 remote_root="$(dirname "$remote_bundle")/runs/${root##*/}"
 locks=/home/ijkim/agent-sandbox-cxl-latest/.codex-runs
 exec 9<"$locks/lab.lock"; flock -x 9
 exec 8<"$locks/quiet.lock"; flock -x 8
-N=(nice -n 19 taskset -c 9-15,73-79 numactl --membind=0)
+N=(nice -n 19 taskset -c "$local_cpus" numactl --membind=0)
 peer_shell() {
     local cmd
     printf -v cmd '%q ' sudo -n nice -n 19 taskset -c 9-15,73-79 numactl --membind=0 bash -se -- "$@"
@@ -105,7 +106,7 @@ precheck() {
     if [[ $stage = two-host ]]; then
         awk -F: '/^(vendor_id|cpu family|model[[:space:]]*:|stepping|microcode)/ {print $1,$2}' /proc/cpuinfo | sort -u
         cat /sys/devices/system/cpu/smt/active
-        for m in {9..15} {73..79}; do
+        for m in $(python3 -c 'import os; print(*sorted(os.sched_getaffinity(0)))'); do
             cat "/sys/devices/system/cpu/cpu$m/topology/"{physical_package_id,core_id}
         done
     fi

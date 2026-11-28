@@ -1,8 +1,157 @@
 /* Exercise real validation/completion code without opening a device. */
+#define PVCOPY_TEST
+#define DSA_SYSFS "/dev/null/no-idxd"
 #define main daemon_main
 #include "pvcopyd.c"
 #undef main
 #include <assert.h>
+
+/* Replace only MOVDIR64B. Execute the data writes, including the completed
+ * prefix/suffix, and publish the same parent/leaf records the daemon polls. */
+static struct {
+    unsigned status, faults, progress, singles, parents;
+    bool reverse, timeout_parent;
+    uint64_t next_src, next_dst;
+    unsigned remaining;
+} fake;
+
+static void fake_leaf(struct dsa_hw_desc *d, bool fail)
+{
+    struct dsa_completion_record *r = (void *)(uintptr_t)d->completion_addr;
+    unsigned n = fail ? fake.progress : d->xfer_size;
+    unsigned off = fail && fake.reverse ? d->xfer_size-n : 0;
+    if (d->opcode == DSA_OPCODE_MEMMOVE)
+        memcpy((void *)(uintptr_t)(d->dst_addr+off), (void *)(uintptr_t)(d->src_addr+off), n);
+    else if (d->opcode == DSA_OPCODE_MEMFILL) memset((void *)(uintptr_t)d->dst_addr, 0, n);
+    if (fail) {
+        fake.faults--;
+        unsigned advance = fake.reverse ? 0 : n;
+        fake.next_src = d->src_addr ? d->src_addr+advance : 0;
+        fake.next_dst = d->dst_addr+advance;
+        fake.remaining = d->xfer_size-n;
+        r->bytes_completed = n;
+        r->result = fake.reverse;
+        r->fault_addr = fake.next_dst + (fake.reverse ? fake.remaining-1 : 0);
+        r->status = fake.status;
+    } else r->status = DSA_COMP_SUCCESS;
+}
+static void submit_desc(struct dsa_hw_desc *d)
+{
+    if (d->opcode != DSA_OPCODE_BATCH) {
+        assert(d->src_addr == fake.next_src && d->dst_addr == fake.next_dst && d->xfer_size == fake.remaining);
+        fake.singles++;
+        fake_leaf(d, fake.faults != 0);
+        return;
+    }
+    fake.parents++;
+    struct dsa_completion_record *p = (void *)(uintptr_t)d->completion_addr;
+    struct dsa_hw_desc *list = (void *)(uintptr_t)d->desc_list_addr;
+    p->status = DSA_COMP_SUCCESS;
+    for (unsigned j = 0; j < d->desc_count; j++) {
+        if (fake.timeout_parent && j == 1) { p->status = 0; break; }
+        bool fail = fake.faults && j == 1 && list[j].opcode != DSA_OPCODE_NOOP;
+        if (fail && fake.status == DSA_COMP_BATCH_PAGE_FAULT) {
+            p->fault_addr = (uintptr_t)&list[j];
+            p->status = fake.status;
+            fake.faults--;
+            fake.next_src = list[j].src_addr; fake.next_dst = list[j].dst_addr;
+            fake.remaining = list[j].xfer_size;
+            break;
+        }
+        fake_leaf(&list[j], fail);
+        if (fail) p->status = DSA_COMP_BATCH_FAIL;
+        p->bytes_completed++;
+    }
+}
+
+static void test_partial_copy(void)
+{
+    enum { len = 2 * PVCP_PAGE };
+    unsigned char *mem = mmap(NULL, 4*len, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(mem != MAP_FAILED);
+    for (unsigned i = 0; i < 2*len; i++) mem[i] = (i % 251)+1;
+    assert(!mprotect(mem, 2*len, PROT_READ)); /* touching either source for write fails */
+    struct vm a = {.cid=31, .generation=3, .id_json="\"A\"", .nmap=2,
+        .maps={{.ptr=mem,.len=len,.backing="memfd"},
+               {.ptr=mem+2*len,.len=len,.backing="memfd",.gpa=len,.node=1}}};
+    struct vm b = {.cid=32, .generation=7, .id_json="\"B\"", .nmap=2,
+        .maps={{.ptr=mem+len,.len=len,.backing="memfd"},
+               {.ptr=mem+3*len,.len=len,.backing="memfd",.gpa=len,.node=1}}};
+    void *src[] = {mem, mem+len}, *dst[] = {mem+2*len, mem+3*len};
+    struct pvcp_entry e[] = {{.len=len},{.len=len}};
+    q.fd = open("/dev/null", O_RDONLY); /* ordinary fd for the close/drain path */
+    assert(q.fd >= 0 && allocate_queue(&q, 2, 1));
+    wq = "/dev/null";
+    logfile = tmpfile(); assert(logfile);
+    dsa_broken = false;
+    struct { unsigned status, faults, progress; bool reverse, fill; unsigned retries; bool fallback; } cases[] = {
+        {DSA_COMP_PAGE_FAULT_NOBOF | DSA_COMP_STATUS_WRITE, 2, 117, false, false, 2, false},
+        {DSA_COMP_PAGE_FAULT_IR, 1, 93, true, false, 1, false},
+        {DSA_COMP_PAGE_FAULT_NOBOF, 1, len, false, false, 0, false},
+        {DSA_COMP_PAGE_FAULT_NOBOF, 1, 51, false, true, 1, false},
+        {DSA_COMP_BATCH_PAGE_FAULT, 1, 0, false, false, 1, false},
+        {DSA_COMP_PAGE_FAULT_NOBOF, 10, 0, false, false, DSA_MAX_RETRIES, true},
+        {DSA_COMP_BAD_OPCODE, 1, 0, false, false, 0, true},
+        {0, 0, 0, false, false, 0, false}, /* next request still uses DSA */
+    };
+    for (unsigned k = 0; k < sizeof(cases)/sizeof(cases[0]); k++) {
+        typeof(cases[0]) c = cases[k];
+        fake = (typeof(fake)){.status=c.status,.faults=c.faults,.progress=c.progress,.reverse=c.reverse};
+        src[1] = c.fill ? NULL : mem+len;
+        memset(dst[0], 0xe7, 2*len);
+        struct copy_owner aa = {.vm=&a,.seq=80}, bb = {.vm=&b,.seq=81};
+        struct copy_owner *owners[] = {&aa,&bb};
+        struct batch_stats stats = {0};
+        uint64_t wait = 0;
+        assert(run_dsa(src,dst,e,2,&wait,&stats,owners));
+        assert(fake.parents == 1 && fake.singles == c.retries && bb.retries == c.retries);
+        assert(wait && !aa.error && !aa.fallback && !bb.error && bb.fallback == c.fallback);
+        assert(!memcmp(src[0],dst[0],len));
+        if (c.fill) { for (unsigned i=0; i<len; i++) assert(!mem[3*len+i]); }
+        else assert(!memcmp(src[1],dst[1],len));
+        assert(!dsa_broken && !dsa_disables);
+    }
+    struct copy_owner aa = {.vm=&a}, bb = {.vm=&b};
+    struct copy_owner *owners[] = {&aa,&bb};
+    struct batch_stats stats = {0};
+    uint64_t wait = 0;
+    for (unsigned target = 0; target < 2; target++) {
+        void *bad = target ? dst[1] : src[1];
+        assert(!mprotect(bad, len, target ? PROT_READ : PROT_NONE));
+        fake = (typeof(fake)){.status=DSA_COMP_PAGE_FAULT_NOBOF,.faults=1};
+        assert(run_dsa(src,dst,e,2,&wait,&stats,owners));
+        assert(bb.error == EFAULT && !aa.error && !bb.fallback && !fake.singles && !dsa_broken);
+        bb.error = 0;
+        assert(!mprotect(bad, len, target ? PROT_READ|PROT_WRITE : PROT_READ));
+    }
+    /* A stalled parent gets drained. Only the unfinished leaf needs the CPU. */
+    uint64_t saved_timeout = timeout_ns;
+    timeout_ns = 5000000;
+    fake = (typeof(fake)){.timeout_parent=true};
+    memset(dst[1],0,len);
+    assert(run_dsa(src,dst,e,2,&wait,&stats,owners));
+    assert(q.fd < 0 && !dsa_broken && !dsa_disables && !aa.fallback && bb.fallback && !memcmp(src[1],dst[1],len));
+    timeout_ns = saved_timeout;
+    q.fd = open("/dev/null", O_RDONLY);
+    assert(q.fd >= 0 && allocate_queue(&q, 2, 1));
+    fake = (typeof(fake)){.status=DSA_COMP_HW_ERR1,.faults=1};
+    bb.fallback = false;
+    assert(run_dsa(src,dst,e,2,&wait,&stats,owners));
+    assert(q.fd < 0 && dsa_broken && dsa_disables == 1 && !aa.fallback && bb.fallback);
+    assert(!run_dsa(src,dst,e,2,&wait,&stats,owners) && dsa_disables == 1);
+    dsa_broken = false; dsa_disables = 0;
+    wq = "/dev/null/missing-wq"; /* ENOTDIR is a configuration error, not device loss */
+    assert(!run_dsa(src,dst,e,2,&wait,&stats,owners) && !dsa_broken);
+    wq = "/nonexistent-pvcp-test-wq";
+    assert(!run_dsa(src,dst,e,2,&wait,&stats,owners) && dsa_broken && dsa_disables == 1);
+    char *line = NULL; size_t cap = 0;
+    rewind(logfile);
+    assert(getline(&line,&cap,logfile) > 0 && strstr(line,"\"leaf_status_raw\":131") &&
+           strstr(line,"\"bytes_completed\":117") && strstr(line,"\"vm\":\"B\"") &&
+           strstr(line,"\"generation\":7") && strstr(line,"\"fault_mapping\":{\"map\":1"));
+    free(line); fclose(logfile); logfile = NULL;
+    munmap(mem,4*len);
+}
 
 static void complete_batch(struct queue *queue, unsigned slot)
 {
@@ -77,10 +226,10 @@ static void test_batches(void)
     assert(next_batch(&queue, 1, entries, 2049, &stats));
     queue.batches[1].done.r.status = DSA_COMP_SUCCESS;
     queue.batches[1].done.r.bytes_completed = 1023;
-    assert(reap_batches(&queue) == -1 && queue.next_entry == 2048);
+    assert(reap_batches(&queue) == -2 && queue.next_entry == 2048);
     queue.batches[1].done.r.bytes_completed = 1024;
     queue.completed[1024].r.status = DSA_COMP_PAGE_FAULT_NOBOF;
-    assert(reap_batches(&queue) == -1 && queue.inflight == 2);
+    assert(reap_batches(&queue) == -2 && queue.inflight == 2);
     free_queue_storage(&queue);
     /* A one-slot WQ and a smaller/non-power-of-two leaf limit must refill
      * repeatedly without exceeding either sysfs limit, including a final NOOP. */
@@ -283,7 +432,7 @@ int main(void)
     b->done.r.status = DSA_COMP_BATCH_FAIL;
     assert(batch_state(b, q.completed) == -1);
     free_queue_storage(&q);
-    test_batches(); test_validation(); test_dsa_population_gate();
+    test_batches(); test_validation(); test_dsa_population_gate(); test_partial_copy();
     struct balloon_node node = {.free_pages = 12, .held_pages = UINT64_MAX - 2,
         .rule_pages = 3, .mode = TARGET_HEADROOM};
     assert(node_target(&node) == UINT64_MAX);
@@ -296,6 +445,6 @@ int main(void)
     assert(now(CLOCK_MONOTONIC) - start >= 1000000);
     free(work.src); free(work.dst); free(work.ranges);
     puts("core: wire, map, NT copy, drained fallback, overlap equivalence, DSA split/refill/records, "
-         "prefault before submission, headroom, sleep PASS");
+         "partial retries, request isolation, WQ faults, prefault before submission, headroom, sleep PASS");
     return 0;
 }

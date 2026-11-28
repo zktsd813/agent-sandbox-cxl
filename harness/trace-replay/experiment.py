@@ -1438,7 +1438,8 @@ def fc_experiment(argv):
         for role in physical:
             bundle = a.bundle.resolve() if role=='A' else a.peer_bundle
             out = (a.out if role=='A' else a.peer_out) / ('agent-'+role)
-            argv = ['nice','-n','19','taskset','-c','9-15,73-79','numactl','--membind=0',
+            cpus = os.environ.get('E2_LOCAL_CPUS','9-15,73-79') if role=='A' else '9-15,73-79'
+            argv = ['nice','-n','19','taskset','-c',cpus,'numactl','--membind=0',
                     'python3','-B',bundle/'e2_host.py','--bundle',bundle,'--out',out,
                     '--method',a.method,'--generation',generation,'--capacity',a.pool_mib<<20,
                     '--vms',a.vms,'--io-engine',a.io_engine,'--engine',a.engine]
