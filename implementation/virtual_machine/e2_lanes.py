@@ -1,0 +1,131 @@
+"""Take an HPA-selected DAX window through prepare and restore under the two-host lab locks."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+
+DAX = Path("/sys/bus/dax")
+MEM = Path("/sys/devices/system/memory")
+MODULES = Path("/sys/module")
+LANE = 2 << 30
+
+
+def number(path):
+    return int(path.read_text().strip(), 0)
+
+
+def inspect(name):
+    dev = DAX/"devices"/name
+    start, size = number(dev/"resource"), number(dev/"size")
+    ranges = sorted((number(m/"page_offset") * 4096, number(m/"start"), number(m/"end"))
+                    for m in dev.glob("mapping[0-9]*"))
+    pos = 0
+    for off, lo, hi in ranges:
+        if off != pos or lo != start + pos or hi < lo:
+            raise ValueError(f"{name} has a discontinuous HPA mapping")
+        pos += hi + 1 - lo
+    if size != LANE or pos != size:
+        raise ValueError(f"{name} size or physical coverage differs from 2 GiB")
+    driver = (dev/"driver").resolve().name if (dev/"driver").is_symlink() else None
+    block = int((MEM/"block_size_bytes").read_text(), 16)
+    states = {}
+    for i in range(start//block, (start+size-1)//block+1):
+        state = MEM/f"memory{i}/state"
+        if state.exists():
+            states[str(i)] = state.read_text().strip()
+    return dict(name=name, start=start, size=size, driver=driver, align=number(dev/"align"), blocks=states)
+
+
+def idle(row):
+    if any(state != "offline" for state in row["blocks"].values()):
+        raise ValueError(f"{row['name']} contains online memory: {row['blocks']}")
+    if row["driver"] == "device_dax":
+        dev = Path("/dev")/row["name"]
+        result = subprocess.run(["fuser","-v",dev], capture_output=True)
+        if not dev.is_char_device() or result.returncode != 1 or result.stdout or result.stderr:
+            raise ValueError(f"{dev} is in use or unreadable")
+
+
+def snapshot(start, mib, path):
+    n = (mib + 2047)//2048
+    devices = {}
+    for dev in (DAX/"devices").glob("dax*.*"):
+        base = number(dev/"resource")
+        if start <= base < start + (n+1)*LANE:
+            if base in devices:
+                raise ValueError(f"duplicate lane HPA {base:#x}")
+            devices[base] = dev.name
+    rows = [inspect(devices[start+i*LANE]) for i in range(n+1)]
+    for r in rows:
+        idle(r)
+        if r["driver"] not in ("kmem","device_dax"):
+            raise ValueError(f"unbound or unknown driver for {r['name']}")
+        if r["driver"] == "kmem" and (MEM/"auto_online_blocks").read_text().strip() != "offline":
+            raise ValueError("kernel auto-online would prevent restoring offline kmem")
+    path.parent.mkdir(parents=True,exist_ok=True)
+    with path.open("x") as f:
+        json.dump(rows,f,indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    return rows
+
+
+def configure(row, driver, align):
+    name = row["name"]
+    before = inspect(name)
+    if (before["start"],before["size"]) != (row["start"],row["size"]):
+        raise ValueError(f"{name} changed physical window")
+    idle(before)
+    if before["driver"] == driver and before["align"] == align:
+        return
+    dev = DAX/"devices"/name
+    if before["driver"] == "kmem":
+        subprocess.run(["daxctl","reconfigure-device","--mode=devdax",name],check=True)
+    elif before["driver"] not in (None,"device_dax"):
+        raise ValueError(f"{name} has unexpected driver")
+    if number(dev/"align") != align:
+        if (dev/"driver").is_symlink():
+            (dev/"driver/unbind").write_text(name)
+        (dev/"align").write_text(str(align))
+    if not (dev/"driver").is_symlink():
+        (DAX/"drivers/device_dax/bind").write_text(name)
+    if driver == "kmem":
+        subprocess.run(["daxctl","reconfigure-device","--mode=system-ram","--no-online",name],check=True)
+    after = inspect(name)
+    idle(after)
+    if (after["driver"],after["align"]) != (driver,align):
+        raise ValueError(f"{name} reconfigure failed: {after}")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("action", choices=["snapshot","prepare","restore"])
+    p.add_argument("state", type=Path)
+    p.add_argument("--base",type=lambda s:int(s,0),default=0x3900000000)
+    p.add_argument("--data-mib",type=int,default=23808)
+    args=p.parse_args()
+    if any((MODULES/m).exists() for m in ("e2pool","pool_memory_module")):
+        p.error("a pool mapper owns a DAX range")
+    if args.action == "snapshot":
+        if args.data_mib <= 0 or args.base % LANE:
+            p.error("invalid data size or base HPA")
+        rows=snapshot(args.base,args.data_mib,args.state)
+        print(",".join(r["name"] for r in rows[:-1]),rows[-1]["name"])
+        return
+    rows=json.loads(args.state.read_text())
+    if args.action=="prepare":
+        for row in rows: configure(row,"device_dax",4096)
+    else:
+        errors=[]
+        for row in reversed(rows):
+            try:
+                configure(row,row["driver"],row["align"])
+                if inspect(row["name"]) != row: raise ValueError("snapshot differs")
+            except (OSError,ValueError,subprocess.CalledProcessError) as e:
+                errors.append(f"{row['name']}: {e}")
+        if errors: raise RuntimeError("\n".join(errors))
+
+
+if __name__=="__main__":
+    main()

@@ -78,3 +78,20 @@ with tempfile.TemporaryDirectory() as tmp:
     (device/'mapping1/start').write_text(hex(0x100002000))
     assert subprocess.run(['bash','-e'],input=code,text=True,capture_output=True).returncode!=0
 print('Contiguous device mappings accepted and disjoint HPA rejected')
+
+lookup=script[script.index('module_dir() {'):script.index('precheck() {')]
+with tempfile.TemporaryDirectory() as tmp:
+    bundle=Path(tmp)
+    niagara='6.6.0-rc6-niagara-lreclaim-20260923'
+    roam='6.6.0-rc6-roam-20261127'
+    for release in (niagara,roam):
+        mods=bundle/'modules'/release
+        mods.mkdir(parents=True)
+        (mods/'SHA256SUMS').write_text('fixture')
+    for hosts in ((niagara,roam),(roam,roam)):
+        for release in hosts:
+            want=bundle/'modules'/release
+            result=subprocess.check_output(['bash','-ec',lookup+'\nuname() { echo "$release"; }\nmodule_dir "$1"','bash',bundle],
+                                           env=dict(release=release),text=True)
+            assert Path(result.strip())==want
+print('Mixed Niagara/Roam and Roam/Roam each select the local release')

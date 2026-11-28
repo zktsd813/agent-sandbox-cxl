@@ -2,7 +2,7 @@
 # Ordinary-file build. E2_KERNEL_HOST optionally supplies read-only rsync inputs.
 set -euo pipefail
 if [[ ${1:-} != --bound ]]; then
-    exec nice -n 19 taskset -c 9-15,73-79 numactl --membind=0 bash "$0" --bound "$@"
+    exec python3 "$(dirname "$0")/../../implementation/virtual_machine/e2_cpus.py" bash "$0" --bound "$@"
 fi
 shift
 repo=$(cd "$(dirname "$0")/../.." && pwd)
@@ -10,7 +10,7 @@ v=$repo/implementation/virtual_machine
 release=${1:-$(uname -r)}
 host_src=${2:-/Serverless/Niagara-serverless/.work/kernel-l-page-source}
 host_build=${3:-/Serverless/Niagara-serverless/.work/kernel-l-page-build}
-area=${E2_BUILD_ROOT:-/Serverless/agent-sandbox-cxl/wt47/47r}
+area=${E2_BUILD_ROOT:-/Serverless/agent-sandbox-cxl/wt48/48}
 prefix=${E2_KERNEL_HOST:+$E2_KERNEL_HOST:}
 mkdir -p "$area"
 work=$(mktemp -d "$area/kmod-$release.XXXXXXXX")
