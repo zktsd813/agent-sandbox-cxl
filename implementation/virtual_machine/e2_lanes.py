@@ -57,12 +57,6 @@ def snapshot(start, mib, path):
                 raise ValueError(f"duplicate lane HPA {base:#x}")
             devices[base] = dev.name
     rows = [inspect(devices[start+i*LANE]) for i in range(n+1)]
-    for r in rows:
-        idle(r)
-        if r["driver"] not in ("kmem","device_dax"):
-            raise ValueError(f"unbound or unknown driver for {r['name']}")
-        if r["driver"] == "kmem" and (MEM/"auto_online_blocks").read_text().strip() != "offline":
-            raise ValueError("kernel auto-online would prevent restoring offline kmem")
     path.parent.mkdir(parents=True,exist_ok=True)
     with path.open("x") as f:
         json.dump(rows,f,indent=2)
@@ -71,12 +65,28 @@ def snapshot(start, mib, path):
     return rows
 
 
+def current(row):
+    live = inspect(row["name"])
+    if (live["start"], live["size"]) != (row["start"], row["size"]):
+        raise ValueError(f"{row['name']} changed physical window")
+    idle(live)
+    return live
+
+
+def admit(rows, restoring=False):
+    for r in rows:
+        live = current(r)
+        if not restoring and live != r:
+            raise ValueError(f"{r['name']} changed since snapshot")
+        if r["driver"] not in ("kmem","device_dax"):
+            raise ValueError(f"unbound or unknown driver for {r['name']}")
+        if r["driver"] == "kmem" and (MEM/"auto_online_blocks").read_text().strip() != "offline":
+            raise ValueError("kernel auto-online would prevent restoring offline kmem")
+
+
 def configure(row, driver, align):
     name = row["name"]
-    before = inspect(name)
-    if (before["start"],before["size"]) != (row["start"],row["size"]):
-        raise ValueError(f"{name} changed physical window")
-    idle(before)
+    before = current(row)
     if before["driver"] == driver and before["align"] == align:
         return
     dev = DAX/"devices"/name
@@ -100,7 +110,7 @@ def configure(row, driver, align):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=["snapshot","prepare","restore"])
+    p.add_argument("action", choices=["snapshot","check","prepare","check-restore","restore"])
     p.add_argument("state", type=Path)
     p.add_argument("--base",type=lambda s:int(s,0),default=0x3900000000)
     p.add_argument("--data-mib",type=int,default=23808)
@@ -114,9 +124,11 @@ def main():
         print(",".join(r["name"] for r in rows[:-1]),rows[-1]["name"])
         return
     rows=json.loads(args.state.read_text())
-    if args.action=="prepare":
-        for row in rows: configure(row,"device_dax",4096)
-    else:
+    admit(rows, restoring=args.action in ("check-restore", "restore"))
+    if args.action == "prepare":
+        for row in rows:
+            configure(row, "device_dax", 4096)
+    elif args.action == "restore":
         errors=[]
         for row in reversed(rows):
             try:

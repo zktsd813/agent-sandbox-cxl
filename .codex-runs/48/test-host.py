@@ -4,12 +4,14 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]/"implementation/virtual_machine"))
 import e2_lanes as lanes
 from e2_cpus import cpu_ids, select
+from e2pool.configure import Config
 
 
 class HostTest(unittest.TestCase):
@@ -26,6 +28,41 @@ class HostTest(unittest.TestCase):
                 select(node, up, {3}, "9")
         with self.assertRaises(ValueError):
             select(node, cpu_ids("0-63"), node, "73-79")
+
+    def test_shared_engine_wqs_restore(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            def attr(name, key, value):
+                dev = root/"devices"/name
+                dev.mkdir(parents=True, exist_ok=True)
+                (dev/key).write_text(str(value))
+            for key, value in dict(state="disabled", numa_node=0, pasid_enabled=1,
+                                   max_work_queues_size=128, max_transfer_size=2**31, max_batch_size=1024).items():
+                attr("dsa0", key, value)
+            for i in range(8):
+                for key, value in dict(state="disabled", clients=0, group_id=-1, size=0, name="",
+                                       type="none", driver_name="", mode="shared").items():
+                    attr(f"wq0.{i}", key, value)
+            for i in range(4):
+                attr(f"engine0.{i}", "group_id", -1)
+            config = Config(SimpleNamespace(sysfs=td, state_file=root/"state.json", dry_run=False,
+                                            wqs=2, engines=1, scrub_wq=True, size=32, priority=10, bof=1))
+            before = config.snapshot()
+            write = config.write
+            def sysfs_write(key, value):
+                (root/key).parent.mkdir(parents=True, exist_ok=True)
+                write(key, value)
+                if key.startswith("drivers/"):
+                    attr(value, "state", "enabled" if key.endswith("/bind") else "disabled")
+            with patch.object(config, "write", sysfs_write):
+                config.setup()
+                self.assertEqual(config.read("devices/wq0.0/driver_name"), "user")
+                self.assertEqual(config.read("devices/wq0.1/driver_name"), "dmaengine")
+                self.assertEqual(config.read("devices/wq0.1/group_id"), config.read("devices/wq0.0/group_id"))
+                self.assertEqual(config.plan[-1], {"path":"drivers/dmaengine/bind", "value":"wq0.1"})
+                config.reset()
+            self.assertFalse(config.state.exists())
+            self.assertEqual(config.snapshot(), before)
 
     def test_lanes(self):
         base = 0x3900000000
@@ -77,9 +114,11 @@ class HostTest(unittest.TestCase):
                   patch.object(lanes.subprocess, "run", run)):
                 block = mem/f"memory{base//lanes.LANE + 12}"/"state"
                 block.write_text("online")
+                rejected = root/"refused.json"
+                refused = lanes.snapshot(base, 23808, rejected)
+                self.assertEqual(json.loads(rejected.read_text()), refused)
                 with self.assertRaisesRegex(ValueError, "online memory"):
-                    lanes.snapshot(base, 23808, state)
-                self.assertFalse(state.exists())
+                    lanes.admit(refused)
                 block.write_text("offline")
                 before = lanes.snapshot(base, 23808, state)
                 self.assertEqual(len(before), 13)
@@ -87,8 +126,17 @@ class HostTest(unittest.TestCase):
                 def action(name):
                     with patch.object(sys, "argv", ["e2_lanes.py", name, str(state)]):
                         lanes.main()
+                block.write_text("online")
+                with self.assertRaisesRegex(ValueError, "online memory"):
+                    action("prepare")
+                with self.assertRaisesRegex(ValueError, "online memory"):
+                    action("check-restore")
+                self.assertEqual(lanes.inspect(before[6]["name"]), before[6])
+                block.write_text("offline")
+                action("check")
                 # Restore an interrupted preparation, then run the full lifecycle.
                 lanes.configure(before[-1], "device_dax", 4096)
+                action("check-restore")
                 action("restore")
                 action("prepare")
                 for r in before:

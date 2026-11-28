@@ -209,6 +209,7 @@ setup() {
             fi
         fi
         insmod "$mods/e2pool.ko" base="$base" bytes="$bytes" first="$first" count="$count" lock_stats=1 scrub_device="$scrub_bdf"
+        test "$(cat /sys/module/e2pool/srcversion)" = "$(modinfo -F srcversion "$mods/e2pool.ko")"
     fi
 }
 restore() {
@@ -325,16 +326,22 @@ if [[ $stage == scrub && $scrub_engine == cpu ]]; then engine=cpu; fi
 lanes_touched=0
 seed=$(( (RANDOM<<16) | RANDOM | 1 ))
 cleanup() {
-    local rc=$? role
+    local rc=$? role restored=1
     trap - EXIT HUP INT TERM
     set +e
     for role in "${roles[@]}"; do
-        on_host "$role" restore >"$root/restore-$role.log" 2>&1 || rc=1
+        on_host "$role" restore >"$root/restore-$role.log" 2>&1 || { restored=0; rc=1; }
     done
-    if ((lanes_touched)); then
-        for role in B A; do
-            lane_action "$role" restore >>"$root/restore-lanes-$role.log" 2>&1 || rc=1
+    if ((lanes_touched && restored)); then
+        # Neither peer may still be using the HPA when the first host binds kmem.
+        for role in A B; do
+            lane_action "$role" check-restore >>"$root/restore-lanes-$role.log" 2>&1 || { restored=0; rc=1; }
         done
+        if ((restored)); then
+            for role in B A; do
+                lane_action "$role" restore >>"$root/restore-lanes-$role.log" 2>&1 || { rc=1; break; }
+            done
+        fi
     fi
     if ((peer_locked)); then
         exec {peer_lock_input}>&-
@@ -357,6 +364,8 @@ if ((peer_locked)); then
     b_lanes=$(lane_action B snapshot)
     read -r data meta <<< "$a_lanes"
     read -r peer_data peer_meta <<< "$b_lanes"
+    lane_action A check
+    lane_action B check
     lanes_touched=1
     lane_action A prepare
     lane_action B prepare
