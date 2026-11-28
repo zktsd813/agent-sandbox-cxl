@@ -11,7 +11,7 @@ pv=$repo/experiments/pv-demote
 b=$d/bundle
 mkdir -p "$b"
 bash "$repo/.codex-runs/47d/build-guest.sh"
-bash "$repo/.codex-runs/48/build-modules.sh" 6.6.0-rc6-niagara-lreclaim-20260923 6.6.0-rc6-roam-20261127
+bash "$repo/.codex-runs/48/build-modules.sh" 6.6.0-rc6-niagara-lreclaim-20260923 6.6.0-rc6-roam-20261127 6.6.0-rc6-roam-20261128
 # Reuse the reviewed FC binary only for a byte-identical patch and verified artifact.
 git -C "$repo" show 29e1685:implementation/virtual_machine/firecracker.patch | cmp - "$v/firecracker.patch"
 (cd "$prev/bundle" && awk '$2=="./firecracker" || $2=="./metal-probe"' SHA256SUMS | sha256sum --strict -c -)
