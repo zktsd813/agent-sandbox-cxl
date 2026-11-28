@@ -13,7 +13,7 @@ mkdir -p "$b"
 bash "$repo/.codex-runs/47d/build-guest.sh"
 bash "$repo/.codex-runs/48/build-modules.sh" 6.6.0-rc6-niagara-lreclaim-20260923 6.6.0-rc6-roam-20261127
 # Reuse the reviewed FC binary only for a byte-identical patch and verified artifact.
-cmp "$v/firecracker.patch" "$repo/../47r/implementation/virtual_machine/firecracker.patch"
+git -C "$repo" show 29e1685:implementation/virtual_machine/firecracker.patch | cmp - "$v/firecracker.patch"
 (cd "$prev/bundle" && awk '$2=="./firecracker" || $2=="./metal-probe"' SHA256SUMS | sha256sum --strict -c -)
 cp "$prev/bundle/"{firecracker,metal-probe} "$b/"
 mkdir -p "$d/native"

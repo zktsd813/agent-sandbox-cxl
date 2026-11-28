@@ -1647,21 +1647,16 @@ def fc_experiment(argv):
             for name,events in receipts[p].items():
                 if name=='engine_bytes':
                     continue
-                if name=='standalone':
-                    counters['copy_bytes']+=events['request']
-                    counters['discard_bytes']+=events['discard']
-                    counters['errors']+=events['errors']
-                else:
-                    for e in events:
-                        if e['event'] in ('E2_EXPORT','E2_IMPORT'):
-                            d=e['data']
-                            key=(name.split('-')[0], d['epoch'])
-                            roots=exports if e['event']=='E2_EXPORT' else imports
-                            if key in roots or not d['ept_root'] or not d['present_leaves']:
-                                raise RuntimeError('duplicate epoch or empty shared EPT proof')
-                            roots[key]=(d['ept_root'],d['present_leaves'])
-                    intervals.extend(e['data']['reply']['stats'] for e in events
-                                     if e['event']=='E2_DAEMON' and e['data']['op']=='unregister')
+                for e in events:
+                    if e['event'] in ('E2_EXPORT','E2_IMPORT'):
+                        d=e['data']
+                        key=(name.split('-')[0], d['epoch'])
+                        roots=exports if e['event']=='E2_EXPORT' else imports
+                        if key in roots or not d['ept_root'] or not d['present_leaves']:
+                            raise RuntimeError('duplicate epoch or empty shared EPT proof')
+                        roots[key]=(d['ept_root'],d['present_leaves'])
+                intervals.extend(e['data']['reply']['stats'] for e in events
+                                 if e['event']=='E2_DAEMON' and e['data']['op']=='unregister')
             for interval in intervals:
                 for key in counters: counters[key]+=interval[key]
         local_proofs={}
