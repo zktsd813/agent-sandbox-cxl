@@ -414,7 +414,9 @@ class Host:
                 rows = [json.loads(x) for x in log.read_text().splitlines()]
                 receipts['standalone'] = {kind:sum(x.get('bytes',0) for x in rows
                     if x.get('kind') == kind and x.get('status') == 0) for kind in ('request','discard')}
-                receipts['standalone']['errors']=sum(bool(x.get('status',0)) for x in rows)
+                # Control replies carry status "ok"/"error"; data requests carry an int status.
+                receipts['standalone']['errors']=sum((x.get('status') not in (0,'ok')) for x in rows
+                    if 'status' in x)
             else:
                 counts={'cpu':0,'dsa':0}
                 with (self.out/'pv.jsonl').open() as stream:
