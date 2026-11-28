@@ -7,6 +7,8 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 mount -t tmpfs tmpfs /tmp
+# Kernel messages on the serial console can split the E2_* lines the host parses.
+echo 1 > /proc/sys/kernel/printk
 if grep -qw fc_rootfs=1 /proc/cmdline; then
     for i in $(seq 100); do [ -b /dev/vda ] && break; sleep .1; done
     test -b /dev/vda
