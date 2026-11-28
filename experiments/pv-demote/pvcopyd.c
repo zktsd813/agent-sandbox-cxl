@@ -78,7 +78,7 @@ struct queue {
 /* fd -1 denotes a daemon virtual address. Other intervals are file offsets
  * on the canonical backend fd, even across several FlatView slices. */
 /* One copy thread: reuse validation storage across clients/requests. */
-static struct { void **src, **dst; struct interval *ranges; } work;
+static struct { void **src, **dst; struct interval *ranges; struct copy_owner **owners; } work;
 _Static_assert(sizeof(struct dsa_hw_desc) == 64, "DSA descriptor ABI");
 _Static_assert(sizeof(struct dsa_completion_record) == 32, "DSA completion ABI");
 _Static_assert(offsetof(struct dsa_completion_record, bytes_completed) == 4, "DSA completed count ABI");
@@ -90,6 +90,7 @@ static struct client clients[MAX_CLIENTS];
 static struct control_client controls[MAX_CLIENTS];
 static unsigned nvms, nlisten, max_entries = PVCP_MAX;
 static bool dsa, spin, dsa_broken, populate_all = true, eager_dsa_ready;
+static unsigned dsa_disables;
 static const char *wq;
 static uint64_t account_ms, account_cpu_ns;
 static int account_timer, shutdown_fd;
@@ -237,6 +238,20 @@ static void verify_proc_shared(const char *path, const struct mapping *m)
     free(line); fclose(f);
     if (!shared) die("proc fd map has no matching shared VMA; generate maps with pvmap.py");
 }
+const char *mapping_backing(int fd, bool dax)
+{
+    if (dax) return "devdax";
+    /* FC registers both ordinary memfds and the mapper's unlinked shmem file
+     * as regular files. memfd_create names have a separate /memfd: prefix. */
+    char path[64], name[128];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(path, name, sizeof(name)-1);
+    if (n >= 0) {
+        name[n] = 0;
+        if (!strcmp(name, "/fc-e2-ram (deleted)")) return "e2pool";
+    }
+    return "memfd";
+}
 static void register_map(struct vm *vm, const char *arg)
 {
     char *s = strdup(arg), *g, *len, *path, *offset;
@@ -259,6 +274,9 @@ static void register_map(struct vm *vm, const char *arg)
     if (fstat(fd, &st)) die("fstat map: %s", strerror(errno));
     if (S_ISREG(st.st_mode) && (uint64_t)st.st_size < m.offset + m.len) die("map exceeds file");
     m.dev = st.st_dev; m.inode = st.st_ino; m.first_map = vm->nmap;
+    m.backing = mapping_backing(fd, S_ISCHR(st.st_mode));
+    m.node = -1; /* standalone --map has no guest NUMA field */
+    vm->generation = 1;
     verify_proc_shared(path, &m);
     for (unsigned i = 0; i < vm->nmap; i++) {
         struct mapping *other = &vm->maps[i];
@@ -299,15 +317,15 @@ static bool attr(const char *base, const char *name, const char *expected)
     value[strcspn(value, "\n")] = 0;
     return ok && !strcmp(value, expected);
 }
-static uint64_t attr_number(const char *base, const char *name)
+static int64_t attr_number(const char *base, const char *name)
 {
     char path[256], value[128] = {0};
     snprintf(path, sizeof(path), "%s/%s", base, name);
     FILE *f = fopen(path, "r");
-    if (!f) return 0;
+    if (!f) return -1;
     bool ok = fgets(value, sizeof(value), f) != NULL;
     fclose(f);
-    return ok ? strtoull(value, NULL, 0) : 0;
+    return ok ? strtoll(value, NULL, 0) : -1;
 }
 static void *aligned_zero(size_t bytes)
 {
@@ -335,32 +353,64 @@ static bool allocate_queue(struct queue *queue, uint64_t max_batch, uint64_t dep
     free_queue_storage(queue);
     return false;
 }
-static void close_queue(void)
+static void drain_queue(void)
 {
     /* idxd release drains a dedicated user WQ. Keep descriptors, completion
      * records and guest mappings alive through close/unmap, then CPU fallback. */
     if (q.fd >= 0) { close(q.fd); q.fd = -1; }
     if (q.portal && q.portal != MAP_FAILED) munmap(q.portal, 4096);
     q.portal = NULL;
+}
+static void close_queue(void)
+{
+    drain_queue();
     free_queue_storage(&q);
+}
+#ifndef DSA_SYSFS
+#define DSA_SYSFS "/sys/bus/dsa/devices"
+#endif
+static char wq_sysfs[256];
+static void wq_event(const char *reason)
+{
+    char line[512];
+    snprintf(line, sizeof(line), "{\"kind\":\"dsa_wq\",\"t_ns\":%" PRIu64 ",\"wq\":\"%s\",\"reason\":\"%s\",\"block_on_fault\":%" PRId64
+             ",\"prs_disable\":%" PRId64 ",\"ats_disable\":%" PRId64 ",\"pasid_enabled\":%" PRId64 ",\"dsa_disables\":%u}",
+             now(CLOCK_MONOTONIC), wq, reason, attr_number(wq_sysfs,"block_on_fault"), attr_number(wq_sysfs,"prs_disable"),
+             attr_number(wq_sysfs,"ats_disable"), attr_number(DSA_SYSFS "/dsa0","pasid_enabled"), dsa_disables);
+    fprintf(stderr, "%s\n", line);
+    if (logfile) fprintf(logfile, "%s\n", line);
+}
+static void disable_dsa(const char *reason)
+{
+    if (dsa_broken) return;
+    dsa_broken = true;
+    dsa_disables++;
+    wq_event(reason);
+}
+static bool wq_lost(void)
+{
+    return attr(wq_sysfs, "state", "disabled") || attr(DSA_SYSFS "/dsa0","state","halted") ||
+           (access(wq, F_OK) < 0 && (errno == ENOENT || errno == ENODEV));
 }
 static bool open_queue(void)
 {
     unsigned a, b, c, d;
-    char base[256];
+    const char *base = wq_sysfs;
+    snprintf(wq_sysfs, sizeof(wq_sysfs), DSA_SYSFS "/%s", strrchr(wq, '/') ? strrchr(wq, '/')+1 : wq);
     if (!__get_cpuid_count(7, 0, &a, &b, &c, &d) || !(c & (1u << 28))) return false;
-    snprintf(base, sizeof(base), "/sys/bus/dsa/devices/%s", wq + 9);
-    const char *device = "/sys/bus/dsa/devices/dsa0";
+    const char *device = DSA_SYSFS "/dsa0";
     if (!attr(device, "numa_node", "0") || !attr(device, "state", "enabled") ||
         !attr(device, "pasid_enabled", "1") || !attr(base, "mode", "dedicated") ||
         !attr(base, "type", "user") || !attr(base, "state", "enabled") ||
         !attr(base, "group_id", "0") || !attr(base, "clients", "0") ||
         attr_number(base, "max_transfer_size") < CHUNK) return false;
-    if (!allocate_queue(&q, attr_number(base, "max_batch_size"), attr_number(base, "size"))) return false;
+    int64_t batch = attr_number(base, "max_batch_size"), depth = attr_number(base, "size");
+    if (batch < 2 || depth < 1 || !allocate_queue(&q, batch, depth)) return false;
     q.fd = open(wq, O_RDWR | O_CLOEXEC);
     if (q.fd < 0) { close_queue(); return false; }
     q.portal = mmap(NULL, 4096, PROT_WRITE, MAP_SHARED, q.fd, 0);
     if (q.portal == MAP_FAILED) { close_queue(); return false; }
+    wq_event("open");
     return true;
 }
 static void descriptor(struct dsa_hw_desc *desc, struct completion *completion,
@@ -438,7 +488,7 @@ static int reap_batches(struct queue *queue)
         struct batch *b = &queue->batches[i];
         if (!b->active) continue;
         int state = batch_state(b, queue->completed);
-        if (state < 0) return -1;
+        if (state < 0) return -(int)i - 1;
         if (state > 0) {
             b->active = false; queue->inflight--; queue->inflight_bytes -= b->bytes;
         }
@@ -455,28 +505,235 @@ static void sleep_ns(uint64_t ns)
     struct timespec t = {.tv_sec = ns / 1000000000, .tv_nsec = ns % 1000000000};
     while (nanosleep(&t, &t) && errno == EINTR) {}
 }
+#ifdef PVCOPY_TEST
+static void submit_desc(struct dsa_hw_desc *d);
+#else
+static void submit_desc(struct dsa_hw_desc *d)
+{
+    _mm_sfence();
+    __asm__ volatile("movdir64b (%0), %1" :: "r"(d), "r"(q.portal) : "memory");
+}
+#endif
+
+static void log_page(FILE *f, const struct mapping *m, uint64_t addr)
+{
+    uint64_t pte;
+    int fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    ssize_t n = pread(fd, &pte, sizeof(pte), (addr / PVCP_PAGE) * sizeof(pte));
+    close(fd);
+    if (n != sizeof(pte)) return;
+    fprintf(f, ",\"pte_present\":%s", pte >> 63 ? "true" : "false");
+    uint64_t pfn = pte & ((1ull << 55) - 1);
+    if (!(pte >> 63) || !pfn) return;
+    fprintf(f, ",\"pfn\":%" PRIu64, pfn);
+    if (strcmp(m->backing, "e2pool")) return;
+    const char *params = "/sys/module/e2pool/parameters";
+    int64_t base = attr_number(params,"base"), bytes = attr_number(params,"bytes");
+    if (base < 0 || bytes <= 0) return;
+    uint64_t delta = pfn * PVCP_PAGE - (uint64_t)base;
+    if (delta < (uint64_t)bytes) fprintf(f, ",\"home_slot\":%" PRIu64, delta / PVCP_PAGE);
+    else if (m->node == 0) fputs(",\"local_dram\":true", f);
+}
+static void log_address(FILE *f, const struct vm *vm, uint64_t addr)
+{
+    for (unsigned i = 0; vm && i < vm->nmap; i++) {
+        const struct mapping *m = &vm->maps[i];
+        uint64_t offset = addr - (uintptr_t)m->ptr;
+        if (offset >= m->len) continue;
+        fprintf(f, "{\"map\":%u,\"backing\":\"%s\",\"node\":%d,\"map_va\":%" PRIuPTR
+                ",\"map_len\":%" PRIu64 ",\"gpa\":%" PRIu64 ",\"fd_offset\":%" PRIu64
+                ",\"dev\":%ju,\"inode\":%ju", i, m->backing, m->node, (uintptr_t)m->ptr,
+                m->len, m->gpa+offset, m->offset+offset, (uintmax_t)m->dev, (uintmax_t)m->inode);
+        log_page(f, m, addr);
+        fputc('}', f);
+        return;
+    }
+    fputs("null", f);
+}
+
+/* Snapshot before touching buffers, resetting any record, or recycling its slot.
+ * A zero status has no valid payload (it may still be written on timeout). */
+static void log_fault(const struct batch *b, unsigned i, const struct copy_owner *owner,
+                      unsigned attempt, const char *action, int error)
+{
+    const struct dsa_hw_desc *d = &q.leaf[i];
+    const struct dsa_completion_record *p = &b->done.r, *r = &q.completed[i].r;
+    unsigned ps = __atomic_load_n(&p->status,__ATOMIC_ACQUIRE);
+    unsigned ls = __atomic_load_n(&r->status,__ATOMIC_ACQUIRE);
+    uint64_t pf = ps ? p->fault_addr : 0, lf = ls ? r->fault_addr : 0;
+    uint64_t fault = (ps & DSA_COMP_STATUS_MASK) == DSA_COMP_BATCH_PAGE_FAULT && !ls ? pf : lf;
+    const struct vm *vm = owner->vm;
+    char *line = NULL;
+    size_t size = 0;
+    FILE *f = open_memstream(&line, &size);
+    if (!f) die("DSA diagnostic buffer: %m");
+    fprintf(f, "{\"kind\":\"dsa_fault\",\"t_ns\":%" PRIu64 ",\"action\":\"%s\",\"attempt\":%u,\"errno\":%d,"
+            "\"vm\":%s,\"cid\":%u,\"generation\":%" PRIu64 ",\"seq\":%u,\"batch_first\":%u,\"batch_count\":%u,"
+            "\"batch_status\":%u,\"batch_status_raw\":%u,\"batch_result\":%u,\"batch_fault_info\":%u,"
+            "\"descs_completed\":%u,\"batch_fault_addr\":%" PRIu64 ",\"desc_list_addr\":%" PRIu64
+            ",\"leaf\":%u,\"completion_addr\":%" PRIu64 ",\"opcode\":%u,\"flags\":%u,\"leaf_status\":%u,"
+            "\"leaf_status_raw\":%u,\"result\":%u,\"fault_info\":%u,\"bytes_completed\":%u,\"fault_addr\":%" PRIu64
+            ",\"src\":%" PRIu64 ",\"dst\":%" PRIu64 ",\"len\":%u,\"src_mapping\":",
+            now(CLOCK_MONOTONIC), action, attempt, error, vm->id_json ? vm->id_json : "null", vm->cid,
+            vm->generation, owner->seq, b->first, b->count, ps & DSA_COMP_STATUS_MASK, ps,
+            ps ? p->result : 0, ps ? p->fault_info : 0, ps ? p->bytes_completed : 0, pf,
+            (uint64_t)b->top.desc_list_addr, i, (uint64_t)d->completion_addr, d->opcode, d->flags,
+            ls & DSA_COMP_STATUS_MASK, ls, ls ? r->result : 0, ls ? r->fault_info : 0,
+            ls ? r->bytes_completed : 0, fault, (uint64_t)d->src_addr, (uint64_t)d->dst_addr, d->xfer_size);
+    log_address(f, vm, d->src_addr);
+    fputs(",\"dst_mapping\":", f); log_address(f, vm, d->dst_addr);
+    fputs(",\"fault_mapping\":", f);
+    if (fault - b->top.desc_list_addr < b->count * sizeof(*d))
+        fputs("{\"backing\":\"descriptor_list\"}", f);
+    else if (fault - d->completion_addr < sizeof(*r) || fault - b->top.completion_addr < sizeof(*p))
+        fputs("{\"backing\":\"completion_record\"}", f);
+    else log_address(f, vm, fault);
+    fputs("}\n", f);
+    fclose(f);
+    fputs(line, stderr);
+    if (logfile) fputs(line, logfile);
+    free(line);
+}
+
+/* copy_from_user/copy_to_user through a private pipe take real CPU faults and
+ * return EFAULT on a dead mapping. Write each destination byte back unchanged. */
+static bool touch_byte(int p[2], const void *src, void *dst)
+{
+    return TEMP_FAILURE_RETRY(write(p[1], src, 1)) == 1 && TEMP_FAILURE_RETRY(read(p[0], dst, 1)) == 1;
+}
+static int touch_remaining(const struct dsa_hw_desc *d)
+{
+    int p[2], error = 0;
+    if (pipe2(p, O_CLOEXEC)) return errno;
+    char scratch;
+    for (unsigned off = 0; off < d->xfer_size;) {
+        char *dst = (char *)(uintptr_t)d->dst_addr + off;
+        if ((d->opcode == DSA_OPCODE_MEMMOVE && !touch_byte(p, (char *)(uintptr_t)d->src_addr+off, &scratch)) ||
+            !touch_byte(p, dst, dst)) {
+            error = errno;
+            break;
+        }
+        /* Source and destination have identical page offsets, including after a partial. */
+        off += PVCP_PAGE - ((uintptr_t)dst % PVCP_PAGE);
+    }
+    close(p[0]); close(p[1]);
+    return error;
+}
+
+static bool hardware_error(unsigned status)
+{
+    return status == DSA_COMP_HW_ERR1 || status == DSA_COMP_HW_ERR_DRB;
+}
+static void cpu_leaf(const struct dsa_hw_desc *d, struct copy_owner *owner)
+{
+    if (owner->error || d->opcode == DSA_OPCODE_NOOP) return;
+    void *dst = (void *)(uintptr_t)d->dst_addr;
+    if (d->opcode == DSA_OPCODE_MEMFILL) memset(dst, 0, d->xfer_size);
+    else memcpy(dst, (const void *)(uintptr_t)d->src_addr, d->xfer_size);
+    owner->fallback = true;
+}
+
+#define DSA_MAX_RETRIES 3
+static bool remaining_desc(struct dsa_hw_desc *next, const struct dsa_completion_record *r)
+{
+    bool move = next->opcode == DSA_OPCODE_MEMMOVE;
+    if (r->bytes_completed > next->xfer_size || (move && r->result > 1)) return false;
+    if (!move || !r->result) {
+        if (move) next->src_addr += r->bytes_completed;
+        next->dst_addr += r->bytes_completed;
+    }
+    next->xfer_size -= r->bytes_completed;
+    return true;
+}
+/* The completed parent frees one WQ slot. Reuse that credit for one direct
+ * continuation at a time. Other in-flight parents have disjoint destinations. */
+static bool repair_batch(struct batch *b, struct copy_owner **owners, uint64_t deadline)
+{
+    unsigned parent = completion_status(&b->done), completed = b->done.r.bytes_completed;
+    bool list_fault = parent == DSA_COMP_BATCH_PAGE_FAULT && completed < b->count;
+    bool valid = list_fault || (parent == DSA_COMP_BATCH_FAIL && completed <= b->count) ||
+                 (parent == DSA_COMP_SUCCESS && completed == b->count);
+    bool saw_failure = false;
+    for (unsigned j = 0; j < b->count; j++) {
+        unsigned i = b->first + j;
+        struct copy_owner *owner = owners[b->first + (j < b->entries ? j : 0)];
+        struct dsa_hw_desc *d = &q.leaf[i];
+        struct dsa_completion_record *r = &q.completed[i].r;
+        for (unsigned attempt = 0;; attempt++) {
+            unsigned status = completion_status(&q.completed[i]);
+            if (valid && status == DSA_COMP_SUCCESS && !r->bytes_completed) break;
+            saw_failure = true;
+            if (hardware_error(parent) || hardware_error(status)) {
+                log_fault(b, i, owner, attempt, "disable", 0);
+                disable_dsa("hardware_error");
+                return false;
+            }
+            bool unissued = (list_fault || parent == DSA_COMP_BATCH_FAIL) && j >= completed && !status && !attempt;
+            bool partial = status == DSA_COMP_PAGE_FAULT_NOBOF || status == DSA_COMP_PAGE_FAULT_IR;
+            struct dsa_hw_desc next = *d;
+            bool data = d->opcode == DSA_OPCODE_MEMMOVE || d->opcode == DSA_OPCODE_MEMFILL;
+            bool resume = valid && data && (unissued || (partial && remaining_desc(&next, r)));
+            if (resume && !next.xfer_size) { log_fault(b, i, owner, attempt, "no_remainder", 0); break; }
+            bool retry = resume && attempt < DSA_MAX_RETRIES && now(CLOCK_MONOTONIC) < deadline;
+            log_fault(b, i, owner, attempt, retry ? "retry" : "fallback", 0);
+            if (!retry) {
+                if (data) cpu_leaf(&next, owner);
+                else if (!unissued) cpu_leaf(&q.leaf[b->first], owner); /* singleton's failed padding NOOP */
+                break;
+            }
+            int error = touch_remaining(&next);
+            log_fault(b, i, owner, attempt, error ? "touch_failed" : "resubmit", error);
+            if (error) {
+                owner->error = error;
+                break;
+            }
+            *d = next;
+            memset(r, 0, sizeof(*r));
+            owner->retries++;
+            submit_desc(d);
+            while (!completion_status(&q.completed[i])) {
+                if (now(CLOCK_MONOTONIC) >= deadline) {
+                    log_fault(b, i, owner, attempt+1, "timeout", 0);
+                    return false;
+                }
+                if (spin) _mm_pause(); else sleep_ns(50000);
+            }
+        }
+    }
+    if (!saw_failure) {
+        /* No leaf accounts for the failed parent. Preserve the batch check. */
+        log_fault(b, b->first, owners[b->first], 0, "batch_fallback", 0);
+        for (unsigned i = b->first; i < b->first+b->entries; i++) cpu_leaf(&q.leaf[i], owners[i]);
+    }
+    return true;
+}
+
 static bool run_dsa(void **src, void **dst, const struct pvcp_entry *entries,
-                    unsigned n, uint64_t *wait_ns, struct batch_stats *stats)
+                    unsigned n, uint64_t *wait_ns, struct batch_stats *stats, struct copy_owner **owners)
 {
     if (dsa_broken) return false;
     if (q.fd < 0 && !open_queue()) {
-        fprintf(stderr, "pvcopyd: WQ unavailable; CPU fallback until restart\n");
-        dsa_broken = true;
+        if (wq_lost()) disable_dsa("wq_lost"); else wq_event("open_failed");
         return false;
     }
     prepare_leaves(&q, src, dst, entries, n);
     uint64_t start = now(CLOCK_MONOTONIC), deadline = start + timeout_ns;
     bool first = true;
-    int state = 0;
     for (;;) {
-        if ((state = reap_batches(&q)) < 0) break;
+        int state = reap_batches(&q);
+        if (state < 0) {
+            struct batch *b = &q.batches[-state-1];
+            if (!repair_batch(b, owners, deadline)) break;
+            b->active = false; q.inflight--; q.inflight_bytes -= b->bytes;
+            continue;
+        }
         if (q.next_entry == n && !q.inflight) { *wait_ns = now(CLOCK_MONOTONIC) - start; return true; }
         if (now(CLOCK_MONOTONIC) >= deadline) break;
         for (unsigned i = 0; i < q.slots; i++) if (next_batch(&q, i, entries, n, stats)) {
             /* Dedicated WQs drop excess MOVDIR64B submissions. next_batch
              * counts every parent until its parent AND leaves have completed. */
-            _mm_sfence();
-            __asm__ volatile("movdir64b (%0), %1" :: "r"(&q.batches[i].top), "r"(q.portal) : "memory");
+            submit_desc(&q.batches[i].top);
         }
         if (first && !spin) {
             /* Estimate only bytes currently in flight: sleeping for unsubmitted
@@ -489,14 +746,31 @@ static bool run_dsa(void **src, void **dst, const struct pvcp_entry *entries,
         if (spin) _mm_pause();
         else sleep_ns(50000);
     }
-    fprintf(stderr, "pvcopyd: DSA %s, inflight=%u; close/drain then CPU fallback\n",
-            state ? "failure/partial" : "timeout", q.inflight);
-    /* Some batches may already have finished. Validation forbids all source /
-     * destination overlap, so copying the whole request again is idempotent. */
-    close_queue();
+    if (!dsa_broken) {
+        if (wq_lost()) disable_dsa("wq_lost"); else wq_event("timeout");
+    }
+    /* Completion storage and registrations outlive the dedicated WQ drain. */
+    for (unsigned slot = 0; slot < q.slots; slot++) {
+        struct batch *b = &q.batches[slot];
+        if (b->active && !completion_status(&b->done))
+            log_fault(b, b->first, owners[b->first], 0, "timeout", 0);
+    }
+    drain_queue();
+    for (unsigned slot = 0; slot < q.slots; slot++) {
+        struct batch *b = &q.batches[slot];
+        if (!b->active) continue;
+        for (unsigned i = b->first; i < b->first+b->entries; i++) {
+            unsigned status = completion_status(&q.completed[i]);
+            if (hardware_error(status) || hardware_error(completion_status(&b->done))) disable_dsa("hardware_error");
+            if (status == DSA_COMP_SUCCESS && !q.completed[i].r.bytes_completed) continue;
+            log_fault(b, i, owners[i], 0, "drained_fallback", 0);
+            cpu_leaf(&q.leaf[i], owners[i]);
+        }
+    }
+    for (unsigned i = q.next_entry; i < n; i++) cpu_leaf(&q.leaf[i], owners[i]);
+    free_queue_storage(&q);
     *wait_ns = now(CLOCK_MONOTONIC) - start; /* include drain wall time */
-    dsa_broken = true;
-    return false;
+    return true;
 }
 /* The scratch intervals are sorted. Merge adjacent ranges, including shared
  * sources for DSA reads and contiguous offsets across slices of one memfd. */
@@ -542,6 +816,7 @@ static struct range_result apply_ranges(enum range_action action, unsigned n)
 struct copy_stats {
     struct range_result dst, src;
     struct batch_stats batches;
+    struct copy_owner owner;
     uint64_t wait;
     unsigned engine, fallback;
 };
@@ -568,9 +843,13 @@ static unsigned copy_request(const struct pvcp_entry *entries, unsigned n, struc
 {
     bool try_dsa = dsa && !dsa_broken;
     if (!populate_copy(entries, n, try_dsa, s)) return 2;
-    if (try_dsa && run_dsa(work.src, work.dst, entries, n, &s->wait, &s->batches)) {
-        s->engine = 1;
-        return 0;
+    if (try_dsa) {
+        for (unsigned i = 0; i < n; i++) work.owners[i] = &s->owner;
+        if (run_dsa(work.src, work.dst, entries, n, &s->wait, &s->batches, work.owners)) {
+            s->fallback = s->owner.fallback;
+            s->engine = !s->fallback && !s->owner.error;
+            return s->owner.error ? 2 : 0;
+        }
     }
     s->fallback = dsa;
     for (unsigned i = 0; i < n; i++) nt_copy(work.src[i], work.dst[i], le64toh(entries[i].len));
@@ -626,6 +905,8 @@ static size_t process_request(struct vm *vm, const unsigned char *data, struct w
                 if (discard.calls) eager_dsa_ready = false;
                 status = discard.error ? 2 : 0; done = discard.done; bytes = discard.bytes;
             } else {
+                copy.owner.vm = vm;
+                copy.owner.seq = seq;
                 status = copy_request(entries, n, &copy);
                 if (!status) { done = n; bytes = requested; }
             }
@@ -648,9 +929,11 @@ static size_t process_request(struct vm *vm, const unsigned char *data, struct w
         fprintf(logfile, "{\"kind\":\"request\",\"cid\":%u,\"seq\":%u,\"status\":%u,\"entries\":%u,"
                 "\"bytes\":%" PRIu64 ",\"engine\":\"%s\",\"fallback\":%u,\"wall_ns\":%" PRIu64
                 ",\"cpu_ns\":%" PRIu64 ",\"wait_ns\":%" PRIu64 ",\"t0_ns\":%" PRIu64
-                ",\"t1_ns\":%" PRIu64 ",\"batches\":%u,\"max_inflight_batches\":%u,\"populate_ns\":%" PRIu64 "}\n",
+                ",\"t1_ns\":%" PRIu64 ",\"batches\":%u,\"max_inflight_batches\":%u,\"populate_ns\":%" PRIu64
+                ",\"dsa_retries\":%u,\"dsa_disables\":%u}\n",
                 vm->cid, seq, status, n, bytes, copy.engine ? "dsa" : "cpu", copy.fallback, wall, cpu, copy.wait,
-                start, start + wall, copy.batches.batches, copy.batches.max_inflight_batches, copy.dst.ns);
+                start, start + wall, copy.batches.batches, copy.batches.max_inflight_batches, copy.dst.ns,
+                copy.owner.retries, dsa_disables);
         /* The existing total is compared with the guest's pv_copy counters. */
         totals.requests++; totals.rejected += status == 1; totals.errors += status == 2;
         totals.bytes += bytes; totals.entries += done; totals.fallback += copy.fallback;
@@ -1038,27 +1321,30 @@ static void allocate_workspace(void)
     work.src = calloc(max_entries, sizeof(*work.src));
     work.dst = calloc(max_entries, sizeof(*work.dst));
     work.ranges = calloc(max_entries, sizeof(*work.ranges));
-    if (!work.src || !work.dst || !work.ranges) die("allocate validation workspace");
+    if (dsa) work.owners = calloc(max_entries, sizeof(*work.owners));
+    if (!work.src || !work.dst || !work.ranges || (dsa && !work.owners)) die("allocate validation workspace");
 }
 
 #ifdef PVCOPY_FLEET
-void fleet_engine_open(const char *wq_path)
+void fleet_engine_open(const char *wq_path, FILE *log)
 {
+    logfile = log;
     allocate_workspace();
     wq = wq_path;
     dsa = wq != NULL;
     if (dsa && !open_queue()) die("cannot acquire dedicated DSA WQ %s", wq);
 }
 unsigned fleet_batch_size(void) { return q.max_batch; }
+unsigned fleet_dsa_disables(void) { return dsa_disables; }
 void fleet_engine_close(void)
 {
     close_queue();
     free(work.src); free(work.dst); free(work.ranges);
 }
 bool fleet_copy(void **src, void **dst, const struct pvcp_entry *entries, unsigned n,
-                uint64_t *wait_ns, struct batch_stats *stats)
+                uint64_t *wait_ns, struct batch_stats *stats, struct copy_owner **owners)
 {
-    if (dsa && run_dsa(src, dst, entries, n, wait_ns, stats)) return true;
+    if (dsa && run_dsa(src, dst, entries, n, wait_ns, stats, owners)) return true;
     for (unsigned i = 0; i < n; i++) {
         size_t len = le64toh(entries[i].len);
         if (src[i]) nt_copy(src[i], dst[i], len);
@@ -1112,7 +1398,7 @@ int main(int argc, char **argv)
         pthread_join(account_thread, NULL);
         close(account_timer);
     }
-    free(work.src); free(work.dst); free(work.ranges);
+    free(work.src); free(work.dst); free(work.ranges); free(work.owners);
     close_listeners();
     for (unsigned i = 0; i < nvms; i++) for (unsigned j = 0; j < vms[i].nmap; j++) {
         struct mapping *m = &vms[i].maps[j];
@@ -1121,9 +1407,10 @@ int main(int argc, char **argv)
     }
     fprintf(logfile, "{\"kind\":\"total\",\"requests\":%" PRIu64 ",\"rejected\":%" PRIu64
             ",\"errors\":%" PRIu64 ",\"entries\":%" PRIu64 ",\"bytes\":%" PRIu64
-            ",\"fallback\":%" PRIu64 ",\"wall_ns\":%" PRIu64 ",\"cpu_ns\":%" PRIu64 ",\"wait_ns\":%" PRIu64 ",\"daemon_cpu_ns\":%" PRIu64 "}\n",
+            ",\"fallback\":%" PRIu64 ",\"wall_ns\":%" PRIu64 ",\"cpu_ns\":%" PRIu64 ",\"wait_ns\":%" PRIu64
+            ",\"dsa_disables\":%u,\"daemon_cpu_ns\":%" PRIu64 "}\n",
             totals.requests, totals.rejected, totals.errors, totals.entries, totals.bytes,
-            totals.fallback, totals.wall, totals.cpu, totals.wait,
+            totals.fallback, totals.wall, totals.cpu, totals.wait, dsa_disables,
             now(CLOCK_THREAD_CPUTIME_ID) + account_cpu_ns);
     fclose(logfile);
     close(shutdown_fd);

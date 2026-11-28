@@ -14,7 +14,7 @@ export PYTHONDONTWRITEBYTECODE=1
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 bundle=${E2_BUNDLE:-/Serverless/agent-sandbox-cxl/wt48/48/bundle}
 remote_bundle=${E2_PEER_BUNDLE:-/home/ijkim/agent-sandbox-cxl-metal/48/bundle}
-root="/Serverless/agent-sandbox-cxl/wt48/48/runs/$(date -u +%Y%m%dT%H%M%SZ)-$$-$stage"
+root="${E2_RUNS_ROOT:-/Serverless/agent-sandbox-cxl/wt48/48/runs}/$(date -u +%Y%m%dT%H%M%SZ)-$$-$stage"
 remote_root="$(dirname "$remote_bundle")/runs/${root##*/}"
 locks=/home/ijkim/agent-sandbox-cxl-latest/.codex-runs
 exec 9<"$locks/lab.lock"; flock -x 9

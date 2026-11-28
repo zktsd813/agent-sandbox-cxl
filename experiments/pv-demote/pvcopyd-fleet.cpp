@@ -98,6 +98,7 @@ struct Stats {
 struct Stream;
 struct Guest {
     string id;
+    string id_json;
     struct vm memory{};
     std::vector<Region> regions;
     int listener = -1, drain_client = -1;
@@ -130,6 +131,8 @@ static void register_map(Guest &g, const Object &o, const std::vector<int> &fds,
           m.offset + m.len <= static_cast<u64>(st.st_size), "backing type or extent");
     m.dev = dax ? st.st_rdev : st.st_dev;
     m.inode = dax ? 0 : st.st_ino;
+    m.node = node;
+    m.backing = mapping_backing(fd, dax);
     auto check_alias = [&](const Guest &other) {
         for (unsigned i = 0; i < other.memory.nmap; ++i) {
             const auto &b = other.memory.maps[i];
@@ -168,6 +171,7 @@ struct Stream {
     u64 start{}, ready_at{}, cpu_ns{}, wait{}, queue_wait{}, bytes{}, pop_bytes{}, reuse_bytes{}, pop_ns{}, punch_ns{};
     u64 src_pop_ns{}, pop_cpu{}, punch_cpu{}, pop_first{}, pop_last{};
     unsigned dst_calls{}, src_calls{}, punches{};
+    unsigned dsa_retries{};
     int os_error{};
     std::array<char, sizeof(pvcp_resp) + PVCP_MAX_NODES * sizeof(pvcp_sync_target)> reply{};
     size_t reply_len{}, sent{};
@@ -177,6 +181,7 @@ struct Stream {
         cpu_ns = wait = queue_wait = bytes = pop_bytes = reuse_bytes = pop_ns = punch_ns = 0;
         src_pop_ns = pop_cpu = punch_cpu = pop_first = pop_last = 0;
         dst_calls = src_calls = punches = os_error = 0;
+        dsa_retries = 0;
         reply_len = sent = 0;
     }
 };
@@ -198,6 +203,7 @@ class Server {
     int ep, signals, ctl, timer = -1;
     bool stopping = false;
     Guests guests;
+    u64 last_generation{};
     std::map<int,Listener> listeners;
     std::map<int,Control> controls;
     std::map<int,Stream> streams;
@@ -250,6 +256,8 @@ class Server {
         check(!maps.empty() && maps.size() <= MAX_MAPS, "need 1..128 regions");
         auto g = std::make_unique<Guest>();
         g->id = id;
+        g->id_json = json::serialize(id);
+        g->memory.id_json = g->id_json.c_str();
         for (const auto &m : maps) register_map(*g, m.as_object(), c.fds, guests);
         auto &slow = g->memory.nodes[1];
         slow.mode = TARGET_HEADROOM;
@@ -278,6 +286,15 @@ class Server {
                 }
             }
             if (g->listener < 0) g->listener = listen_at("",port,nullptr);
+        }
+        g->memory.generation = ++last_generation;
+        if (use_dsa) {
+            for (unsigned i = 0; i < g->memory.nmap; ++i) {
+                const auto &m = g->memory.maps[i];
+                log_row({{"kind","dsa_map"},{"t_ns",clock_ns()},{"generation",last_generation},{"vm",id},{"cid",cid},{"map",i},
+                         {"node",m.node},{"backing",m.backing},{"va",reinterpret_cast<uintptr_t>(m.ptr)},
+                         {"gpa",m.gpa},{"len",m.len},{"offset",m.offset},{"dev",m.dev},{"inode",m.inode}});
+            }
         }
         guests.emplace(id,std::move(g));
     }
@@ -309,7 +326,7 @@ class Server {
             queued += g->stats.queue; copy_queued += g->stats.copy_queue; wait += g->stats.wait;
             waiting_copy += !g->queue.empty() && g->queue.front()->h.op == PVCP_COPY;
         }
-        return {{"ok",true}, {"daemon_cpu_ns",cpu()}, {"waiting_vms",runnable.size()},
+        return {{"ok",true}, {"daemon_cpu_ns",cpu()}, {"dsa_disables",fleet_dsa_disables()}, {"waiting_vms",runnable.size()},
                 {"max_waiting_vms",max_waiting}, {"mixed_rounds",mixed_rounds}, {"mixed_dsa_batches",mixed_dsa_batches},
                 {"copy_waiting_vms",waiting_copy},{"copy_queue_wait_ns",copy_queued},
                 {"queue_wait_ns",queued}, {"dsa_wait_ns",wait}, {"vms",std::move(by_vm)}};
@@ -336,13 +353,14 @@ class Server {
             if (!g.draining || !g.queue.empty()) continue;
             if (std::any_of(streams.begin(),streams.end(),[&](const auto &p){ return &p.second.g == &g; })) continue;
             auto result = g.stats.json_stats();
+            u64 generation = g.memory.generation;
             auto total = g.stats.copy_total();
-            total["cid"] = g.memory.cid; total["vm"] = g.id; log_row(total);
+            total["cid"] = g.memory.cid; total["vm"] = g.id; total["generation"] = generation; log_row(total);
             int fd = g.drain_client;
             retired_queue += g.stats.queue; retired_copy_queue += g.stats.copy_queue; retired_wait += g.stats.wait;
             release_listener(g.listener);
             guests.erase(current); // unmap and close BEFORE making ack writable
-            if (fd >= 0) reply_control(fd, {{"ok",true},{"stats",std::move(result)}});
+            if (fd >= 0) reply_control(fd, {{"ok",true},{"generation",generation},{"stats",std::move(result)}});
         }
     }
     void command(int fd, const Object &o) {
@@ -355,6 +373,7 @@ class Server {
         if (op == "register") {
             check(!stopping, "daemon stopping", "EBUSY");
             register_guest(id,o,c);
+            reply["generation"] = last_generation;
         } else {
             auto it = guests.find(id);
             check(it != guests.end(), "unknown VM", "ENOENT");
@@ -501,12 +520,13 @@ class Server {
     struct Copy { void *src, *dst; u64 len; };
     struct Slice {
         Stream &s;
+        copy_owner owner;
         unsigned next;
         size_t offset;
         u64 bytes = 0, engine_bytes = 0;
         unsigned last_batch = UINT32_MAX, batches = 0;
         std::vector<Copy> copies;
-        explicit Slice(Stream &stream) : s(stream), next(s.done), offset(s.offset) {}
+        explicit Slice(Stream &stream) : s(stream), owner{&s.g.memory,s.h.seq,0,false,0}, next(s.done), offset(s.offset) {}
     };
     struct CacheRange { std::vector<bool> *bits; size_t page, count; };
     static void *address(const mapping &m, u64 gpa) {
@@ -610,6 +630,8 @@ class Server {
         u64 before = cpu(), wait = 0;
         std::vector<void *> src, dst;
         std::vector<pvcp_entry> entries;
+        std::vector<copy_owner *> leaf_owners;
+        if (use_dsa) leaf_owners.reserve(count);
         src.reserve(count); dst.reserve(count); entries.reserve(count);
         unsigned hw_limit = fleet_batch_size(), mixed_batches = 0;
         Slice *previous = nullptr;
@@ -624,18 +646,22 @@ class Server {
                 previous = &part;
             }
             const auto &copy = part.copies[i];
+            if (use_dsa) leaf_owners.push_back(&part.owner);
             src.push_back(copy.src); dst.push_back(copy.dst); entries.push_back({0,0,copy.len});
         }
         batch_stats bs{};
-        bool hw = fleet_copy(src.data(),dst.data(),entries.data(),count,&wait,&bs);
+        bool hw = fleet_copy(src.data(),dst.data(),entries.data(),count,&wait,&bs,leaf_owners.data());
         u64 cost = cpu()-before;
         if (owners > 1) ++mixed_rounds;
-        if (hw) mixed_dsa_batches += mixed_batches;
+        if (hw && std::none_of(parts.begin(),parts.end(),[](const Slice &p) { return p.owner.fallback || p.owner.error; }))
+            mixed_dsa_batches += mixed_batches;
         for (auto &part : parts) if (!part.s.status && part.engine_bytes) {
             auto &s = part.s;
             s.cpu_ns += static_cast<__uint128_t>(cost)*part.engine_bytes/bytes;
             s.wait += static_cast<__uint128_t>(wait)*part.engine_bytes/bytes;
-            s.dsa_used |= hw; s.fallback |= use_dsa && !hw;
+            s.dsa_used |= hw; s.fallback |= part.owner.fallback || (use_dsa && !hw);
+            s.dsa_retries += part.owner.retries;
+            if (part.owner.error) { s.status = 2; s.os_error = part.owner.error; }
             s.batches += hw ? part.batches : 0;
             s.max_inflight = std::max(s.max_inflight,bs.max_inflight_batches);
             s.g.stats.mixed += owners > 1;
@@ -658,7 +684,8 @@ class Server {
         stats.punch_cpu += s.punch_cpu; stats.populate_cpu += s.pop_cpu; stats.engine_fallback += s.fallback;
         const char *kinds[] = {"invalid","request","discard","sync"};
         Object row{{"kind",kinds[op]},{"cid",s.g.memory.cid},{"vm",s.g.id},{"seq",s.h.seq},
-                   {"status",s.status},{"entries",s.h.n},{"n_done",s.done},{"bytes",s.bytes},
+                   {"status",s.status},{"entries",s.h.n},{"n_done",s.done},{"bytes",s.bytes},{"generation",s.g.memory.generation},
+                   {"dsa_retries",s.dsa_retries},{"dsa_disables",fleet_dsa_disables()},
                    {"cpu_ns",s.cpu_ns},{"wall_ns",wall},{"t0_ns",s.start},{"t1_ns",end},
                    {"wait_ns",s.wait},{"queue_wait_ns",s.queue_wait},{"fallback",s.fallback},
                    {"engine",r.engine ? "dsa" : "cpu"},{"batches",s.batches},{"max_inflight_batches",s.max_inflight},
@@ -814,7 +841,7 @@ int main(int argc,char **argv) {
         check(!use_dsa || (wq.size()==14 && wq.compare(0,13,"/dev/dsa/wq0.")==0 &&
               wq[13]>='0' && wq[13]<='7'), "need a dedicated /dev/dsa/wq0.0..7");
         setvbuf(logfile,nullptr,_IOLBF,0);
-        fleet_engine_open(use_dsa ? wq.c_str() : nullptr);
+        fleet_engine_open(use_dsa ? wq.c_str() : nullptr, logfile);
         Object total;
         {
             Server server(control);
