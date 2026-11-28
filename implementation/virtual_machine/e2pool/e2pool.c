@@ -2,6 +2,9 @@
 /* 4 KiB data-file faults. The operator dedicates one contiguous device-dax
  * window to this module; metadata and EPT extents must be outside it. */
 #include <linux/bitmap.h>
+#include <linux/completion.h>
+#include <linux/dmaengine.h>
+#include <linux/dma-mapping.h>
 #include <linux/falloc.h>
 #include <linux/file.h>
 #include <linux/fs.h>
@@ -16,6 +19,9 @@
 #include <asm/cacheflush.h>
 
 static unsigned long base, bytes, first, count;
+/* PCI BDF of the operator's NUMA 0 idxd, with one kernel WQ. */
+static char *scrub_device;
+module_param(scrub_device, charp, 0400);
 static bool lock_stats;
 module_param(lock_stats, bool, 0400);
 module_param(base, ulong, 0400);  /* physical byte address */
@@ -40,7 +46,13 @@ module_param(count, ulong, 0400);
 #define USAGE   _IOR('E', 9, __u64[5])
 
 static DEFINE_MUTEX(pool_lock);
-static unsigned long *available, *busy;
+static unsigned long *available, *busy, *virgin;
+static struct dma_chan *scrub_chan;
+static DEFINE_MUTEX(submit_lock); /* idxd assigns channel cookies under caller serialization */
+static struct page *zero_source;
+static dma_addr_t zero_dma;
+static atomic64_t dma_pages, cpu_pages;
+#define SCRUB_STATS _IOR('E', 14, __u64[2]) /* returned slots only */
 /* Keep a reference to each device backing the verified contiguous HPA range. */
 static struct dev_pagemap *pgmaps[64];
 static unsigned int nr_pgmaps;
@@ -69,6 +81,116 @@ static void *address(u32 s)
 {
 	return __va(base + ((unsigned long)s << PAGE_SHIFT));
 }
+/* idxd on these 6.6 kernels exposes MEMMOVE through DMAengine. One fully
+ * mapped, read-only 2 MiB zero source serves every VM. A dedicated kernel WQ
+ * shares the device engines with the fleet user WQ; completion is an IRQ. */
+static bool scrub_channel(struct dma_chan *chan, void *unused)
+{
+	struct device *dev = dmaengine_get_dma_device(chan);
+
+	return dev->driver && !strcmp(dev->driver->name, "idxd") &&
+		dev_to_node(dev) == 0 && !strcmp(dev_name(dev), scrub_device);
+}
+
+static void start_scrub(void)
+{
+	dma_cap_mask_t mask;
+	struct device *dev;
+
+	if (!scrub_device || !*scrub_device)
+		return;
+	dma_cap_zero(mask);
+	dma_cap_set(DMA_MEMCPY, mask);
+	scrub_chan = dma_request_channel(mask, scrub_channel, NULL);
+	if (!scrub_chan)
+		goto fallback;
+	dev = dmaengine_get_dma_device(scrub_chan);
+	zero_source = alloc_pages_node(0, GFP_KERNEL | __GFP_THISNODE | __GFP_ZERO | __GFP_NORETRY |
+				       __GFP_NOWARN, get_order(SZ_2M));
+	if (zero_source) {
+		zero_dma = dma_map_page(dev, zero_source, 0, SZ_2M, DMA_TO_DEVICE);
+		if (!dma_mapping_error(dev, zero_dma))
+			return;
+		__free_pages(zero_source, get_order(SZ_2M));
+	}
+	dma_release_channel(scrub_chan);
+	scrub_chan = NULL;
+fallback:
+	pr_info("e2pool: CPU scrub fallback for %s\n", scrub_device);
+}
+
+static void stop_scrub(void)
+{
+	if (!scrub_chan)
+		return;
+	dma_unmap_page(dmaengine_get_dma_device(scrub_chan), zero_dma, SZ_2M, DMA_TO_DEVICE);
+	__free_pages(zero_source, get_order(SZ_2M));
+	dma_release_channel(scrub_chan);
+}
+
+struct scrub_request {
+	struct completion done;
+	enum dmaengine_tx_result result;
+};
+static void scrub_done(void *data, const struct dmaengine_result *result)
+{
+	struct scrub_request *req = data;
+
+	req->result = result->result;
+	complete(&req->done);
+}
+
+static bool dma_zero(u32 slot, size_t len)
+{
+	struct dma_async_tx_descriptor *tx;
+	struct scrub_request req;
+	struct device *dev;
+	dma_addr_t dst;
+	dma_cookie_t cookie;
+	bool ok = false;
+
+	if (!scrub_chan)
+		return false;
+	dev = dmaengine_get_dma_device(scrub_chan);
+	/* These PFNs are cacheable system memory with a dev_pagemap reference,
+	 * accessed by the local coherent idxd. Use its normal RAM IOMMU mapping. */
+	dst = dma_map_page(dev, pfn_to_page(PHYS_PFN(base) + slot), 0, len, DMA_FROM_DEVICE);
+	if (dma_mapping_error(dev, dst))
+		return false;
+	tx = dmaengine_prep_dma_memcpy(scrub_chan, dst, zero_dma, len,
+				       DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
+	if (tx) {
+		init_completion(&req.done);
+		tx->callback_result = scrub_done;
+		tx->callback_param = &req;
+		mutex_lock(&submit_lock);
+		cookie = dmaengine_submit(tx);
+		mutex_unlock(&submit_lock);
+		if (!dma_submit_error(cookie)) {
+			dma_async_issue_pending(scrub_chan);
+			/* Never publish or CPU-retry an in-flight DMA write. */
+			wait_for_completion(&req.done);
+			ok = req.result == DMA_TRANS_NOERROR;
+		}
+	}
+	dma_unmap_page(dev, dst, len, DMA_FROM_DEVICE);
+	return ok;
+}
+
+static bool scrub_slots(u32 slot, u32 nr)
+{
+	size_t len = (size_t)nr << PAGE_SHIFT;
+	bool dma = dma_zero(slot, len);
+
+	if (!dma)
+		memset(address(slot), 0, len);
+	/* idxd CC=0 is only a placement hint. Write back and invalidate every
+	 * local CPU line, with the x86 helper's fences, before advertising zero.
+	 * The peer invalidates on IMPORT and cannot write these local slots. */
+	clflush_cache_range(address(slot), len);
+	return dma;
+}
+
 /* Per-file counters for home allocation/return. The VM lock (or last file
  * release) serializes writers. The normal path has no per-fault clock read. */
 static void lock_home(struct ram *r)
@@ -89,6 +211,7 @@ static void lock_home(struct ram *r)
 static int allocate(struct ram *r, u32 i)
 {
 	unsigned long s;
+	bool first_use;
 	if (r->slot[i] != NONE)
 		return 0;
 	lock_home(r);
@@ -103,6 +226,8 @@ static int allocate(struct ram *r, u32 i)
 	}
 	__clear_bit(s, available);
 	__set_bit(s, busy);
+	first_use = test_bit(s, virgin);
+	__clear_bit(s, virgin);
 	free_pages_count--;
 	if (node0(r,i) && r->reservation) {
 		r->reservation--;
@@ -111,28 +236,45 @@ static int allocate(struct ram *r, u32 i)
 	cursor = (s + 1) % capacity;
 	mutex_unlock(&pool_lock);
 	/* Initial free slots may contain bytes left by an earlier lab run. */
-	clear_page(address(s));
+	if (first_use)
+		scrub_slots(s, 1);
 	r->slot[i] = s;
 	return 0;
 }
-static void give_back(struct ram *r, u32 i)
+/* All aliases and EPT mappings for this range have been invalidated.
+ * The slots remain busy through the DMA completion, cache flush and fence.
+ * VM locks serialize same-file requests; other VMs can submit concurrently. */
+static void give_back(struct ram *r, u32 begin, u32 end)
 {
-	u32 s = r->slot[i];
-	u64 start;
-	if (s == NONE)
-		return;
-	start = ktime_get_ns();
-	clear_page(address(s));
-	clflush_cache_range(address(s), PAGE_SIZE);
-	r->scrub_ns += ktime_get_ns() - start;
-	r->returned++;
-	lock_home(r);
-	__clear_bit(s, busy);
-	__set_bit(s, available);
-	cursor = s;
-	free_pages_count++;
-	mutex_unlock(&pool_lock);
-	r->slot[i] = NONE;
+	u32 i = begin;
+
+	while (i < end) {
+		u32 slot = r->slot[i], nr = 1;
+		u64 start;
+
+		if (slot == NONE) {
+			i++;
+			continue;
+		}
+		while (nr < end - i && nr < capacity - slot && nr < SZ_2M / PAGE_SIZE &&
+		       r->slot[i + nr] == slot + nr)
+			nr++;
+		start = ktime_get_ns();
+		if (scrub_slots(slot, nr))
+			atomic64_add(nr, &dma_pages);
+		else
+			atomic64_add(nr, &cpu_pages);
+		r->scrub_ns += ktime_get_ns() - start;
+		r->returned += nr;
+		memset(r->slot + i, 0xff, nr * sizeof(*r->slot));
+		lock_home(r);
+		bitmap_clear(busy, slot, nr);
+		bitmap_set(available, slot, nr);
+		cursor = slot;
+		free_pages_count += nr;
+		mutex_unlock(&pool_lock);
+		i += nr;
+	}
 }
 static vm_fault_t ram_fault(struct vm_fault *vmf)
 {
@@ -188,8 +330,7 @@ static long punch(struct file *f, int mode, loff_t off, loff_t len)
 	/* Notifies KVM as well as unmapping every alias of this logical inode.
 	 * The caller holds the balloon pages and serializes COPY and DISCARD. */
 	unmap_mapping_range(f->f_mapping, off, len, 1);
-	for (; i < end; i++)
-		give_back(r, i);
+	give_back(r, i, end);
 	mutex_unlock(&r->lock);
 	return 0;
 }
@@ -357,7 +498,7 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 				cond_resched();
 			}
 		} else {
-			for (i = 0; i < r->pages; i++) give_back(r,i);
+			give_back(r, 0, r->pages);
 		}
 		break;
 	case IMPORT:
@@ -385,7 +526,7 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 			}
 		if (ret) break;
 		unmap_mapping_range(f->f_mapping,(loff_t)begin<<PAGE_SHIFT,SZ_2M,1);
-		for (i = begin; i < begin+512; i++) give_back(r,i);
+		give_back(r, begin, begin + 512);
 		__set_bit((begin-r->n0)/512,r->local_chunks);
 		break;
 	default:
@@ -397,12 +538,11 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 static int release(struct inode *inode, struct file *f)
 {
 	struct ram *r = f->private_data;
-	u32 i;
 	mutex_lock(&pool_lock);
 	release_reservation(r);
 	mutex_unlock(&pool_lock);
 	if (r->slot)
-		for (i = 0; i < r->pages; i++) give_back(r,i);
+		give_back(r, 0, r->pages);
 	if (r->dram) drop_dram(r);
 	kvfree(r->dram);
 	kvfree(r->slot);
@@ -426,6 +566,10 @@ static long create(struct file *ctl, unsigned int op, unsigned long arg)
 		free = free_pages_count - reserved;
 		mutex_unlock(&pool_lock);
 		return copy_to_user((void __user *)arg, &free, sizeof(free)) ? -EFAULT : 0;
+	}
+	if (op == SCRUB_STATS) {
+		u64 stats[] = { atomic64_read(&dma_pages), atomic64_read(&cpu_pages) };
+		return copy_to_user((void __user *)arg, stats, sizeof(stats)) ? -EFAULT : 0;
 	}
 	if (op != CREATE) return -ENOTTY;
 	if (copy_from_user(g,(void __user *)arg,sizeof(g))) return -EFAULT;
@@ -482,19 +626,24 @@ static int __init pool_init(void)
 		if (!pfn_valid(PHYS_PFN(base)+i) || !virt_addr_valid(address(i))) goto fail;
 	available=bitmap_zalloc(capacity,GFP_KERNEL);
 	busy=bitmap_zalloc(capacity,GFP_KERNEL);
-	if (!available || !busy) { ret=-ENOMEM; goto fail; }
+	virgin=bitmap_zalloc(capacity,GFP_KERNEL);
+	if (!available || !busy || !virgin) { ret=-ENOMEM; goto fail; }
 	bitmap_set(available,first,count);
+	bitmap_set(virgin,first,count);
+	start_scrub();
 	free_pages_count=count;
 	ret=misc_register(&device);
 	if (!ret) return 0;
 fail:
-	bitmap_free(available); bitmap_free(busy); put_maps();
+	stop_scrub();
+	bitmap_free(virgin); bitmap_free(available); bitmap_free(busy); put_maps();
 	return ret;
 }
 static void __exit pool_exit(void)
 {
 	misc_deregister(&device);
-	bitmap_free(available); bitmap_free(busy); put_maps();
+	stop_scrub();
+	bitmap_free(virgin); bitmap_free(available); bitmap_free(busy); put_maps();
 }
 module_init(pool_init);
 module_exit(pool_exit);

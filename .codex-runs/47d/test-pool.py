@@ -53,13 +53,19 @@ struct file { void *private_data,*f_mapping; loff_t size; };
 struct mutex {int dummy;};
 static struct mutex pool_lock;
 static bool lock_stats=true;
-static unsigned long *available,*busy;
+static unsigned long *available,*busy,*virgin;
+static long dma_pages,cpu_pages;
+#define atomic64_add(n,p) (*(p) += (n))
+static int scrub_calls;
+static bool dma_zero(u32 slot,size_t len) {scrub_calls++;return false;}
 static u32 capacity,cursor,free_pages_count,reserved;
 static unsigned char memory[2048][PAGE_SIZE];
 static void *address(u32 s) {return memory[s];}
 static int test_bit(u32 i, const unsigned long *w) {return !!(w[i/64] & (1UL<<(i%64)));}
 static void __set_bit(u32 i, unsigned long *w) {w[i/64] |= 1UL<<(i%64);}
 static void __clear_bit(u32 i, unsigned long *w) {w[i/64] &= ~(1UL<<(i%64));}
+static void bitmap_set(unsigned long *w,u32 a,u32 n) {while(n--) __set_bit(a++,w);}
+static void bitmap_clear(unsigned long *w,u32 a,u32 n) {while(n--) __clear_bit(a++,w);}
 static int test_and_set_bit(u32 i,unsigned long *w) {int b=test_bit(i,w); __set_bit(i,w); return b;}
 static u32 find_next_bit_wrap(unsigned long *w,u32 n,u32 start) {
     for(u32 j=0;j<n;j++){u32 i=(j+start)%n;if(test_bit(i,w))return i;} return n;
@@ -79,6 +85,7 @@ static int copy_to_user(void *dst,void *src,size_t n) {memcpy(dst,src,n);return 
 check=r'''
 static void round_trip(bool high) {
     unsigned long avail[2][32]={}, occupied[2][32]={};
+    unsigned long fresh[2][32]={};
     u32 table[1024], a_slots[1024], b_slots[1024];
     struct page *a_pages[512]={}, *b_pages[512]={};
     unsigned long ac=1,bc=1,mask[8]={},dirty[16]={};
@@ -86,10 +93,13 @@ static void round_trip(bool high) {
     struct ram a={.pages=1024,.n0=start,.n0pages=512,.slot=a_slots,.dram=a_pages,.local_chunks=&ac};
     struct ram b={.pages=1024,.n0=start,.n0pages=512,.slot=b_slots,.dram=b_pages,.local_chunks=&bc};
     struct file af={.private_data=&a,.size=4<<20},bf={.private_data=&b,.size=4<<20};
-    capacity=2048; free_pages_count=1024; reserved=cursor=0; available=avail[0]; busy=occupied[0];
+    capacity=2048; free_pages_count=1024; reserved=cursor=0; available=avail[0]; busy=occupied[0]; virgin=fresh[0];
     memset(a_slots,0xff,sizeof a_slots); memset(b_slots,0xff,sizeof b_slots);
-    for(u32 i=0;i<capacity;i++)__set_bit(i,avail[i/1024]);
-    assert(!allocate(&a,cxl)); memset(address(a.slot[cxl]),'C',PAGE_SIZE);
+    for(u32 i=0;i<capacity;i++){ __set_bit(i,avail[i/1024]); __set_bit(i,fresh[i/1024]); }
+    memset(memory,0xa5,sizeof(memory));
+    assert(!allocate(&a,cxl));
+    for(u32 j=0;j<PAGE_SIZE;j++)assert(!memory[a.slot[cxl]][j]);
+    memset(address(a.slot[cxl]),'C',PAGE_SIZE);
     for(u32 i=0;i<4;i++){a_pages[i]=alloc_page(0);memset(a_pages[i]->data,'1'+i,PAGE_SIZE);}
     assert(!ram_ioctl(&af,RESERVE,0) && reserved==512);
     __set_bit(0,mask);__set_bit(3,mask);
@@ -100,7 +110,7 @@ static void round_trip(bool high) {
     assert(!ram_ioctl(&af,TABLE,(unsigned long)table) && table[start+2]==NONE);
     assert(!ram_ioctl(&af,DETACH,0) && !reserved && free_pages_count==1020);
     u32 source_free=free_pages_count;
-    available=avail[1]; busy=occupied[1]; free_pages_count=1024; cursor=1024;
+    available=avail[1]; busy=occupied[1]; virgin=fresh[1]; free_pages_count=1024; cursor=1024;
     assert(!ram_ioctl(&bf,STANDBY,0));
     assert(!ram_ioctl(&bf,IMPORT,(unsigned long)table));
     assert(!ram_ioctl(&bf,PROMOTE_CHECK,start/512));
@@ -114,13 +124,37 @@ static void round_trip(bool high) {
     assert(metrics[0]==4 && !metrics[1]);
     drop_dram(&b);
 }
-int main(void) {round_trip(false);round_trip(true);return 0;}
+static void reuse_run(void) {
+    unsigned long avail[16]={}, occupied[16]={}, fresh[16]={};
+    u32 slots[1024];
+    struct ram r={.pages=1024,.slot=slots};
+    struct file f={.private_data=&r,.size=sizeof(memory)/2};
+    capacity=free_pages_count=1024; cursor=reserved=0;
+    available=avail; busy=occupied; virgin=fresh;
+    bitmap_set(available,0,capacity); bitmap_set(virgin,0,capacity);
+    memset(slots,0xff,sizeof slots);
+    for(u32 i=0;i<1024;i++) {
+        assert(!allocate(&r,i));
+        memset(address(slots[i]),0xb6,PAGE_SIZE);
+    }
+    int calls=scrub_calls;
+    long returned=cpu_pages;
+    assert(!punch(&f,3,0,f.size));
+    assert(scrub_calls==calls+2 && cpu_pages==returned+1024 && dma_pages==0);
+    assert(r.returned==1024 && free_pages_count==capacity);
+    for(u32 i=0;i<1024;i++) {
+        assert(!allocate(&r,i));
+        for(u32 j=0;j<PAGE_SIZE;j++) assert(!memory[slots[i]][j]);
+    }
+    assert(scrub_calls==calls+2 && !free_pages_count);
+}
+int main(void) {round_trip(false);round_trip(true);reuse_run();return 0;}
 '''
 body=(section('#define NONE','static DEFINE_MUTEX')+section('struct ram {','static void *address')+
-      section('static void lock_home','static vm_fault_t ram_fault')+section('static long punch','static int release('))
+      section('static bool scrub_slots','/* Per-file counters')+section('static void lock_home','static vm_fault_t ram_fault')+section('static long punch','static int release('))
 with tempfile.TemporaryDirectory() as tmp:
     exe=Path(tmp)/'pool'
     subprocess.run(['cc','-x','c','-std=gnu11','-O2','-Wall','-Werror','-o',exe,'-'],
                    input=shim+body+check,text=True,check=True)
     subprocess.run([exe],check=True)
-print('Both node-zero layouts passed bitmap, dirty recopy, transfer, promotion, scrub and pool conservation')
+print('Both node-zero layouts passed bitmap, dirty recopy, transfer, promotion, scrub and pool conservation; 1,024 returned slots coalesced into two scrubs and were clean on reuse')
