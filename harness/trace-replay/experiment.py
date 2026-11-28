@@ -1297,12 +1297,15 @@ def fc_options(argv):
     p.add_argument('--io-engine',choices=('Async','Sync'),default='Async')
     p.add_argument('--method',type=int,choices=(1,2))
     p.add_argument('--engine',choices=('cpu','dsa'),default='dsa')
-    p.add_argument('--shrink',action='store_true')
+    for name in ('noscan','batch-promotion','remote-memmap','tuned'):
+        p.add_argument('--'+name,action='store_true')
     p.add_argument('--trace',type=Path)
     p.add_argument('--command-timeout',type=int,default=300,help='Seconds allowed for one guest command and its demote')
     p.add_argument('--rootfs',help='ext4 filename in each bundle, e.g. swe-{vm}.raw')
     p.add_argument('--describe',action='store_true')
     a = p.parse_args(argv)
+    if a.stage in ('merge','guest'):
+        a.engine = 'cpu'  # DRAM smoke runs without a WQ.
     if a.n0 is None:
         a.n0 = 0 if a.stage=='merge' else 192
     if a.command_timeout <= 0:
@@ -1415,7 +1418,7 @@ def fc_experiment(argv):
         if fence['rc'] != 0:
             raise RuntimeError('guest demote_all failed')
         call(source,vm,'action',name='EptAdoptClean')
-        bitmap = call(source,vm,'bitmap',shrink=a.shrink)
+        bitmap = call(source,vm,'bitmap')
         call(source,vm,'action',name='EptAdoptClean')
         transfer = time.monotonic_ns()
         packet = call(source,vm,'send')
@@ -1438,13 +1441,17 @@ def fc_experiment(argv):
         for role in physical:
             bundle = a.bundle.resolve() if role=='A' else a.peer_bundle
             out = (a.out if role=='A' else a.peer_out) / ('agent-'+role)
-            argv = ['nice','-n','19','taskset','-c','9-15,73-79','numactl','--membind=0',
+            argv = ['env', 'E2_CPUS='+os.environ.get('E2_CPUS',''), 'python3','-B',bundle/'e2_cpus.py',
                     'python3','-B',bundle/'e2_host.py','--bundle',bundle,'--out',out,
                     '--method',a.method,'--generation',generation,'--capacity',a.pool_mib<<20,
                     '--vms',a.vms,'--io-engine',a.io_engine,'--engine',a.engine]
-            argv += ['--standalone'] if a.stage in ('merge','guest') else ['--sparse']
-            data=os.environ.get('E2_DATA_DEVICES','dax62.0').split(',')
-            meta=os.environ.get('E2_EPT_DEVICES','dax63.0').split(',')
+            if a.stage not in ('merge','guest'):
+                argv.append('--sparse')
+            for flag in ('noscan','batch_promotion','remote_memmap','tuned'):
+                if getattr(a, flag): argv.append('--'+flag.replace('_','-'))
+            prefix='E2_PEER_' if role=='B' else 'E2_'
+            data=os.environ.get(prefix+'DATA_DEVICES',os.environ.get('E2_DATA_DEVICES','dax62.0')).split(',')
+            meta=os.environ.get(prefix+'EPT_DEVICES',os.environ.get('E2_EPT_DEVICES','dax63.0')).split(',')
             argv.extend(['--data','/dev/'+data[0],'--ept',','.join('/dev/'+name for name in meta)])
             argv = list(map(str,argv))
             if role=='B':
@@ -1679,7 +1686,7 @@ def fc_experiment(argv):
         hop_count=sum(r['event']=='handoff' for r in rows)
         if len(exports)!=hop_count or imports!=exports:
             raise RuntimeError('EPT root/epoch receipts differ from acknowledged hand-offs')
-        if a.stage!='guest' and counters['copy_bytes']!=engine_bytes:
+        if counters['copy_bytes']!=engine_bytes:
             raise RuntimeError('successful COPY bytes differ from the selected engine log')
         if not a.trace and a.stage!='guest' and a.engine=='dsa' and any(not receipts[h]['engine_bytes']['dsa'] for h in physical):
             raise RuntimeError('no successful DSA COPY on a participating host')

@@ -38,6 +38,13 @@ echo 8192 > "$p/max_entries"
 echo 1 > "$p/inflight"
 echo 0x100 > "$p/reasons"
 echo 1 > "$p/enabled"
+scan=Y
+if grep -qw e2_noscan=1 /proc/cmdline; then scan=N; fi
+echo "$scan" > /sys/module/page_idle/parameters/demote_lru
+batch=0
+if grep -qw e2_batch_promotion=1 /proc/cmdline; then batch=1; fi
+echo "$batch" > /sys/kernel/mm/pv_promote/enabled
+echo "E2_OPTIONS scan=$(cat /sys/module/page_idle/parameters/demote_lru) batch=$(cat /sys/kernel/mm/pv_promote/enabled)"
 echo 2 > /proc/sys/kernel/numa_balancing
 echo 1 > /sys/kernel/mm/numa/demotion_enabled
 echo guest > "$b/mode_node0"
@@ -88,7 +95,7 @@ while read -r seq op payload; do
         proof) echo "E2_PROOF $(cat /tmp/e2-id) $(sha256sum /tmp/e2-data | cut -d' ' -f1)" ;;
         demote) demote ;;
         bitmap)
-            echo "$payload" > /sys/kernel/mm/pv_handoff/prepare
+            echo 0 > /sys/kernel/mm/pv_handoff/prepare
             echo "E2_BITMAP $(cat /sys/kernel/mm/pv_handoff/prepare)"
             ;;
         zones)

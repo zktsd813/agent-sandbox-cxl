@@ -1,0 +1,42 @@
+From 1431a54ca8d0a053185e12f4cfbd7772dd1eca80 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Sat, 28 Nov 2026 05:19:09 +0000
+Subject: [PATCH] mm: optionally allocate node zero boot vmemmap on node one
+
+---
+ mm/sparse.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/mm/sparse.c b/mm/sparse.c
+index c53a047..01b2551 100644
+--- a/mm/sparse.c
++++ b/mm/sparse.c
+@@ -425,6 +425,14 @@ void __weak __meminit vmemmap_populate_print_last(void)
+ {
+ }
+ 
++/* Boot-only placement of the node 0 vmemmap in a two-node guest. */
++static bool __initdata pv_remote_memmap;
++static int __init pv_memmap_setup(char *arg)
++{
++	return kstrtobool(arg, &pv_remote_memmap);
++}
++early_param("pv_remote_memmap", pv_memmap_setup);
++
+ /*
+  * Initialize sparse on a specific node. The node spans [pnum_begin, pnum_end)
+  * And number of present sections in this node is map_count.
+@@ -443,7 +451,12 @@ static void __init sparse_init_nid(int nid, unsigned long pnum_begin,
+ 		pr_err("%s: node[%d] usemap allocation failed", __func__, nid);
+ 		goto failed;
+ 	}
+-	sparse_buffer_init(map_count * section_map_size(), nid);
++	sparse_buffer_init(map_count * section_map_size(),
++			   pv_remote_memmap && nid == 0 && node_possible(1) ? 1 : nid);
++	if (pv_remote_memmap && nid == 0 && sparsemap_buf)
++		pr_info("node 0 vmemmap boot buffer: %lu KiB on node %d\n",
++			(map_count * section_map_size()) >> 10,
++			early_pfn_to_nid(PHYS_PFN(__pa(sparsemap_buf))));
+ 	for_each_present_section_nr(pnum_begin, pnum) {
+ 		unsigned long pfn = section_nr_to_pfn(pnum);
+ 

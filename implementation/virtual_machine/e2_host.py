@@ -185,7 +185,7 @@ class Worker:
         self.api_sock = self.short / 'fc.sock'
         self.vsock = self.short / 'vsock'
         (self.directory/'api.sock').symlink_to(self.api_sock)
-        self.proc = self.single = None
+        self.proc = None
         self.fd = None if legacy else memory(self.mib*256, self.n0*256, host.method == 2, host.sparse)
         self.cid = ident + 30
         self.seq = 0
@@ -196,30 +196,10 @@ class Worker:
         fd = str(self.fd)
         env = {k:v for k,v in os.environ.items() if not k.startswith('FC_')}
         if self.fd is not None:
-            env.update(FC_E2_RAM_FD=fd, FC_GUEST_NODE0_BYTES=str(self.n0*MIB),
+            env.update(FC_ACK_CPU=str(min(os.sched_getaffinity(0))), FC_E2_RAM_FD=fd, FC_GUEST_NODE0_BYTES=str(self.n0*MIB),
                    FC_POOL_VM_ID=self.vm, FC_E2_METHOD=str(h.method), FC_E2_CID=str(self.cid),
                    FC_E2_VSOCK=str(self.vsock), FC_E2_CONTROL=str(h.control),
                    FC_E2_STANDBY=str(int(standby)), FC_DAX_FIXED_HVA='0x400000000000')
-        if h.standalone and self.fd is not None:
-            env['FC_E2_STANDALONE'] = '1'
-            data = f'/proc/self/fd/{fd}'
-            address = str(self.vsock)+'_9407'
-            ctl = str(self.vsock)+'.ctl'
-            maps = ['--map',f'0:{min(self.mib,3072)*MIB}:{data}:0']
-            if self.mib > 3072:
-                maps += ['--map',f'{4096*MIB}:{(self.mib-3072)*MIB}:{data}:{3072*MIB}']
-            cmd = [h.bundle/'pvcopyd','--cid',str(self.cid),*maps,
-                   '--listen','unix:'+address,'--control','unix:'+ctl,'--populate','none',
-                   '--engine','cpu','--log',self.directory/'pv.jsonl']
-            self.single = subprocess.Popen(['setpriv','--pdeathsig','TERM','--',*cmd],pass_fds=(self.fd,),stderr=sys.stderr,stdout=sys.stderr)
-            wait_socket(self.single,Path(address))
-            wait_socket(self.single,Path(ctl))
-            with socket.socket(socket.AF_UNIX) as sock:
-                sock.settimeout(10)
-                sock.connect(ctl)
-                sock.sendall(f'headroom {self.cid} 1 8192\n'.encode())
-                if not sock.recv(128).startswith(b'ok'):
-                    raise RuntimeError('standalone headroom failed')
         if h.sparse:
             meta_devices=h.ept.split(',')
             ept=meta_devices[ident%len(meta_devices)]
@@ -245,6 +225,11 @@ class Worker:
                                         stdout=serial,stderr=err,env=env,cwd=self.directory,pass_fds=() if self.fd is None else (self.fd,))
         wait_socket(self.proc,self.api_sock)
         args = 'console=ttyS0 reboot=k panic=1 pci=off rdinit=/init nokaslr nmi_watchdog=0'
+        if self.fd is not None:
+            args += ' swiotlb=noforce'
+            if h.noscan: args += ' e2_noscan=1'
+            if h.batch_promotion: args += ' e2_batch_promotion=1'
+            if h.remote_memmap: args += ' pv_remote_memmap=1'
         if self.rootfs:
             args += ' fc_rootfs=1'
         if self.fd is None:
@@ -260,7 +245,10 @@ class Worker:
         if self.fd is not None:
             api(self.directory,'/vsock','PUT',dict(guest_cid=self.cid,uds_path=str(self.vsock)))
         self.action('InstanceStart')
-        return self.wait('FC_LEGACY ' if self.fd is None else 'E2_READY ',120)
+        ready = self.wait('FC_LEGACY ' if self.fd is None else 'E2_READY ',120)
+        if h.tuned and self.fd is not None and not standby:
+            rpc(h.control, dict(op='headroom', vm=self.vm, node=1, pages=2048))
+        return ready
 
     def wait(self, marker, timeout):
         end = time.monotonic() + timeout
@@ -341,7 +329,6 @@ class Worker:
     def close(self):
         with ExitStack() as close:
             if self.fd is not None: close.callback(os.close,self.fd)
-            if self.single: close.callback(stop,self.single)
             if self.proc:
                 close.callback(self.proc.stdin.close)
                 close.callback(stop,self.proc)
@@ -355,17 +342,18 @@ class Host:
         self.workers = {}
         self.daemon = None
         self.out.mkdir(parents=True,exist_ok=False)
-        if not self.standalone:
-            cmd = [self.bundle/'pvcopyd-fleet','--control',self.control,'--engine',self.engine,
-                   '--log',self.out/'pv.jsonl']
-            if self.engine == 'dsa':
-                cmd += ['--wq','/dev/dsa/wq0.0']
-            self.daemon = subprocess.Popen(['setpriv','--pdeathsig','TERM','--',*cmd],stdout=sys.stderr,stderr=sys.stderr)
-            try:
-                wait_socket(self.daemon,self.control)
-            except BaseException:
-                stop(self.daemon)
-                raise
+        cmd = [self.bundle/'pvcopyd-fleet','--control',self.control,'--engine',self.engine,
+               '--log',self.out/'pv.jsonl']
+        if self.tuned:
+            cmd += ['--reuse-populated','--priority']
+        if self.engine == 'dsa':
+            cmd += ['--wq','/dev/dsa/wq0.0']
+        self.daemon = subprocess.Popen(['setpriv','--pdeathsig','TERM','--',*cmd],stdout=sys.stderr,stderr=sys.stderr)
+        try:
+            wait_socket(self.daemon,self.control)
+        except BaseException:
+            stop(self.daemon)
+            raise
 
     def geometry(self, ept):
         def resource(path):
@@ -390,7 +378,6 @@ class Host:
         if op == 'seal':
             for w in self.workers.values():
                 stop(w.proc)
-                if w.single: stop(w.single)
             if not self.daemon: return {}
             active=rpc(self.control,{'op':'stats'})['vms']
             totals={vm:rpc(self.control,{'op':'unregister','vm':vm})['stats'] for vm in active}
@@ -409,24 +396,17 @@ class Host:
                     if match:
                         rows.append(dict(event=match[1],data=json.loads(match[2])))
                 receipts[f'{ident}-{r}'] = rows
-            if self.standalone:
-                log = next(iter(self.workers.values())).directory / 'pv.jsonl'
-                rows = [json.loads(x) for x in log.read_text().splitlines()]
-                receipts['standalone'] = {kind:sum(x.get('bytes',0) for x in rows
-                    if x.get('kind') == kind and x.get('status') == 0) for kind in ('request','discard')}
-                receipts['standalone']['errors']=sum(bool(x.get('status',0)) for x in rows)
-            else:
-                counts={'cpu':0,'dsa':0}
-                with (self.out/'pv.jsonl').open() as stream:
-                    for line in stream:
-                        row=json.loads(line)
-                        if row.get('kind')=='request' and row.get('status')==0:
-                            counts[row['engine']]+=row['bytes']
-                receipts['engine_bytes']=counts
+            counts={'cpu':0,'dsa':0}
+            with (self.out/'pv.jsonl').open() as stream:
+                for line in stream:
+                    row=json.loads(line)
+                    if row.get('kind')=='request' and row.get('status')==0:
+                        counts[row['engine']]+=row['bytes']
+            receipts['engine_bytes']=counts
             return receipts
         if op in ('stats','cpu'):
             cpu = {'fc_cpu_s':sum(proc_seconds(w.proc) for w in self.workers.values()),
-                   'daemon_cpu_s':proc_seconds(self.daemon) if self.daemon else sum(proc_seconds(w.single) for w in self.workers.values() if w.single),
+                   'daemon_cpu_s':proc_seconds(self.daemon),
                    'host_runner_cpu_s':time.process_time()}
             if op == 'cpu':
                 if self.daemon:
@@ -456,7 +436,14 @@ class Host:
         if op == 'action':
             return w.action(args['name'])
         if op == 'serial':
-            return w.serial(args['name'],args.get('command',''),args.get('command_timeout',300))
+            urgent = self.tuned and args['name'] in ('run','exec','execfile')
+            if urgent:
+                rpc(self.control, dict(op='deadline', vm=w.vm, at_ns=time.monotonic_ns()))
+            try:
+                return w.serial(args['name'],args.get('command',''),args.get('command_timeout',300))
+            finally:
+                if urgent:
+                    rpc(self.control, dict(op='deadline', vm=w.vm, at_ns=0))
         if op == 'pause':
             return api(w.directory,'/vm','PATCH',dict(state='Paused'))
         if op == 'resume':
@@ -487,7 +474,7 @@ class Host:
             return zones
         if op == 'bitmap':
             w.seq += 1
-            w.proc.stdin.write(f"{w.seq} bitmap {int(bool(args.get('shrink')))}\n".encode())
+            w.proc.stdin.write(f"{w.seq} bitmap 0\n".encode())
             w.proc.stdin.flush()
             line = w.wait('E2_BITMAP ',120)
             fields = dict(part.split('=') for part in line.split()[1:])
@@ -504,7 +491,10 @@ class Host:
         if op == 'receive':
             (w.directory/'packet').write_bytes(base64.b64decode(args['packet'],validate=True))
             w.import_offset=(w.directory/'fc.log').stat().st_size
-            return w.action('EptAdoptImport')
+            result = w.action('EptAdoptImport')
+            if self.tuned:
+                rpc(self.control, dict(op='headroom', vm=w.vm, node=1, pages=2048))
+            return result
         raise ValueError(op)
 
     def close(self):
@@ -527,11 +517,10 @@ def serve():
     p.add_argument('--data',default='/dev/dax62.0')
     p.add_argument('--ept',default='/dev/dax63.0')
     p.add_argument('--engine',choices=['cpu','dsa'],default='dsa')
-    p.add_argument('--standalone',action='store_true')
+    for name in ('noscan','batch-promotion','remote-memmap','tuned'):
+        p.add_argument('--'+name,action='store_true')
     p.add_argument('--sparse',action='store_true')
     args=p.parse_args()
-    if args.sparse and args.standalone:
-        p.error('sparse hand-off requires the shared daemon')
     write_lock=threading.Lock()
     with tempfile.TemporaryDirectory(prefix='fc47-') as short:
         host=Host(args,short)

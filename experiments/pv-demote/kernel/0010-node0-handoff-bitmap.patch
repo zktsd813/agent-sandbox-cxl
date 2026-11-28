@@ -1,36 +1,31 @@
-From d5b7ca1c09f5816e82b0d964dcc0c54d14fc515c Mon Sep 17 00:00:00 2001
+From 17c0bbd6ca4ed5349df7f026ff740c779ce42c41 Mon Sep 17 00:00:00 2001
 From: Codex <codex@openai.com>
-Date: Fri, 27 Nov 2026 06:27:28 +0000
-Subject: [PATCH 0010] mm: publish node 0 hand-off bitmap and prune node-local
- VFS caches
+Date: Sat, 28 Nov 2026 05:19:09 +0000
+Subject: [PATCH] mm: publish a node 0 hand-off bitmap without reclaiming slab
 
-Remember actual RAM ranges before memblock is discarded. Subtract complete buddy blocks and publish the remaining PFNs in guest node 1 with a generation, chunk count and page types.
-
-Signed-off-by: Codex <codex@openai.com>
 ---
- .../ABI/testing/sysfs-kernel-mm-pv-handoff    |  23 ++
+ .../ABI/testing/sysfs-kernel-mm-pv-handoff    |  18 ++
  fs/Makefile                                   |   1 +
- fs/pv_handoff.c                               | 259 ++++++++++++++++++
- include/linux/pv_handoff.h                    |  13 +
+ fs/pv_handoff.c                               | 218 ++++++++++++++++++
+ include/linux/pv_handoff.h                    |  13 ++
  mm/Kconfig                                    |   8 +
  mm/mm_init.c                                  |   2 +
- 6 files changed, 306 insertions(+)
+ 6 files changed, 260 insertions(+)
  create mode 100644 Documentation/ABI/testing/sysfs-kernel-mm-pv-handoff
  create mode 100644 fs/pv_handoff.c
  create mode 100644 include/linux/pv_handoff.h
 
 diff --git a/Documentation/ABI/testing/sysfs-kernel-mm-pv-handoff b/Documentation/ABI/testing/sysfs-kernel-mm-pv-handoff
 new file mode 100644
-index 0000000..9c79cba
+index 0000000..635a118
 --- /dev/null
 +++ b/Documentation/ABI/testing/sysfs-kernel-mm-pv-handoff
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,18 @@
 +What:		/sys/kernel/mm/pv_handoff/prepare
 +Date:		November 2026
 +Contact:	Codex <codex@openai.com>
 +Description:
-+		Root writes 0 for a snapshot, 1 to first prune the node 0
-+		dentry/inode LRUs. After a successful write, read the single
++		Root writes 0 for a snapshot. After a successful write, read the single
 +		ASCII key=value line. Version 1 is for static two-node x86
 +		guests with 4 KiB base pages. Serialize preparations per VM.
 +
@@ -42,10 +37,6 @@ index 0000000..9c79cba
 +		slab, pgtable, stack, reserved and other partition pages.
 +		stack covers live task and idle stacks; reserved takes priority.
 +
-+		sreclaim_before/after count node 0 reclaimable slab in pages.
-+		dentries/inodes count objects isolated by the VFS shrinker.
-+		shrink_ns and scan_ns use the monotonic clock, *_cpu_ns the
-+		calling task's execution time. Allocations continue throughout.
 +		The VMM starts node 0 dirty logging before prepare and drains
 +		all guest and device writers before its final dirty pass.
 diff --git a/fs/Makefile b/fs/Makefile
@@ -62,29 +53,24 @@ index 61679fd..5f8433f 100644
  obj-$(CONFIG_FILE_LOCKING)      += locks.o
 diff --git a/fs/pv_handoff.c b/fs/pv_handoff.c
 new file mode 100644
-index 0000000..c077838
+index 0000000..e895441
 --- /dev/null
 +++ b/fs/pv_handoff.c
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,218 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/* Snapshot the boot-time node 0 RAM of a two-node, 4 KiB x86 guest. */
 +#include <linux/bitmap.h>
 +#include <linux/fs.h>
 +#include <linux/kobject.h>
-+#include <linux/list_lru.h>
 +#include <linux/memblock.h>
-+#include <linux/memcontrol.h>
 +#include <linux/memory.h>
 +#include <linux/pv_handoff.h>
 +#include <linux/sched/cputime.h>
 +#include <linux/sched/signal.h>
 +#include <linux/sched/task_stack.h>
-+#include <linux/shrinker.h>
 +#include <linux/slab.h>
 +#include <linux/vmalloc.h>
 +#include <linux/vmstat.h>
-+
-+#include "internal.h"
 +
 +static struct pfn_range {
 +	unsigned long start, end;
@@ -105,8 +91,7 @@ index 0000000..c077838
 +
 +struct snapshot {
 +	unsigned long pages, chunks, slab, pgtable, stack, reserved, other;
-+	unsigned long sreclaim_before, sreclaim_after, dentries, inodes;
-+	u64 shrink_ns, shrink_cpu_ns, scan_ns, scan_cpu_ns;
++	u64 scan_ns, scan_cpu_ns;
 +};
 +static struct snapshot last;
 +
@@ -132,28 +117,6 @@ index 0000000..c077838
 +	}
 +	first_pfn = ram[0].start;
 +	span = ram[nr_ranges - 1].end - first_pfn;
-+}
-+
-+/* iterate_supers holds s_umount for read. Use exactly the two NUMA-aware
-+ * list LRUs of the VFS superblock shrinker, including charged sublists.
-+ * A second pass visits objects whose referenced bit was just cleared.
-+ */
-+static void shrink_vfs(struct super_block *sb, void *arg)
-+{
-+	struct snapshot *s = arg;
-+	struct shrink_control sc = { .gfp_mask = GFP_KERNEL, .nid = 0 };
-+	struct mem_cgroup *cg = mem_cgroup_iter(NULL, NULL, NULL);
-+	int pass;
-+
-+	do {
-+		sc.memcg = cg;
-+		for (pass = 0; pass < 2; pass++) {
-+			sc.nr_to_scan = list_lru_shrink_count(&sb->s_dentry_lru, &sc);
-+			s->dentries += prune_dcache_sb(sb, &sc);
-+			sc.nr_to_scan = list_lru_shrink_count(&sb->s_inode_lru, &sc);
-+			s->inodes += prune_icache_sb(sb, &sc);
-+		}
-+	} while ((cg = mem_cgroup_iter(NULL, cg, NULL)));
 +}
 +
 +static void mark_stack(struct task_struct *task, unsigned long *stacks)
@@ -244,9 +207,8 @@ index 0000000..c077838
 +	struct page *page;
 +	gfp_t gfp = GFP_KERNEL | __GFP_THISNODE | __GFP_NORETRY | __GFP_NOWARN;
 +	u64 wall, cpu;
-+	bool shrink;
 +
-+	if (kstrtobool(buf, &shrink))
++	if (!sysfs_streq(buf, "0"))
 +		return -EINVAL;
 +	if (!span || span > INT_MAX || !node_state(1, N_MEMORY))
 +		return -ENODEV;
@@ -264,16 +226,6 @@ index 0000000..c077838
 +	stacks = bitmap_zalloc_node(span, gfp, 1);
 +	if (!stacks)
 +		return -ENOMEM;
-+	s.sreclaim_before = node_page_state_pages(NODE_DATA(0), NR_SLAB_RECLAIMABLE_B);
-+	if (shrink) {
-+		wall = ktime_get_ns();
-+		cpu = task_sched_runtime(current);
-+		iterate_supers(shrink_vfs, &s);
-+		rcu_barrier();	/* dentry and inode destruction can be deferred */
-+		s.shrink_cpu_ns = task_sched_runtime(current) - cpu;
-+		s.shrink_ns = ktime_get_ns() - wall;
-+	}
-+	s.sreclaim_after = node_page_state_pages(NODE_DATA(0), NR_SLAB_RECLAIMABLE_B);
 +	wall = ktime_get_ns();
 +	cpu = task_sched_runtime(current);
 +	get_online_mems();
@@ -302,12 +254,10 @@ index 0000000..c077838
 +	return sysfs_emit(buf,
 +		"version=1 gen=%lu bitmap_gpa=%#llx base_pfn=%lu nbits=%lu bytes=%lu "
 +		"ram_pages=%lu pages=%lu chunks=%lu slab=%lu pgtable=%lu stack=%lu reserved=%lu other=%lu "
-+		"sreclaim_before=%lu sreclaim_after=%lu dentries=%lu inodes=%lu "
-+		"shrink_ns=%llu shrink_cpu_ns=%llu scan_ns=%llu scan_cpu_ns=%llu\n",
++		"scan_ns=%llu scan_cpu_ns=%llu\n",
 +		generation, (u64)virt_to_phys(used), first_pfn, span, DIV_ROUND_UP(span, 8),
 +		ram_pages, s->pages, s->chunks, s->slab, s->pgtable, s->stack, s->reserved, s->other,
-+		s->sreclaim_before, s->sreclaim_after, s->dentries, s->inodes,
-+		s->shrink_ns, s->shrink_cpu_ns, s->scan_ns, s->scan_cpu_ns);
++		s->scan_ns, s->scan_cpu_ns);
 +}
 +
 +static struct kobj_attribute prepare_attr = __ATTR(prepare, 0600, prepare_show, prepare_store);
@@ -345,7 +295,7 @@ index 0000000..3818e45
 +
 +#endif
 diff --git a/mm/Kconfig b/mm/Kconfig
-index 620d333..c04dddb 100644
+index 620d333..e0494be 100644
 --- a/mm/Kconfig
 +++ b/mm/Kconfig
 @@ -1069,6 +1069,14 @@ config IDLE_PAGE_TRACKING
@@ -358,7 +308,7 @@ index 620d333..c04dddb 100644
 +	default y if IDLE_PAGE_TRACKING
 +	help
 +	  Let a two-node guest prepare its remaining node 0 RAM for a host
-+	  hand-off. The request can also reclaim node 0 VFS caches.
++	  hand-off.
 +
  # Architectures which implement cpu_dcache_is_aliasing() to query
  # whether the data caches are aliased (VIVT or VIPT with dcache
@@ -383,6 +333,3 @@ index f024ab7..c2d708e 100644
  	memblock_discard();
  
  	for_each_node_state(nid, N_MEMORY)
--- 
-2.43.0
-

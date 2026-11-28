@@ -647,22 +647,22 @@ bash .codex-runs/47c/root-run.sh --cpus 16-31 --cxl-mib 768 --seed 47
 
 ## 47b. node 0 잔여 page의 host 이동(방법 1)
 
-`E2-hm1`과 `E2-hm1s`는 E2의 lazy memfd, node 0 floor −1, node 1 balloon과 COPY를 쓴다. 선택한 명령의 gap이 지난 뒤 같은 `demote_all 0 1 0`을 한 번 호출한다. hm1s는 이어서 node 0의 dentry와 inode를 회수한다. guest가 bitmap을 게시하면 host가 QMP로 VM을 멈추고, m0의 선택된 상주 backing을 `move_pages`로 host node 2에 옮긴다. GPA와 memfd offset은 유지된다. 재개하고 명령을 풀면 임시 worker가 같은 집합을 host node 0으로 되돌린다. 다음 hand-off와 VM 종료에서만 이전 worker를 기다린다.
+`E2-hm1`은 E2의 lazy memfd, node 0 floor −1, node 1 balloon과 COPY를 쓴다. 선택한 명령의 gap이 지난 뒤 같은 `demote_all 0 1 0`을 한 번 호출한다. guest가 bitmap을 게시하면 host가 QMP로 VM을 멈추고, m0의 선택된 상주 backing을 `move_pages`로 host node 2에 옮긴다. GPA와 memfd offset은 유지된다. 재개하고 명령을 풀면 임시 worker가 같은 집합을 host node 0으로 되돌린다. 다음 hand-off와 VM 종료에서만 이전 worker를 기다린다.
 
 | 조건 또는 옵션 | 동작 |
 |---|---|
 | E2 | 기존대로 매 명령 종료 시 guest demote |
-| E2-hm1 / E2-hm1s | 선택 경계 직전 guest demote, 필요시 축소, bitmap, 정지 이동, 재개와 background 복귀 |
+| E2-hm1 | 선택 경계 직전 guest demote, bitmap, 정지 이동, 재개와 background 복귀 |
 | `--handoff-at heavy --heavy-idx 1,4` | 0부터 센 명령 1과 4 직전. heavy가 기본이며 실측 스크립트는 같은 캠페인의 DRAM 명령 CPU ≥ 1 core-s에서 목록을 만든다 |
 | `--handoff-at N` | N번째 명령마다. N=2이면 index 1, 3, 5 직전. 일치하는 명령이 없는 VM의 hand-off는 0회 |
 | `--nokaslr` | 비교하는 모든 VM에서 부팅 kernel image 위치를 고정한다 |
 
-**47d가 사용하는 guest ABI.** base42e에 `0010-node0-handoff-bitmap.patch`를 적용한다. `/sys/kernel/mm/pv_handoff/prepare`에 `0` 또는 `1`(slab 축소)을 동기 write한 뒤 같은 파일에서 공백으로 구분한 `key=value` 한 줄을 읽는다. sysfs를 택해 QEMU와 Firecracker의 기존 guest 제어 채널로 이 한 줄만 전달하며 `pvcp.h`의 COPY·balloon 프로토콜을 공유한다.
+**47d가 사용하는 guest ABI.** base42e에 `0010-node0-handoff-bitmap.patch`를 적용한다. `/sys/kernel/mm/pv_handoff/prepare`에 `0`을 동기 write한 뒤 같은 파일에서 공백으로 구분한 `key=value` 한 줄을 읽는다. sysfs를 택해 QEMU와 Firecracker의 기존 guest 제어 채널로 이 한 줄만 전달하며 `pvcp.h`의 COPY·balloon 프로토콜을 공유한다.
 
 - `version=1 gen=G bitmap_gpa=A base_pfn=P nbits=N bytes=B`. host는 guest node 1의 GPA A부터 B=⌈N/8⌉바이트를 읽는다. byte `i/8`의 하위부터 `i%8`번째 bit가 1이면 GPA는 `(P+i)*4096`이다. 주소는 VM별 memslot에서 변환한다. VM별 요청을 직렬화하고 다음 write 전에 해당 세대의 bitmap을 소비한다. 첫 write 전에 read하면 `ENODATA`다.
 - `ram_pages`는 memblock 폐기 전에 기억한 node 0 RAM이다. BIOS·PCI hole을 건너뛰며 boot 예약 RAM, kernel image와 struct page의 실제 backing을 포함한다. 각 zone의 PCP를 drain한 뒤 zone lock 아래 전체 buddy 블록을 지운다. 이후 다시 PCP로 풀린 page는 보수적으로 포함될 수 있다. boot RAM 구성이 hotplug로 바뀌면 새 요청은 `ESTALE`이다.
 - `pages`는 set bit 수, `chunks`는 서로 다른 `GPA >> 21` 수다. `slab pgtable stack reserved other`의 합이 pages다. reserved가 우선하며 stack은 살아 있는 thread와 idle task의 stack PFN을 대조한다. 해제되어 캐시된 stack과 별도 IRQ stack 등은 other에 남을 수 있다.
-- `sreclaim_before/after`는 node 0의 SReclaimable을 4 KiB page로 센 값이다. `dentries/inodes`는 슈퍼블록별 VFS shrinker의 node 0 LRU에서 격리한 객체 수다. memcg별 sublist도 순회한다. `shrink_ns/scan_ns`는 경과시간, `shrink_cpu_ns/scan_cpu_ns`는 요청 task의 CPU 시간이다. shrink wall에는 지연 해제의 RCU 대기가 들어간다.
+- `scan_ns`와 `scan_cpu_ns`는 bitmap을 만드는 wall 시간과 호출 task의 CPU 시간이다.
 
 **실제 hand-off의 마지막 쓰기 수집.** 47d VMM은 guest에 prepare를 보내기 **전** node 0의 모든 RAM memslot에 `KVM_MEM_LOG_DIRTY_PAGES`를 켜고, 기존 dirty log를 수집·초기화해 추적을 재무장한다. manual protect 모드에서는 `KVM_CLEAR_DIRTY_LOG`까지 완료한 뒤 요청한다. 이때부터 vCPU의 쓰기를 누적한다. VMM의 virtio 쓰기, vhost의 logged writes, pvcopyd/DSA의 destination GPA도 같은 세대의 별도 dirty 집합에 기록한다. [KVM dirty log ABI](https://docs.kernel.org/virt/kvm/api.html#kvm-get-dirty-log) · [manual protect](https://docs.kernel.org/virt/kvm/api.html#kvm-cap-manual-dirty-log-protect2)
 
@@ -674,7 +674,7 @@ bash .codex-runs/47c/root-run.sh --cpus 16-31 --cxl-mib 768 --seed 47
 
 ## 47e
 
-명령 끝의 `demote_all`과 실행 중 NUMA hint fault 승격을 각각 전환할 수 있다. 기본값은 PFN 순회와 동기 승격이다. 두 기능은 Linux 6.12.119의 0001–0008 위에 적용하며 47b의 0010도 두 패치 앞에 적용할 수 있다. [0011 LRU scan](kernel/0011-mm-demote-lru-scan.patch) · [0012 hint promotion](kernel/0012-mm-batch-numa-hint-promotion.patch)
+명령 끝의 `demote_all`과 실행 중 NUMA hint fault 승격을 각각 전환할 수 있다. 현재 fleet E2는 LRU 순회와 동기 승격을 사용한다. `E2-noscan`은 PFN 순회 비교 조건이다. 두 기능은 Linux 6.12.119의 0001–0008 위에 적용하며 47b의 0010도 두 패치 앞에 적용할 수 있다. [0011 LRU scan](kernel/0011-mm-demote-lru-scan.patch) · [0012 hint promotion](kernel/0012-mm-batch-numa-hint-promotion.patch)
 
 ### node 0 후보와 경계 계수
 

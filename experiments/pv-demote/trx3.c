@@ -395,13 +395,13 @@ static int save_proc(int idx, const char *name, const char *data, int size) {
   return fclose(out) || !ok ? -1 : 0;
 }
 
-static int prepare_handoff(int idx, const char *shrink) {
+static int prepare_handoff(int idx) {
   const char *zoneinfo = "/proc/zoneinfo";
   char descriptor[1024], node[4096];
   unsigned long rodata = 0;
   int check = access("/job/handoff-check", F_OK) == 0;
   if (check && slurp(zoneinfo) <= 0) return 1; /* fault in the observer buffer first */
-  if (sysfs_op("/sys/kernel/mm/pv_handoff/prepare", shrink, descriptor, sizeof(descriptor)) < 0) {
+  if (sysfs_op("/sys/kernel/mm/pv_handoff/prepare", "0", descriptor, sizeof(descriptor)) < 0) {
     perror("pv_handoff/prepare"); return 1;
   }
   if (check) {
@@ -433,7 +433,7 @@ static int prepare_handoff(int idx, const char *shrink) {
 
 int main(int argc, char **argv) {
   if (getenv("TRX_KERNEL_LAYOUT")) mem_fields = NM;
-  if (argc == 4 && !strcmp(argv[1], "prepare-handoff")) return prepare_handoff(atoi(argv[2]), argv[3]);
+  if (argc == 3 && !strcmp(argv[1], "prepare-handoff")) return prepare_handoff(atoi(argv[2]));
   if (argc == 3 && !strcmp(argv[1], "free-map")) return free_map(atoi(argv[2]));
   if (argc >= 2 && !strcmp(argv[1], "balloon-set")) return balloon_main(argc, argv, 1);
   if (argc >= 2 && !strcmp(argv[1], "balloon-stat")) return balloon_main(argc, argv, 0);

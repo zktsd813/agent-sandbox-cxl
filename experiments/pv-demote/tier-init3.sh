@@ -175,14 +175,13 @@ fi
 OPT=
 HINT=/sys/kernel/mm/pv_promote
 if [ -f "$J/guest-opt" ]; then
-  read -r OPT < "$J/guest-opt" || pv_fail
+  read -r OPT batch < "$J/guest-opt" || pv_fail
   case "$OPT" in
-    DRAM|E2|E2-mov|E2-hm1|E2-hm1s) scan=N; batch=0 ;;
-    E2-scan) scan=Y; batch=0 ;;
-    E2-bp|E2-promote) scan=N; batch=1 ;;
-    E2-opt|E2-both) scan=Y; batch=1 ;;
+    DRAM|E2-noscan) scan=N ;;
+    E2|E2-mov|E2-hm1) scan=Y ;;
     *) pv_fail ;;
   esac
+  case "$batch" in 0|1) ;; *) pv_fail ;; esac
   scan_knob=/sys/module/page_idle/parameters/demote_lru
   read initial_scan < "$scan_knob" && read initial_batch < "$HINT/enabled" &&
     read initial_account < "$HINT/account" || pv_fail
@@ -250,7 +249,6 @@ if [ -f $J/host-tier ]; then
   export TRX_HOST_TIER=1
 fi
 if [ -f $J/handoff ]; then
-  read SHRINK < $J/handoff || pv_fail
   ALL=0  # The hand-off gate runs this demotion before the selected command.
 fi
 if [ "$HOST_TIER" = 1 ] || [ -f $J/handoff ]; then
@@ -299,7 +297,7 @@ while [ "$i" -lt "$COUNT" ]; do
     $J/trx demote-all "$i" "$ALL_FROM" "$ALL_TO" "$ALL_DROP" $J/out/demote-all.tsv > /dev/null || pv_fail
     [ -z "$OPT" ] || echo "SWE_MEM_BOUNDARY $i handoff-demoted"
     scan_snapshot "$i"
-    $J/trx prepare-handoff "$i" "$SHRINK" || pv_fail
+    $J/trx prepare-handoff "$i" || pv_fail
     export TRX_HOST_TIER=1
   fi
   TRX_GAP_S="$gap" $J/trx run "$i" "$($B cat $J/cmd/$n.timeout)" "$J/cmd/$n.sh" || pv_fail

@@ -34,7 +34,7 @@ pv=$checkout/experiments/pv-demote
 tierdir=$checkout/experiments/tier-ratio
 tier=$tierdir/tier.py
 mkdir -p "$pv" "$tierdir/.local"
-export PV_DEMOTE_DIR=$pv PYTHONPATH=$pv
+export PV_DEMOTE_DIR=$pv PYTHONPATH="$pv:$repo/implementation/virtual_machine"
 # Writable builds, initrd stamps and output stay under this campaign.
 for name in Makefile pvcp.h balloon-stats.h trx3.c pvcopyd.c tier-init3.sh pvmap.py hosttier.py pvmem.py pvreport.py; do
     cp "$source_pv/$name" "$pv/"
@@ -65,7 +65,7 @@ else
     fi
 fi
 python3 "$tier" run --help > "$campaign/tier-options.txt"
-rg -q 'E2-hm1s' "$campaign/tier-options.txt"
+rg -q 'E2-hm1' "$campaign/tier-options.txt"
 if [[ $stage == fleet ]]; then
     rg -q -- '--shared-control' "$campaign/tier-options.txt"
     python3 "$pv/fleetvm.py" --tier "$tier" --list-traces --k 3 --mode shared --cxl-mib "$cxl_mib" \
@@ -201,8 +201,8 @@ if set(points) != set(sys.argv[2:]) or not all(points.values()):
     raise SystemExit(f"missing heavy reference: {points}")
 (root/"heavy.json").write_text(json.dumps(points, indent=2) + "\n")
 PY
-for cond in E2 E2-hm1 E2-hm1s; do "$stage" "$cond"; done
-python3 "$pv/pvmem.py" "$campaign"/{DRAM,E2,E2-hm1,E2-hm1s} --out "$campaign/analysis"
+for cond in E2 E2-hm1; do "$stage" "$cond"; done
+python3 "$pv/pvmem.py" "$campaign"/{DRAM,E2,E2-hm1} --out "$campaign/analysis"
 python3 - "$campaign" <<'PY'
 import csv, json, sys
 from pathlib import Path
@@ -210,7 +210,7 @@ root = Path(sys.argv[1])
 points = json.loads((root/"heavy.json").read_text())
 with (root/"analysis/handoffs.csv").open() as f:
     rows = list(csv.DictReader(f))
-expected = {(t, i, c) for t, indices in points.items() for i in indices.split(",") for c in ("E2-hm1", "E2-hm1s")}
+expected = {(t, i, "E2-hm1") for t, indices in points.items() for i in indices.split(",")}
 if {(r["trace"], r["idx"], r["condition"]) for r in rows} != expected or len(rows) != len(expected):
     raise SystemExit("incomplete hand-offs")
 if any(r["valid"] != "True" or r["heavy"] != "True" or not all(r[k] for k in
@@ -218,7 +218,7 @@ if any(r["valid"] != "True" or r["heavy"] != "True" or not all(r[k] for k in
     raise SystemExit("invalid hand-off, EPT counters or DRAM match")
 with (root/"analysis/runs.csv").open() as f:
     runs = list(csv.DictReader(f))
-if len(runs) != 12 or any(r["accelerator"] != "kvm" or r["valid"] != "True" for r in runs):
+if len(runs) != 3 * len(points) or any(r["accelerator"] != "kvm" or r["valid"] != "True" for r in runs):
     raise SystemExit("incomplete or invalid KVM campaign")
 for run in runs:
     path = Path(run["path"])

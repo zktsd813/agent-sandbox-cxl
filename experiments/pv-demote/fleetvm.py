@@ -21,7 +21,10 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-BIG = Path("/Serverless/agent-sandbox-cxl/wt47/47m")
+sys.path.insert(0, str(ROOT / "implementation/virtual_machine"))
+from e2_cpus import cpus as host_cpus
+
+BIG = Path(os.environ.get("E2_BUILD_ROOT", "/Serverless/agent-sandbox-cxl/wt48/48"))
 LATEST = Path("/home/ijkim/agent-sandbox-cxl-latest")
 LOCKS = LATEST / ".codex-runs"
 SOURCE = ROOT.parent / "44/.local/tier44-live/experiments/tier-ratio"
@@ -33,8 +36,8 @@ PV40 = LATEST / "experiments/tier-ratio/.local/runs/pv40"
 LIGHT = ("laravel__framework-52680", "fluent__fluentd-4655",
          "jordansissel__fpm-1850", "phpoffice__phpspreadsheet-3659")
 KERNEL = BIG / "out/bzImage"
-CONDITIONS = ("DRAM", "E2", "E2-mov", "E2-hm1", "E2-hm1s", "E2-scan", "E2-bp", "E2-opt")
-HANDOFF = ("E2-hm1", "E2-hm1s")
+CONDITIONS = ("DRAM", "E2", "E2-hm1", "E2-mov", "E2-noscan")
+HANDOFF = ("E2-hm1",)
 sys.dont_write_bytecode = True
 
 
@@ -543,6 +546,8 @@ def run(args, tier, vms):
                        "PV_FORCE_ENGINE":vm["engine"]}
                 if args.condition:
                     env["PV_GUEST_OPT"] = args.condition
+                    env["PV_BATCH_PROMOTION"] = str(int(args.batch_promotion))
+                    env["PV_REMOTE_MEMMAP"] = str(int(args.remote_memmap))
                 with (out / f"{vm['directory']}.log").open("w") as stream:
                     proc = subprocess.Popen(vm["argv"], stdout=stream, stderr=subprocess.STDOUT,
                                             env=env, start_new_session=True)
@@ -651,7 +656,7 @@ def run(args, tier, vms):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--k", type=int, default=4)
+    ap.add_argument("--k", type=int, default=8)
     ap.add_argument("--out", type=Path)
     ap.add_argument("--mode", choices=("shared","legacy","dram"), help="47c compatibility mode")
     ap.add_argument("--condition", choices=CONDITIONS, action="append", help="select one fleet condition (default E2)")
@@ -661,7 +666,7 @@ def main():
     ap.add_argument("--plan", action="store_true", help="show the selected VM geometry without launching processes")
     ap.add_argument("--expected-plan", type=Path, help="require the workload and CXL geometry of this shared-mode --plan")
     ap.add_argument("--tcg", action="store_true", help="CPU copy and node 0 RAM; hand-off tests move m0 backing to node 2 temporarily")
-    ap.add_argument("--cpus", default="16-31")
+    ap.add_argument("--cpus", help="NUMA 0 CPU pool (default E2_CPUS or caller affinity)")
     ap.add_argument("--vcpus", type=int, default=4)
     ap.add_argument("--pinned", action="store_true")
     ap.add_argument("--seed", type=int, default=47)
@@ -678,6 +683,8 @@ def main():
     ap.add_argument("--quantum-kib", type=int, default=1024)
     ap.add_argument("--reuse-populated", action="store_true", help="reuse confirmed memfd CXL write PTEs")
     ap.add_argument("--priority", action="store_true", help="give due commands one bonus quantum per round")
+    ap.add_argument("--batch-promotion", action="store_true", help="enable 0012 hint promotion")
+    ap.add_argument("--remote-memmap", action="store_true", help="place node 0 boot vmemmap on node 1")
     ap.add_argument("--tuned", action="store_true", help="reuse + due priority + 8 MiB headroom unless overridden")
     ap.add_argument("--traces", help="ordered comma-separated names, cycled for K slots")
     ap.add_argument("--list-traces", action="store_true")
@@ -694,20 +701,16 @@ def main():
     if args.condition and len(args.condition) != 1:
         ap.error("choose one condition; movable node 0 and a leftover hand-off cannot be combined")
     args.condition = args.condition[0] if args.condition else None
-    custom_policy = args.pressure_hold_ms != 1000 or args.quantum_kib != 1024
-    if args.condition is None and not (args.mode or args.tuned or args.priority or args.reuse_populated or
-                                       custom_policy or args.headroom_mib not in (None, 32)):
+    args.cpus = host_cpus(args.cpus)
+    if args.condition is None and not args.mode:
         args.condition = "E2"
     if args.condition:
         mode = "dram" if args.condition == "DRAM" else "shared"
         if args.mode and args.mode != mode:
             ap.error(f"{args.condition} requires --mode {mode}")
-        if args.condition != "E2-opt" and (args.tuned or args.priority or args.reuse_populated):
-            ap.error("use E2-opt for tuned replay or --mode shared for the 47c tuning controls")
-        if custom_policy or args.headroom_mib not in (None, 8 if args.condition == "E2-opt" else 32):
-            ap.error("named conditions have fixed E2 policies; use --mode shared for custom policy settings")
         args.mode = mode
-        args.tuned = args.condition == "E2-opt"
+    if (args.batch_promotion or args.remote_memmap) and args.condition in (None, "DRAM"):
+        ap.error("guest options require a named E2 condition")
     args.mode = args.mode or "shared"
     if args.align_handoff and not (args.tcg and args.condition in HANDOFF):
         ap.error("--align-handoff requires a TCG hand-off condition")

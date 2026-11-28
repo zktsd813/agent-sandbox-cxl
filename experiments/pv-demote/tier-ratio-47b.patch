@@ -5,7 +5,7 @@
  SLIT_01 = 14
  PV_PORT = 9407
 -PV_ELASTIC = ("E1", "E2")
-+PV_HANDOFF = ("E2-hm1", "E2-hm1s")
++PV_HANDOFF = ("E2-hm1",)
 +PV_ELASTIC = ("E1", "E2", *PV_HANDOFF)
  PV_HOST = ("H-bulk", "H-bulk-bg", "H-none")
  PV_DSA = ("C", "E", "P-sync", "P-bg", *PV_ELASTIC)
@@ -15,7 +15,7 @@
          if pv_condition == "E":
              (job / "turnend").write_text("h\n")
 +    if pv_condition in PV_HANDOFF:
-+        (job / "handoff").write_text(f"{int(pv_condition == 'E2-hm1s')}\n")
++        (job / "handoff").touch()
      if pv_condition in PV_HOST:
          (job / "host-tier").touch()
      if pv_42 or pv_condition in (*PV_ELASTIC, *PV_HOST):

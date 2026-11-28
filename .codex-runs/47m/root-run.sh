@@ -1,17 +1,18 @@
-# bud05 K=8, 10회 전체 예상 5,155초 (1시간 25분 55초). 20초 gap 상한으로 trace 끝까지 재생한다.
+#!/usr/bin/env bash
+# K=8 with the common guest, current fleet conditions and full traces.
 set -euo pipefail
 phase=${1:-run}
 case "$phase" in run|prepare|tcg) ;; *) echo "usage: bash $0 [run|prepare|tcg]" >&2; exit 2;; esac
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 pv=$repo/experiments/pv-demote
-big=/Serverless/agent-sandbox-cxl/wt47/47m
-cpus=16-31,80-95
+big=${E2_BUILD_ROOT:-/Serverless/agent-sandbox-cxl/wt48/48}
+cpus=$(python3 -B "$repo/implementation/virtual_machine/e2_cpus.py")
 bind=$cpus
-if [[ $phase != run ]]; then bind=0-8,64-72; fi
-if [[ ${FLEET47M_BOUND:-} != "$bind" ]]; then
-    exec nice -n 19 taskset -c "$bind" numactl --membind=0 env FLEET47M_BOUND="$bind" bash "$0" "$phase"
+if [[ ${FLEET48_BOUND:-} != "$bind" ]]; then
+    exec nice -n 19 taskset -c "$bind" numactl --membind=0 env FLEET48_BOUND="$bind" bash "$0" "$phase"
 fi
 export OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$pv"
+export NODE0_FIXED_MIB=${NODE0_FIXED_MIB:-2048}
 unset PV_FORCE_ENGINE PV_GUEST_OPT
 if [[ $phase == run ]]; then
     [[ $EUID == 0 ]] || { echo "bud05 root shell required" >&2; exit 1; }
@@ -21,7 +22,7 @@ if [[ $phase == run ]]; then
     flock -x 9
 elif [[ $phase == tcg ]]; then
     exec 9</home/ijkim/agent-sandbox-cxl-latest/.codex-runs/quiet.lock
-    flock -s 9
+    flock -sn 9 || exit 75
 fi
 [[ $(hostname -s) == bud05 || " $(hostname -I) " == *" 143.248.188.122 "* ]]
 mkdir -p "$big/runs" "$big/native"
@@ -34,7 +35,7 @@ chmod 755 "$campaign"
 echo "$campaign"
 wq=/sys/bus/dsa/devices/wq0.0
 device=/sys/bus/dsa/devices/dsa0
-configure=/home/ijkim/agent-sandbox-cxl-wt/31e/experiments/dsa-bench/configure.py
+configure=$repo/implementation/virtual_machine/e2pool/configure.py
 state=$campaign/dsa-original.json
 active=
 initial_dsa=
@@ -85,7 +86,7 @@ if [[ ! -e $pv/.local ]]; then ln -s "$big/native" "$pv/.local"; fi
 make -s -C "$pv" -j4 fleet > "$campaign/build.log" 2>&1
 common=(--k 8 --cpus "$cpus" --vcpus 4 --cxl-mib 768 --seed 47 --gap-cap 20 --stagger-s 5
         --cid 24730 --port 21730 --timeout 900 --run-limit 1200 --kernel "$big/out/bzImage"
-        --node0-fixed-mib "${NODE0_FIXED_MIB:-0}")
+        --node0-fixed-mib "${NODE0_FIXED_MIB:-2048}")
 if [[ $phase == tcg ]]; then
     common=(--tcg --k 3 --cpus "$bind" --vcpus 2 --vm-mib 512 --cxl-mib 256 --traces tiny
             --seed 47 --gap-cap 20 --stagger-s 0 --cid 24730 --port 21730 --upper-gib 1
@@ -119,7 +120,7 @@ if not tcg and ([(v["name"], v["vm_mib"]) for v in slots] != expected or
 tier = f.read_tier(f.TIER)
 names = list(f.CONDITIONS)
 if not tcg:
-    names += ["E2", "E2-opt"]
+    names += ["E2", "E2-hm1"]
 # Randomize all feasible orders. DRAM supplies the measured indices for both hand-off arms.
 rng = random.Random(47)
 while True:

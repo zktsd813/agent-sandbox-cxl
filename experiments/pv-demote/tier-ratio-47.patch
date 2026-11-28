@@ -13,7 +13,7 @@
  SLIT_01 = 14
  PV_PORT = 9407
 -PV_ELASTIC = ("E1", "E2")
-+PV_HANDOFF = ("E2-hm1", "E2-hm1s")
++PV_HANDOFF = ("E2-hm1",)
 +PV_ELASTIC = ("E1", "E2", *PV_HANDOFF)
  PV_HOST = ("H-bulk", "H-bulk-bg", "H-none")
  PV_DSA = ("C", "E", "P-sync", "P-bg", *PV_ELASTIC)
@@ -44,11 +44,11 @@
              raise ValueError("init script has no single pagecache_promotion line to switch on")
          (job / "init").write_text(init.replace(PAGECACHE_OFF, PAGECACHE_OFF.replace("echo 0", "echo 1")))
      shutil.copy2(pv_dir / ".local/trx3" if pv_dir else TRX, job / "trx")
-+    guest_opt = os.environ.get("PV_GUEST_OPT")
++    guest_opt = os.environ.get("PV_GUEST_OPT", pv_condition if pv_condition in ("E2", *PV_HANDOFF) else None)
 +    if guest_opt is not None:
-+        if guest_opt not in ("DRAM", "E2", "E2-mov", *PV_HANDOFF, "E2-scan", "E2-bp", "E2-opt", "E2-promote", "E2-both"):
++        if guest_opt not in ("DRAM", "E2", "E2-mov", *PV_HANDOFF, "E2-noscan"):
 +            raise ValueError("unknown PV_GUEST_OPT condition")
-+        (job / "guest-opt").write_text(guest_opt + "\n")
++        (job / "guest-opt").write_text(guest_opt + " " + os.environ.get("PV_BATCH_PROMOTION", "0") + "\n")
      (job / "net").write_text(NET + "\n")
      (job / "numa").write_text(f"{mode} {1 if mode == 2 else 0}\n")
      if turnend:
@@ -57,7 +57,7 @@
          if pv_condition == "E":
              (job / "turnend").write_text("h\n")
 +    if pv_condition in PV_HANDOFF:
-+        (job / "handoff").write_text(f"{int(pv_condition == 'E2-hm1s')}\n")
++        (job / "handoff").touch()
      if pv_condition in PV_HOST:
          (job / "host-tier").touch()
      if pv_42 or pv_condition in (*PV_ELASTIC, *PV_HOST):
@@ -83,7 +83,7 @@
              return ""
      return marker
  
-@@ -320,14 +338,31 @@
+@@ -320,14 +338,35 @@
      return n0, args.vm_mib if args.node1_full else args.vm_mib - n0
  
  
@@ -111,12 +111,16 @@
                 "-serial", "stdio", "-monitor", "none", "-cpu", "host", "-smp", str(vcpus), "-m", f"{total}M",
                 "-kernel", str(args.kernel or KERNEL), "-initrd", str(sb.overlay_initrd()),
                 "-append", "console=ttyS0 reboot=k panic=1 transparent_hugepage=madvise"]
++    if args.pv_condition in ("E2", *PV_HANDOFF) or os.environ.get("PV_GUEST_OPT") == "DRAM":
++        command[command.index("-append") + 1] += " swiotlb=noforce"
++        if os.environ.get("PV_REMOTE_MEMMAP") == "1":
++            command[command.index("-append") + 1] += " pv_remote_memmap=1"
 +    if args.nokaslr:
 +        command[command.index("-append") + 1] += " nokaslr"
      if args.pv_condition or measure_memory(args):
          command += ["-S", "-qmp", f"unix:{qmp_socket(directory)},server=on,wait=off"]
          # vCPUs stay stopped until shared maps and the listener are ready.
-@@ -343,6 +378,22 @@
+@@ -343,6 +382,22 @@
      if not n1:
          command += ["-machine", "q35,accel=kvm", "-object", mem.format(0, total, 0),
                      "-numa", f"node,nodeid=0,cpus=0-{vcpus - 1},memdev=m0"]
@@ -139,7 +143,7 @@
      else:
          command += ["-machine", "q35,accel=kvm,hmat=on",
                      "-object", mem.format(0, n0, 0), "-object", mem.format(1, n1, host1),
-@@ -369,7 +420,10 @@
+@@ -369,7 +424,10 @@
  class MemfdSampler:
      """One open fd per QEMU memory object, including when PCI holes split its GPA maps."""
  
@@ -151,7 +155,7 @@
          self.physical = physical
          self.kvm_stats = kvm_stats
          self.starts = {}
-@@ -410,8 +464,9 @@
+@@ -410,8 +468,9 @@
                  self.starts[f'{vma["start"]:x}'] = name
                  self.backends[-1].update(hva=block["hva"], offset=offset, ram_bytes=mib << 20)
          self.samples.append(self.snapshot())
@@ -163,7 +167,7 @@
 
      def snapshot(self):
          row = dict(t_ns=time.monotonic_ns(), **{f"n{n}_bytes": os.fstat(f.fileno()).st_blocks * 512
-@@ -441,7 +496,7 @@
+@@ -441,7 +500,7 @@
          if self.kvm_stats:
              from hosttier import kvm_counters
              row["kvm"] = kvm_counters(qemu_pid)
@@ -172,7 +176,7 @@
              row["vcpu"] = vcpu_snapshot(qemu_pid)
          if self.physical or phase in ("ready", "complete"):
              processes = {"daemon_ticks": self.daemon_pid}
-@@ -460,6 +515,22 @@
+@@ -460,6 +519,22 @@
                          row[key] = int(fields[11]) + int(fields[12])
                      except FileNotFoundError:
                          pass
@@ -195,7 +199,7 @@
          self.boundaries.append(row)
  
      def close(self):
-@@ -475,6 +546,8 @@
+@@ -475,6 +550,8 @@
  def daemon_command(args, directory, maps, control_path=None):
      dsa = args.pv_condition in PV_DSA or args.host_reclaim_dsa
      engine = "dsa" if dsa and not args.tcg else "cpu"
@@ -204,7 +208,7 @@
      command = ["nice", "-n", "19", "numactl", "--membind=0", "taskset", "-c", args.pv_cpus,
                 str(args.pv_dir.resolve() / ".local/pvcopyd"), "--listen", f"vsock:{args.pv_port}",
                 "--cid", str(args.guest_cid), "--engine", engine, "--wait", args.pv_wait,
-@@ -495,7 +568,10 @@
+@@ -495,7 +572,10 @@
  
  
  def set_headroom(args, control_path):
@@ -216,7 +220,7 @@
      with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
          client.settimeout(5)
          client.connect(str(control_path))
-@@ -522,15 +598,42 @@
+@@ -522,15 +602,42 @@
      qmp, daemon = QMP(qmp_path), None
      try:
          if args.pv_condition in PV_OFFLOAD or sampler is not None:
@@ -261,7 +265,7 @@
              command = daemon_command(args, directory, maps, control_path)
              (directory / "pvcopyd.cmd").write_text(shlex.join(command) + "\n")
              stderr_path = directory / "pvcopyd.stderr"
-@@ -545,6 +648,13 @@
+@@ -545,6 +652,13 @@
                  sampler.daemon_pid = daemon.pid
              if args.pv_condition in PV_ELASTIC:
                  set_headroom(args, control_path)
@@ -275,7 +279,7 @@
          qmp.call("cont")
          return daemon
      except BaseException:
-@@ -556,7 +666,9 @@
+@@ -556,7 +670,9 @@
  
  
  def stop_pv(daemon):
@@ -286,7 +290,7 @@
          daemon.terminate()
          # Wait for an in-flight batch and dedicated-WQ drain before releasing
          # lab locks or letting the operator reset dsa0. Never force-kill it.
-@@ -672,14 +784,25 @@
+@@ -672,14 +788,25 @@
  
  def replay(args, directory):
      measured = measure_memory(args)
@@ -314,7 +318,7 @@
          raise ValueError("H requires host node 2 and uses no guest demote_all")
      if args.pv_42 and args.pv_condition not in (None, "C", *PV_ELASTIC, *PV_HOST):
          raise ValueError("--pv-42 is for the DRAM reference, C, E1/E2 and H")
-@@ -707,15 +830,39 @@
+@@ -707,15 +834,39 @@
      if not 3 <= args.guest_cid < 0xffffffff:
          raise ValueError("guest CID must be in 3..4294967294")
      kernel_sha256 = hashlib.sha256(Path(args.kernel or KERNEL).read_bytes()).hexdigest()
@@ -356,7 +360,7 @@
      upper = directory / "upper.ext4"
      sb.run(["truncate", "-s", f"{args.upper_gib}G", upper])
      sb.run(["mkfs.ext4", "-q", "-F", "-L", "swe-upper", upper])
-@@ -743,10 +890,11 @@
+@@ -743,10 +894,11 @@
  
      overlay_reader = threading.Thread(target=sample_overlay, daemon=True)
      overlay_reader.start()
@@ -370,7 +374,7 @@
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, errors="replace")
  
-@@ -755,9 +903,15 @@
+@@ -755,9 +907,15 @@
          for line in process.stdout:
              now = time.monotonic_ns()
              serial.write(f"{now}\t{line}")
@@ -386,7 +390,7 @@
                  phase = None
                  if line.startswith("SWE_MEM_BOUNDARY "):
                      _, idx, phase = line.split()
-@@ -766,6 +920,11 @@
+@@ -766,6 +924,11 @@
                      phase = phase.removeprefix("SWE_CMD_").lower()
                  if phase is not None:
                      idx = int(idx)
@@ -398,7 +402,7 @@
                      if sampler.mover:
                          sampler.mover.boundary(idx, phase, now)
                      sampler.boundary(idx, phase, now, process.pid)
-@@ -810,7 +969,7 @@
+@@ -810,7 +973,7 @@
      pv_daemon = None
      control_dir = None
      try:
@@ -407,7 +411,7 @@
              control_dir = tempfile.TemporaryDirectory(prefix="tier-pv-", dir="/tmp")
          if args.pv_condition or measured:
              control_path = Path(control_dir.name) / "control" if control_dir else None
-@@ -821,16 +980,17 @@
+@@ -821,16 +984,17 @@
                  raise RuntimeError("guest serial reader exited before completion")
              if (now - started) / 1e9 > args.run_limit:
                  raise TimeoutError(f"run exceeded {args.run_limit}s")
@@ -429,7 +433,7 @@
              if "maps_ready" not in host and any(m.startswith("SWE_READY") for _, m in markers):
                  host["maps_ready"] = numa_maps(process.pid)
              node2.append((now, node_meminfo(2)["MemFree"]))
-@@ -846,7 +1006,10 @@
+@@ -846,7 +1010,10 @@
              raise reader_errors[0]
          time.sleep(0.5)
      finally:
@@ -441,7 +445,7 @@
          if control_dir is not None:
              control_dir.cleanup()
          if process.stdin is not None:
-@@ -872,6 +1035,8 @@
+@@ -872,6 +1039,8 @@
          serial.close()
          if not args.keep_upper:
              upper.unlink(missing_ok=True)
@@ -450,7 +454,7 @@
      if sampler is not None and sampler.sample_error is not None:
          raise sampler.sample_error
      host["node0_after"], host["node2_after"] = node_meminfo(0), node_meminfo(2)
-@@ -887,8 +1052,10 @@
+@@ -887,8 +1056,10 @@
      host["vcpu_events"] = vcpu_events
      post = parse_post_demote(out)
      add_fairness(rows, cache_events, post, directory)
@@ -462,7 +466,7 @@
                "vcpu_cpus": args.vcpu_cpus, "vmm_cpus": args.vmm_cpus, "gap_cap": args.gap_cap, "timeout": args.timeout,
                "trace_sha256": trace["sha256"], "image": image.get("repo_digest"), "kernel": str(args.kernel or KERNEL),
                "turnend": args.turnend, "turns": parse_turns(out),
-@@ -902,6 +1069,8 @@
+@@ -902,6 +1073,8 @@
          memory = dict(backends=sampler.backends, interval_ms=100, samples=sampler.samples,
                        boundaries=sampler.boundaries, account=[], discard=[], populate=[],
                        host_clock_hz=os.sysconf("SC_CLK_TCK"))
@@ -471,7 +475,7 @@
          if sampler.physical:
              memory["residency_source"] = "numa_maps"
          def knobs(name):
-@@ -913,6 +1082,8 @@
+@@ -913,6 +1086,8 @@
          floor = 4096 if args.pv_condition == "E1" else -1
          expected = [(-1, "ready")]
          for command in commands:
@@ -480,7 +484,7 @@
              expected.extend((command["index"], phase) for phase in ("start", "end", "post-demote"))
          expected.append((-1, "complete"))
          configured = [(b["idx"], b["phase"]) for b in sampler.boundaries] == expected
-@@ -967,7 +1138,14 @@
+@@ -967,7 +1142,14 @@
                                    and result["completed"] and pv_daemon is not None and pv_daemon.returncode == 0)
      if args.tcg or host_tier or args.host_residency or args.kvm_stats:
          result["accelerator"] = "tcg" if args.tcg else "kvm"
@@ -496,7 +500,7 @@
          mover = sampler.mover
          mover.finish(out)
          events = mover.events
-@@ -1016,7 +1194,7 @@
+@@ -1016,7 +1198,7 @@
      return rows
  
  
@@ -505,7 +509,7 @@
      """utime/stime are fields 14/15; parse comm with ')' before splitting."""
      threads = {}
      try:
-@@ -1028,7 +1206,7 @@
+@@ -1028,7 +1210,7 @@
              text = (task / "stat").read_text()
              left, right = text.index("("), text.rindex(")")
              comm, fields = text[left + 1:right], text[right + 2:].split()
@@ -514,7 +518,7 @@
                  threads[task.name] = dict(comm=comm, user_ticks=int(fields[11]),
                                            sys_ticks=int(fields[12]), start_ticks=int(fields[19]), nice=int(fields[16]))
          except (FileNotFoundError, ProcessLookupError):
-@@ -1107,6 +1285,8 @@
+@@ -1107,6 +1289,8 @@
  
  def condition(args):
      observers = "-numamaps" if args.host_residency and args.pv_condition not in PV_HOST else ""
@@ -523,7 +527,7 @@
      if args.kvm_stats:
          observers += "-kvm-stats"
      if args.tcg:
-@@ -1116,6 +1296,8 @@
+@@ -1116,6 +1300,8 @@
      tag = f"n0-{args.node0_mib}m-nb{args.mode}"
      te = "-teh" if args.turnend < 0 else (f"-te{args.turnend}" if args.turnend else "")
      pv = f"-{args.pv_condition}-drop{args.drop_clean}" if args.pv_condition else ""
@@ -532,7 +536,7 @@
      cap = f"-pb{args.promote_max_pages}" if args.promote_max_pages else ""
      pc = "-pc1" if getattr(args, "pagecache_promotion", 0) else ""
      pc += "-mf1" if getattr(args, "mapfile_promotion", 0) else ""
-@@ -1126,6 +1308,8 @@
+@@ -1126,6 +1312,8 @@
          suffix += f"-hr{args.headroom_mib}m"
          if args.pv_condition == "E1" and args.balloon_set != "auto":
              suffix += f"-{args.balloon_set}"
@@ -541,7 +545,7 @@
      if args.pv_condition in PV_HOST:
          suffix += f"-prealloc-{args.host_prealloc}"
          if args.host_reclaim_dsa:
-@@ -1259,9 +1443,23 @@
+@@ -1259,9 +1447,23 @@
      p.add_argument("--node0-mib", type=int, required=True)
      p.add_argument("--mode", type=int, default=2, help="guest kernel.numa_balancing (2 = tiering)")
      p.add_argument("--node1-dram", action="store_true", help="back node 1 with host DRAM (control)")
@@ -565,12 +569,12 @@
      p.add_argument("--vmm-cpus", default="28-29")
      p.add_argument("--gap-cap", type=float, default=2.0)
      p.add_argument("--timeout", type=int, default=900)
-@@ -1294,6 +1492,8 @@
+@@ -1294,6 +1496,8 @@
      p.add_argument("--pv-wq", default="/dev/dsa/wq0.0", help="dedicated dsa0 queue configured by root")
      p.add_argument("--pv-wait", choices=("sleep", "spin"), default="sleep")
      p.add_argument("--kernel", type=Path, help="guest bzImage (default: the plain 6.12.119 build)")
 +    p.add_argument("--nokaslr", action="store_true", help="fix guest kernel image placement across comparison boots")
-+    p.add_argument("--handoff-at", default="heavy", help="E2-hm1[s]: before --heavy-idx or every Nth command (1-based)")
++    p.add_argument("--handoff-at", default="heavy", help="E2-hm1: before --heavy-idx or every Nth command (1-based)")
      p.add_argument("--heavy-idx", default="", help="turnend -1: demote only after these commands (heavy in the reference)")
      p.add_argument("--no-lock", action="store_true", help="the caller already holds lab.lock and quiet.lock")
  

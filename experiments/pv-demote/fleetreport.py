@@ -10,7 +10,10 @@ from pathlib import Path
 
 import pvmem
 import pvreport as pv
-from fleetvm import CONDITIONS, HANDOFF, workload_key
+from fleetvm import CONDITIONS, workload_key
+
+# Read 47p historical runs alongside current manifests.
+HANDOFF = ("E2-hm1", "E2-hm1s")
 
 
 def manifest_paths(inputs):
@@ -162,10 +165,13 @@ def daemon_work(path, windows, mode, expected_engine=None):
                 private_daemon_core_s=(total["daemon_cpu_ns"]/1e9 if "daemon_cpu_ns" in total else None))
 
 
-def guest_measurements(run, condition):
+def guest_measurements(run, condition, options):
     out = Path(run["path"]) / "out"
     scan = condition in ("E2-scan", "E2-opt")
     batch = condition in ("E2-bp", "E2-opt")
+    if "batch_promotion" in options:
+        scan = condition not in ("DRAM", "E2-noscan")
+        batch = options["batch_promotion"]
     settings = (out / "guest-opt.txt").read_text().splitlines()
     if ((out / "guest-opt-boot.txt").read_text().split() != ["N", "0", "0"] or
             settings[0].split() != [condition, "Y" if scan else "N", str(int(batch))] or "account 1" not in settings):
@@ -270,9 +276,8 @@ def comparison_report(out, fleets, guests, handoffs, cohorts, write_markdown=Tru
         return
     lines = ["# 여러 VM 동시 재생 결과", "",
              "DRAM은 같은 총 RAM의 단일 DRAM node다. E2는 lazy memfd, node 1의 4 KiB 반납과 32 MiB headroom을 쓴다. "
-             "E2-mov는 node 0을 Movable로 부팅한다. E2-hm1은 각 VM의 무거운 명령 직전에 잔여 page를 옮기고 "
-             "E2-hm1s는 먼저 slab을 줄인다. E2-scan은 LRU scan, E2-bp는 묶은 승격, E2-opt는 두 기능과 "
-             "8 MiB headroom·populate 재사용·우선순위를 켠다.", "",
+             "E2-mov는 node 0을 Movable로 부팅한다. E2-hm1은 각 VM의 무거운 명령 직전에 잔여 page를 옮긴다. "
+             "현재 E2는 LRU scan을 쓰고 E2-noscan은 PFN을 순회한다.", "",
              "CPU 단위는 core-초다. 이동 합계는 host daemon 생존 기간 CPU, demote_all 호출자 system CPU, "
              "slow-tier hint fault와 승격 worker CPU, guest slab·bitmap CPU, host 출발·복귀 thread CPU의 합이다. "
              "vCPU는 ready부터 마지막 명령 end까지의 host thread CPU다. end가 비면 같은 명령의 post-demote를 쓴다. "
@@ -310,8 +315,8 @@ def comparison_report(out, fleets, guests, handoffs, cohorts, write_markdown=Tru
         groups[cohorts[r["run"]]].append(r)
     for cohort, rows in groups.items():
         lines.extend([f"## {cohort[0].name} · K={rows[0]['k']}", ""])
-        by_run = {(r["condition"], r["rep"]): r for r in rows}
-        names = [c for c in CONDITIONS if any(r["condition"] == c and cohorts[r["run"]] == cohort for r in fleets)]
+        by_run = {(r["variant"], r["rep"]): r for r in rows}
+        names = sorted({r["variant"] for r in rows}, key=lambda c: (c not in CONDITIONS, c))
         for field, title in FLEET_METRICS.items():
             data = []
             for name in names:
@@ -330,9 +335,9 @@ def comparison_report(out, fleets, guests, handoffs, cohorts, write_markdown=Tru
             table(title, ("조건", "1회", "2회", "폭"), data)
         vm_rows = [v for v in guests if cohorts[v["run"]] == cohort]
         table("DRAM과 종료 코드가 달라 제외한 무거운 명령 수", ("조건", "회차", "개"),
-              ((r["condition"], r["rep"], r["heavy_rc_excluded"]) for r in rows))
+              ((r["variant"], r["rep"], r["heavy_rc_excluded"]) for r in rows))
         table("VM별 heavy tax (%)", ("조건", "회차", "VM", "trace", "tax (%)"),
-              ((v["condition"], v["rep"], v["vm"], v["trace"], v["heavy_tax_pct"]) for v in vm_rows))
+              ((v["variant"], v["rep"], v["vm"], v["trace"], v["heavy_tax_pct"]) for v in vm_rows))
         base, mov = by_run.get(("E2", 1)), by_run.get(("E2-mov", 1))
         if base and mov:
             base_vms = {v["vm"]: v for v in vm_rows if v["run"] == base["run"]}
@@ -387,10 +392,13 @@ def report(inputs, out, threshold=1.0, *, write_markdown=True):
         opts = m["options"]
         mode = opts["mode"]
         condition = opts.get("condition")
-        tag = dict(condition=condition or mode, rep=opts.get("rep", 0))
+        variant = " ".join([condition or mode, *["--" + key.replace("_", "-") for key in
+                          ("batch_promotion","tuned","remote_memmap") if opts.get(key)]])
+        tag = dict(condition=condition or mode, rep=opts.get("rep", 0), variant=variant)
         cohorts[str(path)] = (path.parent, m["host"], m["tier_sha256"], m["kernel_sha256"], workload_key(opts, m["vms"]))
         row = dict(run=str(path), **tag, mode=mode, k=len(m["vms"]), state=m["state"], error=m.get("error"),
-                   tcg=opts["tcg"], tuned=opts.get("tuned"), headroom_mib=opts.get("headroom_mib"),
+                   tcg=opts["tcg"], tuned=opts.get("tuned"), batch_promotion=opts.get("batch_promotion"),
+                   remote_memmap=opts.get("remote_memmap"), headroom_mib=opts.get("headroom_mib"),
                    pressure_hold_ms=opts.get("pressure_hold_ms"), reuse_populated=opts.get("reuse_populated"),
                    priority=opts.get("priority"), all_replays_overlap_s=m.get("all_replays_overlap_s"))
         fleets.append(row)
@@ -434,7 +442,7 @@ def report(inputs, out, threshold=1.0, *, write_markdown=True):
             guest["accounted_move_core_s"] = sum_known([kernel,work["daemon_service_core_s"]])
             if condition:
                 guest["full_dram_match"] &= len(commands) == min(v["command_count"], opts.get("max_commands") or v["command_count"])
-                guest.update(guest_measurements(run, condition))
+                guest.update(guest_measurements(run, condition, opts))
                 for field, key in (("demote_pv_bytes", "pv_bytes"), ("demote_dropped_pages", "dropped"),
                                    ("demote_fallback_pages", "fallback_pages")):
                     guest[field] = sum(d[key] for d in run["demotions"])
@@ -459,7 +467,7 @@ def report(inputs, out, threshold=1.0, *, write_markdown=True):
                     h["depart_total_core_s"] = event.get("depart_total_cpu_ns", event["pause_cpu_ns"]) / 1e9
                     handoffs.append(dict(h, run=str(path), fleet_state=m["state"], vm=v["directory"], **tag))
                 guest["handoffs"] = len(events)
-                guest["guest_handoff_core_s"] = sum(e["guest"]["shrink_cpu_ns"] + e["guest"]["scan_cpu_ns"] for e in events) / 1e9
+                guest["guest_handoff_core_s"] = sum(e["guest"].get("shrink_cpu_ns", 0) + e["guest"]["scan_cpu_ns"] for e in events) / 1e9
                 guest["host_depart_core_s"] = sum(e.get("depart_total_cpu_ns", e["pause_cpu_ns"]) for e in events) / 1e9
                 guest["host_return_core_s"] = sum(e["return_cpu_ns"] for e in events) / 1e9
             guests.append(guest)
