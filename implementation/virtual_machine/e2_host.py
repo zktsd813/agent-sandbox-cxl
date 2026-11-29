@@ -27,6 +27,9 @@ MIB = 1 << 20
 PAGE = 4096
 CREATE = 0x40184501
 USAGE = 0x80284509
+AUDIT_SOURCE, AUDIT_EXPECT, AUDIT_READ = 0x450f, 0x40104510, 0x80484511
+GUEST_ERROR = re.compile(r'\b(?:Oops:|BUG: (?:unable to handle|kernel NULL pointer|Bad page|kernel paging)|'
+                         r'kernel BUG at |general protection fault|Kernel panic|EXT4-fs (?:error|warning)|Buffer I/O error)')
 
 
 @contextmanager
@@ -168,7 +171,13 @@ def core_seconds():
 
 
 def proc_seconds(proc):
-    data = Path(f'/proc/{proc.pid}/stat').read_text().rsplit(')', 1)[1].split()
+    if proc is None:
+        return 0.
+    try:
+        data = Path(f'/proc/{proc.pid}/stat').read_text().rsplit(')', 1)[1].split()
+    except FileNotFoundError:
+        # A serial reader may already have reaped a failed FC worker.
+        return 0.
     return (int(data[11]) + int(data[12])) / os.sysconf('SC_CLK_TCK')
 
 
@@ -263,6 +272,8 @@ class Worker:
                 for line in lines[:-1]:
                     self.pos += len(line)+1
                     line = line.decode(errors='replace').strip('\r')
+                    if GUEST_ERROR.search(line):
+                        raise RuntimeError(f'{path}: {line}')
                     if line.startswith(marker):
                         return line
                 text = lines[-1]
@@ -379,7 +390,8 @@ class Host:
             return w.start(vm,args['standby'])
         if op == 'seal':
             for w in self.workers.values():
-                stop(w.proc)
+                if w.proc is not None:
+                    stop(w.proc)
             if not self.daemon: return {}
             active=rpc(self.control,{'op':'stats'})['vms']
             totals={vm:rpc(self.control,{'op':'unregister','vm':vm})['stats'] for vm in active}
@@ -387,13 +399,18 @@ class Host:
             return totals
         if op == 'evidence':
             receipts = {}
+            serial_errors = {}
             for (ident,r), w in self.workers.items():
-                with (w.directory/'serial.log').open(errors='replace') as serial:
-                    for line in serial:
-                        if re.search(r'EXT4-fs (error|warning)|Buffer I/O error|Kernel panic',line):
-                            raise RuntimeError(f'{w.directory}/serial.log: {line.strip()}')
+                path = w.directory/'serial.log'
+                if path.exists():
+                    with path.open(errors='replace') as serial:
+                        for line in serial:
+                            if GUEST_ERROR.search(line):
+                                serial_errors[f'{ident}-{r}'] = f'{path}: {line.strip()}'
+                                break
                 rows = []
-                for line in (w.directory/'fc.log').read_text().splitlines():
+                log = w.directory/'fc.log'
+                for line in log.read_text().splitlines() if log.exists() else ():
                     match = re.search(r'(E2_[A-Z]+|METAL_EPT_HVA_CHECK|METAL_BLOCK_IO|METAL_BLOCK_DRAIN_RETRY|METAL_PROMOTION_WINDOW)_JSON (\{.*\})',line)
                     if match:
                         rows.append(dict(event=match[1],data=json.loads(match[2])))
@@ -405,6 +422,7 @@ class Host:
                     if row.get('kind')=='request' and row.get('status')==0:
                         counts[row['engine']]+=row['bytes']
             receipts['engine_bytes']=counts
+            receipts['serial_errors']=serial_errors
             return receipts
         if op in ('stats','cpu'):
             cpu = {'fc_cpu_s':sum(proc_seconds(w.proc) for w in self.workers.values()),
@@ -420,6 +438,18 @@ class Host:
                         pool_lock={f'{n}-{r}':lock_counts(w.fd) for (n,r),w in self.workers.items()} if self.sparse else {},
                         pages={f'{n}-{r}':page_counts(w.fd) for (n,r),w in self.workers.items()} if self.sparse else {})
         w = self.workers[key]
+        if op == 'audit_source':
+            fcntl.ioctl(w.fd, AUDIT_SOURCE)
+            return
+        if op == 'audit_expect':
+            fcntl.ioctl(w.fd, AUDIT_EXPECT, struct.pack('=QQ', *args['hashes']))
+            return
+        if op == 'audit_read':
+            data = bytearray(9 * 8)
+            fcntl.ioctl(w.fd, AUDIT_READ, data)
+            fields = ('source_node0','home_node0','home_node1','pages_node0','pages_node1',
+                      'stale_precopy','first_stale','extra_nonzero','first_extra')
+            return dict(zip(fields, struct.unpack('=9Q', data), strict=True))
         if op == 'profile':
             rows={}
             for line in (w.directory/'fc.log').read_text().splitlines():

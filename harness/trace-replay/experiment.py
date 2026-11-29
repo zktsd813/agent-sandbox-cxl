@@ -20,7 +20,7 @@ import urllib.request
 import uuid
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager
 
 
 PERF_EVENTS = "{instructions,cycles,cache-references,cache-misses,cpu/event=0xd1,umask=0x20,name=retired_l3_misses/}"
@@ -1301,12 +1301,17 @@ def fc_options(argv):
         p.add_argument('--'+name,action='store_true')
     p.add_argument('--trace',type=Path)
     p.add_argument('--command-timeout',type=int,default=300,help='Seconds allowed for one guest command and its demote')
-    p.add_argument('--policy',choices=('least-active','static'),default='least-active',
-                   help='two-host placement at heavy commands: move to the host with fewer running commands, or never move')
+    p.add_argument('--policy',choices=('least-active','static','alternate'),default='least-active',
+                   help='least-active or static placement; alternate requires a hand-off at each two-host heavy command')
     p.add_argument('--pool-overcommit',action='store_true',
                    help='allow --pool-mib below the worst-case sum; slots are allocated on first touch')
     p.add_argument('--allow-diverged',action='store_true',
                    help='record a command whose exit code differs from the trace and continue (demote failures stay fatal)')
+    p.add_argument('--keep-going',action='store_true',help='finish the other VMs and report every failed VM')
+    p.add_argument('--no-handoff-checks',action='store_true',
+                   help='skip intermediate guest token/hash, disk and paused proof; keep baseline and final checks')
+    p.add_argument('--handoff-checksums',action='store_true',
+                   help='diagnostic run: compare stopped source DRAM and both hosts’ CXL homes before resume')
     p.add_argument('--rootfs',help='ext4 filename in each bundle, e.g. swe-{vm}.raw')
     p.add_argument('--describe',action='store_true')
     a = p.parse_args(argv)
@@ -1358,7 +1363,7 @@ def fc_options(argv):
     if a.pool_mib is None:
         a.pool_mib=max(2048,(need+3)//4*4)
     a.pool_need_mib=need
-    if a.pool_mib%4 or a.pool_mib>1<<20 or (a.pool_mib<need and not a.pool_overcommit):
+    if a.pool_mib<=0 or a.pool_mib%4 or a.pool_mib>1<<20 or (a.pool_mib<need and not a.pool_overcommit):
         p.error(f'pool needs at least {need} MiB including staged node 0 and standby boot')
     return a
 
@@ -1377,6 +1382,8 @@ def fc_experiment(argv):
     owner = {i:'B' if len(physical)==2 and i >= (a.vms+1)//2 else 'A' for i in range(a.vms)}
     hashes = {}
     disk_hashes = {}
+    final_disks = set()
+    failures = {}
     hosts = {}
     rows = []
     mutex = threading.Lock()
@@ -1392,6 +1399,20 @@ def fc_experiment(argv):
         return hosts[role if role in physical else 'A']
     def call(role, vm, op, **args):
         return host(role).call(op,role=role,vm=vm,**args)
+    def vm_error(vm, phase, err, **fields):
+        failure = dict(phase=phase,host=owner[vm],error=str(err),**fields)
+        failures.setdefault(vm,[]).append(failure)
+        record('vm_failed',vm=vm,**failure)
+        if not a.keep_going:
+            raise err
+
+    @contextmanager
+    def vm_step(vm, phase):
+        try:
+            yield
+        except Exception as err:
+            vm_error(vm,phase,err)
+
     def command(role,vm,cmd,rc=0):
         result = call(role,vm,'serial',name='run',command=cmd,command_timeout=a.command_timeout)
         actual=result['rc']
@@ -1399,17 +1420,19 @@ def fc_experiment(argv):
         if actual != rc:
             raise RuntimeError(f'vm {vm} command returned {actual}, expected {rc}')
         return result['demote']
-    def disk_check(role, vm):
+    def disk_check(role, vm, phase):
         if not a.profiles[vm].get('rootfs'):
             return
         expected=disk_hashes.get(vm,'baseline')
         row=call(role,vm,'disk',expected=expected,command_timeout=a.command_timeout)
-        record('disk_check',host=role,vm=vm,**{k:v for k,v in row.items() if k!='event'})
+        record('disk_check',host=role,vm=vm,phase=phase,**{k:v for k,v in row.items() if k!='event'})
         digest=row['content_sha256']+':'+row['metadata_sha256']
         if (not row['files'] or not row['equal'] or not row['first_ok'] or row['ext4_errors']
             or (expected!='baseline' and expected!=digest)):
             raise RuntimeError(f'vm {vm} immutable ext4 proof failed on {role}')
         disk_hashes[vm]=digest
+        if phase=='final':
+            final_disks.add(vm)
 
     def verify_local(role, vm):
         call(role,vm,'pause')
@@ -1420,29 +1443,51 @@ def fc_experiment(argv):
         start = time.monotonic_ns()
         if not claimed and not call(source,vm,'reserve'):
             raise RuntimeError(f'vm {vm} has insufficient node 0 staging capacity')
-        fence=call(source,vm,'serial',name='demote')
+        fence=call(source,vm,'serial',name='demote',command_timeout=a.command_timeout)
         record('demote',vm=vm,host=source,cause='handoff',**fence['demote'])
         if fence['rc'] != 0:
             raise RuntimeError('guest demote_all failed')
         call(source,vm,'action',name='EptAdoptClean')
         bitmap = call(source,vm,'bitmap')
         call(source,vm,'action',name='EptAdoptClean')
+        if a.handoff_checksums:
+            call(source,vm,'audit_source')
         transfer = time.monotonic_ns()
-        packet = call(source,vm,'send')
-        call(dest,vm,'receive',packet=packet)
+        owner[vm] = None  # After export starts an RPC failure leaves ownership uncertain.
+        try:
+            packet = call(source,vm,'send')
+        finally:
+            if a.handoff_checksums:
+                audit=call(source,vm,'audit_read')
+                record('handoff_checksum',phase='export',vm=vm,host=source,gen=bitmap.get('gen'),**audit)
+        if a.handoff_checksums:
+            call(dest,vm,'audit_expect',hashes=[audit['home_node0'],audit['home_node1']])
+        try:
+            call(dest,vm,'receive',packet=packet)
+            owner[vm] = dest
+        finally:
+            if a.handoff_checksums:
+                record('handoff_checksum',phase='import',vm=vm,host=dest,gen=bitmap.get('gen'),
+                       **call(dest,vm,'audit_read'))
         transport_ns = time.monotonic_ns()-transfer
         elapsed = time.monotonic_ns()-start
-        if call(dest,vm,'proof') != hashes[vm]:
+        check_start=time.monotonic_ns()
+        if not a.no_handoff_checks and call(dest,vm,'proof') != hashes[vm]:
             raise RuntimeError(f'vm {vm} hash after {source} to {dest} changed')
+        settle_start=time.monotonic_ns()
         call(dest,vm,'settle')
-        disk_check(dest,vm)
-        verify_local(dest,vm)
-        owner[vm] = dest
+        settle_ns=time.monotonic_ns()-settle_start
+        if not a.no_handoff_checks:
+            disk_check(dest,vm,'handoff')
+            verify_local(dest,vm)
+        check_ns=time.monotonic_ns()-check_start-settle_ns if not a.no_handoff_checks else 0
         if not a.trace:
             copy=command(dest,vm,'rm -f /tmp/e2-hop && dd if=/dev/zero of=/tmp/e2-hop bs=1M count=8')
             if not copy['host_wall_ns'] or copy['migrated']<=copy['fallback_pages']:
                 raise RuntimeError(f'vm {vm} has no acknowledged PV COPY after import')
-        record('handoff',vm=vm,source=source,dest=dest,bitmap=bitmap,wall_ns=elapsed,export_to_import_ns=transport_ns)
+        record('handoff',vm=vm,source=source,dest=dest,bitmap=bitmap,wall_ns=elapsed,export_to_import_ns=transport_ns,
+               settle_wait_ns=settle_ns,verification_ns=check_ns,ready_ns=time.monotonic_ns()-start,
+               checksums=a.handoff_checksums)
 
     try:
         for role in physical:
@@ -1485,7 +1530,7 @@ def fc_experiment(argv):
             if free_mib<limit['dram_mib'] or (initial_free and not a.pool_overcommit and initial_free[role]<limit['pool_mib']*256):
                 raise RuntimeError(f'{role} lacks node 0 DRAM or free pool for startup')
             dram_budget[role]=free_mib-limit['overhead_mib']
-        for vm,source in owner.items():
+        def boot_owner(vm,source):
             if hops:
                 dest='B' if source=='A' else 'A'
                 call(dest,vm,'boot',standby=True,shape=a.profiles[vm])
@@ -1507,10 +1552,13 @@ def fc_experiment(argv):
             size='bs=4096 count=1' if a.trace else 'bs=1M count=12'
             command(source,vm,f'echo {token} > /tmp/e2-id && dd if=/dev/urandom of=/tmp/e2-data {size}')
             hashes[vm]=call(source,vm,'proof')
-            disk_check(source,vm)
+            disk_check(source,vm,'baseline')
             if len(hashes[vm]) != 2 or hashes[vm][0]!=token or len(bytes.fromhex(hashes[vm][1]))!=32:
                 raise RuntimeError(f'vm {vm} identity/hash missing')
             record('boot',vm=vm,host=source,zones=zones,cpu_contract=profile,sha256=hashes[vm][1])
+        for vm,source in owner.items():
+            with vm_step(vm,'boot'):
+                boot_owner(vm,source)
         if a.idle_seconds:
             idle_before={p:hosts[p].call('cpu') for p in physical}
             idle_start=time.monotonic()
@@ -1524,8 +1572,10 @@ def fc_experiment(argv):
         controller_cpu=time.process_time()
         if a.stage in ('method1','method2'):
             for vm in owner:
-                handoff(vm,'A','B')
-                handoff(vm,'B','A')
+                if vm not in failures:
+                    with vm_step(vm,'round_trip'):
+                        handoff(vm,'A','B')
+                        handoff(vm,'B','A')
         active={p:0 for p in physical}
         reserved={p:0 for p in physical}
         committed={p:sum(a.profiles[v]['n0'] for v,h in owner.items() if h==p) for p in physical}
@@ -1541,28 +1591,49 @@ def fc_experiment(argv):
             source=owner[vm]
             begin,cpu=time.monotonic_ns(),time.thread_time_ns()
             compare=row['heavy'] and len(physical)>1 and a.policy!='static'
-            with capacity_lock if compare else nullcontext():
-                dest=source
-                free={p:hosts[p].call('free') for p in physical} if compare else {}
-                with command_lock:
-                    running=active.copy()
+            peer='B' if source=='A' else 'A'
+            # RPC may sleep behind this VM's mapper lock. Only local decisions
+            # and accounting belong in the shared placement critical section.
+            free={p:hosts[p].call('free') for p in physical} if compare else {}
+            with command_lock:
+                running=active.copy()
+            dest=source
+            with capacity_lock:
+                previous_reserved=reserved.copy()
                 if compare:
-                    dest=fc_place(source,True,running,free,reserved,n0*256)
-                    if dest!=source and (committed[dest]+n0>dram_budget[dest]
-                            or hosts[dest].call('dram')<n0 or not call(source,vm,'reserve')):
+                    if a.policy=='alternate':
+                        if any(free[h]-reserved[h]<n0*256 for h in physical):
+                            raise RuntimeError('forced hand-off lacks pool headroom')
+                        dest=peer
+                    else:
+                        dest=fc_place(source,True,running,free,reserved,n0*256)
+                    if dest!=source and committed[dest]+n0>dram_budget[dest]:
                         dest=source
-                record('placement',vm=vm,source=source,dest=dest,active=running,free_pages=free,
-                       reserved_pages=reserved.copy(),heavy=row['heavy'],due_s=due,
-                       dispatch_s=time.monotonic()-start,decision_wall_ns=time.monotonic_ns()-begin,
-                       decision_cpu_ns=time.thread_time_ns()-cpu)
                 if dest!=source:
                     reserved[dest]+=n0*256
                     committed[dest]+=n0
-            if dest!=source:
-                handoff(vm,source,dest,claimed=True)
-                with capacity_lock:
-                    reserved[dest]-=n0*256
-                    committed[source]-=n0
+            claimed_dest=dest
+            try:
+                if dest!=source and (hosts[dest].call('dram')<n0 or not call(source,vm,'reserve')):
+                    dest=source
+                if compare and a.policy=='alternate' and dest==source:
+                    raise RuntimeError('forced hand-off reservation failed')
+                record('placement',vm=vm,source=source,dest=dest,active=running,free_pages=free,
+                       reserved_pages=previous_reserved,heavy=row['heavy'],due_s=due,
+                       dispatch_s=time.monotonic()-start,decision_wall_ns=time.monotonic_ns()-begin,
+                       decision_cpu_ns=time.thread_time_ns()-cpu)
+                if dest!=source:
+                    handoff(vm,source,dest,claimed=True)
+            finally:
+                if claimed_dest!=source:
+                    with capacity_lock:
+                        reserved[claimed_dest]-=n0*256
+                        # An unacknowledged transfer retains both DRAM budgets
+                        # until teardown. A successful receive frees the source.
+                        if owner[vm]==claimed_dest:
+                            committed[source]-=n0
+                        elif owner[vm]==source:
+                            committed[claimed_dest]-=n0
             cmd=row['command']
             if a.swe:
                 cmd='cd '+shlex.quote(spec['cwd'])+' && exec '+shlex.join([*spec['argv'],cmd])
@@ -1599,6 +1670,8 @@ def fc_experiment(argv):
             heapq.heappush(timed,(due,serial_number,row))
             serial_number+=1
         for row in trace:
+            if row['vm'] in failures:
+                continue
             if a.swe:
                 waiting[row['vm']].append(row)
             else:
@@ -1623,8 +1696,9 @@ def fc_experiment(argv):
                 for vm,jobs in ready.items():
                     if jobs and vm not in busy:
                         busy.add(vm)
-                        future=pool.submit(execute,*jobs.popleft())
-                        future.add_done_callback(lambda f,v=vm:messages.put(('done',v,f)))
+                        row,due=jobs.popleft()
+                        future=pool.submit(execute,row,due)
+                        future.add_done_callback(lambda f,v=vm,i=row.get('index'):messages.put(('done',v,(f,i))))
                 timeout=max(0,start+timed[0][0]-time.monotonic()) if timed else None
                 if not busy and not timed: break
                 try:
@@ -1634,14 +1708,24 @@ def fc_experiment(argv):
                 if kind=='ended':
                     if a.swe: next_swe(vm,value)
                 else:
-                    value.result()
                     busy.remove(vm)
+                    future,index=value
+                    try:
+                        future.result()
+                    except Exception as err:
+                        vm_error(vm,'dispatch',err,index=index)
+                        waiting[vm].clear()
+                        ready[vm].clear()
+                        timed=[job for job in timed if job[2]['vm']!=vm]
+                        heapq.heapify(timed)
         for vm,p in owner.items():
-            if call(p,vm,'proof')!=hashes[vm]:
-                raise RuntimeError(f'vm {vm} final state changed')
-            disk_check(p,vm)
-            if hops:
-                verify_local(p,vm)
+            if vm not in failures:
+                with vm_step(vm,'final'):
+                    if call(p,vm,'proof')!=hashes[vm]:
+                        raise RuntimeError(f'vm {vm} final state changed')
+                    disk_check(p,vm,'final')
+                    if hops:
+                        verify_local(p,vm)
         after={p:hosts[p].call('stats') for p in physical}
         controller_cpu=time.process_time()-controller_cpu
         last_intervals={p:hosts[p].call('seal') for p in physical}
@@ -1653,8 +1737,10 @@ def fc_experiment(argv):
         imports={}
         for p in physical:
             intervals=list(last_intervals[p].values())
+            for name,detail in receipts[p].get('serial_errors',{}).items():
+                vm_error(int(name.split('-')[0]),'console',RuntimeError(detail),worker=name)
             for name,events in receipts[p].items():
-                if name=='engine_bytes':
+                if name in ('engine_bytes','serial_errors'):
                     continue
                 for e in events:
                     if e['event'] in ('E2_EXPORT','E2_IMPORT'):
@@ -1662,7 +1748,7 @@ def fc_experiment(argv):
                         key=(name.split('-')[0], d['epoch'])
                         roots=exports if e['event']=='E2_EXPORT' else imports
                         if key in roots or not d['ept_root'] or not d['present_leaves']:
-                            raise RuntimeError('duplicate epoch or empty shared EPT proof')
+                            vm_error(int(key[0]),'EPT',RuntimeError('duplicate epoch or empty shared EPT proof'))
                         roots[key]=(d['ept_root'],d['present_leaves'])
                 intervals.extend(e['data']['reply']['stats'] for e in events
                                  if e['event']=='E2_DAEMON' and e['data']['op']=='unregister')
@@ -1671,17 +1757,22 @@ def fc_experiment(argv):
         local_proofs={}
         if hops:
             for vm,role in owner.items():
+                if vm in failures:
+                    continue
                 events=receipts[role if role in physical else 'A'][f'{vm}-{role}']
                 checks=[e['data'] for e in events if e['event']=='METAL_EPT_HVA_CHECK' and e['data']['phase']=='after_guest_work']
                 if not checks or not checks[-1]['equal'] or (a.method==1 and not checks[-1]['present']):
-                    raise RuntimeError(f'no final node 0 EPT/HVA proof for VM {vm}')
+                    vm_error(vm,'final_EPT',RuntimeError(f'no final node 0 EPT/HVA proof for VM {vm}'))
+                    continue
                 local_proofs[vm]=checks[-1]['present']
         engine_bytes=sum(receipts[p].get('engine_bytes',{}).get(a.engine,0) for p in physical)
         coverage=dict(shared_roots=len(exports),present_node0_leaves=local_proofs,
-                      disk_checked_vms=sorted(disk_hashes),engine=a.engine,engine_copy_bytes=engine_bytes)
+                      disk_checked_vms=sorted(final_disks),engine=a.engine,engine_copy_bytes=engine_bytes)
         final_free={p:hosts[p].call('finish') for p in physical}
         report=dict(method=a.method,stage=a.stage,generation=generation,owners=owner,profiles=a.profiles,admission=a.limits,before=before,after=after,
-                    core_seconds=cpu,pv=counters,coverage=coverage,receipts=receipts,initial_free=initial_free,final_free=final_free)
+                    core_seconds=cpu,pv=counters,coverage=coverage,receipts=receipts,initial_free=initial_free,final_free=final_free,
+                    failed_vms=sorted(failures),vm_errors=failures,policy=a.policy,keep_going=a.keep_going,
+                    handoff_checks=not a.no_handoff_checks,handoff_checksums=a.handoff_checksums)
         (a.out/'results.json').write_text(json.dumps(report,indent=2)+'\n')
         if initial_free and sum(initial_free.values())!=sum(final_free.values()):
             raise RuntimeError('shared pool failed conservation across all VMs and hosts')
@@ -1696,10 +1787,12 @@ def fc_experiment(argv):
             raise RuntimeError('no successful DSA COPY on a participating host')
         if a.stage=='two-host' and a.vms>=4 and not a.trace and not hop_count:
             raise RuntimeError('builtin trace did not exercise cross-host placement')
+        if failures:
+            raise RuntimeError(f'failed VMs {sorted(failures)}; see results.json vm_errors')
         record('pass',vm_count=a.vms,hops=hop_count,pv=counters,core_seconds=cpu)
         print(f'{a.stage} PASS, {a.vms} VMs, {hop_count} hand-offs, {a.out}/results.json')
     except BaseException as error:
-        record('failed',error=str(error))
+        record('failed',error=str(error),failed_vms=sorted(failures))
         raise
     finally:
         journal.close()

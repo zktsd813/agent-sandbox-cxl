@@ -266,7 +266,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 @@ -1370 +1547 @@
 -	sp = __tdp_mmu_alloc_sp_for_split(GFP_KERNEL_ACCOUNT);
 +	sp = __tdp_mmu_alloc_sp_for_split(kvm, GFP_KERNEL_ACCOUNT);
-@@ -1817,0 +1995,651 @@
+@@ -1817,0 +1995,656 @@
 +
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +/* Walk only non-leaf tables. Leaf contents never participate in adoption. */
@@ -900,6 +900,11 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +        kvm_for_each_memslot(slot, bkt, slots)
 +            bitmap_zero(slot->dirty_bitmap, slot->npages * 2);
 +        ret = ept_adopt_import(kvm, &q);
++        /* The peer may have changed guest page tables under the same CR3.
++         * This worker retains its VPID across a round trip. */
++        if (!ret && s->sparse)
++            for (i = 0; i < nr; i++)
++                kvm_make_request(KVM_REQ_TLB_FLUSH_GUEST, vcpus[i]);
 +    }
 +failed:
 +    s = kvm->arch.ept_adopt;
