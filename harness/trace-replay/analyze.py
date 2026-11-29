@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import sys
 from collections import Counter, defaultdict
 from contextlib import nullcontext
 from pathlib import Path
@@ -977,5 +978,128 @@ def main():
     print(f"Output: {root / output}")
 
 
+
+def fc_bundle_run(path):
+    result=json.loads((path/'results.json').read_text())
+    profiles=result['profiles']
+    pending={}; commands={}; samples=[]; hops=[]; boot=set(); complete=set(); failed=set(); diverged=0; passed=False; loan_pages=0
+    with (path/'events.jsonl').open() as stream:
+        for line in stream:
+            e=json.loads(line); kind=e['event']; vm=e.get('vm')
+            if kind=='boot': boot.add(vm)
+            elif kind=='vm_failed': failed.add(vm)
+            elif kind=='vm_complete': complete.add(vm)
+            elif kind=='diverged': diverged+=1
+            elif kind=='pass': passed=True
+            elif kind=='resource': samples.append(e['hosts'])
+            elif kind=='pool_loan': loan_pages+=e['pages']
+            elif kind=='handoff': hops.append(e)
+            elif kind=='placement': pending[vm]=e.get('issued_s',e['dispatch_s'])
+            elif kind=='command':
+                p=profiles[vm]; key=(e['session_id'],p.get('rootfs'),e['source'],e['source_index'],e['command'])
+                if key in commands: raise ValueError(f'duplicate command in {path}: {key[:4]}')
+                commands[key]=(e['rc'], e['finished_s']-pending.pop(vm), e['exec_s'])
+    admitted=result.get('admitted_vms',range(len(profiles)))
+    recorded=defaultdict(Counter)
+    rpc_cpu=Counter()
+    for receipt in result.get('receipts',{}).values():
+        for name,series in receipt.get('recorded_samples',{}).items():
+            kind=profiles[int(name.split('-')[0])]['kind']
+            recorded[kind].update({k:v for k,v in series.items() if k not in ('spans','max_late_s')})
+            recorded[kind]['late_max']=max(recorded[kind]['late_max'],series['max_late_s'])
+        for events in receipt.values():
+            if not isinstance(events,list): continue
+            for event in events:
+                detail=event['data']
+                if event['event']=='E2_HOST_PHASE' and detail['name'] in ('export','import'):
+                    rpc_cpu[detail['side']]+=detail['cpu_ns']/1e9
+    failed.update(result.get('failed_vms',[]))
+    return dict(plan=result['bundle_plan'], policy=result['policy'], admitted=len(admitted),boot=len(boot),
+                counts=Counter(profiles[v]['kind'] for v in admitted),passed=passed,failed=failed,complete=len(complete-failed),
+                diverged=diverged,commands=commands,samples=samples,hops=hops,loan_mib=loan_pages/256,
+                recorded=recorded,rpc_cpu=rpc_cpu)
+
+
+def bundle_tables(runs, skew_mib, skew_cores):
+    names=['DRAM static','CXL static','CXL overload']; hosts=('A','B')
+    def table(columns,rows):
+        return '\n'.join('| '+' | '.join(map(str,row))+' |' for row in (columns,['---']*len(columns),*rows))
+    def number(value): return '—' if value is None else f'{value:,.2f}'
+    def ab(values): return ' / '.join(number(v) for v in values)
+    density=[]; resources=[]; paired=[]; skew=[]; hand=[]; fidelity=[]
+    for name,r in zip(names,runs):
+        count=r['counts']; samples=r['samples']; hops=r['hops']; plan=r['plan']
+        density.append([name,'PASS' if r['passed'] else '미완료/실패',r['admitted'],r['boot'],len(r['failed']),r['complete'],
+                        ' / '.join(str(count[k]) for k in ('coding','rl','desktop','browser','terminal','android')),
+                        len(r['commands']),r['diverged']])
+        cpu=local=[None,None]; peak=joint=span=peak_cpu=peak_mem=beyond=None
+        if len(samples)>=2:
+            cpu=[samples[-1][h]['busy_s']-samples[0][h]['busy_s'] for h in hosts]
+            local=[max(s[h]['node0_used_mib'] for s in samples)/1024 for h in hosts]
+            peak=max(sum(s[h]['cxl_used_mib'] for h in hosts) for s in samples)/1024
+            beyond=max(0,max(s[h]['cxl_used_mib']-plan['data_mib']/2 for s in samples for h in hosts))/1024
+            joint=span=peak_cpu=peak_mem=0
+            for s,t in zip(samples,samples[1:]):
+                dt=[t[h]['midpoint_s']-s[h]['midpoint_s'] for h in hosts]
+                if min(dt)<=0: raise ValueError('non-monotonic host samples')
+                cores=[(t[h]['busy_s']-s[h]['busy_s'])/d for h,d in zip(hosts,dt)]
+                mem=[t[h]['node0_used_mib']+t[h]['cxl_used_mib'] for h in hosts]
+                dm=abs(mem[0]-mem[1]); dc=abs(cores[0]-cores[1])
+                seconds=max(0,min(t[h]['midpoint_s'] for h in hosts)-max(s[h]['midpoint_s'] for h in hosts))
+                span+=seconds; peak_cpu=max(peak_cpu,dc); peak_mem=max(peak_mem,dm/1024)
+                if dm>=skew_mib and dc>=skew_cores: joint+=seconds
+        resources.append([name,ab(cpu),ab(local),number(peak),number(beyond),number(r['loan_mib'])])
+        skew.append([name,len(samples),number(span),number(peak_mem),number(peak_cpu),number(joint)])
+        times=[h['wall_ns']/1e6 for h in hops]; ready=[h['ready_ns']/1e6 for h in hops if 'ready_ns' in h]
+        hand.append([name,len(hops),number(sum(times)/1000),number(quantiles(times)['p50'] if times else None),
+                     number(quantiles(times)['p95'] if times else None),number(quantiles(ready)['p50'] if ready else None),
+                     ab(r['rpc_cpu'].get(side) for side in ('source','dest'))])
+        for kind,stats in r['recorded'].items():
+            n=stats['count']
+            fidelity.append([name,kind,n,ab((stats['requested_core_s'],stats['guest_core_s'])),
+                             ab((stats['requested_mib_s']/n,stats['resident_mib_s']/n)),stats['cpu_clipped'],
+                             stats['ram_clipped'],number(stats['late_max'])])
+    for i,j in ((0,1),(1,2)):
+        x,y=runs[i]['commands'],runs[j]['commands']; common=x.keys() & y.keys()
+        matched=[k for k in common if x[k][0]==y[k][0]]
+        sx,sy=(sum(c[k][1] for k in matched) for c in (x,y))
+        gx,gy=(sum(c[k][2] for k in matched) for c in (x,y))
+        paired.append([names[i]+' → '+names[j],len(matched),len(common)-len(matched),len(x)-len(common),len(y)-len(common),
+                       ab((sx,sy)),number(sy/sx if sx else None),ab((gx,gy))])
+    return '\n\n'.join([
+        '# 두 host Firecracker 주 묶음 실측',
+        '허가는 manifest 중 실행기가 받아들인 VM 수, 부팅은 초기 검사를 마친 VM 수다. 실패는 오류가 난 VM 수, 완주는 부팅 후 최종 검사를 통과한 VM 수다. 구성은 coding / RL / 데스크톱 / 브라우저 / Terminal-Bench / Android 순이다. 완료와 RC 차이는 명령 건수다.',
+        table(['조건','판정','허가 VM','부팅 VM','실패 VM','완주 VM','구성 (대)','완료','RC 차이'],density),
+        'CPU는 재생 시작부터 마지막 명령의 demotion까지 배정 코어에서 실행한 core-초다. A는 bud05, B는 bud04다. node 0 사용량은 MemTotal − MemFree − Inactive(file)로, 같은 host의 다른 작업도 포함한다. CXL은 두 host의 사용 중인 4 KiB slot 합이다. 절반 초과는 한 host의 실제 slot 점유가 고정 균등분할 용량을 넘은 최대량이다. 메모리는 1초 표본 최댓값(GiB)이다. 대여는 상대 host에 넘겨 인수한 빈 slot의 누적 MiB다.',
+        table(['조건','CPU A / B (core-초)','node 0 A / B (GiB)','CXL peak (GiB)','절반 초과 (GiB)','대여 (MiB)'],resources),
+        f'각 구간 CPU는 busy core-초 증가량 / host 관측 간격이다. 메모리는 node 0 사용량과 그 host의 CXL 점유량을 더했다. 동시는 같은 구간에서 A·B 메모리 차이가 {skew_mib:g} MiB 이상이고 CPU 차이가 {skew_cores:g}코어 이상인 시간이다. 두 차이의 최댓값은 각각의 표본에서 구한다.',
+        table(['조건','표본 수','관측 (s)','최대 메모리 차이 (GiB)','최대 CPU 차이 (core)','동시 (s)'],skew),
+        '같은 session ID, rootfs, 원본 SHA-256, 원본 명령 번호·내용, 실제 종료 코드를 짝지었다. 한쪽에만 있는 명령과 서로 다른 RC는 따로 센다. sandbox 시간은 배치 결정부터 명령 종료까지로 이동과 전송을 포함한다. exec는 guest 명령 RPC의 경과 시간이다. 두 값 모두 모델 대기를 제외하며, 합은 여러 VM의 명령 시간을 더한 초다.',
+        table(['비교 X → Y','짝','RC 다름','X만','Y만','sandbox X / Y (s)','Y/X','exec X / Y (s)'],paired),
+        'hand-off는 인수를 확인한 이동 건수다. wall은 실행기 wall_ns, ready는 검증과 잔여 승격 대기까지 포함한 ready_ns다. source/dest CPU는 50이 기록한 export/import host RPC의 CPU 합계다. 외부 copy daemon과 controller CPU는 별도다. 표본이 없으면 분위수를 비워 둔다.',
+        table(['조건','이동 (회)','wall 합 (s)','wall p50 (ms)','wall p95 (ms)','ready p50 (ms)','export / import CPU (core-초)'],hand),
+        '데스크톱·브라우저·Android는 기록 재현이다. CPU는 요청과 guest 부하 프로세스가 쓴 core-초 합, 메모리는 요청 RSS와 만진 작업 집합의 초당 평균 MiB다. CPU 한도는 요청이 vCPU 수를 넘은 초, RAM 한도는 반올림한 요청보다 작업 집합이 작았던 초다. 지연은 한 블록 시작을 기준으로 한 최대 누적 지연이다.',
+        table(['조건','재료','guest 표본 (초)','요청 / 실행 CPU (core-초)','요청 / 작업 집합 (MiB)','CPU 한도 (초)','RAM 한도 (초)','최대 지연 (s)'],fidelity)])+'\n'
+
+
+def bundle_main(argv):
+    ap=argparse.ArgumentParser(prog='analyze.py fc-bundle')
+    for name in ('dram','static','overload'): ap.add_argument(name,type=Path)
+    ap.add_argument('--out',type=Path); ap.add_argument('--skew-mib',type=float,default=1024); ap.add_argument('--skew-cores',type=float,default=1)
+    a=ap.parse_args(argv); runs=[fc_bundle_run(path) for path in (a.dram,a.static,a.overload)]
+    if [(r['plan']['memory'],r['policy']) for r in runs]!=[('dram','static'),('e2','static'),('e2','overload')]:
+        ap.error('expected DRAM static, E2 static and E2 overload in that order')
+    plans=[r['plan'] for r in runs]
+    if plans[1]['manifest_sha256']!=plans[2]['manifest_sha256'] or any(
+            p[k]!=plans[0][k] for p in plans[1:] for k in ('seed','library_sha256','dram_mib_per_host','host_cores')):
+        ap.error('comparison requires common inputs and budgets and identical E2 manifests')
+    report=bundle_tables(runs,a.skew_mib,a.skew_cores)
+    if a.out: a.out.write_text(report)
+    else: print(report,end='')
+
+
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2]==["fc-bundle"]:
+        bundle_main(sys.argv[2:])
+    else:
+        main()
