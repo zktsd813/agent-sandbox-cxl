@@ -14,7 +14,8 @@ import shutil
 import sys
 
 from trace2fc import session
-from experiment import fc_admission, fc_dram_limit, fc_guest_command, fc_metadata_layout
+from experiment import (fc_admission, fc_dram_limit, fc_guest_command, fc_metadata_layout,
+                        fc_mixed_admission)
 
 ROOT = Path(__file__).resolve().parents[2]
 LATEST = Path('/home/ijkim/agent-sandbox-cxl-latest')
@@ -118,12 +119,31 @@ class Inputs:
         self.ids = {k:np.flatnonzero(self.lib['wl']==label).tolist() for k,label in TIER_LABELS.items()}
         offsets = self.lib['offsets']
         self.rss75, self.mean_cpu = {}, {}
+        self.active_fraction, self.cpu_std, self.recorded_hot_mib = {}, {}, {}
         for kind, ids in self.ids.items():
             slices = [slice(offsets[i], offsets[i+1]) for i in ids]
             rss = np.concatenate([self.lib['rss'][r] for r in slices])
             cpu = np.concatenate([self.lib['cpu'][r] for r in slices])
             self.rss75[kind] = round(float(np.percentile(rss, 75)), 3)
             self.mean_cpu[kind] = float(np.mean(cpu, dtype=np.float64))
+            # Recorded-load VMs issue contiguous blocks. For interactive traces,
+            # distinguish foreground work from background ticks in 1 s samples.
+            self.active_fraction[kind] = 1.0 if kind in LABELS else float(np.mean(cpu >= .05))
+            if kind in LABELS:
+                # bundle-load.c revisits 1/64 of the resident arena per second
+                # and faults in every new page on growth. Demotion resets the
+                # local hot set at each record_block boundary.
+                hot_sum = 0.
+                for r in slices:
+                    working = self.lib['rss'][r]
+                    growth = np.maximum(np.diff(working, prepend=working[0]), 0)
+                    touched = growth + working/64
+                    for first in range(0, len(touched), args.record_block):
+                        block = slice(first, first+args.record_block)
+                        hot = np.minimum(working[block], np.cumsum(touched[block], dtype=np.float64))
+                        hot_sum += np.minimum(NODE0_MIB[kind], hot).sum()
+                self.recorded_hot_mib[kind] = hot_sum / len(rss)
+            self.cpu_std[kind] = float(np.std(np.maximum(cpu, 0), dtype=np.float64))
         self.android = defaultdict(list)
         for i in self.ids['android']:
             self.android[int(self.lib['group'][i])].append(i)
@@ -196,12 +216,12 @@ class Inputs:
             p.update(cwd=base['cwd'],argv=base['argv'])
             p['traces']=p['traces'][:2 if smoke else None]
             for name in p['traces']:
-                meta,rows = self.swe_session(first,name)
+                _,rows = self.swe_session(first,name)
                 for r in rows[:1 if smoke else None]:
                     pilot=self.cpu.get((name,r['index']))
                     if r['dram_cpu_s'] is None and pilot is not None:
                         r=dict(r,heavy=pilot>=1,heavy_source='measured_vcpu',measured_vcpu_s=pilot)
-                    yield dict(r, source=meta['trace_sha256'], source_index=r['index'],
+                    yield dict(r, source=self.swe[name]['trace_sha256'], source_index=r['index'],
                                gap_s=round(r['recorded_gap_s']*p['gap_scale'],3))
         elif kind=='terminal':
             yield from self.tb_commands(p,payload)
@@ -250,9 +270,164 @@ class Inputs:
         p['tb_payload_sha256']=directory_digest(host)
 
 
+HEAVY_SHARE = dict(coding=.96, rl=.87)
+
+
+def selection_rule(value):
+    if value in ('ratio', 'cold', 'bursty'):
+        return value
+    kind, sep, count = value.partition(':')
+    if kind == 'reserve' and sep and count.isascii() and count.isdigit():
+        return f'reserve:{int(count)}'
+    raise argparse.ArgumentTypeError('use ratio, cold, bursty or reserve:K (K >= 0)')
+
+
+def mixed_groups(inputs, total):
+    """Use the DRAM baseline owner until its first rejection, then extend that prefix."""
+    a = inputs.a
+    expected = dict(A=0., B=0.)
+    owners = {}
+    baseline = True
+    count = 0
+    for kind, indices in arrivals(a.smoke):
+        u = inputs.rss75[kind]
+        group = [dict(inputs.profile(kind, i)) for i in indices]
+        family = group[0]['group']
+        hosts = [owners[family]] if family in owners else sorted(expected, key=expected.get)
+        charge = round(u * len(group), 3)
+        host = hosts[0]
+        if baseline:
+            fits = [h for h in hosts if expected[h] + charge <= int(a.dram_gib*1024)]
+            if fits:
+                host = fits[0]
+            else:
+                baseline = False
+        if family is not None:
+            owners[family] = host
+        group = group[:total-count]
+        for v in group:
+            n0 = min(NODE0_MIB[kind], v['mib'] - 128)
+            v.update(owner=host, tier='pool', expected_mib=u, n0=n0, n1=v['mib']-n0,
+                     node0_mean_mib=min(n0, inputs.recorded_hot_mib[kind]) if kind in LABELS
+                                    else inputs.active_fraction[kind]*min(n0, u))
+        expected[host] = round(expected[host] + u*len(group), 3)
+        if sum(expected.values()) > (2*a.dram_gib + a.pool_gib)*1024:
+            break
+        yield group
+        count += len(group)
+        if count == total:
+            break
+
+
+class PoolSelection:
+    """Select from creation-time profiles. Ranking never consults replay rows."""
+    def __init__(self, inputs, fleet):
+        self.inputs, self.fleet = inputs, fleet
+        self.budget = int(inputs.a.dram_gib*1024)
+        self.capacity = inputs.a.pool_gib*1024
+        # A measured heavy-command share is the primary score. Materials without
+        # that observation follow, ordered by standard deviation of past CPU.
+        burst = {k: (k in HEAVY_SHARE, HEAVY_SHARE.get(k, 0), sd)
+                 for k, sd in inputs.cpu_std.items()}
+        self.arrival = list(range(len(fleet)))
+        self.cold = sorted(self.arrival, key=lambda i:
+                           inputs.mean_cpu[fleet[i]['kind']] / fleet[i]['expected_mib'])
+        self.bursty = sorted(self.arrival, key=lambda i: burst[fleet[i]['kind']], reverse=True)
+        self.by_host = [[i for i in self.bursty if fleet[i]['owner'] == h] for h in 'AB']
+
+    def choose(self, rule):
+        forced = []
+        if rule.startswith('reserve:'):
+            k = int(rule.split(':')[1])
+            if any(len(side) < k for side in self.by_host):
+                return None
+            forced = [i for pair in zip(*(side[:k] for side in self.by_host)) for i in pair]
+        ranked = {'bursty': self.bursty, 'ratio': self.arrival}.get(rule, self.cold)
+        mandatory = set(forced)
+        # Start with DRAM residents. Each accepted pool VM changes only its
+        # owner's guest charge but requires an FC/mapper on both hosts.
+        fleet = [dict(v, tier='dram', n0=v['mib'], n1=0) for v in self.fleet]
+        selected = []
+        limits = fc_mixed_admission(fleet, self.inputs.a.boot_jobs)
+        lanes = []
+        for i in [*forced, *(i for i in ranked if i not in mandatory)]:
+            v = self.fleet[i]
+            side = 'AB'.index(v['owner'])
+            data = self.capacity - LANE_MIB*len(lanes)
+            local = limits[side]
+            # Equal DRAM and shared-data utilization is the memory-ratio target.
+            # Compare each owner with half the data window to avoid loading just
+            # one host. Reserve:K has first claim even on a very small fleet.
+            if selected and i not in mandatory and local['pool_mib']/(data/2) >= local['dram_mib']/self.budget:
+                continue
+            fleet[i] = v
+            trial = fc_mixed_admission(fleet, self.inputs.a.boot_jobs)
+            # Layout in VM creation order, also used by the physical runner.
+            used = fc_metadata_layout([p for p in fleet if p['tier'] == 'pool'])[1]
+            if sum(l['pool_mib'] for l in trial) > self.capacity - len(used)*LANE_MIB:
+                fleet[i] = dict(v, tier='dram', n0=v['mib'], n1=0)
+                if i in mandatory:
+                    return None
+                continue
+            selected.append(i)
+            lanes, limits = used, trial
+        if not selected:
+            return None
+        return fleet, limits, lanes
+
+    def common_prefix_fits(self):
+        def fits(choice):
+            return choice is not None and all(l['dram_mib'] <= self.budget for l in choice[1])
+        if not all(fits(self.choose(rule)) for rule in ('ratio', 'bursty', 'cold')):
+            return False
+        # All attainable reserve counts share this cohort, including K supplied
+        # on a subsequent invocation. Larger reservations cannot fit the CXL window.
+        for k in range(1, min(map(len, self.by_host))+1):
+            choice = self.choose(f'reserve:{k}')
+            if choice is None:
+                break
+            if not fits(choice):
+                return False
+        return True
+
+
+def mixed_layout(inputs, total):
+    a = inputs.a
+    groups = list(mixed_groups(inputs, total or 512))
+    fleet = [v for group in groups for v in group]
+    while fleet:
+        selector = PoolSelection(inputs, fleet)
+        if total is not None or selector.common_prefix_fits():
+            if total is not None and len(fleet) != total:
+                return None
+            choice = selector.choose(a.pool_select)
+            if choice is None:
+                return None
+            vms, limits, lanes = choice
+            if any(l['dram_mib'] > selector.budget for l in limits):
+                return None
+            data = selector.capacity - len(lanes)*LANE_MIB
+            spare = data - sum(l['pool_mib'] for l in limits)
+            grant_a = limits[0]['pool_mib'] + spare//2
+            return vms, dict(memory='e2', pool_select=a.pool_select,
+                dram_mib_per_host=selector.budget, pool_mib=selector.capacity, data_mib=data,
+                initial_pool_mib=dict(A=grant_a, B=data-grant_a), metadata_lanes=len(lanes), metadata_used_mib=lanes,
+                boot_jobs=a.boot_jobs, limits=dict(zip('AB', limits)), host_cores=32,
+                counts=dict(Counter(v['kind'] for v in vms)),
+                pool_counts=dict(Counter(v['kind'] for v in vms if v['tier']=='pool')),
+                tier_rss_p75_mib=inputs.rss75, node0_cap_mib=NODE0_MIB, material_mean_cpu=inputs.mean_cpu,
+                active_fraction=inputs.active_fraction, recorded_hot_mib=inputs.recorded_hot_mib, cpu_std=inputs.cpu_std, heavy_cpu_share=HEAVY_SHARE,
+                expected_mib={h:round(sum(v['expected_mib'] for v in vms if v['owner']==h), 3) for h in 'AB'},
+                mean_cpu={h:sum(inputs.mean_cpu[v['kind']] for v in vms if v['owner']==h) for h in 'AB'})
+        del fleet[-len(groups.pop()):]
+    return None
+
+
 def layout(inputs, total=None):
     """Admit one prefix using material priors and the state at each arrival."""
     a = inputs.a
+    if getattr(a, 'pool_select', None):
+        return mixed_layout(inputs, total)
     e2 = a.memory == 'e2'
     budget = int(a.dram_gib * 1024)
     pool = a.pool_gib * 1024 if e2 else 0
@@ -323,7 +498,8 @@ def main():
     ap.add_argument('--memory',choices=('e2','dram'),default='e2'); ap.add_argument('--dram-gib',type=float,default=128)
     ap.add_argument('--pool-gib',type=int,default=64); ap.add_argument('--seed',type=int,default=51)
     ap.add_argument('--boot-jobs',type=int,default=1); ap.add_argument('--record-block',type=int,default=30)
-    ap.add_argument('--vms',type=int); ap.add_argument('--smoke',action='store_true',help='8 guests, two RL siblings, short excerpts')
+    ap.add_argument('--pool-select', type=selection_rule, help='mix sparse DRAM and pool VMs using a material prior')
+    ap.add_argument('--vms','--population',type=int); ap.add_argument('--smoke',action='store_true',help='8 guests, two RL siblings, short excerpts')
     ap.add_argument('--smoke-handoff',action='store_true',help='mark just both coding-0 excerpts for a 16 GiB out-and-back with --policy alternate')
     ap.add_argument('--catalog',type=Path,default=STORE/'wt48/policy-20261128/catalog.json')
     ap.add_argument('--inventory',type=Path,default=ROOT/'experiments/contention/candidates-all.json')
@@ -335,12 +511,13 @@ def main():
     a.tb_cache = a.tb_cache or Path(os.environ.get('E2_BUILD_ROOT', a.out.parent))/'tb-images'
     if (not math.isfinite(a.dram_gib) or a.dram_gib<=0 or not 0<=a.pool_gib<=64 or a.pool_gib%2 or
         (a.memory=='e2' and a.pool_gib<4) or not 1<=a.boot_jobs<=32 or a.record_block<1 or
-        (a.vms is not None and not 13<=a.vms<=512 and not (a.smoke and a.vms==8)) or (a.smoke and a.vms not in (8,None))):
+        (a.vms is not None and not (2 if a.pool_select else 13)<=a.vms<=512 and not (a.smoke and a.vms==8)) or (a.smoke and a.vms not in (8,None))):
         ap.error('invalid budget, group size, boot limit or recording block')
+    if a.pool_select and a.memory != 'e2': ap.error('--pool-select requires --memory e2')
     if a.smoke_handoff and not a.smoke: ap.error('--smoke-handoff requires --smoke')
     inputs=Inputs(a)
     chosen = layout(inputs, 8 if a.smoke else a.vms)
-    if chosen is None: ap.error('mixed prefix exceeds the budgets or the requested VM count splits an RL group')
+    if chosen is None: ap.error('no feasible fleet for the requested population, reservation and budgets')
     profiles,admission=chosen; rows=[]; a.payload.mkdir(parents=True,exist_ok=True)
     for vm,p in enumerate(profiles):
         # A session keeps the same file, offsets and command bytes in every fleet prefix.
@@ -354,7 +531,8 @@ def main():
                     commands.extend(cmd)
                 row['packed']=packed[cmd]
             if a.smoke_handoff:
-                row.update(workload_heavy=row['heavy'],heavy=p['id']=='coding-0',heavy_source='smoke_handoff')
+                heavy = p['id']=='coding-0' or p.get('tier')=='dram'
+                row.update(workload_heavy=row['heavy'], heavy=heavy, heavy_source='smoke_handoff')
             rows.append(dict(row,vm=vm,index=idx))
         if commands:
             blob = 'commands-'+digest(commands)+'.bin'

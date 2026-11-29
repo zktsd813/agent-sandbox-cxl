@@ -1293,6 +1293,51 @@ def fc_dram_limit(guest_mib, count):
                 dram_mib=math.ceil(guest_mib) + 64*count)
 
 
+# Medians at READY on the physical fleet (MiB). The node 1 memmap is
+# already resident at READY, so only the residual is additive to its charge.
+FC_BOOT_MIB = dict(coding=255, rl=26, desktop=779, browser=61, terminal=40, android=845)
+
+
+def fc_pool_charge(v):
+    memmap = v['n1'] / 64
+    return v['expected_mib'] + memmap + max(32, FC_BOOT_MIB[v['kind']] - memmap)
+
+
+def fc_resident_charge(v):
+    if v['tier'] == 'dram':
+        return v['expected_mib'] + v['mib'] / 64
+    return v['node0_mean_mib']
+
+
+def fc_mixed_admission(profiles, boot_jobs):
+    """Owner-only DRAM workers and two FC/mapper instances for every pool VM."""
+    pool = [v for v in profiles if v['tier'] == 'pool']
+    mapper_fc = sum(64 + math.ceil(v['mib']/1024) + math.ceil(v['n0']/512) for v in pool)
+    limits = []
+    for host in 'AB':
+        live = [v for v in profiles if v['owner'] == host]
+        local_pool = [v for v in live if v['tier'] == 'pool']
+        guest = math.fsum(fc_resident_charge(v) for v in live)
+        # Extra local RAM while booting a fresh pool worker (owner or standby).
+        boot_dram = sum(sorted((v['n0'] for v in pool), reverse=True)[:boot_jobs])
+        overhead = 64 * (len(live) - len(local_pool)) + mapper_fc + boot_dram
+        resident = math.fsum(fc_pool_charge(v) for v in local_pool)
+        standby = [FC_BOOT_MIB[v['kind']] for v in pool if v['owner'] != host]
+        boot_pool = sum(sorted(standby, reverse=True)[:boot_jobs])
+        # Boot and replay do not overlap. Keep space for a full node 0 transfer.
+        staging = max((v['n0'] for v in pool), default=0)
+        headroom = max(boot_pool, staging)
+        need = math.ceil(resident + headroom)
+        limits.append(dict(guest_mib=round(guest, 3), overhead_mib=overhead, dram_mib=math.ceil(guest)+overhead,
+                           resident_pool_mib=round(resident, 3), boot_extra_mib=boot_pool,
+                           staging_mib=staging, boot_pool_mib=need, pool_mib=need))
+    return limits
+
+
+def fc_tier(profile, memory):
+    return profile.get('tier', 'dram' if memory == 'dram' else 'pool')
+
+
 def fc_admission(profiles, stage, boot_jobs=1, *, expected=False):
     """MiB per physical host. Standby boots sequentially and releases its data."""
     if stage in ('merge','guest'):
@@ -1446,6 +1491,7 @@ def fc_options(argv):
     if a.dram_overcommit and (a.memory != 'dram' or not a.expected_bundle):
         p.error('--dram-overcommit requires a DRAM manifest with material RSS priors')
     plan = data['admission'] if a.main_bundle else {}
+    a.mixed = 'pool_select' in plan
     a.bundle_plan=plan
     if a.main_bundle:
         sha=hashlib.sha256(source).hexdigest()
@@ -1483,8 +1529,13 @@ def fc_options(argv):
         for i in range(a.vms)]
     for v in a.profiles:
         mib,n0 = v['mib'],v['n0']
+        tier = fc_tier(v, a.memory)
+        if a.mixed and v.get('tier') not in ('pool', 'dram'):
+            p.error('mixed manifest requires a tier on each VM')
+        if not a.mixed and tier != ('dram' if a.memory == 'dram' else 'pool'):
+            p.error('VM tier differs from fleet mode')
         legacy=a.stage=='merge' and n0==0
-        if not 128<=mib<=16384 or mib%2 or (a.memory=='e2' and ((not legacy and not 4<=n0<mib) or n0%2 or mib-n0<128)):
+        if not 128<=mib<=16384 or mib%2 or (tier=='pool' and ((not legacy and not 4<=n0<mib) or n0%2 or mib-n0<128)):
             p.error('guest needs aligned NUMA regions with >=128 MiB on node 1, <=16 GiB total')
         if a.main_bundle and (v.get('owner') not in ('A','B') or type(v.get('vcpus'))!=int or not 1<=v['vcpus']<=8
                               or not math.isfinite(v['start_s']) or v['start_s']<0):
@@ -1495,7 +1546,7 @@ def fc_options(argv):
                 u != plan['tier_rss_p75_mib'].get(v['kind']) or v['n1'] != mib - n0):
                 p.error('invalid material RSS prior or guest NUMA shape')
             cap = plan['node0_cap_mib'][v['kind']]
-            if n0 != (mib if a.memory=='dram' else min(cap, mib-128)):
+            if n0 != (mib if tier=='dram' else min(cap, mib-128)):
                 p.error('guest node 0 differs from the material cap')
         recorded = a.main_bundle and v['kind'] in ('desktop','browser','android')
         if a.swe and ((not v.get('rootfs') and not recorded) or not v.get('argv') or not Path(v['cwd']).is_absolute()):
@@ -1526,18 +1577,22 @@ def fc_options(argv):
             p.error('complete mixed fleet exceeds DRAM budget (use --dram-overcommit for material RSS p75)')
         a.pool_mib=a.pool_need_mib=0
         return a
-    a.limits=fc_admission(a.profiles,a.stage,a.boot_jobs,expected=a.expected_bundle)
-    strict = fc_admission(a.profiles, a.stage, a.boot_jobs) if a.expected_bundle else a.limits
+    pool_profiles = [v for v in a.profiles if fc_tier(v, a.memory) == 'pool']
+    if a.mixed:
+        a.limits = fc_mixed_admission(a.profiles, a.boot_jobs)
+    else:
+        a.limits = fc_admission(a.profiles,a.stage,a.boot_jobs,expected=a.expected_bundle)
+    strict = fc_admission(pool_profiles, a.stage, a.boot_jobs) if a.expected_bundle else a.limits
     need = max(l['pool_mib'] for l in strict) * len(strict)
     if a.main_bundle and plan['memory']=='e2':
         if a.pool_mib not in (None,plan['data_mib']): p.error('pool size differs from the planned data lanes')
         a.pool_mib=plan['data_mib']
         grants=plan['initial_pool_mib']
         if a.expected_bundle:
-            slots, used = fc_metadata_layout(a.profiles)
+            slots, used = fc_metadata_layout(pool_profiles)
             if used != plan['metadata_used_mib']:
                 p.error('metadata extents differ from guest shapes')
-            for v, slot in zip(a.profiles, slots):
+            for v, slot in zip(pool_profiles, slots):
                 v['meta_slot'] = slot
             lanes = len(used)
         else:
@@ -1545,7 +1600,7 @@ def fc_options(argv):
         if (plan['metadata_lanes']!=lanes or plan['pool_mib']!=a.pool_mib+2048*lanes or
                 plan['pool_mib']>65536 or a.pool_mib%2048 or set(grants)!={'A','B'}):
             p.error('invalid data or metadata lane geometry')
-        budget_field = 'guest_mib' if a.expected_bundle else 'dram_mib'
+        budget_field = 'guest_mib' if a.expected_bundle and not a.mixed else 'dram_mib'
         if sum(grants.values())!=a.pool_mib or any(l[budget_field]>plan['dram_mib_per_host'] or
                 l['boot_pool_mib']>grants[h] for h,l in zip(('A','B'),a.limits)):
             p.error('bundle exceeds startup budget')
@@ -1563,9 +1618,236 @@ def fc_options(argv):
     return a
 
 
+def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_error):
+    """Replay arrivals against live guests. The transport owns boot and state transfer."""
+    physical = list(hosts)
+    trace = a.commands
+    active={p:0 for p in physical}
+    heavy_active={p:0 for p in physical}  # vCPUs claimed by dispatched heavy commands
+    moving={p:0 for p in physical}  # adaptive: hand-offs in flight per source host
+    last_move={}
+    history=CommandHistory(rule_cpu_s=a.heavy_cpu_s)
+    reserved={p:0 for p in physical}
+    def resident(vm):
+        v = a.profiles[vm]
+        return fc_resident_charge(v) if a.mixed else v['n0']
+    committed={p:sum(resident(v) for v,h in owner.items() if h==p) for p in physical}
+    capacity_lock=threading.Lock()
+    command_lock=threading.Lock()
+    start=time.monotonic()
+    messages=Queue()
+
+    def release_demand(ticket):
+        with capacity_lock:
+            if ticket:
+                h,vcpus=ticket.pop()
+                heavy_active[h]-=vcpus
+
+    def execute(row,due):
+        ticket=[]
+        try:
+            dispatch(row,due,ticket)
+        finally:
+            release_demand(ticket)
+
+    def dispatch(row,due,ticket):
+        vm=row['vm']
+        spec=a.profiles[vm]
+        n0=spec['n0']
+        source=owner[vm]
+        begin,cpu=time.monotonic_ns(),time.thread_time_ns()
+        peer='B' if source=='A' else 'A'
+        predicted,predicted_from=history.predict(spec,row['command'])
+        if a.policy=='adaptive':
+            compare=predicted>=a.heavy_cpu_s and len(physical)>1
+        else:
+            compare=row['heavy'] and len(physical)>1 and a.policy!='static'
+        tier = fc_tier(spec, a.memory)
+        compare = compare and tier == 'pool'
+        loads={p:hosts[p].call('load') for p in physical} if compare and a.policy=='adaptive' else {}
+        decision=None
+        # RPC may sleep behind this VM's mapper lock. Only local decisions
+        # and accounting belong in the shared placement critical section.
+        free={p:hosts[p].call('free') for p in physical} if compare else {}
+        with command_lock:
+            running=active.copy()
+        dest=source
+        with capacity_lock:
+            running_heavy=heavy_active.copy()
+            vcpus=spec.get('vcpus',2)
+            previous_reserved=reserved.copy()
+            if compare:
+                if a.policy=='adaptive':
+                    dest=source
+                    vcpus_needed=spec.get('vcpus',2)
+                    if loads[source]['wait']<a.src_wait_cores:
+                        decision='source_not_overloaded'
+                    elif loads[peer]['wait']>=a.dst_wait_cores or loads[peer]['busy']+vcpus_needed>a.dst_busy_frac*a.host_cores:
+                        decision='peer_busy'
+                    elif time.monotonic()-last_move.get(vm,-1e9)<a.move_cooldown_s:
+                        decision='cooldown'
+                    elif moving[source]:
+                        decision='source_moving'
+                    elif free[peer]-reserved[peer]<n0*256:
+                        decision='peer_pool'
+                    else:
+                        dest,decision=peer,'move'
+                elif a.policy=='overload':
+                    dest=source
+                    if (running_heavy[source]+vcpus>a.host_cores and running_heavy[peer]+vcpus<=a.host_cores
+                            and free[peer]-reserved[peer]>=n0*256):
+                        dest=peer
+                elif a.policy=='alternate':
+                    if any(free[h]-reserved[h]<n0*256 for h in physical):
+                        raise RuntimeError('forced hand-off lacks pool headroom')
+                    dest=peer
+                else:
+                    dest=fc_place(source,True,running,free,reserved,n0*256)
+                if dest!=source and committed[dest]+n0>dram_budget[dest]:
+                    dest=source
+            if row['heavy'] and a.policy=='overload':
+                heavy_active[dest]+=vcpus
+                ticket.append((dest,vcpus))
+            if dest!=source:
+                reserved[dest]+=n0*256
+                committed[dest]+=n0
+                moving[source]+=1
+                last_move[vm]=time.monotonic()
+        claimed_dest=dest
+        try:
+            if dest!=source and (hosts[dest].call('dram')<n0 or not call(source,vm,'reserve')):
+                if ticket:
+                    with capacity_lock:
+                        heavy_active[dest]-=vcpus
+                        heavy_active[source]+=vcpus
+                        ticket[0]=(source,vcpus)
+                dest=source
+            if compare and a.policy=='alternate' and dest==source:
+                raise RuntimeError('forced hand-off reservation failed')
+            record('placement',vm=vm,tier=tier,source=source,dest=dest,active=running,free_pages=free,issued_s=begin/1e9-start,
+                   predicted_cpu_s=predicted,predicted_from=predicted_from,loads=loads,decision=decision,
+                   reserved_pages=previous_reserved,heavy=row['heavy'],heavy_vcpus=running_heavy,due_s=due,
+                   dispatch_s=time.monotonic()-start,decision_wall_ns=time.monotonic_ns()-begin,
+                   decision_cpu_ns=time.thread_time_ns()-cpu)
+            if dest!=source:
+                handoff(vm,source,dest,claimed=True)
+        finally:
+            if claimed_dest!=source:
+                with capacity_lock:
+                    moving[source]-=1
+                    reserved[claimed_dest]-=n0*256
+                    # An unacknowledged transfer retains both DRAM budgets
+                    # until teardown. A successful receive frees the source.
+                    if owner[vm]==claimed_dest:
+                        committed[source]-=resident(vm)
+                        committed[claimed_dest]-=n0-resident(vm)
+                    elif owner[vm]==source:
+                        committed[claimed_dest]-=n0
+        cmd=row['command']
+        if a.swe:
+            cmd=fc_guest_command(spec,row)
+        op='exec'
+        if len(cmd.encode())>576:  # >768 bytes of serial base64
+            call(dest,vm,'serial',name='upload',command=cmd,command_timeout=a.command_timeout)
+            op,cmd='execfile',''
+        with command_lock:
+            active[dest]+=1
+        try:
+            exec_start=time.monotonic()-start
+            measured=call(dest,vm,'serial',name=op,command=cmd,command_timeout=a.command_timeout,measure_cpu=True)
+            if isinstance(measured,dict) and 'cpu_ns' in measured:
+                rc,cmd_cpu_s=measured['result'],measured['cpu_ns']/1e9
+            else:  # agents without per-command CPU (older bundles, unit-test fakes)
+                rc,cmd_cpu_s=measured,0.0
+            ended=time.monotonic()-start
+        finally:
+            with command_lock:
+                active[dest]-=1
+            release_demand(ticket)
+        history.observe(spec,row['command'],cmd_cpu_s)
+        messages.put(('ended',vm,ended))
+        record('command',vm=vm,host=dest,tier=tier,command=row['command'],index=row.get('index'),
+               session_id=spec.get('id'),source=row.get('source'),source_index=row.get('source_index'),
+               finished_s=ended,exec_s=ended-exec_start,rc=rc,expected_rc=row.get('expected_rc',0),
+               cpu_s=cmd_cpu_s,predicted_cpu_s=predicted,predicted_from=predicted_from)
+        demote_rc=0
+        if tier=='pool':
+            fence=call(dest,vm,'serial',name='demote',command_timeout=a.command_timeout)
+            record('demote',vm=vm,host=dest,cause='command',**fence['demote'])
+            demote_rc=fence['rc']
+        expected=row.get('expected_rc',0)
+        if (spec.get('kind') in ('desktop','browser','android') and rc) or (spec.get('kind')=='terminal' and rc==254):
+            raise RuntimeError(f'vm {vm} guest replay helper failed, rc={rc}')
+        if a.allow_diverged and not demote_rc and expected is not None and rc!=expected:
+            record('diverged',vm=vm,index=row.get('index'),rc=rc,expected_rc=expected)
+        elif demote_rc or (expected is not None and rc!=expected):
+            raise RuntimeError(f'vm {vm} command rc {rc}, expected {expected}, demote rc {demote_rc}')
+
+    # Absolute arrivals remain independent. SWE gaps start at the preceding
+    # command exit while demotion may still be running on the same guest.
+    waiting={vm:deque() for vm in owner}
+    timed=[]
+    serial_number=0
+    def schedule(row,due):
+        nonlocal serial_number
+        heapq.heappush(timed,(due,serial_number,row))
+        serial_number+=1
+    for row in trace:
+        if row['vm'] not in owner or row['vm'] in failures:
+            continue
+        if a.swe:
+            waiting[row['vm']].append(row)
+        else:
+            schedule(row,row['at_s'])
+    def next_swe(vm,ended):
+        if waiting[vm]:
+            row=waiting[vm].popleft()
+            schedule(row,ended+row['gap_s'])
+    if a.swe:
+        for vm in owner:
+            next_swe(vm,a.profiles[vm].get('start_s',0))
+    ready={vm:deque() for vm in owner}
+    busy=set()
+    runnable={}
+    with ThreadPoolExecutor(max_workers=a.vms) as pool:
+        while timed or busy or runnable:
+            now=time.monotonic()-start
+            while timed and timed[0][0]<=now:
+                due,_,row=heapq.heappop(timed)
+                vm=row['vm']
+                ready[vm].append((row,due))
+                if vm not in busy: runnable[vm]=None
+                record('arrival',vm=vm,index=row.get('index'),due_s=due,actual_s=now)
+            for vm in runnable:
+                busy.add(vm)
+                row,due=ready[vm].popleft()
+                future=pool.submit(execute,row,due)
+                future.add_done_callback(lambda f,v=vm,i=row.get('index'):messages.put(('done',v,(f,i))))
+            runnable.clear()
+            timeout=max(0,start+timed[0][0]-time.monotonic()) if timed else None
+            if not busy and not timed: break
+            try:
+                kind,vm,value=messages.get(timeout=timeout)
+            except Empty:
+                continue
+            if kind=='ended':
+                if a.swe: next_swe(vm,value)
+            else:
+                busy.remove(vm)
+                future,index=value
+                try:
+                    future.result()
+                    if ready[vm]: runnable[vm]=None
+                except Exception as err:
+                    vm_error(vm,'dispatch',err,index=index)
+                    waiting[vm].clear()
+                    ready[vm].clear()
+                    timed=[job for job in timed if job[2]['vm']!=vm]
+                    heapq.heapify(timed)
+
+
 def fc_experiment(argv):
     a = fc_options(argv)
-    trace = a.commands
     if os.geteuid()==0:
         os.setpriority(os.PRIO_PROCESS,0,-20)  # placement and hand-off RPCs must not queue behind vCPUs
     if a.describe:
@@ -1613,17 +1895,6 @@ def fc_experiment(argv):
         except Exception as err:
             vm_error(vm,phase,err)
 
-    def command(role,vm,cmd,rc=0):
-        if a.memory=='dram':
-            actual=call(role,vm,'serial',name='exec',command=cmd,command_timeout=a.command_timeout)
-            if actual!=rc: raise RuntimeError(f'vm {vm} command returned {actual}, expected {rc}')
-            return
-        result = call(role,vm,'serial',name='run',command=cmd,command_timeout=a.command_timeout)
-        actual=result['rc']
-        record('demote',vm=vm,host=role,cause='command',**result['demote'])
-        if actual != rc:
-            raise RuntimeError(f'vm {vm} command returned {actual}, expected {rc}')
-        return result['demote']
     epochs = {}
     def handoff(vm,source,dest,claimed=False):
         epoch = epochs[vm] = epochs.get(vm,1)+1
@@ -1710,7 +1981,7 @@ def fc_experiment(argv):
             if free_mib<limit['dram_mib'] or (initial_free and not a.pool_overcommit and initial_free[role]<limit['pool_mib']*256):
                 raise RuntimeError(f'{role} lacks node 0 DRAM or free pool for startup')
             guest_budget = a.bundle_plan.get('dram_mib_per_host', free_mib)
-            if a.expected_bundle:
+            if a.expected_bundle and not a.mixed:
                 dram_budget[role] = min(guest_budget, free_mib - limit['overhead_mib'])
             else:
                 dram_budget[role] = min(free_mib, guest_budget) - limit['overhead_mib']
@@ -1724,7 +1995,8 @@ def fc_experiment(argv):
             monitor = BundleMonitor(hosts, origin, a.pool_mib, boot_record)
             monitor.start()
         def boot_owner(vm,source):
-            if hops:
+            tier = fc_tier(a.profiles[vm], a.memory)
+            if hops and tier == 'pool':
                 dest='B' if source=='A' else 'A'
                 call(dest,vm,'boot',standby=True,shape=a.profiles[vm])
                 call(dest,vm,'pause')
@@ -1732,17 +2004,22 @@ def fc_experiment(argv):
             ready=call(source,vm,'boot',standby=False,shape=a.profiles[vm])
             vcpus=a.profiles[vm].get('vcpus',2)
             cpulist='0' if vcpus==1 else f'0-{vcpus-1}'
-            expected='FC_DRAM 6.12.119 nodes=1 srat=0' if a.memory=='dram' else f'E2_READY 6.12.119 {cpulist}'
+            expected='FC_DRAM 6.12.119 nodes=1 srat=0' if tier=='dram' else f'E2_READY 6.12.119 {cpulist}'
             if ready!=expected:
                 raise RuntimeError(f'unexpected guest {ready}')
-            if hops:
+            if hops and tier == 'pool':
                 call(source,vm,'pause')
                 call(source,vm,'action',name='MemoryTier')
                 call(source,vm,'resume')
             prime=fc_prime_command(a.profiles[vm])
             if prime and call(source,vm,'serial',name='exec',command=prime,command_timeout=a.command_timeout):
                 raise RuntimeError('cannot initialize the recorded working set')
-            record('boot',vm=vm,host=source)
+            if prime and a.mixed and tier == 'pool':
+                fence = call(source, vm, 'serial', name='demote', command_timeout=a.command_timeout)
+                record('demote', vm=vm, host=source, cause='prime', **fence['demote'])
+                if fence['rc']:
+                    raise RuntimeError('guest demotion after working set initialization failed')
+            record('boot',vm=vm,host=source,tier=tier)
         def boot_pair(item):
             vm,source=item
             with vm_step(vm,'boot'):
@@ -1773,225 +2050,10 @@ def fc_experiment(argv):
                     with vm_step(vm,'round_trip'):
                         handoff(vm,'A','B')
                         handoff(vm,'B','A')
-        active={p:0 for p in physical}
-        heavy_active={p:0 for p in physical}  # vCPUs claimed by dispatched heavy commands
-        moving={p:0 for p in physical}  # adaptive: hand-offs in flight per source host
-        last_move={}
-        history=CommandHistory(rule_cpu_s=a.heavy_cpu_s)
-        reserved={p:0 for p in physical}
-        committed={p:sum(a.profiles[v]['n0'] for v,h in owner.items() if h==p) for p in physical}
-        capacity_lock=threading.Lock()
-        command_lock=threading.Lock()
         if a.main_bundle:
             monitor=BundleMonitor(hosts,origin,a.bundle_plan['data_mib'],record)
             monitor.start()
-        start=time.monotonic()
-        messages=Queue()
-
-        def release_demand(ticket):
-            with capacity_lock:
-                if ticket:
-                    h,vcpus=ticket.pop()
-                    heavy_active[h]-=vcpus
-
-        def execute(row,due):
-            ticket=[]
-            try:
-                dispatch(row,due,ticket)
-            finally:
-                release_demand(ticket)
-
-        def dispatch(row,due,ticket):
-            vm=row['vm']
-            spec=a.profiles[vm]
-            n0=spec['n0']
-            source=owner[vm]
-            begin,cpu=time.monotonic_ns(),time.thread_time_ns()
-            peer='B' if source=='A' else 'A'
-            predicted,predicted_from=history.predict(spec,row['command'])
-            if a.policy=='adaptive':
-                compare=predicted>=a.heavy_cpu_s and len(physical)>1
-            else:
-                compare=row['heavy'] and len(physical)>1 and a.policy!='static'
-            loads={p:hosts[p].call('load') for p in physical} if compare and a.policy=='adaptive' else {}
-            decision=None
-            # RPC may sleep behind this VM's mapper lock. Only local decisions
-            # and accounting belong in the shared placement critical section.
-            free={p:hosts[p].call('free') for p in physical} if compare else {}
-            with command_lock:
-                running=active.copy()
-            dest=source
-            with capacity_lock:
-                running_heavy=heavy_active.copy()
-                vcpus=spec.get('vcpus',2)
-                previous_reserved=reserved.copy()
-                if compare:
-                    if a.policy=='adaptive':
-                        dest=source
-                        vcpus_needed=spec.get('vcpus',2)
-                        if loads[source]['wait']<a.src_wait_cores:
-                            decision='source_not_overloaded'
-                        elif loads[peer]['wait']>=a.dst_wait_cores or loads[peer]['busy']+vcpus_needed>a.dst_busy_frac*a.host_cores:
-                            decision='peer_busy'
-                        elif time.monotonic()-last_move.get(vm,-1e9)<a.move_cooldown_s:
-                            decision='cooldown'
-                        elif moving[source]:
-                            decision='source_moving'
-                        elif free[peer]-reserved[peer]<n0*256:
-                            decision='peer_pool'
-                        else:
-                            dest,decision=peer,'move'
-                    elif a.policy=='overload':
-                        dest=source
-                        if (running_heavy[source]+vcpus>a.host_cores and running_heavy[peer]+vcpus<=a.host_cores
-                                and free[peer]-reserved[peer]>=n0*256):
-                            dest=peer
-                    elif a.policy=='alternate':
-                        if any(free[h]-reserved[h]<n0*256 for h in physical):
-                            raise RuntimeError('forced hand-off lacks pool headroom')
-                        dest=peer
-                    else:
-                        dest=fc_place(source,True,running,free,reserved,n0*256)
-                    if dest!=source and committed[dest]+n0>dram_budget[dest]:
-                        dest=source
-                if row['heavy'] and a.policy=='overload':
-                    heavy_active[dest]+=vcpus
-                    ticket.append((dest,vcpus))
-                if dest!=source:
-                    reserved[dest]+=n0*256
-                    committed[dest]+=n0
-                    moving[source]+=1
-                    last_move[vm]=time.monotonic()
-            claimed_dest=dest
-            try:
-                if dest!=source and (hosts[dest].call('dram')<n0 or not call(source,vm,'reserve')):
-                    if ticket:
-                        with capacity_lock:
-                            heavy_active[dest]-=vcpus
-                            heavy_active[source]+=vcpus
-                            ticket[0]=(source,vcpus)
-                    dest=source
-                if compare and a.policy=='alternate' and dest==source:
-                    raise RuntimeError('forced hand-off reservation failed')
-                record('placement',vm=vm,source=source,dest=dest,active=running,free_pages=free,issued_s=begin/1e9-start,
-                       predicted_cpu_s=predicted,predicted_from=predicted_from,loads=loads,decision=decision,
-                       reserved_pages=previous_reserved,heavy=row['heavy'],heavy_vcpus=running_heavy,due_s=due,
-                       dispatch_s=time.monotonic()-start,decision_wall_ns=time.monotonic_ns()-begin,
-                       decision_cpu_ns=time.thread_time_ns()-cpu)
-                if dest!=source:
-                    handoff(vm,source,dest,claimed=True)
-            finally:
-                if claimed_dest!=source:
-                    with capacity_lock:
-                        moving[source]-=1
-                        reserved[claimed_dest]-=n0*256
-                        # An unacknowledged transfer retains both DRAM budgets
-                        # until teardown. A successful receive frees the source.
-                        if owner[vm]==claimed_dest:
-                            committed[source]-=n0
-                        elif owner[vm]==source:
-                            committed[claimed_dest]-=n0
-            cmd=row['command']
-            if a.swe:
-                cmd=fc_guest_command(spec,row)
-            op='exec'
-            if len(cmd.encode())>576:  # >768 bytes of serial base64
-                call(dest,vm,'serial',name='upload',command=cmd,command_timeout=a.command_timeout)
-                op,cmd='execfile',''
-            with command_lock:
-                active[dest]+=1
-            try:
-                exec_start=time.monotonic()-start
-                measured=call(dest,vm,'serial',name=op,command=cmd,command_timeout=a.command_timeout,measure_cpu=True)
-                if isinstance(measured,dict) and 'cpu_ns' in measured:
-                    rc,cmd_cpu_s=measured['result'],measured['cpu_ns']/1e9
-                else:  # agents without per-command CPU (older bundles, unit-test fakes)
-                    rc,cmd_cpu_s=measured,0.0
-                ended=time.monotonic()-start
-            finally:
-                with command_lock:
-                    active[dest]-=1
-                release_demand(ticket)
-            history.observe(spec,row['command'],cmd_cpu_s)
-            messages.put(('ended',vm,ended))
-            record('command',vm=vm,host=dest,command=row['command'],index=row.get('index'),
-                   session_id=spec.get('id'),source=row.get('source'),source_index=row.get('source_index'),
-                   finished_s=ended,exec_s=ended-exec_start,rc=rc,expected_rc=row.get('expected_rc',0),
-                   cpu_s=cmd_cpu_s,predicted_cpu_s=predicted,predicted_from=predicted_from)
-            demote_rc=0
-            if a.memory=='e2':
-                fence=call(dest,vm,'serial',name='demote',command_timeout=a.command_timeout)
-                record('demote',vm=vm,host=dest,cause='command',**fence['demote'])
-                demote_rc=fence['rc']
-            expected=row.get('expected_rc',0)
-            if (spec.get('kind') in ('desktop','browser','android') and rc) or (spec.get('kind')=='terminal' and rc==254):
-                raise RuntimeError(f'vm {vm} guest replay helper failed, rc={rc}')
-            if a.allow_diverged and not demote_rc and expected is not None and rc!=expected:
-                record('diverged',vm=vm,index=row.get('index'),rc=rc,expected_rc=expected)
-            elif demote_rc or (expected is not None and rc!=expected):
-                raise RuntimeError(f'vm {vm} command rc {rc}, expected {expected}, demote rc {demote_rc}')
-
-        # Absolute arrivals remain independent. SWE gaps start at the preceding
-        # command exit while demotion may still be running on the same guest.
-        waiting={vm:deque() for vm in owner}
-        timed=[]
-        serial_number=0
-        def schedule(row,due):
-            nonlocal serial_number
-            heapq.heappush(timed,(due,serial_number,row))
-            serial_number+=1
-        for row in trace:
-            if row['vm'] not in owner or row['vm'] in failures:
-                continue
-            if a.swe:
-                waiting[row['vm']].append(row)
-            else:
-                schedule(row,row['at_s'])
-        def next_swe(vm,ended):
-            if waiting[vm]:
-                row=waiting[vm].popleft()
-                schedule(row,ended+row['gap_s'])
-        if a.swe:
-            for vm in owner:
-                next_swe(vm,a.profiles[vm].get('start_s',0))
-        ready={vm:deque() for vm in owner}
-        busy=set()
-        runnable={}
-        with ThreadPoolExecutor(max_workers=a.vms) as pool:
-            while timed or busy or runnable:
-                now=time.monotonic()-start
-                while timed and timed[0][0]<=now:
-                    due,_,row=heapq.heappop(timed)
-                    vm=row['vm']
-                    ready[vm].append((row,due))
-                    if vm not in busy: runnable[vm]=None
-                    record('arrival',vm=vm,index=row.get('index'),due_s=due,actual_s=now)
-                for vm in runnable:
-                    busy.add(vm)
-                    row,due=ready[vm].popleft()
-                    future=pool.submit(execute,row,due)
-                    future.add_done_callback(lambda f,v=vm,i=row.get('index'):messages.put(('done',v,(f,i))))
-                runnable.clear()
-                timeout=max(0,start+timed[0][0]-time.monotonic()) if timed else None
-                if not busy and not timed: break
-                try:
-                    kind,vm,value=messages.get(timeout=timeout)
-                except Empty:
-                    continue
-                if kind=='ended':
-                    if a.swe: next_swe(vm,value)
-                else:
-                    busy.remove(vm)
-                    future,index=value
-                    try:
-                        future.result()
-                        if ready[vm]: runnable[vm]=None
-                    except Exception as err:
-                        vm_error(vm,'dispatch',err,index=index)
-                        waiting[vm].clear()
-                        ready[vm].clear()
-                        timed=[job for job in timed if job[2]['vm']!=vm]
-                        heapq.heapify(timed)
+        fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_error)
         if monitor: monitor.finish()
         replay_wall_s=time.monotonic()-replay_start
         after={p:hosts[p].call('stats') for p in physical}
