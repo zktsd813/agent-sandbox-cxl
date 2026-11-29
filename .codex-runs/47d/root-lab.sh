@@ -39,7 +39,11 @@ if [[ $stage == restore-lanes ]]; then
     shift
 fi
 shape=$("${N[@]}" python3 "$repo/harness/trace-replay/experiment.py" fc-e2 "${args[@]}" "$@" --describe)
-read -r vms pool_mib dram_a dram_b <<< "$shape"
+read -r vms pool_mib dram_a dram_b pool_a_mib <<< "$shape"
+if [[ -n $pool_a_mib && $pool_mib != 0 ]]; then
+    : "${E2_LANE_BASE:=0x3880000000}"
+    ((E2_LANE_BASE == 0x3880000000)) || { echo 'main bundle requires region 1 base 0x3880000000' >&2; exit 2; }
+fi
 if [[ $stage == lanes ]]; then pool_mib=23808; fi
 # Each VM owns an 80 MiB EPT/metadata area; a 2 GiB lane holds 25 of them.
 meta_lanes=$(( (vms + 24) / 25 ))
@@ -95,7 +99,12 @@ precheck() {
     if [[ $4 = B ]]; then
         [[ $(hostname -s) = bud04 || " $(hostname -I) " = *" 143.248.188.22 "* ]]
     fi
-    test "$(modinfo -F srcversion "$mods/kvm.ko")" = 35E2CCD6199F3C9759D6806  # TLB flush after import and wide sparse EPT
+    if [[ -s $mods/wide-kvm.srcversion ]]; then
+        test "$(modinfo -F srcversion "$mods/kvm.ko")" = "$(cat "$mods/wide-kvm.srcversion")"
+    else
+        [[ -z ${14:-} ]]
+        test "$(modinfo -F srcversion "$mods/kvm.ko")" = 047DCEE263C776938CA260A
+    fi
     test "$(modinfo -F srcversion "$mods/kvm-intel.ko")" = 390AC658FAB3461BDC5A951
     (cd "$mods" && sha256sum --strict -c SHA256SUMS >&2)
     if [[ $stage != scrub ]]; then
@@ -195,8 +204,8 @@ setup() {
         bytes=$((capacity << 20))
         pages=$((bytes / 4096)); first=0; count=$pages
         if [[ $stage = two-host ]]; then
-            count=$((pages/2))
-            if [[ $role = B ]]; then first=$count; fi
+            count=$(( ${10:-$((capacity/2))} * 256 ))
+            if [[ $role = B ]]; then first=$count; count=$((pages-first)); fi
         fi
         touch "$state/pool-touched"
         local scrub_bdf= pci
@@ -296,14 +305,14 @@ on_host() {
     if [[ $role = B ]]; then dram=$dram_b; fi
     local invoke
     case $op in
-        setup|restore) invoke="$op"' "$3" "$1" "$2" "$4" "$5" "$6" "$9" "${12}" "${13}"' ;;
+        setup|restore) invoke="$op"' "$3" "$1" "$2" "$4" "$5" "$6" "$9" "${12}" "${13}" "${14}"' ;;
         *) invoke="$op"' "$@"' ;;
     esac
     local code=$'set -eo pipefail\n'"$functions"$'\n'"$invoke"
     if [[ $role = A ]]; then
-        "${N[@]}" bash -se -- "$bundle" "$stage" "$root/state" "$role" "$vms" "$pool_mib" "$action" "$seed" "$data" "$meta" "$dram" "$engine" "$scrub_engine" <<< "$code"
+        "${N[@]}" bash -se -- "$bundle" "$stage" "$root/state" "$role" "$vms" "$pool_mib" "$action" "$seed" "$data" "$meta" "$dram" "$engine" "$scrub_engine" "$pool_a_mib" <<< "$code"
     else
-        peer_shell "$remote_bundle" "$stage" "$remote_root/state" "$role" "$vms" "$pool_mib" "$action" "$seed" "$peer_data" "$peer_meta" "$dram" "$engine" "$scrub_engine" <<< "$code"
+        peer_shell "$remote_bundle" "$stage" "$remote_root/state" "$role" "$vms" "$pool_mib" "$action" "$seed" "$peer_data" "$peer_meta" "$dram" "$engine" "$scrub_engine" "$pool_a_mib" <<< "$code"
     fi
 }
 lane_action() {

@@ -18,6 +18,13 @@ shim=r'''
 #include <sys/types.h>
 typedef uint32_t u32;
 typedef uint64_t u64, __u64;
+extern u64 XXH64(const void *, size_t, u64);
+#define xxh64 XXH64
+#define copy_from_user copy_to_user
+static void *memchr_inv(const void *p, int v, size_t n) {
+    for (size_t i=0;i<n;i++) if (((unsigned char *)p)[i]!=v) return (char *)p+i;
+    return NULL;
+}
 #define __user
 #define GFP_KERNEL 0
 #define U32_MAX UINT32_MAX
@@ -101,6 +108,7 @@ static void round_trip(bool high) {
     for(u32 j=0;j<PAGE_SIZE;j++)assert(!memory[a.slot[cxl]][j]);
     memset(address(a.slot[cxl]),'C',PAGE_SIZE);
     for(u32 i=0;i<4;i++){a_pages[i]=alloc_page(0);memset(a_pages[i]->data,'1'+i,PAGE_SIZE);}
+    memset(a_pages[2]->data,0,PAGE_SIZE); /* An absent home represents a zero page. */
     assert(!ram_ioctl(&af,RESERVE,0) && reserved==512);
     __set_bit(0,mask);__set_bit(3,mask);
     assert(ram_ioctl(&af,PRECOPY,(unsigned long)mask)==2 && reserved==510);
@@ -154,7 +162,7 @@ body=(section('#define NONE','static DEFINE_MUTEX')+section('struct ram {','stat
       section('static bool scrub_slots','/* Per-file counters')+section('static void lock_home','static vm_fault_t ram_fault')+section('static long punch','static int release('))
 with tempfile.TemporaryDirectory() as tmp:
     exe=Path(tmp)/'pool'
-    subprocess.run(['cc','-x','c','-std=gnu11','-O2','-Wall','-Werror','-o',exe,'-'],
+    subprocess.run(['cc','-x','c','-std=gnu11','-O2','-Wall','-Werror','-o',exe,'-','-l:libxxhash.so.0'],
                    input=shim+body+check,text=True,check=True)
     subprocess.run([exe],check=True)
 print('Both node-zero layouts passed bitmap, dirty recopy, transfer, promotion, scrub and pool conservation; 1,024 returned slots coalesced into two scrubs and were clean on reuse')

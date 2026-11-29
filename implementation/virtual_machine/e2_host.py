@@ -372,10 +372,23 @@ class Host:
         return resource(self.data), resource(ept)
 
     def call(self, op, vm=0, role='A', **args):
-        if op == 'dram':
+        if op in ('dram','sample'):
             # Free plus clean inactive page cache (e.g. rootfs images just checksummed); memfd faults reclaim it.
             info = {l.split()[2].rstrip(':'): int(l.split()[3]) for l in Path('/sys/devices/system/node/node0/meminfo').read_text().splitlines()}
-            return (info['MemFree'] + info['Inactive(file)']) // 1024
+            free = info['MemFree'] + info['Inactive(file)']
+            if op=='dram': return free // 1024
+            row = dict(busy_s=core_seconds(), node0_used_mib=(info['MemTotal']-free)/1024,
+                       cxl_used_mib=0, cxl_free_mib=0, cxl_reserved_mib=0)
+            if self.sparse:
+                with open('/dev/fc-e2pool','rb+',buffering=0) as ctl:
+                    available,reserved,busy=struct.unpack('=3Q',fcntl.ioctl(ctl,0x80184533,bytes(24)))
+                row.update(cxl_used_mib=busy/256,cxl_free_mib=available/256,cxl_reserved_mib=reserved/256)
+            return row
+        if op in ('lend_free','take_free'):
+            with open('/dev/fc-e2pool','rb+',buffering=0) as ctl:
+                buf=bytearray(struct.pack('=3I',*args['interval']))
+                fcntl.ioctl(ctl,0xc00c4534 if op=='lend_free' else 0x400c4535,buf)
+                return struct.unpack('=3I',buf)
         if op == 'free':
             return free_pages()
         if op == 'finish':

@@ -42,6 +42,9 @@ module_param(count, ulong, 0400);
 #define PROMOTE_CHECK _IO('E', 12) /* stopped copy and compare */
 #define STANDBY _IO('E', 8) /* dispose of disposable destination boot */
 #define RESERVE _IO('E', 11) /* reserve remaining node0 worst-case homes */
+#define POOL_SAMPLE _IOR('E', 51, __u64[3])
+#define LEND_FREE _IOWR('E', 52, __u32[3])
+#define TAKE_FREE _IOW('E', 53, __u32[3])
 #define FREE_PAGES _IOR('E', 10, __u64) /* host-wide unreserved slots */
 #define LOCK_STATS _IOR('E', 13, __u64[3]) /* calls, contended calls, wait ns */
 #define USAGE   _IOR('E', 9, __u64[5])
@@ -645,12 +648,62 @@ static const struct file_operations ram_ops = {
 	.owner = THIS_MODULE, .mmap = ram_mmap, .unlocked_ioctl = ram_ioctl,
 	.fallocate = punch, .release = release, .llseek = noop_llseek,
 };
+/* The sole two-host controller passes a disjoint, idle slot interval. It
+ * never retries an ambiguous RPC. No VM mapping or data is transferred. */
+static int transfer_free(unsigned int op, void __user *arg)
+{
+	u32 range[3], start, end, pages, keep;
+	int ret = 0;
+	if (copy_from_user(range, arg, sizeof(range))) return -EFAULT;
+	start = range[0]; pages = range[1]; keep = range[2];
+	if (!pages || pages > capacity) return -EINVAL;
+	mutex_lock(&pool_lock);
+	if (op == LEND_FREE) {
+		u32 free = free_pages_count - reserved;
+		pages = min(pages, free - min(free, keep));
+		start = find_first_bit(available, capacity);
+		/* Prefer a contiguous run of at least 2 MiB to amortize the RPC. */
+		while (pages && start < capacity) {
+			end = find_next_zero_bit(available, capacity, start);
+			if (end-start >= min(pages, 512U)) break;
+			start = find_next_bit(available, capacity, end);
+		}
+		pages = start < capacity && pages ? min(pages, end-start) : 0;
+		range[0] = start; range[1] = pages;
+		if (copy_to_user(arg, range, sizeof(range))) { ret = -EFAULT; goto out; }
+		if (!pages) goto out;
+		bitmap_clear(available, start, pages);
+		bitmap_clear(virgin, start, pages);
+		free_pages_count -= pages;
+	} else {
+		if (start > capacity-pages || find_next_bit(available, capacity, start) < start+pages ||
+		    find_next_bit(busy, capacity, start) < start+pages) { ret = -EINVAL; goto out; }
+		/* First use on the new host performs the normal zero and flush. */
+		bitmap_set(virgin, start, pages);
+		bitmap_set(available, start, pages);
+		free_pages_count += pages;
+	}
+out:
+	mutex_unlock(&pool_lock);
+	return ret;
+}
+
 static long create(struct file *ctl, unsigned int op, unsigned long arg)
 {
 	u64 g[3];
 	struct file *f;
 	struct ram *r;
 	int fd;
+	if (op == LEND_FREE || op == TAKE_FREE) return transfer_free(op, (void __user *)arg);
+	if (op == POOL_SAMPLE) {
+		u64 sample[3];
+		mutex_lock(&pool_lock);
+		sample[0] = free_pages_count;
+		sample[1] = reserved;
+		sample[2] = bitmap_weight(busy, capacity);
+		mutex_unlock(&pool_lock);
+		return copy_to_user((void __user *)arg, sample, sizeof(sample)) ? -EFAULT : 0;
+	}
 	if (op == FREE_PAGES) {
 		u64 free;
 		mutex_lock(&pool_lock);
