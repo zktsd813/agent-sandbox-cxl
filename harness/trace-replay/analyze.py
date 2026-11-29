@@ -996,7 +996,7 @@ def fc_bundle_run(path):
             elif kind=='handoff': hops.append(e)
             elif kind=='placement': pending[vm]=e.get('issued_s',e['dispatch_s'])
             elif kind=='command':
-                p=profiles[vm]; key=(e['session_id'],p.get('rootfs'),e['source'],e['source_index'],e['command'])
+                p=profiles[vm]; key=(e['session_id'],p.get('rootfs'),p.get('image_digest'),e['source'],e['source_index'],e['command'])
                 if key in commands: raise ValueError(f'duplicate command in {path}: {key[:4]}')
                 commands[key]=(e['rc'], e['finished_s']-pending.pop(vm), e['exec_s'])
     admitted=result.get('admitted_vms',range(len(profiles)))
@@ -1017,7 +1017,8 @@ def fc_bundle_run(path):
     return dict(plan=result['bundle_plan'], policy=result['policy'], admitted=len(admitted),boot=len(boot),
                 counts=Counter(profiles[v]['kind'] for v in admitted),passed=passed,failed=failed,complete=len(complete-failed),
                 diverged=diverged,commands=commands,samples=samples,hops=hops,loan_mib=loan_pages/256,
-                recorded=recorded,rpc_cpu=rpc_cpu)
+                recorded=recorded,rpc_cpu=rpc_cpu,
+                cpus={h:s['cpu_ids'] for h,s in result.get('before',{}).items() if 'cpu_ids' in s})
 
 
 def bundle_tables(runs, skew_mib, skew_cores):
@@ -1048,7 +1049,8 @@ def bundle_tables(runs, skew_mib, skew_cores):
                 seconds=max(0,min(t[h]['midpoint_s'] for h in hosts)-max(s[h]['midpoint_s'] for h in hosts))
                 span+=seconds; peak_cpu=max(peak_cpu,dc); peak_mem=max(peak_mem,dm/1024)
                 if dm>=skew_mib and dc>=skew_cores: joint+=seconds
-        resources.append([name,ab(cpu),ab(local),number(peak),number(beyond),number(r['loan_mib'])])
+        resources.append([name,' / '.join(str(len(r['cpus'][h])) if h in r['cpus'] else '—' for h in hosts),
+                          ab(cpu),ab(local),number(peak),number(beyond),number(r['loan_mib'])])
         skew.append([name,len(samples),number(span),number(peak_mem),number(peak_cpu),number(joint)])
         times=[h['wall_ns']/1e6 for h in hops]; ready=[h['ready_ns']/1e6 for h in hops if 'ready_ns' in h]
         hand.append([name,len(hops),number(sum(times)/1000),number(quantiles(times)['p50'] if times else None),
@@ -1071,10 +1073,10 @@ def bundle_tables(runs, skew_mib, skew_cores):
         '허가는 manifest 중 실행기가 받아들인 VM 수, 부팅은 초기 검사를 마친 VM 수다. 실패는 오류가 난 VM 수, 완주는 부팅 후 최종 검사를 통과한 VM 수다. 구성은 coding / RL / 데스크톱 / 브라우저 / Terminal-Bench / Android 순이다. 완료와 RC 차이는 명령 건수다.',
         table(['조건','판정','허가 VM','부팅 VM','실패 VM','완주 VM','구성 (대)','완료','RC 차이'],density),
         'CPU는 재생 시작부터 마지막 명령의 demotion까지 배정 코어에서 실행한 core-초다. A는 bud05, B는 bud04다. node 0 사용량은 MemTotal − MemFree − Inactive(file)로, 같은 host의 다른 작업도 포함한다. CXL은 두 host의 사용 중인 4 KiB slot 합이다. 절반 초과는 한 host의 실제 slot 점유가 고정 균등분할 용량을 넘은 최대량이다. 메모리는 1초 표본 최댓값(GiB)이다. 대여는 상대 host에 넘겨 인수한 빈 slot의 누적 MiB다.',
-        table(['조건','CPU A / B (core-초)','node 0 A / B (GiB)','CXL peak (GiB)','절반 초과 (GiB)','대여 (MiB)'],resources),
+        table(['조건','배정 코어 A / B (개)','CPU A / B (core-초)','node 0 A / B (GiB)','CXL peak (GiB)','절반 초과 (GiB)','대여 (MiB)'],resources),
         f'각 구간 CPU는 busy core-초 증가량 / host 관측 간격이다. 메모리는 node 0 사용량과 그 host의 CXL 점유량을 더했다. 동시는 같은 구간에서 A·B 메모리 차이가 {skew_mib:g} MiB 이상이고 CPU 차이가 {skew_cores:g}코어 이상인 시간이다. 두 차이의 최댓값은 각각의 표본에서 구한다.',
         table(['조건','표본 수','관측 (s)','최대 메모리 차이 (GiB)','최대 CPU 차이 (core)','동시 (s)'],skew),
-        '같은 session ID, rootfs, 원본 SHA-256, 원본 명령 번호·내용, 실제 종료 코드를 짝지었다. 한쪽에만 있는 명령과 서로 다른 RC는 따로 센다. sandbox 시간은 배치 결정부터 명령 종료까지로 이동과 전송을 포함한다. exec는 guest 명령 RPC의 경과 시간이다. 두 값 모두 모델 대기를 제외하며, 합은 여러 VM의 명령 시간을 더한 초다.',
+        '같은 session ID, rootfs·image digest, 원본 SHA-256, 원본 명령 번호·내용, 실제 종료 코드를 짝지었다. 한쪽에만 있는 명령과 서로 다른 RC는 따로 센다. sandbox 시간은 배치 결정부터 명령 종료까지로 이동과 전송을 포함한다. exec는 guest 명령 RPC의 경과 시간이다. 두 값 모두 모델 대기를 제외하며, 합은 여러 VM의 명령 시간을 더한 초다.',
         table(['비교 X → Y','짝','RC 다름','X만','Y만','sandbox X / Y (s)','Y/X','exec X / Y (s)'],paired),
         'hand-off는 인수를 확인한 이동 건수다. wall은 실행기 wall_ns, ready는 검증과 잔여 승격 대기까지 포함한 ready_ns다. source/dest CPU는 50이 기록한 export/import host RPC의 CPU 합계다. 외부 copy daemon과 controller CPU는 별도다. 표본이 없으면 분위수를 비워 둔다.',
         table(['조건','이동 (회)','wall 합 (s)','wall p50 (ms)','wall p95 (ms)','ready p50 (ms)','export / import CPU (core-초)'],hand),

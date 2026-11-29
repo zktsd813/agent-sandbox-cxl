@@ -46,5 +46,9 @@ gcc -O2 -static "$image/trx.c" -o "$image/e2-replay/trx"; rm "$image/trx.c"
 python3 -B "$repo/harness/trace-replay/bundle2fc.py" stage "$b" "${E2_PAYLOAD:-$d/payload}" "$image/e2-replay" "$@"
 (cd "$image" && find . -print0 | sort -z | cpio --quiet --null -o -H newc --owner=0:0) > "$b/initramfs.cpio.new"
 mv "$b/initramfs.cpio.new" "$b/initramfs.cpio"
-(cd "$b" && find -L . -type f ! -name 'SHA256SUMS*' ! -path '*/__pycache__/*' -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS.new &&
-    find ./modules -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum >> SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS)
+(cd "$b"
+    { find -L . -type f ! -name 'SHA256SUMS*' ! -name '*.ext4' ! -path '*/__pycache__/*' -print0
+      python3 -B -c 'import json,sys; sys.stdout.buffer.write(b"".join(("./"+p).encode()+b"\0" for p in json.load(open("bundle-manifests.json"))["images"]))'
+      find ./modules -name SHA256SUMS -print0
+    } | sort -z | xargs -0 -r sha256sum > SHA256SUMS.new
+    mv SHA256SUMS.new SHA256SUMS)

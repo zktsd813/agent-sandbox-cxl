@@ -350,7 +350,7 @@ def stage(bundle, payload, initrd, manifests):
         dest=bundle/name
         if dest.exists() and not dest.samefile(source): raise ValueError(f'conflicting image: {dest}')
         if not dest.exists(): dest.symlink_to(source)
-    (bundle/'bundle-manifests.json').write_text(json.dumps(sorted(set(manifest_shas)))+'\n')
+    (bundle/'bundle-manifests.json').write_text(json.dumps(dict(manifests=sorted(set(manifest_shas)),images=sorted(images)))+'\n')
 
 
 if __name__=='__main__':

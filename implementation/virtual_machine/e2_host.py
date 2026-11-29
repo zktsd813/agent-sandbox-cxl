@@ -21,7 +21,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from metal import api
 
 MIB = 1 << 20
@@ -447,10 +447,11 @@ class Host:
                                 sample_receipt(recorded_samples[key],line,w.vcpus)
                 rows = []
                 log = w.directory/'fc.log'
-                for line in log.read_text().splitlines() if log.exists() else ():
-                    match = re.search(r'(E2_[A-Z]+|METAL_EPT_HVA_CHECK|METAL_BLOCK_IO|METAL_BLOCK_DRAIN_RETRY|METAL_PROMOTION_WINDOW)_JSON (\{.*\})',line)
-                    if match:
-                        rows.append(dict(event=match[1],data=json.loads(match[2])))
+                with log.open(errors='replace') if log.is_file() else nullcontext(()) as lines:
+                    for line in lines:
+                        match = re.search(r'(E2_[A-Z]+|METAL_EPT_HVA_CHECK|METAL_BLOCK_IO|METAL_BLOCK_DRAIN_RETRY|METAL_PROMOTION_WINDOW)_JSON (\{.*\})',line)
+                        if match:
+                            rows.append(dict(event=match[1],data=json.loads(match[2])))
                 receipts[f'{ident}-{r}'] = rows
             counts={'cpu':0,'dsa':0}
             with (self.out/'pv.jsonl').open() as stream:
@@ -471,7 +472,7 @@ class Host:
                     registered=rpc(self.control,{'op':'stats'})['vms']
                     cpu['sync_requests']=sum(v['sync_requests'] for v in registered.values())
                 return cpu
-            return dict(cpu, allocated_core_busy_s=core_seconds(),
+            return dict(cpu, cpu_ids=sorted(os.sched_getaffinity(0)),allocated_core_busy_s=core_seconds(),
                         pvcopy=rpc(self.control,{'op':'stats'}) if self.daemon else {},
                         pool_lock={f'{n}-{r}':lock_counts(w.fd) for (n,r),w in self.workers.items()} if self.sparse else {},
                         pages={f'{n}-{r}':page_counts(w.fd) for (n,r),w in self.workers.items()} if self.sparse else {})

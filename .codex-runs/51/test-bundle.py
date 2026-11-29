@@ -1,14 +1,16 @@
 """Device-free contracts for mixed admission, fleet failure isolation, slot loans and pairing."""
-from collections import Counter
+from contextlib import ExitStack
 import hashlib
 import json
+import os
+import socket
 from pathlib import Path
-import random
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -17,7 +19,6 @@ sys.path[:0]=[str(repo/'harness/trace-replay'),str(repo/'implementation/virtual_
 import analyze
 import bundle2fc
 from bundle_monitor import BundleMonitor
-import e2_host
 import experiment as fc
 from test_fc_e2 import FakeHost
 
@@ -31,6 +32,38 @@ class BundleTest(unittest.TestCase):
             self.assertEqual(sizes['rl']%8,0)
         self.assertEqual(list(bundle2fc.counts(200,False).values()),[90,40,30,20,16,4])
         self.assertEqual(sum(bundle2fc.counts(8,True).values()),8)
+
+    def test_group_owners_and_lane_headroom(self):
+        a=SimpleNamespace(memory='e2',dram_gib=1024,pool_gib=64,smoke=False,boot_jobs=2)
+        def profile(kind,index):
+            return dict(id=f'{kind}-{index}',kind=kind,mib=16384 if kind=='coding' else 2048)
+        inputs=SimpleNamespace(a=a,profile=profile)
+        for total in (25,26,50,51,160):
+            fleet,plan=bundle2fc.layout(inputs,total)
+            self.assertEqual(plan['data_mib']+(total+24)//25*2048,65536)
+            self.assertEqual(sum(plan['initial_pool_mib'].values()),plan['data_mib'])
+            for host,limit in plan['limits'].items():
+                self.assertLessEqual(limit['boot_pool_mib'],plan['initial_pool_mib'][host])
+            rl=[v['owner'] for v in fleet if v['kind']=='rl']
+            self.assertTrue(all(len(set(rl[i:i+8]))==1 for i in range(0,len(rl),8)))
+        a.memory='dram'
+        fleet,plan=bundle2fc.layout(inputs,25)
+        self.assertTrue(all(v['n0']==v['mib'] and v['n1']==0 for v in fleet))
+        self.assertEqual(plan['pool_mib'],0)
+        a.dram_gib=2
+        self.assertIsNone(bundle2fc.layout(inputs,25))
+
+    def test_measured_cpu_accounts_for_idle_samples(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d=Path(tmp); run=d/'code-v4'; run.mkdir()
+            inv=d/'inv'; inv.write_text(json.dumps(dict(traces=[dict(name='x',trace_sha256='sha')])))
+            (run/'run.json').write_text(json.dumps(dict(candidates=str(inv),sample_ms=100)))
+            (run/'vcpu.csv').write_text('t_ns,vm,run_ns,wait_ns\n'
+               '100000000,0,70000000,0\n100000000,0,80000000,0\n200000000,1,10,0\n300000000,0,50000000,0\n')
+            rows=[dict(index=i,host_start_ns=i*100000000,host_end_ns=(i+1)*100000000,rc=0,expected=0) for i in range(3)]
+            (run/'sandboxes.jsonl').write_text(json.dumps(dict(trace='x',vm=0,commands=rows))+'\n')
+            result,_=bundle2fc.measured_cpu(d,{'x':{'trace_sha256':'sha'}})
+            self.assertEqual([result['x',i] for i in range(3)],[.15,0.,.05])
 
     def test_160_dispatch_with_a_failed_guest(self):
         count=160
@@ -62,7 +95,7 @@ class BundleTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp,patch.object(fc,'FCHost',Host):
             d=Path(tmp); trace=d/'trace.json'
             trace.write_text(json.dumps(dict(format='fc-e2-bundle-v2',seed=51,library_sha256='fixture',admission=plan,vms=profiles,commands=commands)))
-            (d/'bundle-manifests.json').write_text(json.dumps([hashlib.sha256(trace.read_bytes()).hexdigest()]))
+            (d/'bundle-manifests.json').write_text(json.dumps(dict(manifests=[hashlib.sha256(trace.read_bytes()).hexdigest()],images=[])))
             self.assertTrue(all(l['boot_pool_mib']<=grants['A'] for l in limits))
             with self.assertRaisesRegex(RuntimeError,r'failed VMs \[51\]'):
                 fc.fc_experiment(['--stage','two-host','--bundle',tmp,'--peer-bundle',tmp,'--out',tmp,'--peer-out',tmp,
@@ -112,6 +145,39 @@ class BundleTest(unittest.TestCase):
             self.assertIn('DRAM static → CXL static | 1 | 0',report)
             self.assertIn('CXL static → CXL overload | 0 | 1',report)
             self.assertAlmostEqual(next(iter(runs[0]['commands'].values()))[1],1.5)
+
+    @unittest.skipUnless(os.environ.get('E2_TEST_DAEMON'),'set E2_TEST_DAEMON to the compiled fleet daemon')
+    def test_160_live_firecracker_ingress_sockets(self):
+        sys.path.insert(0,str(repo/'experiments/pv-demote'))
+        from fleetvm import control
+        from test_fleet import frame,read_bytes,PAGE,REPLY
+        with ExitStack() as close:
+            root=Path(close.enter_context(tempfile.TemporaryDirectory()))
+            ctl=root/'control'
+            daemon=subprocess.Popen([os.environ['E2_TEST_DAEMON'],'--control',ctl,'--engine','cpu','--log',root/'requests'])
+            close.callback(daemon.wait,15); close.callback(daemon.terminate)
+            for _ in range(100):
+                if ctl.exists(): break
+                time.sleep(.01)
+            fd=os.memfd_create('bundle-fixture'); close.callback(os.close,fd)
+            os.ftruncate(fd,320*PAGE)
+            streams=[]
+            for i in range(160):
+                uds=root/str(i); start=2*i*PAGE
+                os.pwrite(fd,bytes([i+1])*PAGE,start)
+                control(ctl,dict(op='register',vm=str(i),guest=dict(transport='firecracker',uds_path=str(uds),port=9407),
+                        regions=[dict(gpa=n*PAGE,size=PAGE,fd=0,fd_offset=start+n*PAGE,node=n,backing='memfd') for n in (0,1)]),[fd])
+                stream=close.enter_context(socket.socket(socket.AF_UNIX)); stream.settimeout(10)
+                stream.connect(str(uds)+'_9407'); streams.append(stream)
+            for i,stream in enumerate(streams): stream.sendall(frame(1,i+1,[(0,PAGE,PAGE)]))
+            for i,stream in enumerate(streams):
+                self.assertEqual(REPLY.unpack(read_bytes(stream,REPLY.size))[2:5],(0,i+1,1))
+                self.assertEqual(os.pread(fd,PAGE,(2*i+1)*PAGE),bytes([i+1])*PAGE)
+            tasks=len(list(Path(f'/proc/{daemon.pid}/task').iterdir()))
+            fds=len(list(Path(f'/proc/{daemon.pid}/fd').iterdir()))
+            for i in range(160): control(ctl,dict(op='unregister',vm=str(i)))
+            self.assertEqual(control(ctl,dict(op='stats'))['vms'],{})
+            print(f'160 real daemon clients: {tasks} thread(s), {fds} open FDs, 160 verified 4 KiB copies')
 
     def test_kernel_free_interval_between_two_disjoint_hosts(self):
         src=(repo/'implementation/virtual_machine/e2pool/e2pool.c').read_text()

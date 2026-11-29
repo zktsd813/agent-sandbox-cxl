@@ -1350,7 +1350,7 @@ def fc_options(argv):
         sha=hashlib.sha256(source).hexdigest()
         plan.update(seed=data['seed'], library_sha256=data['library_sha256'], manifest_sha256=sha)
         index=a.bundle/'bundle-manifests.json'
-        if not index.is_file() or sha not in json.loads(index.read_text()):
+        if not index.is_file() or sha not in json.loads(index.read_text())['manifests']:
             p.error('manifest inputs are missing from the packed initramfs; build.sh pack this manifest')
     if a.host_cores is None: a.host_cores=plan.get('host_cores',8)
     if a.host_cores<1: p.error('host cores must be positive')

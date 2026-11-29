@@ -13,11 +13,18 @@ trap 'rm -f -- "$tmp" "$tmp.py" "$tmp.sums"' EXIT
 awk '$2 ~ /\.ext4$/ {print}' "$b/SHA256SUMS" > "$tmp.sums"
 cat > "$tmp.py" <<'PY'
 import hashlib, os, re, sys
+from collections import defaultdict
 from pathlib import Path
 
 dest,old=map(Path,sys.argv[1:3])
 install=sys.argv[3]=='install'
 if install: dest.mkdir(exist_ok=True,parents=True)
+known=defaultdict(list)
+for sums in old.parents[1].glob('metal*/bundle/SHA256SUMS'):
+    for entry in sums.read_text().splitlines():
+        sha,rel=entry.split(maxsplit=1); rel=Path(rel)
+        if not rel.is_absolute() and '..' not in rel.parts and rel.suffix in ('.ext4','.raw'):
+            known[sha].append(sums.parent/rel)
 for line in sys.stdin:
     sha,rel=line.split()
     name=Path(rel).name
@@ -25,7 +32,7 @@ for line in sys.stdin:
     target=dest/name
     source=(Path('/Serverless/agent-sandbox-cxl/tb2/images')/name[:-5]/'rootfs.ext4'
             if name.startswith('tb2-') else Path('/Serverless/agent-sandbox-cxl/core-trace/images')/name.removeprefix('ct__')[:-5]/'rootfs.ext4')
-    for file in dict.fromkeys([target,old/name,source]):
+    for file in dict.fromkeys([target,old/name,source,*known[sha]]):
         if not file.is_file(): continue
         h=hashlib.sha256()
         with file.open('rb') as stream:
@@ -49,6 +56,6 @@ cat "$tmp"
 [[ $mode == install ]] || exit 0
 rsync -a --exclude='*.ext4' --exclude='__pycache__' --rsync-path="$remote rsync" "$b/" "bud04:$peer/"
 if [[ -s $tmp ]]; then
-    rsync -aLS --ignore-times --files-from="$tmp" --rsync-path="$remote rsync" "$b/" "bud04:$peer/"
+    rsync -aLSz --compress-level=1 --ignore-times --files-from="$tmp" --rsync-path="$remote rsync" "$b/" "bud04:$peer/"
 fi
 ssh -T -o BatchMode=yes bud04 "cd '$peer' && $remote sha256sum --strict -c SHA256SUMS"
