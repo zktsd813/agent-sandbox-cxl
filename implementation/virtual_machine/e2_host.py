@@ -641,7 +641,8 @@ class Host:
         if op == 'disk':
             return w.disk_check(args['expected'],args['command_timeout'])
         if op == 'settle':
-            w.wait_promotion(w.import_offset)
+            if self.promote_after_handoff:  # residual homes stay on CXL otherwise: nothing to wait for
+                w.wait_promotion(w.import_offset)
             return
         if op == 'proof':
             w.seq += 1
