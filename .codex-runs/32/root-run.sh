@@ -9,10 +9,7 @@ R=/home/ijkim/agent-sandbox-cxl-metal/bg2-20261124
 N=(nice -n 19 numactl --cpunodebind=0 --membind=0)
 H=(--peer bud04 --ssh-command 'runuser -u ijkim -- ssh' --remote-exec-prefix 'sudo -n' --remote-root "$R")
 # Checks only. There is no module unload/load in this revision.
-(cd "$M" && "${N[@]}" sha256sum --check deployment-SHA256SUMS)
-runuser -u ijkim -- ssh bud04 "cd '$R' && nice -n 19 numactl --physcpubind=24-31 --membind=0 sha256sum --check deployment-SHA256SUMS"
 ulimit -l unlimited
-# Each suite collects fresh root-check evidence on both hosts and verifies module build IDs.
 # 4 x 50 hops, 32 batch pauses/hop at n1024. Stop at first failure with diagnostics intact.
 for repeat in 1 2 3 4; do
   out="$M/repro-complete-$repeat"

@@ -18,7 +18,6 @@ Placements of T tasks x G rollouts on N nodes, equal sandbox count per node:
 The lower image of an image is the longest layer chain from the base that at least one other image also has.
 """
 import argparse
-import hashlib
 import json
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -27,16 +26,13 @@ import numpy as np
 
 PAGE = 4096
 GIB = 2**30
-MIX = np.uint64(0x9E3779B97F4A7C15)
 CLASSES = ("cross-repo", "repo", "task")
 
 
-def key64(*parts):
-    return int.from_bytes(hashlib.blake2b("\0".join(parts).encode(), digest_size=8).digest(), "little")
 
 
 def load(data):
-    traces, chains, layer_ids = {}, {}, {}
+    traces, chains, layer_ids, file_ids = {}, {}, {}, {}
     for line in (data / "discover.jsonl").open():
         r = json.loads(line)
         name = r["trace"]
@@ -52,9 +48,10 @@ def load(data):
         fkey = np.zeros(len(files), np.uint64)
         flayer = np.zeros(len(files), np.int32)
         for i in used:
-            fkey[i] = key64(diff[files[i][0]], files[i][1])
+            file = (diff[files[i][0]], files[i][1])
+            fkey[i] = file_ids.setdefault(file, len(file_ids))
             flayer[i] = layer_ids.setdefault(diff[files[i][0]], len(layer_ids))
-        keys = fkey[fidx] ^ (page.astype(np.uint64) * MIX)
+        keys = (fkey[fidx] << np.uint64(32)) | page.astype(np.uint64)
         keys, first = np.unique(keys, return_index=True)
         traces[name] = {"keys": keys, "layer": flayer[fidx[first]]}
         chains[name] = tuple(diff[::-1])  # base first

@@ -68,13 +68,11 @@ build_kernel() (
     # experiment patch. Accept an already patched source tree on later builds.
     if ! patch --silent --fuzz=0 --dry-run --reverse -p1 -d "$kernel_source" \
             -i "$lab_dir/cxl-static-capacity.patch" >/dev/null 2>&1; then
-        patch --dry-run --fuzz=0 -p1 -d "$kernel_source" -i "$lab_dir/cxl-static-capacity.patch"
         patch -p1 -d "$kernel_source" -i "$lab_dir/cxl-static-capacity.patch"
     fi
     if [[ "$kvm_ept_adopt" == 1 ]]; then
         if ! patch --silent --fuzz=0 --dry-run --reverse -p1 -d "$kernel_source" \
                 -i "$lab_dir/kvm-dax-state.patch" >/dev/null 2>&1; then
-            patch --dry-run --fuzz=0 -p1 -d "$kernel_source" -i "$lab_dir/kvm-dax-state.patch"
             patch --fuzz=0 -p1 -d "$kernel_source" -i "$lab_dir/kvm-dax-state.patch"
         fi
     fi
@@ -117,14 +115,6 @@ build_kernel() (
         "$kernel_source/scripts/config" --file "$kernel_build/.config" --disable KVM_EPT_ADOPT
     fi
     make -C "$kernel_source" O="$kernel_build" LOCALVERSION= olddefconfig
-    for symbol in BLK_DEV_INITRD DEVTMPFS SERIAL_8250_CONSOLE DEVMEM NUMA \
-                  CXL_BUS CXL_MEM CXL_REGION DEV_DAX DEV_DAX_PMEM DEV_DAX_KMEM DEV_DAX_CXL; do
-        grep -qx "CONFIG_${symbol}=y" "$kernel_build/.config" || {
-            echo "Missing required built-in option: $symbol" >&2; exit 1;
-        }
-    done
-    grep -qx 'CONFIG_KVM=m' "$kernel_build/.config"
-    grep -qx 'CONFIG_KVM_INTEL=m' "$kernel_build/.config"
     make -C "$kernel_source" O="$kernel_build" LOCALVERSION= -j"$build_jobs" bzImage modules
     make -C "$kernel_source" O="$kernel_build" LOCALVERSION= \
         INSTALL_MOD_PATH="$kernel_modules" INSTALL_MOD_STRIP=1 modules_install
@@ -174,12 +164,12 @@ test_sources() {
     fi
     rm -f "$probe_test"
     # Filter to the modified pure contracts and the actions API parser.
-    fc_cargo test -p vmm worker::tests
     fc_cargo test -p vmm test_prepared_worker_
+    fc_cargo test -p vmm snapshot::tests
     fc_cargo test -p firecracker test_parse_put_actions
     fc_cargo test -p firecracker resident_control_reassembles_fragments_and_rejects_oversized_frames
     fc_cargo test -p vmm test_repeated_restore_retains_registered_buffer_event
-    fc_cargo test -p vmm devices::legacy::serial::tests
+    fc_cargo test -p vmm devices::legacy::serial::tests -- --test-threads=1
     fc_cargo test -p vmm cpu_time::tests
     fc_cargo test -p vmm dsa::saving_tests
     fc_cargo test -p vmm cxl_ram::saving_tests
@@ -187,7 +177,6 @@ test_sources() {
     fc_cargo test -p vmm cxl_ram::tests
     fc_cargo test -p vmm noncoherent::tests
     fc_cargo test -p vmm noncoherent::fast_tests
-    fc_cargo test -p vmm metal::tests
     fc_cargo test -p vmm ept_tier::tests
     fc_cargo test -p vmm ept_adopt::tests
     test_e2

@@ -31,7 +31,7 @@ for release in "${@:-$(uname -r)}"; do
         xargs cp --parents -t "$files")
     patch --batch --fuzz=0 -s -R -p1 -d "$files" -i "$stage/previous.patch"
     patch --batch --fuzz=0 -s -p1 -d "$files" -i "$v/kvm-dax-state.patch"
-    rsync -rc "$files/" "$work/source/"
+    rsync -r --ignore-times "$files/" "$work/source/"
     test "$(cat "$work/build/include/config/kernel.release")" = "$release"
     compiler=()
     if [[ $release = *-roam-* ]]; then

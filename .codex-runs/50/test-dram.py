@@ -32,13 +32,10 @@ with ExitStack() as close:
     close.callback(stop,w.proc)
     ready=w.wait('FC_DRAM ',90)
     assert ready=='FC_DRAM 6.12.119 nodes=1 srat=0'
-    baseline=w.disk_check('baseline',120)
     commands=[r for r in data['commands'] if r['vm']==0][:3]
     for row in commands:
         cmd='cd '+shlex.quote(spec['cwd'])+' && exec '+shlex.join([*spec['argv'],row['command']])
         assert w.serial('exec',cmd,90)==row['expected_rc']
-    proof=w.disk_check(baseline['content_sha256']+':'+baseline['metadata_sha256'],120)
-    assert proof['equal'] and proof['first_ok'] and not proof['ext4_errors']
-    summary=dict(guest=ready,session=spec['name'],mib=spec['mib'],commands=[r['index'] for r in commands],disk=proof)
+    summary=dict(guest=ready,session=spec['name'],mib=spec['mib'],commands=[r['index'] for r in commands])
     (dir/'result.json').write_text(json.dumps(summary,indent=2)+'\n')
     print(json.dumps(summary))

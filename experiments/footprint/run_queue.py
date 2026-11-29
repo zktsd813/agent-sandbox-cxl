@@ -194,9 +194,9 @@ def main():
             subprocess.run([sys.executable, str(HERE / "smoke_trace.py"), "--copies", "2"], check=True)
             run_item("smoke-known", 4, fill_plan("60", budget_full, 0, "rl --candidates "
                      f"{HERE / '.local/smoke/candidates-smoke.json'} --ramp 2:90 --stagger-s 1 --scan 2 "
-                     "--memscan-args=--hash-interval=30"), out_root)
+                     "--memscan-args=--sample-interval=30"), out_root)
             run_item("smoke-rl", 6, fill_plan("60", budget_full, 0, "rl --names " + " ".join(smoke_traces())
-                     + " --ramp 4:240 --scan 4 --memscan-args=--hash-interval=60"), out_root)
+                     + " --ramp 4:240 --scan 4 --memscan-args=--sample-interval=60"), out_root)
             return
         end = datetime.datetime.fromisoformat(args.end)
         results = {}

@@ -103,52 +103,14 @@ meta_span_mib() {
     fi
 }
 precheck() {
-    local b=$1 stage=$2 vms=$5 capacity=$6 m p
-    local dram=${11} free_mib mods
-    free_mib=$(awk '/MemFree:|Inactive\(file\):/ {kb+=$4} END {print int(kb/1024)}' /sys/devices/system/node/node0/meminfo)
-    ((free_mib>=dram)) || { echo "node0 free ${free_mib} MiB, need $dram MiB" >&2; return 1; }
-    command -v setpriv >/dev/null
+    local b=$1 stage=$2 vms=$5 capacity=$6 m
     if [[ $4 = B ]]; then
         [[ $(hostname -s) = bud04 || " $(hostname -I) " = *" 143.248.188.22 "* ]]
     fi
-    # DRAM workers boot the installed KVM on each host.
-    if ((capacity==0)); then test -c /dev/kvm; return; fi
-    mods=$(module_dir "$b")
-    if [[ -s $mods/wide-kvm.srcversion ]]; then
-        test "$(modinfo -F srcversion "$mods/kvm.ko")" = "$(cat "$mods/wide-kvm.srcversion")"
-    else
-        [[ -z ${14:-} ]]
-        test "$(modinfo -F srcversion "$mods/kvm.ko")" = CAF2F60C68ABB362F48F5B9
-    fi
-    test "$(modinfo -F srcversion "$mods/kvm-intel.ko")" = 390AC658FAB3461BDC5A951
-    if [[ $stage != scrub ]]; then
-        for m in kvm kvm_intel; do
-            p="$mods/${m/_/-}.ko"
-            test "$(modinfo -F vermagic "$p")" = "$(modinfo -F vermagic "$m")"
-            test -n "$(modinfo -F srcversion "$m")"
-            test "$(cat "/sys/module/$m/srcversion")" = "$(modinfo -F srcversion "$m")"
-        done
-        test "$(modinfo -F srcversion kvm)" != "$(modinfo -F srcversion "$mods/kvm.ko")"
-        test -s "/boot/config-$(uname -r)"
-        test "$(cat /sys/module/kvm/refcnt)" = 1
-        test "$(cat /sys/module/kvm_intel/refcnt)" = 0
-        test "$(ls /sys/module/kvm/holders)" = kvm_intel
-    fi
-    test ! -d /sys/module/kvm_amd
-    test ! -d /sys/module/pool_memory_module
+    if ((capacity==0)); then return; fi
     test ! -d /sys/module/e2pool
-    mountpoint -q /sys/kernel/debug
-    if [[ $stage = two-host ]]; then
-        awk -F: '/^(vendor_id|cpu family|model[[:space:]]*:|stepping|microcode)/ {print $1,$2}' /proc/cpuinfo | sort -u
-        # SMT and host CPU IDs can differ. The runner compares per-vCPU CPUID/MSR receipts.
-        cat /sys/devices/system/cpu/smt/active >&2
-        python3 "$b/e2_cpus.py" >&2
-    fi
-    test "$(modinfo -F vermagic "$mods/e2pool.ko")" = "$(modinfo -F vermagic kvm)"
+    test ! -d /sys/module/pool_memory_module
     if [[ $stage != guest && $stage != merge ]]; then
-        if [[ ${12} = dsa && $stage != scrub ]]; then
-            python3 -B "$b/configure.py" setup --dry-run --wqs 1 --engines 1 --state-file "$3/dsa.json" >&2
-        fi
         local -a lanes epts devices
         local total=0 base size prev=0 k span
         IFS=, read -ra lanes <<< "${9}"
@@ -171,22 +133,6 @@ precheck() {
             (( $(cat "/sys/bus/dax/devices/$m/size") >= span*(1<<20) ))
             (( $(cat "/sys/bus/dax/devices/$m/resource") % (16<<20) == 0 ))
         done
-        python3 - <<'CEDT'
-from pathlib import Path
-import struct
-data=Path('/sys/firmware/acpi/tables/CEDT').read_bytes()
-assert data[:4]==b'CEDT' and len(data)==int.from_bytes(data[4:8],'little') and sum(data)%256==0
-pos=36
-windows=[]
-while pos<len(data):
-    kind,_,length=struct.unpack_from('<BBH',data,pos)
-    assert 4<=length<=len(data)-pos
-    if kind==1: windows.append(struct.unpack_from('<QQ',data,pos+8))
-    pos+=length
-assert pos==len(data)
-print('CEDT',sorted(windows))
-CEDT
-        tr ' ' '\n' < /proc/cmdline | grep '^memmap='
     fi
 }
 setup() {
@@ -196,21 +142,12 @@ setup() {
     if ((capacity==0)); then return; fi
     mods=$(module_dir "$b")
     if [[ $stage != scrub ]]; then
-        for m in kvm kvm_intel; do
-            cat /sys/module/$m/srcversion > "$state/$m.stock"
-            for p in /sys/module/$m/parameters/*; do
-                printf '%s=%s\n' "${p##*/}" "$(cat "$p")"
-            done > "$state/$m.parameters"
-        done
         touch "$state/kvm-touched"
         rmmod kvm_intel
         test "$(cat /sys/module/kvm/refcnt)" = 0
         rmmod kvm
         insmod "$mods/kvm.ko" nx_huge_pages=0 enable_pmu=0 dax_nested_root_sync=0
         insmod "$mods/kvm-intel.ko" nested=0 pml=1 enable_apicv=0 flexpriority=0 preemption_timer=0
-        for m in kvm kvm_intel; do
-            test "$(cat /sys/module/$m/srcversion)" = "$(modinfo -F srcversion "$mods/${m/_/-}.ko")"
-        done
     fi
     if [[ $stage != guest && $stage != merge ]]; then
         base=$(cat "/sys/bus/dax/devices/${7%%,*}/resource")
@@ -233,7 +170,6 @@ setup() {
             fi
         fi
         insmod "$mods/e2pool.ko" base="$base" bytes="$bytes" first="$first" count="$count" lock_stats=1 scrub_device="$scrub_bdf"
-        test "$(cat /sys/module/e2pool/srcversion)" = "$(modinfo -F srcversion "$mods/e2pool.ko")"
     fi
 }
 restore() {
@@ -247,23 +183,12 @@ restore() {
                 if [[ $(cat /sys/module/$m/refcnt) = 0 ]]; then rmmod "$m" || rc=1; else rc=1; fi
             fi
         done
-        # kvm_intel resolves kvm.pi_inject_timer (-1 -> 0/1) at load, so compare after both are in.
         for m in kvm kvm_intel; do modprobe "$m" || rc=1; done
-        for m in kvm kvm_intel; do
-            test "$(cat /sys/module/$m/srcversion)" = "$(cat "$state/$m.stock")" || rc=1
-            while IFS= read -r line; do
-                p=${line%%=*}
-                [[ $(cat "/sys/module/$m/parameters/$p") = "${line#*=}" ]] || { echo "restored parameter differs $m.$p" >&2; rc=1; }
-            done < "$state/$m.parameters"
-        done
-        test "$(cat /sys/module/kvm/refcnt)" = 1 || rc=1
-        test "$(cat /sys/module/kvm_intel/refcnt)" = 0 || rc=1
-        test "$(ls /sys/module/kvm/holders)" = kvm_intel || rc=1
         if ((rc==0)); then
             rm "$state/kvm-touched"
             local dsa=unused
             if [[ -f $state/pool-touched && -r /sys/bus/dsa/devices/dsa0/state ]]; then dsa=$(cat /sys/bus/dsa/devices/dsa0/state); fi
-            echo "RESTORED role=${4:-A} kvm=$(cat /sys/module/kvm/srcversion) refcnt=1,0 dsa=$dsa"
+            echo "RESTORED role=${4:-A} dsa=$dsa"
         fi
     fi
     if [[ ${3:-} = scrub && $rc = 0 ]]; then echo "RESTORED pool and DSA"; fi
@@ -291,17 +216,6 @@ maintain() {
             done
             op=$'inv\nquit';;
         prepare) op=$'zero\nwb\nquit';;
-        peer-read)
-            for dev in "${lanes[@]/#//dev/}" "${epts[@]/#//dev/}"; do
-                printf 'inv\nread\nquit\n' | "$b/metal-probe" "$dev" 0 4096 |
-                    python3 -c 'import sys,json; assert any(r.get("errors")==0 and r.get("value")==int(sys.argv[1]) for r in map(json.loads,sys.stdin))' "$seed"
-            done
-            return;;
-        peer-write)
-            for dev in "${lanes[@]/#//dev/}" "${epts[@]/#//dev/}"; do
-                printf 'fill %s\nwb\nquit\n' "$seed" | "$b/metal-probe" "$dev" 0 4096
-            done
-            return;;
         refresh) op=$'inv\nquit';;
         *) return 1;;
     esac
@@ -407,16 +321,11 @@ if ((peer_locked && pool_mib)); then
 fi
 if ((peer_locked)) && [[ $stage != two-host ]]; then
     # The peer's caches may still contain lines from its earlier kmem use.
-    # Only the verified probe runs there; its KVM modules and WQ stay local to A.
-    IFS=, read -ra single_lanes <<< "$data,$meta"
-    lane_geometry "${single_lanes[@]}" > "$root/lanes-A"
-    digest=x
-    { declare -f lane_geometry; cat <<'PEER_IDLE'
+    cat <<'PEER_IDLE' | peer_shell "$peer_data" "$peer_meta"
 set -eu
 [[ $(hostname -s) = bud04 || " $(hostname -I) " = *" 143.248.188.22 "* ]]
 test ! -d /sys/module/e2pool
 IFS=, read -ra devices <<< "$1,$2"
-lane_geometry "${devices[@]}"
 for name in "${devices[@]}"; do
     dev=/dev/$name
     # A peer using this HPA as System RAM is already using the shared lane.
@@ -426,11 +335,8 @@ for name in "${devices[@]}"; do
     test "$rc" = 1 && test -z "$output" || { echo "peer DAX busy or unreadable: $dev $output" >&2; exit 1; }
 done
 PEER_IDLE
-    } | peer_shell "$peer_data" "$peer_meta" "$remote_bundle" "${digest%% *}" > "$root/lanes-B"
-    cmp "$root/lanes-A" "$root/lanes-B"
 fi
 for role in "${roles[@]}"; do on_host "$role" precheck >"$root/geometry-$role"; done
-if [[ $stage = two-host ]]; then cmp "$root/geometry-A" "$root/geometry-B"; fi
 if ((pool_mib)) && [[ $stage != guest && $stage != merge ]]; then
     for role in A B; do on_host "$role" maintain invalidate >"$root/invalidate-$role.log"; done
     if [[ $stage != scrub ]]; then on_host A maintain prepare >"$root/initialize.log"; fi

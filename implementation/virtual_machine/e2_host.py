@@ -400,7 +400,7 @@ class Host:
 
     def call(self, op, vm=0, role='A', **args):
         if op in ('dram','sample'):
-            # Free plus clean inactive page cache (e.g. rootfs images just checksummed); memfd faults reclaim it.
+            # Free plus clean inactive page cache; memfd faults reclaim it.
             info = node0_meminfo()
             free = info['MemFree'] + info['Inactive(file)']
             if op=='dram': return free // 1024
@@ -458,7 +458,7 @@ class Host:
                 log = w.directory/'fc.log'
                 with log.open(errors='replace') if log.is_file() else nullcontext(()) as lines:
                     for line in lines:
-                        match = re.search(r'(E2_[A-Z]+|METAL_EPT_HVA_CHECK|METAL_BLOCK_IO|METAL_BLOCK_DRAIN_RETRY|METAL_PROMOTION_WINDOW)_JSON (\{.*\})',line)
+                        match = re.search(r'(E2_[A-Z]+|METAL_BLOCK_IO|METAL_BLOCK_DRAIN_RETRY)_JSON (\{.*\})',line)
                         if match:
                             rows.append(dict(event=match[1],data=json.loads(match[2])))
                 rows.extend(w.phases)

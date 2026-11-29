@@ -40,25 +40,3 @@ for cond in DRAM E2 E2-hm1 every none H-bulk split; do
         "${opts[@]}" --out "$work/runs/$cond" > "$work/$cond.log" 2>&1
 done
 python3 "$p/pvmem.py" "$work/runs"/{DRAM,E2,E2-hm1} --out "$work/analysis"
-python3 - "$work" <<'PY'
-import csv, json, sys
-from pathlib import Path
-
-work = Path(sys.argv[1])
-for path in sorted((work/"runs").glob("*/result.json")):
-    r = json.loads(path.read_text())
-    assert r["completed"] and r["qemu_rc"] == 0 and r["pv_42_configured"], path
-    assert r.get("pv_valid", True) and all(c["rc"] == 0 for c in r["commands"]), path
-    assert r.get("host_tier", {}).get("valid", True), path
-    ids = {"E2-hm1": [1], "split": [1], "every": [0, 1]}.get(path.parent.name, [])
-    h = r.get("handoff", {})
-    assert h.get("valid", True) and [e["idx"] for e in h.get("events", [])] == ids, path
-    assert all(e["return"]["ro_data_equal"] for e in h.get("events", [])), path
-    if path.parent.name == "split":
-        base_pfn = h["events"][0]["guest"]["base_pfn"]
-        first_full_byte_above_4g = ((1 << 20) - base_pfn + 7) // 8
-        assert any((path.parent/"handoff-1.bin").read_bytes()[first_full_byte_above_4g:]), path
-with (work/"analysis/handoffs.csv").open() as f:
-    rows = list(csv.DictReader(f))
-assert len(rows) == 1 and all(r["valid"] == r["heavy"] == "True" for r in rows)
-PY

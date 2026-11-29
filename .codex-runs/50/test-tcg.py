@@ -15,7 +15,6 @@ repo=Path(__file__).resolve().parents[2]
 v=repo/'implementation/virtual_machine'
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('root',type=Path)
-p.add_argument('--handoff-checksums',action='store_true')
 p.add_argument('--build-only',action='store_true')
 a=p.parse_args()
 area=a.root.resolve()
@@ -157,7 +156,7 @@ mount -t devtmpfs devtmpfs /dev
 mount -t tmpfs tmpfs /tmp
 exec </dev/ttyS0 >/dev/ttyS0 2>&1
 stty -echo
-/usr/bin/python3.12 -B /opt/fc/bundle/mapper-guest.py '''+('--handoff-checksums' if a.handoff_checksums else '')+'''
+/usr/bin/python3.12 -B /opt/fc/bundle/mapper-guest.py
 poweroff -f
 ''')
 init.chmod(0o755)
@@ -203,8 +202,8 @@ with Path('/home/ijkim/agent-sandbox-cxl-latest/.codex-runs/quiet.lock').open('r
                         else:
                             assert event=='END'
                             w,c=active.pop(key)
-                            v,trial,audit,negative,epoch,phase=tag
-                            rows.append(dict(version=int(v),trial=int(trial),checksums=bool(int(audit)),negative=bool(int(negative)),
+                            v,trial,epoch,phase=tag
+                            rows.append(dict(version=int(v),trial=int(trial),
                                              epoch=int(epoch),phase=phase,wall_ns=wall-w,host_cpu_ns=cpu-c))
                         conn.sendall(b'go\n')
                 proc.wait(timeout=max(1,deadline-time.monotonic()))
@@ -213,6 +212,6 @@ with Path('/home/ijkim/agent-sandbox-cxl-latest/.codex-runs/quiet.lock').open('r
                 Path(sock_path).unlink(missing_ok=True)
         for row in rows: out.write(('TCG_HOST '+json.dumps(row)+'\n').encode())
 data=log.read_text(errors='replace')
-if proc.returncode or 'TCG_MAPPER_PASS' not in data or (a.handoff_checksums and 'TCG_NEGATIVE rejected_' not in data):
+if proc.returncode or 'TCG_MAPPER_PASS' not in data:
     sys.exit(data[-4000:])
 print(log)

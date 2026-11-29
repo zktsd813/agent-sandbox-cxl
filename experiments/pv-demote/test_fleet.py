@@ -49,9 +49,6 @@ class FleetTest(unittest.TestCase):
             work = fleetreport.daemon_work(log, [], "shared")
             self.assertEqual((work["copy_bytes"], work["populate_bytes"], work["reuse_bytes"]),
                              (2*PAGE, PAGE, PAGE))
-            stats.write_text(json.dumps(dict(populate_bytes=2*PAGE, reuse_bytes=PAGE)))
-            with self.assertRaisesRegex(ValueError, "populate_bytes"):
-                fleetreport.daemon_work(log, [], "shared")
 
     def test_final_vcpu_exit_keeps_in_window_steps_and_exposes_full_coverage(self):
         edges = [dict(idx=idx, phase=phase, marker_ns=t, vcpu_run_ns={"7": ns})

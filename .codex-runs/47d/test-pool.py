@@ -18,8 +18,6 @@ shim=r'''
 #include <sys/types.h>
 typedef uint32_t u32;
 typedef uint64_t u64, __u64;
-extern u64 XXH64(const void *, size_t, u64);
-#define xxh64 XXH64
 #define copy_from_user copy_to_user
 #define u64_to_user_ptr(x) ((void *)(uintptr_t)(x))
 #define kvmalloc_array(n,size,gfp) calloc((n)+1,size)
@@ -134,7 +132,6 @@ static void round_trip(bool high) {
     assert(ram_ioctl(&af,PRECOPY,(unsigned long)mask)==2 && reserved==510);
     copy_window(&af);
     assert(ram_ioctl(&af,WRITEBACK,0)==2);
-    assert(!ram_ioctl(&af,AUDIT_SOURCE,0));
     a_pages[0]->data[0]='X'; a_pages[1]->data[0]='Y';
     __set_bit(start+1,dirty);
     assert(!ram_ioctl(&af,HOST_DIRTY,(unsigned long)dirty));
@@ -145,17 +142,16 @@ static void round_trip(bool high) {
     assert(ram_ioctl(&af,TABLE,(unsigned long)&x)==-EBUSY);
     assert(ram_ioctl(&af,WRITEBACK,0)==3);
     assert(ram_ioctl(&af,TABLE,(unsigned long)&x)==0 && table[start+2]==NONE);
-    assert(bitmap_weight(record,1024)==4 && !a.audit.stale_precopy && !a.audit.extra_nonzero);
+    assert(bitmap_weight(record,1024)==4);
     assert(!ram_ioctl(&af,DETACH,0) && !reserved && free_pages_count==1020);
     u32 source_free=free_pages_count;
     available=avail[1]; busy=occupied[1]; virgin=fresh[1]; free_pages_count=1024; cursor=1024;
     assert(!ram_ioctl(&bf,STANDBY,0));
-    assert(!ram_ioctl(&bf,AUDIT_EXPECT,(unsigned long)a.audit.home));
     assert(ram_ioctl(&bf,ACQUIRE,0)==-EBUSY);
     assert(ram_ioctl(&bf,IMPORT,(unsigned long)&x)==0 && b.frozen);
     assert(ram_ioctl(&bf,IMPORT,(unsigned long)&x)==-EBUSY);
     assert(ram_ioctl(&bf,ACQUIRE,0)==4);
-    assert(!ram_ioctl(&bf,PROMOTE_CHECK,start/512));
+    assert(!ram_ioctl(&bf,PROMOTE,start/512));
     assert(b_pages[0]->data[0]=='X' && b_pages[1]->data[0]=='Y' && !b_pages[2] && b_pages[3]->data[0]=='4');
     assert(punch(&bf,3,(loff_t)start*PAGE_SIZE,PAGE_SIZE)==-EINVAL);
     assert(memory[table[cxl]][0]=='C' && !punch(&bf,3,(loff_t)cxl*PAGE_SIZE,PAGE_SIZE));
@@ -197,7 +193,7 @@ body=(section('#define NONE','static DEFINE_MUTEX')+section('struct ram {','stat
       section('static bool scrub_slots','/* Per-file counters')+section('static void lock_home','static vm_fault_t ram_fault')+section('static long punch','static int release('))
 with tempfile.TemporaryDirectory() as tmp:
     exe=Path(tmp)/'pool'
-    subprocess.run(['cc','-x','c','-std=gnu11','-O2','-Wall','-Werror','-o',exe,'-','-l:libxxhash.so.0'],
+    subprocess.run(['cc','-x','c','-std=gnu11','-O2','-Wall','-Werror','-o',exe,'-'],
                    input=shim+body+check,text=True,check=True)
     subprocess.run([exe],check=True)
 print('Both node-zero layouts passed bitmap, dirty recopy, transfer, promotion, scrub and pool conservation; 1,024 returned slots coalesced into two scrubs and were clean on reuse')

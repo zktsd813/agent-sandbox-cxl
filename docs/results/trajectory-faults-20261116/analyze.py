@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Summarize verified trajectory suites, or collect plain L0 KVM scan costs."""
+"""Summarize trajectory suites, or collect plain L0 KVM scan costs."""
 import argparse
 from collections import defaultdict
 import csv
 import fcntl
-import hashlib
 import json
 from pathlib import Path
 import random
@@ -217,8 +216,7 @@ def summarize(args):
     args.output.mkdir(parents=True, exist_ok=True)
     save(args.output/'summary.json', {'physical_us_per_fixed_fault':costs, 'conditions':summary, 'trials':trials,
         'input_suite_results':suite_results, 'excluded_trials':excluded,
-        'analysis_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-        'suite_sha256':{str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in args.suites}})
+        'suite_files':[str(p) for p in args.suites]})
     for name, rows in (('commands', commands), ('conditions', summary), ('trials', trials)):
         flat = [{k:v for k,v in row.items() if not isinstance(v, (dict,list))} for row in rows]
         if flat:

@@ -56,7 +56,7 @@ modprobe() {
     env=dict(PATH=str(tools),sys=str(sys),state=str(state))
     proc=subprocess.run(['/bin/bash','-eu'],input=stubs+sandbox+'\nrestore "$state" "." pool A\n',
                         env=env,text=True,check=True,capture_output=True)
-    assert 'RESTORED role=A kvm=stock-kvm refcnt=1,0 dsa=disabled' in proc.stdout
+    assert 'RESTORED role=A dsa=disabled' in proc.stdout
     assert not (state/'kvm-touched').exists() and not (state/'dsa.json').exists()
     assert not (sys/'module/e2pool').exists()
     print(proc.stdout.strip())
@@ -87,7 +87,7 @@ with tempfile.TemporaryDirectory() as tmp:
     for release in (niagara,roam):
         mods=bundle/'modules'/release
         mods.mkdir(parents=True)
-        (mods/'SHA256SUMS').write_text('fixture')
+        (mods/'kvm.ko').write_bytes(b'fixture')
     for hosts in ((niagara,roam),(roam,roam)):
         for release in hosts:
             want=bundle/'modules'/release

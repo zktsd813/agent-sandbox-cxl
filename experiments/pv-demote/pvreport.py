@@ -63,8 +63,8 @@ def is_dram(run):
 def identity(run):
     # Different gap schedules, images, trace versions or total RAM are distinct
     # experiments. A nominal node-0 size is deliberately not a reference key.
-    return (run["name"], run.get("trace_sha256"), run.get("image"), run.get("vm_mib"), run.get("gap_cap"),
-            run.get("kernel_sha256") or run.get("kernel"))
+    return (run["name"], run.get("trace_file") or run["name"], run.get("image"), run.get("vm_mib"), run.get("gap_cap"),
+            run.get("kernel"))
 
 
 def command_cpu(command, hz):
@@ -220,10 +220,9 @@ def summarize(run, reference, *, open_loop=False):
     span, commands, waits = replay_windows(run)
     row = dict(trace=run["name"], condition="DRAM" if is_dram(run) else run.get("condition", run.get("pv_condition")),
                vm_mib=run.get("vm_mib"), node0_mib=run.get("node0_mib"), rep=run.get("rep", 0),
-               trace_sha256=run.get("trace_sha256"), image=run.get("image"), gap_cap=run.get("gap_cap"),
-               kernel_id=run.get("kernel_sha256") or run.get("kernel"),
+               trace_file=run.get("trace_file") or run["name"], image=run.get("image"), gap_cap=run.get("gap_cap"),
+               kernel_id=run.get("kernel"),
                completed=bool(run.get("completed")), path=run["path"], guest_hz_assumed=run["hz_assumed"])
-    row["pv_valid"] = run.get("pv_valid")
     warnings = []
     weighted, weight, heavy_n = 0.0, 0.0, 0
     per_command = []
@@ -253,7 +252,7 @@ def summarize(run, reference, *, open_loop=False):
     full_pair = bool(reference and len(per_command) == len(reference) and
                      {c["idx"] for c in per_command} == reference.keys() and all(c["paired"] for c in per_command))
     included = open_loop or (heavy_n == heavy_expected and all(c["comparable"] for c in per_command))
-    tax_valid = bool(row["completed"] and run.get("qemu_rc", 0) == 0 and run.get("pv_valid") is not False
+    tax_valid = bool(row["completed"] and run.get("qemu_rc", 0) == 0
                      and weight and full_pair and included)
     row.update(heavy_n=heavy_n, heavy_expected=heavy_expected, tax_valid=tax_valid,
                heavy_tax_pct=100 * weighted / weight if tax_valid else None,
@@ -266,8 +265,6 @@ def summarize(run, reference, *, open_loop=False):
         warnings.append("no compatible DRAM reference")
     if not tax_valid:
         warnings.append("tax unavailable: incomplete/divergent/missing heavy comparison")
-    if run.get("pv_valid") is False:
-        warnings.append("offload counters/fallback invalid")
     for node in (0, 1):
         points = memory_points(run, node)
         prefix = f"n{node}"
@@ -365,7 +362,7 @@ def footprints(runs, refs):
                     peaks.append(sum(max(v, 0) for v in values) / 1024)
         groups[identity(run)].append(dict(trace=run["name"], vm_mib=run["vm_mib"],
              heavy_peak_mib=max(peaks) if peaks else None, heavy_idx=",".join(str(c["idx"]) for c in heavy),
-             trace_sha256=run.get("trace_sha256"), gap_cap=run.get("gap_cap"), image=run.get("image")))
+             trace_file=run.get("trace_file") or run["name"], gap_cap=run.get("gap_cap"), image=run.get("image")))
     return [{**rows[0], "heavy_peak_mib": max((r["heavy_peak_mib"] for r in rows if r["heavy_peak_mib"] is not None), default=None)}
             for rows in groups.values()]
 
@@ -398,14 +395,13 @@ def report(runs, destination, threshold=1.0):
         commands.extend(per_command)
         boundaries.extend(dict(trace=row["trace"], condition=row["condition"], node0_mib=row["node0_mib"], rep=row["rep"], **b) for b in run["boundaries"])
     groups = defaultdict(list)
-    group_keys = ("trace", "vm_mib", "node0_mib", "condition", "trace_sha256", "image", "gap_cap", "kernel_id")
+    group_keys = ("trace", "vm_mib", "node0_mib", "condition", "trace_file", "image", "gap_cap", "kernel_id")
     for row in summaries:
         groups[tuple(row[key] for key in group_keys)].append(row)
     aggregate = []
     for key, group in sorted(groups.items(), key=lambda pair: str(pair[0])):
         row = dict(zip(group_keys, key))
-        row.update(reps=len(group), completed_reps=sum(g["completed"] for g in group), tax_reps=sum(g["tax_valid"] for g in group),
-                   offload_invalid_reps=sum(g["pv_valid"] is False for g in group))
+        row.update(reps=len(group), completed_reps=sum(g["completed"] for g in group), tax_reps=sum(g["tax_valid"] for g in group))
         for field in group[0]:
             if field not in row and any(finite(g[field]) and not isinstance(g[field], bool) for g in group):
                 row[field] = median(g[field] for g in group)

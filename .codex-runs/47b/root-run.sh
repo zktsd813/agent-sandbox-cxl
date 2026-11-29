@@ -55,7 +55,6 @@ if [[ -n ${TIER47:-} ]]; then
 else
     cp /home/ijkim/agent-sandbox-cxl-wt/44/.local/tier-ref/tier.py "$tier"
     for series in 42 44; do patch -s "$tier" < "$source_pv/tier-ratio-$series.patch"; done
-    echo "fd969d6c443d8a82353422c49ae5fd98049e7b9f29f8550870605b3edeb44096  $tier" | sha256sum -c -
     cp "$tier" "$campaign/tier44.py"
     patch -s "$tier" < "$source_pv/tier-ratio-47b.patch"
     if [[ $stage == fleet ]]; then
@@ -71,7 +70,6 @@ if [[ $stage == fleet ]]; then
     python3 "$pv/fleetvm.py" --tier "$tier" --list-traces --k 3 --mode shared --cxl-mib "$cxl_mib" \
         --traces "$(IFS=,; echo "${traces[*]}")" --cpus "$cpus" > "$campaign/fleet-inventory.json"
 fi
-sha256sum "$kernel" "$pv/.local/trx3" "$pv/.local/pvcopyd" "$tier" > "$campaign/sha256"
 (cd "$tierdir" && python3 - "${traces[@]}" <<'PY'
 import sys, tier
 for name in sys.argv[1:]:

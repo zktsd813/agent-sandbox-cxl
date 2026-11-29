@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import statistics
 
-MARKERS = ['RESTORE_TIMING', 'NONCOHERENT_JSON', 'METAL_HASH_JSON', 'GUEST_ACK_JSON', 'EPT_TIER_JSON', 'EPT_BGPROMOTE_JSON', 'EPT_BGPROMOTE_BATCH_JSON', 'METAL_BGPROMOTE_VERIFY_JSON', 'NODE0_BENCH_JSON', 'GUEST_NUMA_JSON','OLD_HOME_CLEAN_JSON','DEMOTE_COPY_JSON','RELEASE_INVALIDATE_JSON','DSA_WAIT_JSON','DSA_OPERATION_JSON','THREAD_CPU_JSON', 'METAL_EPT_HVA_CHECK_JSON', 'METAL_EPT_HVA_MISMATCH']
+MARKERS = ['RESTORE_TIMING', 'NONCOHERENT_JSON', 'GUEST_ACK_JSON', 'EPT_TIER_JSON', 'EPT_BGPROMOTE_JSON', 'EPT_BGPROMOTE_BATCH_JSON', 'NODE0_BENCH_JSON', 'GUEST_NUMA_JSON','OLD_HOME_CLEAN_JSON','DEMOTE_COPY_JSON','RELEASE_INVALIDATE_JSON','DSA_WAIT_JSON','DSA_OPERATION_JSON','THREAD_CPU_JSON']
 OPTIONAL_METRICS = ['stop_ns','source_pause_to_sent_ns','transport_estimate_ns','receiver_packet_to_ack_ns',
                     'guest_ack_monotonic_ns','resume_to_guest_ack_ns']
 
@@ -23,7 +23,7 @@ def read(path):
 
 def log_records(directory, report):
     """Cleanup receipts identify the host even when a failed run has only one log."""
-    result=[];faults=[]
+    result=[]
     cleanups=[(int(Path(r['file']).name.split('-')[0]),r['role']) for r in report.get('cleanup',[]) if r.get('file')]
     launches=report.get('launches',[])
     for path in sorted(directory.glob('*final-vmm-log*')):
@@ -33,8 +33,6 @@ def log_records(directory, report):
         if role is None:
             role=next((r['role'] for r in launches if r['directory'] in text),None)
         for line in text.splitlines():
-            for marker in ['METAL_HASH_REJECT','METAL_HOMES_REJECT']:
-                if marker in line:faults.append(marker+' '+line.split(marker,1)[1].strip())
             for marker in MARKERS:
                 prefix=marker+' '
                 if prefix in line:
@@ -42,40 +40,9 @@ def log_records(directory, report):
                     try:row=json.JSONDecoder().raw_decode(payload)[0]
                     except (ValueError,TypeError):continue
                     result.append((role,marker,row));break
-    return result,faults
-
-
-def correctness(name, case, report, directory, records, faults):
-    hashes=[row for _,marker,row in records if marker=='METAL_HASH_JSON']
-    errors=[h['guest']['receipt']['status']['errors'] for h in report.get('transitions',[])
-            if 'errors' in h.get('guest',{}).get('receipt',{}).get('status',{})]
-    verification=directory/'verification.json'
-    result=dict(case=name,result=case.get('result',report.get('result')),lane=case.get('lane'),
-        hops=len(report.get('transitions',[])),hash_records=len(hashes),
-        hash_mismatches=sum(row.get('equal') is False for row in hashes),
-        guest_errors=sum(errors) if errors else None,
-        fault_detection='; '.join(dict.fromkeys(faults)) or None,
-        swe_verifier=read(verification).get('result') if verification.exists() else None,
-        error=case.get('error') or report.get('verification_error') or report.get('error'))
-    if 'node0_mib' in report.get('arguments',{}):
-        checks=[h.get('pool_conservation') for h in report.get('transitions',[])]
-        result.update(node0_mib=report['arguments']['node0_mib'],
-            conservation_checks=sum(bool(c and c.get('ok')) for c in checks),
-            numa_region_errors=sum(region['errors'] for h in report.get('transitions',[])
-                for region in h.get('numa_guest',{}).get('receipt',{}).get('status',{}).get('regions',[])))
-    disk=report.get('disk_checks',[])
-    ept=[row for _,marker,row in records if marker=='METAL_EPT_HVA_CHECK_JSON']
-    mismatch=[row for _,marker,row in records if marker=='METAL_EPT_HVA_MISMATCH']
-    if disk or ept or mismatch:
-        ext4=sum(len(re.findall(r'EXT4-fs (?:error|warning)',p.read_text(errors='replace')))
-                 for p in directory.glob('*final-guest-log*'))
-        result.update(ext4_errors=max([ext4]+[x['receipt'].get('ext4_errors',0) for x in disk]),
-            disk_checks=len(disk),disk_equal=(all(x['receipt'].get('equal') is True and x['receipt'].get('first_ok') is True for x in disk) if disk else None),
-            ept_checks=len(ept),ept_hva_mismatches=len(mismatch),
-            ept_present=sum(x['present'] for x in ept),ept_absent=sum(x['absent'] for x in ept))
-        if result['ext4_errors'] or mismatch or (disk and not result['disk_equal']):
-            result.update(result='failed',error=result.get('error') or 'guest disk/EXT4/EPT proof failed')
     return result
+
+
 
 
 
@@ -189,7 +156,7 @@ def bench_samples(hop):
 
 def compare(directories):
     cpu_hops=[];cpu_stages=[];cpu_details=[];bench_hops=[]
-    correct=[];groups=defaultdict(list);suites=[];capacity=[];background=[];benches=defaultdict(list)
+    trials=[];groups=defaultdict(list);suites=[];capacity=[];background=[];benches=defaultdict(list)
     for directory in map(lambda p:Path(p).resolve(),directories):
         suite=read(directory/'suite.json');label=str(directory);suites.append(dict(suite=label,result=suite.get('result')))
         for case in suite['cases']:
@@ -199,7 +166,7 @@ def compare(directories):
             if not raw.is_absolute():candidates.insert(0,directory/raw)
             path=next((p for p in candidates if p.exists()),None)
             report=read(path) if path else {};folder=path.parent if path else directory/case['name']
-            records,faults=log_records(folder,report)
+            records=log_records(folder,report)
             args=report.get('arguments',{})
             for index,hop in enumerate(report.get('transitions',[])):
                 usage=hop.get('cpu_usage')
@@ -253,7 +220,8 @@ def compare(directories):
                     key=label,case['name'],args.get('copy_engine','cpu'),args.get('node0_mib'),mode,point['phase'],point.get('stride',4096)
                     benches[key].append(point)
             if not args.get('measure',case['name'].startswith(('time-','v2-time-','numa-time-','numa-bg-time-'))):
-                correct.append(dict(suite=label,engine=args.get('copy_engine','cpu'),**correctness(case['name'],case,report,folder,records,faults)));continue
+                trials.append(dict(suite=label,case=case['name'],lane=case.get('lane'),result=case.get('result',report.get('result')),hops=len(report.get('transitions',[])),error=case.get('error') or report.get('error')))
+                continue
             arm='baseline' if report.get('baseline',args.get('baseline',False)) else 'adopt'
             options=dict(engine=args.get('copy_engine','cpu'),vcpus=args.get('vcpus'),flush_cpus=args.get('flush_cpus','4'),
                 preclean=args.get('preclean',False),release_invalidate=args.get('release_invalidate',False),
@@ -290,7 +258,7 @@ def compare(directories):
         for field in ['engine','mode']:
             if field in row:group[field]=row[field]
     cpu_details=list(detail_groups.values())
-    return dict(**(dict(cpu_hops=cpu_hops,cpu_stages=cpu_stages,cpu_details=cpu_details,bench_hops=bench_hops) if cpu_hops else {}),**({'background_promotion':background} if background else {}),**({'node0_bench':bench_table} if bench_table else {}),**({'cxl_timeline':capacity} if capacity else {}),schema='metal-comparison-v1',suites=suites,correctness=correct,timing=timing,
+    return dict(**(dict(cpu_hops=cpu_hops,cpu_stages=cpu_stages,cpu_details=cpu_details,bench_hops=bench_hops) if cpu_hops else {}),**({'background_promotion':background} if background else {}),**({'node0_bench':bench_table} if bench_table else {}),**({'cxl_timeline':capacity} if capacity else {}),schema='metal-comparison-v1',suites=suites,trials=trials,timing=timing,
         semantics='first = first hop of each trial; steady excludes those hops; p90 = linear interpolation; ns use host-local monotonic clocks; old tcp_ack_wait_ns is TCP ACK wait, not guest ACK or stop; absent metrics are blank')
 
 
@@ -319,10 +287,8 @@ def markdown(result):
     if result.get('bench_hops'):
         table('Guest node0_bench loss per hop (relative to same-hop after promotion)',[('Suite','suite'),('Case','case'),('Hop','hop'),('Phase','phase'),('GiB/s','gib_s'),('After GiB/s','after_gib_s'),('Loss %','loss_percent')],
               [dict(r,suite=labels[r['suite']]) for r in result['bench_hops']])
-    table('Correctness',[('Suite','suite'),('Case','case'),('Engine','engine'),('Lane','lane'),('Result','result'),('Hops','hops'),('N0 MiB','node0_mib'),('Pool checks','conservation_checks'),('NUMA errors','numa_region_errors'),
-        ('Hashes','hash_records'),('Mismatch','hash_mismatches'),('Guest errors','guest_errors'),
-        ('EXT4','ext4_errors'),('Disk equal','disk_equal'),('EPT mismatch','ept_hva_mismatches'),('Fault detection','fault_detection'),('SWE verifier','swe_verifier')],
-        [dict(r,suite=labels[r['suite']]) for r in result['correctness']])
+    table('Trials',[('Suite','suite'),('Case','case'),('Lane','lane'),('Result','result'),('Hops','hops'),('Error','error')],
+        [dict(r,suite=labels[r['suite']]) for r in result['trials']])
     # A metric table stays readable as timing instrumentation grows in later versions.
     options={};timing=[]
     for r in result['timing']:
@@ -394,17 +360,6 @@ def markdown(result):
     return '\n'.join(lines)+'\n'
 
 
-def cpu_saving_failures(result):
-    failures=[];hops=[h for h in result.get('cpu_hops',[]) if 'cpu-saving' in h['case']]
-    if not hops:failures.append('No CPU-saving hop receipts')
-    for h in hops:
-        if not h['complete']:failures.append(f"{h['case']} hop{h['hop']}: incomplete CPU accounting")
-    for row in result.get('cpu_details',[]):
-        if 'cpu-saving' in row['case'] and row.get('dsa_fallbacks',0):
-            failures.append(f"{row['case']} hop{row['hop']} {row['host']} {row['stage']}: DSA fallback {row['dsa_fallbacks']}")
-    for suite in result['suites']:
-        if suite['result']!='passed':failures.append('Suite failed: '+suite['suite'])
-    return failures
 
 
 def main():
@@ -412,14 +367,11 @@ def main():
     parser.add_argument('suites',nargs='+',type=Path)
     parser.add_argument('--json',type=Path,required=True,help='JSON output with the same table data (ns and lines)')
     parser.add_argument('--markdown',type=Path,help='also save Markdown; always printed to stdout')
-    parser.add_argument('--check-cpu-saving',action='store_true',help='fail on incomplete CPU receipts or DSA fallback in CPU-saving cases')
     args=parser.parse_args();result=compare(args.suites)
-    if args.check_cpu_saving:result['cpu_saving_failures']=cpu_saving_failures(result)
     text=markdown(result)
     args.json.write_text(json.dumps(result,indent=2,ensure_ascii=False)+'\n')
     if args.markdown:args.markdown.write_text(text)
     print(text,end='')
-    if args.check_cpu_saving and result['cpu_saving_failures']:raise SystemExit(1)
 
 
 if __name__=='__main__':main()

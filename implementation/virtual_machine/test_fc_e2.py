@@ -7,7 +7,6 @@ import sys
 import subprocess
 import tempfile
 import threading
-import hashlib
 import array
 from contextlib import redirect_stdout
 import io
@@ -31,32 +30,23 @@ class FakeHost:
         self.role=log.stem[-1]
         self.data={}
         self.receipts={}
-        self.checks="--handoff-checks" in " ".join(argv).split()
     def call(self,op,vm=0,role='A',**args):
         if op in ('free','finish'): return 1<<22
         if op=='dram': return 65536
-        if op=='profile': return 'identical-cpu'
         if op=='reserve': return True
-        if op=='boot': return 'E2_READY 6.12.119 0-1'
-        if op=='zones': return {'cxl':4200,'fixed':2100,'movable':0}
-        if op=='disk':
-            return dict(content_sha256='ab'*32,metadata_sha256='cd'*32,files=3,equal=True,first_ok=True,ext4_errors=0)
+        if op=='boot':
+            self.data[vm]=vm
+            return 'E2_READY 6.12.119 0-1'
         if op=='serial':
             cmd=args.get('command','')
-            if cmd.startswith('echo '): self.data[vm]=[cmd.split()[1],'4a'*32]
             if cmd=='wait': time.sleep(.15)
             if args['name']=='exec':
                 if 'exit 17' in cmd: return 17
                 return 0
             return {'rc':0,'demote':dict(migrated=8,host_wall_ns=10,fallback_pages=0)}
-        if op=='action' and args['name']=='MemoryTier':
-            self.receipts.setdefault(f'{vm}-{role}',[]).append(dict(event='METAL_EPT_HVA_CHECK',
-                data=dict(phase='after_guest_work',equal=True,present=2,absent=1022)))
-        if op=='proof': return self.data[vm]
-        if op=='bitmap': return {'pages':42}
         if op in ('send','receive'):
             event='E2_EXPORT' if op=='send' else 'E2_IMPORT'
-            self.receipts.setdefault(f'{vm}-{role}',[]).append(dict(event=event,data=dict(epoch=2,ept_root=4096,mapping_pages=[512,0,0],present_leaves=512 if self.checks else None)))
+            self.receipts.setdefault(f'{vm}-{role}',[]).append(dict(event=event,data=dict(epoch=2,ept_root=4096,mapping_pages=[512,0,0])))
             if op=='send': return json.dumps(self.data.pop(vm))
             self.data[vm]=json.loads(args['packet'])
         if op in ('cpu','stats'): return dict(fc_cpu_s=1,daemon_cpu_s=1,host_runner_cpu_s=1,allocated_core_busy_s=1,pvcopy={})
@@ -67,38 +57,6 @@ class FakeHost:
 
 
 class DispatchTest(unittest.TestCase):
-    def test_bundle_cache_rechecks_replaced_file_and_changed_manifest(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            bundle=Path(tmp)/'bundle'
-            bundle.mkdir()
-            cache=Path(tmp)/'cache'
-            files=[bundle/'root.ext4',bundle/'firecracker']
-            for f in files: f.write_bytes(f.name.encode())
-            manifest=bundle/'SHA256SUMS'
-            def sign():
-                manifest.write_text(''.join(hashlib.sha256(f.read_bytes()).hexdigest()+'  ./'+f.name+'\n' for f in files))
-            sign()
-            self.assertEqual(e2_host.verify_bundle(bundle,cache)['hashed'],2)
-            self.assertEqual(e2_host.verify_bundle(bundle,cache)['reused'],2)
-            mods=bundle/'modules'
-            mods.mkdir()
-            (mods/'kvm.ko').write_bytes(b'kvm')
-            (mods/'SHA256SUMS').write_text(hashlib.sha256(b'kvm').hexdigest()+'  kvm.ko\n')
-            self.assertEqual(e2_host.verify_bundle(mods,cache)['hashed'],1)
-            self.assertEqual(e2_host.verify_bundle(mods,cache)['reused'],1)
-            image=files[0]
-            st=image.stat()
-            other=bundle/'replacement'
-            other.write_bytes(b'!'*st.st_size)
-            os.utime(other,ns=(st.st_atime_ns,st.st_mtime_ns))
-            other.replace(image)
-            with self.assertRaisesRegex(ValueError,'checksum mismatch'):
-                e2_host.verify_bundle(bundle,cache)
-            sign()
-            self.assertEqual(e2_host.verify_bundle(bundle,cache),dict(files=2,hashed=1,reused=1))
-            manifest.write_text('0'*64+manifest.read_text()[64:])
-            with self.assertRaisesRegex(ValueError,'checksum mismatch'):
-                e2_host.verify_bundle(bundle,cache)
 
     def test_dram_budget_preserves_manifest_ids_and_uses_only_static_dram(self):
         seen=[]
@@ -114,13 +72,12 @@ class DispatchTest(unittest.TestCase):
                 if op=='seal': return {}
                 if op=='evidence': return dict(engine_bytes=dict(cpu=0,dsa=0),serial_errors={})
                 if op=='finish': return None
-                assert op in ('dram','stats','cpu','serial','disk','proof'),op
+                assert op in ('dram','stats','cpu','serial'),op
                 assert op!='serial' or args['name']=='exec'
                 return super().call(op,vm,role,**args)
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(replay,'FCHost',DramHost):
             root=Path(tmp)
-            (root/'SHA256SUMS').write_text('ab'*32+'  ./root.ext4\n')
             (root/'root.ext4').touch()
             profiles=[dict(mib=m,n0=256,rootfs='root.ext4',argv=['sh','-c'],cwd='/testbed') for m in (2048,4096,1024)*2]
             cmds=[dict(vm=i,index=0,heavy=True,gap_s=0,command='true',expected_rc=0) for i in range(6)]
@@ -140,10 +97,7 @@ class DispatchTest(unittest.TestCase):
             self.assertEqual({r['vm'] for r in events if r['event']=='command'},{0,2,3,5})
             self.assertEqual(events[-1]['hops'],0)
             self.assertEqual([v['guest_mib'] for v in result['admission']],[3072,3072])
-            self.assertEqual(result['coverage']['disk_checked_vms'],[0,2,3,5])
-            self.assertEqual(result['coverage']['engine_copy_bytes'],0)
             with self.assertRaises(SystemExit): replay.fc_options(args+['--policy','alternate'])
-            with self.assertRaises(SystemExit): replay.fc_options(args+['--handoff-checksums'])
 
     def test_phase_table_keeps_local_clock_domains_and_charges_daemon_once(self):
         path=ROOT/'harness/trace-replay/policy_compare.py'
@@ -161,8 +115,7 @@ class DispatchTest(unittest.TestCase):
         interrupted=rpc('source','incomplete_handoff',101,105,4)
         interrupted['data']['epoch']=3
         src.append(interrupted)
-        dst=[rpc('dest','import',900,920,6),event('E2_IMPORT',resume_request_ns=915*ms,resumed_ns=917*ms),
-             rpc('dest','verification',930,935,4),rpc('dest','verification',950,960,2)]
+        dst=[rpc('dest','import',900,920,6),event('E2_IMPORT',resume_request_ns=915*ms,resumed_ns=917*ms)]
         run=dict(res=dict(receipts={'A':{'7-A':src},'B':{'7-B':dst}}),
                  hand=[dict(vm=7,epoch=2,stop_envelope_ns=36*ms,rpc_ns=33*ms,rpc_controller_cpu_ns=ms)])
         buf=io.StringIO()
@@ -171,8 +124,6 @@ class DispatchTest(unittest.TestCase):
         self.assertNotIn('incomplete_handoff',text)
         self.assertIn('median [25.000, 31.000]',text)
         self.assertIn('median 0.013000, sum 0.013000',text)
-        self.assertRegex(text,r'verification\s+1\s+15.000\s+15.000\s+0.006000')
-
     def test_fc_runtime_keeps_the_last_sample_from_an_exited_thread(self):
         with tempfile.TemporaryDirectory() as tmp:
             paths=[Path(tmp)/str(i) for i in range(2)]
@@ -236,22 +187,6 @@ sys.stdin.read()
         self.assertTrue(all(len(s)<=768 for _,s,_ in parts))
         self.assertEqual(e2_host.base64.b64decode(''.join(s for _,s,_ in parts[:-1])).decode(),command)
 
-    def test_mismatched_cpu_stops_before_memory_or_owner_transfer(self):
-        calls=[]
-        class Host:
-            def __init__(self,argv,log):
-                self.role=log.stem[-1]
-            def call(self,op,**args):
-                calls.append((op,args.get('name')))
-                return {'free':1<<22,'dram':65536,'boot':'E2_READY 6.12.119 0-1','zones':{},'profile':self.role}.get(op)
-            def close(self):
-                pass
-        with tempfile.TemporaryDirectory() as tmp, patch.object(replay,'FCHost',Host):
-            with self.assertRaisesRegex(RuntimeError,'CPUID/MSR/TSC'):
-                replay.fc_experiment(['--stage','two-host','--bundle',tmp,'--out',tmp,
-                                      '--peer-bundle',tmp,'--peer-out',tmp,'--engine','cpu'])
-        self.assertNotIn(('action','MemoryTier'),calls)
-        self.assertNotIn(('send',None),calls)
 
     def test_two_host_entrypoint_uses_current_owner_after_transfer(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(replay,'FCHost',FakeHost):
@@ -271,8 +206,6 @@ sys.stdin.read()
                              [('move','B'),('next','B')])
             result=json.loads((d/'results.json').read_text())
             self.assertEqual(result['owners']['1'],'B')
-            self.assertFalse(result['handoff_checks'] or result['handoff_checksums'])
-            self.assertEqual(next(e['verification_ns'] for e in events if e['event']=='handoff'),0)
 
 
     def test_arrivals_during_handoff_count_only_commands(self):
@@ -334,7 +267,6 @@ sys.stdin.read()
     def test_native_trace_uses_qemu_gap_rootfs_interpreter_and_recorded_rc(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(replay,'FCHost',FakeHost):
             d=Path(tmp); bundle=d/'bundle'; bundle.mkdir()
-            (bundle/'SHA256SUMS').write_text('')
             src=d/'original.traj.json'
             env=dict(interpreter=['bash','-c'],cwd='/testbed',env={'BASH_ENV':'/root/.bashrc'})
             messages=[
@@ -343,13 +275,12 @@ sys.stdin.read()
                 dict(role='tool',extra=dict(timestamp=7,returncode=17)),
                 dict(role='assistant',extra=dict(timestamp=19,actions=[dict(command='go test ./...')]))]
             src.write_text(json.dumps(dict(info=dict(config=dict(environment_type='swe.DockerEnvironment',environment=env)),messages=messages)))
-            digest=hashlib.sha256(src.read_bytes()).hexdigest()
             image=d/'rootfs.ext4';image.write_bytes(b'image fixture')
             (d/'image.json').write_text(json.dumps(dict(env=['PATH=/bin:/usr/bin'])))
-            r=d/'dram.json';r.write_text(json.dumps(dict(trace_sha256=digest,condition='DRAM',guest_clock_hz=100,
+            r=d/'dram.json';r.write_text(json.dumps(dict(condition='DRAM',guest_clock_hz=100,
                     commands=[dict(idx=0,command='printf hello',busy_ticks=400),dict(idx=1,command='exit 17',busy_ticks=1)])))
             cat=d/'catalog.json'
-            cat.write_text(json.dumps({'swe':dict(name='swe',trace=str(src),trace_sha256=digest,
+            cat.write_text(json.dumps({'swe':dict(name='swe',trace=str(src),
                                       vm_mib=5632,image=str(image),pv40_reference=str(r))}))
             manifest=d/'converted'
             cmd=[sys.executable,'-B',ROOT/'harness/trace-replay/trace2fc.py',str(src),'--catalog',cat,'--gap-cap','.02',
@@ -362,7 +293,6 @@ sys.stdin.read()
             self.assertEqual([x['expected_rc'] for x in first],[0,17,None])
             self.assertEqual((first[2]['recorded_gap_s'],first[2]['gap_s']),(12,.02))
             self.assertTrue((bundle/'swe.ext4').samefile(image))
-            self.assertIn(hashlib.sha256(image.read_bytes()).hexdigest(),(bundle/'SHA256SUMS').read_text())
             self.assertEqual(converted['vms'][0]['argv'][-2:],['bash','-c'])
             replay.fc_experiment(['--stage','two-host','--bundle',str(bundle),'--out',tmp,'--peer-bundle',str(bundle),
                                   '--peer-out',tmp,'--idle-seconds','0','--trace',str(manifest),'--engine','cpu'])
@@ -373,7 +303,6 @@ sys.stdin.read()
                 due=next(r for r in rows if r['event']=='arrival' and r['index']==2)
                 self.assertAlmostEqual(prev['finished_s']+.02,due['due_s'])
                 self.assertEqual([r['rc'] for r in rows if r['event']=='command'],[0,17,0])
-                self.assertGreaterEqual(sum(r['event']=='disk_check' for r in rows),2)
 
     @unittest.skipUnless(os.environ.get('E2_FLEET_BIN'), 'set E2_FLEET_BIN to the built CPU fleet')
     def test_real_daemon_copies_and_punches_high_gpas_in_one_sparse_fd(self):

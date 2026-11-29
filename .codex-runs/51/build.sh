@@ -12,9 +12,7 @@ mkdir -p "$b"
 if [[ $1 == native ]]; then
     export E2_BUILD_ROOT=$d
     bash "$repo/.codex-runs/48/build-modules.sh" 6.6.0-rc6-roam-20261128
-    mods=$b/modules/6.6.0-rc6-roam-20261128
-    modinfo -F srcversion "$mods/kvm.ko" > "$mods/wide-kvm.srcversion"
-    mkdir -p "$d/fc"; rsync -ac --delete --exclude=/build "$prev/fc/" "$d/fc/"
+    mkdir -p "$d/fc"; rsync -a --ignore-times --delete --exclude=/build "$prev/fc/" "$d/fc/"
     for dep in cargo musl; do [[ -d $d/$dep ]] || cp -a --reflink=auto "$prev/$dep" "$d/"; done
     [[ -e $d/rust ]] || ln -s "$prev/rust" "$d/rust"
     git -C "$repo" show 29e1685:implementation/virtual_machine/firecracker.patch > "$d/fc-base.patch"

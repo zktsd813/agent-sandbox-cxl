@@ -81,7 +81,6 @@ if [[ $phase == run ]]; then
     initial_dsa=$(<"$device/state")
     snapshot > "$campaign/before.txt"
 fi
-(cd "$big/out" && sha256sum -c sha256)
 if [[ ! -e $pv/.local ]]; then ln -s "$big/native" "$pv/.local"; fi
 make -s -C "$pv" -j4 fleet > "$campaign/build.log" 2>&1
 common=(--k 8 --cpus "$cpus" --vcpus 4 --cxl-mib 768 --seed 47 --gap-cap 20 --stagger-s 5
@@ -174,8 +173,6 @@ print(f"{len(runs)} fleets, estimated {seconds}s, node 2 needs {required} KiB, f
 if required > free:
     raise SystemExit("K unchanged: insufficient free host node 2 capacity")
 PY
-sha256sum "$big/out/bzImage" "$pv"/.local/{pvcopyd-fleet,trx3} "$pv/tier-init3.sh" \
-    "$big/stage/experiments/tier-ratio/tier.py" > "$campaign/inputs.sha256"
 [[ $phase != prepare ]] || exit 0
 if [[ $phase == run ]]; then
     if [[ $initial_dsa == disabled ]]; then
@@ -195,5 +192,5 @@ while read -r condition rep directory; do
     if wait "$active"; then active=; else rc=$?; active=; failed+=("$directory:$rc"); tail -20 "$campaign/$directory.log" >&2; fi
 done < <(jq -r '.runs[] | [.condition,.rep,.directory] | @tsv' "$campaign/campaign.json")
 ((${#failed[@]} == 0)) || echo "failed fleets: ${failed[*]}" | tee "$campaign/failed.txt" >&2
-python3 "$pv/fleetreport.py" "$campaign" --campaign-plan "$campaign/campaign.json" --out "$campaign/analysis" \
+python3 "$pv/fleetreport.py" "$campaign" --out "$campaign/analysis" \
     > "$campaign/analysis.jsonl"

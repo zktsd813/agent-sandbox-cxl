@@ -1,18 +1,10 @@
 #!/usr/bin/env python3
-"""Per-image working sets in the host page cache, as 4 KiB content hashes.
-
-snapshot: mincore() over every image's rootfs.ext4, hash the resident blocks (blake2b-64), save {image: uint64 array}
-          to OUT/blocks-<utc>.npz. Run it repeatedly during pilot runs (the matrix drops caches between conditions).
-merge:    union per image over all snapshots -> one npz (the working set each image showed over the runs).
-resident: every --interval s, append "t_ns,image,resident_bytes" per image (mincore only, no hashing) until killed.
-evict:    drop the images' pages from the host page cache (posix_fadvise DONTNEED), leaving every other file alone.
-"""
+"""Sample resident 4 KiB blocks and merge working sets by their exact bytes."""
 
 import argparse
 import ctypes
 import datetime
 import glob
-import hashlib
 import os
 from pathlib import Path
 import time
@@ -48,11 +40,11 @@ def snapshot(images, out):
     blocks = {}
     for path in sorted(glob.glob(str(images / "*" / "rootfs.ext4"))):
         fd, vec = _resident(libc, path)
-        hashes = [int.from_bytes(hashlib.blake2b(os.pread(fd, PAGE, i * PAGE), digest_size=8).digest(), "little")
+        pages = [os.pread(fd, PAGE, i * PAGE)
                   for i, b in enumerate(vec) if b & 1]
         os.close(fd)
-        if hashes:
-            blocks[Path(path).parent.name] = np.unique(np.array(hashes, dtype=np.uint64))
+        if pages:
+            blocks[Path(path).parent.name] = np.unique(np.asarray(pages, dtype=f"V{PAGE}"))
     out.mkdir(parents=True, exist_ok=True)
     dest = out / f"blocks-{datetime.datetime.now(datetime.timezone.utc):%Y%m%dT%H%M%SZ}.npz"
     np.savez_compressed(dest, **blocks)
@@ -64,7 +56,7 @@ def merge(inputs, out):
     for path in inputs:
         with np.load(path) as data:
             for name in data.files:
-                union[name] = np.union1d(union.get(name, np.array([], np.uint64)), data[name])
+                union[name] = np.union1d(union[name], data[name]) if name in union else data[name]
     np.savez_compressed(out, **union)
     print(f"{len(inputs)} snapshots -> {len(union)} images, "
           f"{sum(len(v) for v in union.values()) * PAGE / 2**30:.2f} GiB per-image sum -> {out}")
