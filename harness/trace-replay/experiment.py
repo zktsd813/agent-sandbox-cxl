@@ -1366,6 +1366,8 @@ def fc_options(argv):
     p.add_argument('--keep-going',action='store_true',help='finish the other VMs and report every failed VM')
     p.add_argument('--handoff-checks',action=argparse.BooleanOptionalAction,default=False,
                    help='run intermediate guest, disk and paused EPT proofs on each hand-off')
+    p.add_argument('--promote-after-handoff',action='store_true',
+                   help='copy node 0 residual homes back to destination DRAM after arrival (default: keep them on CXL)')
     p.add_argument('--handoff-checksums',action='store_true',
                    help='diagnostic run: compare stopped source DRAM and both hosts’ CXL homes before resume')
     p.add_argument('--rootfs',help='ext4 filename in each bundle, e.g. swe-{vm}.raw')
@@ -1666,7 +1668,7 @@ def fc_experiment(argv):
                 argv.append('--dram-overcommit')
             if a.memory=='e2' and a.stage not in ('merge','guest'):
                 argv.append('--sparse')
-            for flag in ('noscan','batch_promotion','remote_memmap','tuned','handoff_checks'):
+            for flag in ('noscan','batch_promotion','remote_memmap','tuned','handoff_checks','promote_after_handoff'):
                 if getattr(a, flag): argv.append('--'+flag.replace('_','-'))
             if a.memory=='e2':
                 prefix='E2_PEER_' if role=='B' else 'E2_'
