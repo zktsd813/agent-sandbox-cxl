@@ -17,6 +17,11 @@ disk_prepare() {
             find "/lower/$path" -type f -size -1025k | LC_ALL=C sort | head -n 64 >> "$D/files"
         fi
     done
+    if [ ! -s "$D/files" ]; then
+        # Terminal-Bench images have different working directories and shells.
+        echo /lower/etc >> "$D/roots"
+        find /lower/etc -type f -size -1025k | LC_ALL=C sort | head -n 64 > "$D/files"
+    fi
     LC_ALL=C sort -u "$D/files" > "$D/files.sorted"
     mv "$D/files.sorted" "$D/files"
     cp "$D/files" "$R/disk-files.txt"; cp "$D/roots" "$R/disk-roots.txt"

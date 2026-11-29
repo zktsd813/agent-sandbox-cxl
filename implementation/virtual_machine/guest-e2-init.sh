@@ -22,6 +22,10 @@ if grep -qw fc_rootfs=1 /proc/cmdline; then
     mkdir -p /lower /worktree /tmp/upper /tmp/work
     mount -t ext4 -o ro,noload /dev/vda /lower
     mount -t overlay overlay -o lowerdir=/lower,upperdir=/tmp/upper,workdir=/tmp/work /worktree
+    if [ -d /e2-replay ]; then
+        mkdir -p /worktree/e2-replay
+        mount -o bind /e2-replay /worktree/e2-replay
+    fi
     for fs in dev proc sys tmp; do
         mkdir -p "/worktree/$fs"
         mount -o rbind "/$fs" "/worktree/$fs"
@@ -66,7 +70,7 @@ echo -1 > "$b/node0_after_demote_floor"
 echo 1 > "$b/enabled"
 test "$(cat /sys/devices/system/node/online)" = 0-1
 test -z "$(cat /sys/devices/system/node/node1/cpulist)"
-test "$(cat /sys/devices/system/node/node0/cpulist)" = 0-1
+test "$(cat /sys/devices/system/node/node0/cpulist)" = "$(cat /sys/devices/system/cpu/online)"
 echo "E2_READY $(uname -r) $(cat /sys/devices/system/node/node0/cpulist)"
 demote() {
     echo host > "$b/mode_node1"

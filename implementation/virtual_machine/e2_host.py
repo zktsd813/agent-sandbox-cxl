@@ -10,6 +10,7 @@ import mmap
 import os
 from pathlib import Path
 import re
+import resource
 import select
 import signal
 import socket
@@ -160,6 +161,22 @@ with mmap.mmap(int(sys.argv[1]),4096,offset=512*4096) as view:
         for fd in fds: os.close(fd)
 
 
+def sample_receipt(series, line, vcpus):
+    _,index,target,cpu,rss,resident,late=line.split()
+    index=int(index)
+    spans=series['spans']
+    if spans and spans[-1][1]+1==index: spans[-1][1]=index
+    else: spans.append([index,index])
+    series['count']+=1
+    series['requested_core_s']+=float(target)
+    series['guest_core_s']+=float(cpu)
+    series['requested_mib_s']+=float(rss)
+    series['resident_mib_s']+=int(resident)
+    series['ram_clipped']+=round(float(rss))>int(resident)
+    series['cpu_clipped']+=float(target)>vcpus
+    series['max_late_s']=max(series['max_late_s'],float(late))
+
+
 def core_seconds():
     selected={f'cpu{i}' for i in os.sched_getaffinity(0)}
     ticks=0
@@ -184,6 +201,7 @@ def proc_seconds(proc):
 class Worker:
     def __init__(self, host, ident, role, shape, legacy=False):
         self.mib, self.n0, self.rootfs = shape["mib"], shape["n0"], shape.get("rootfs")
+        self.vcpus = shape.get("vcpus", 2)
         self.host = host
         self.role = role
         self.vm = f'vm-{ident}'
@@ -245,7 +263,7 @@ class Worker:
             args += ' fc_legacy=1'
         elif h.method == 2:
             args += ' movable_node'
-        api(self.directory,'/machine-config','PUT',dict(vcpu_count=2,mem_size_mib=self.mib,track_dirty_pages=True))
+        api(self.directory,'/machine-config','PUT',dict(vcpu_count=self.vcpus,mem_size_mib=self.mib,track_dirty_pages=True))
         api(self.directory,'/boot-source','PUT',dict(kernel_image_path=str(h.bundle/'vmlinux'),
             initrd_path=str(h.bundle/'initramfs.cpio'),boot_args=args))
         if self.rootfs:
@@ -413,6 +431,7 @@ class Host:
         if op == 'evidence':
             receipts = {}
             serial_errors = {}
+            recorded_samples = {}
             for (ident,r), w in self.workers.items():
                 path = w.directory/'serial.log'
                 if path.exists():
@@ -420,7 +439,12 @@ class Host:
                         for line in serial:
                             if GUEST_ERROR.search(line):
                                 serial_errors[f'{ident}-{r}'] = f'{path}: {line.strip()}'
-                                break
+                            if line.startswith('E2_SAMPLE '):
+                                key=f'{ident}-{r}'
+                                if key not in recorded_samples:
+                                    recorded_samples[key]=dict(spans=[],count=0,requested_core_s=0.,guest_core_s=0.,
+                                        requested_mib_s=0.,resident_mib_s=0.,ram_clipped=0,cpu_clipped=0,max_late_s=0.)
+                                sample_receipt(recorded_samples[key],line,w.vcpus)
                 rows = []
                 log = w.directory/'fc.log'
                 for line in log.read_text().splitlines() if log.exists() else ():
@@ -436,6 +460,7 @@ class Host:
                         counts[row['engine']]+=row['bytes']
             receipts['engine_bytes']=counts
             receipts['serial_errors']=serial_errors
+            receipts['recorded_samples']=recorded_samples
             return receipts
         if op in ('stats','cpu'):
             cpu = {'fc_cpu_s':sum(proc_seconds(w.proc) for w in self.workers.values()),
@@ -469,7 +494,7 @@ class Host:
                 if 'E2_CPU_JSON ' in line:
                     data=json.loads(line.split('E2_CPU_JSON ',1)[1])
                     rows[data['vcpu']]=data
-            if set(rows)!={0,1}: raise RuntimeError('missing pre-run KVM CPU contract')
+            if set(rows)!=set(range(w.vcpus)): raise RuntimeError('missing pre-run KVM CPU contract')
             return hashlib.sha256(json.dumps(rows,sort_keys=True).encode()).hexdigest()
         if op == 'reserve':
             try:
@@ -566,6 +591,13 @@ def serve():
         p.add_argument('--'+name,action='store_true')
     p.add_argument('--sparse',action='store_true')
     args=p.parse_args()
+    # One host agent keeps a RAM fd and stdin pipe per worker, with temporary
+    # serial/inotify/pidfds per active command. The daemon inherits this limit.
+    soft,hard=resource.getrlimit(resource.RLIMIT_NOFILE)
+    wanted=8*args.vms+64
+    if hard!=resource.RLIM_INFINITY: wanted=min(wanted,hard)
+    if soft!=resource.RLIM_INFINITY and soft<wanted:
+        resource.setrlimit(resource.RLIMIT_NOFILE,(wanted,hard))
     write_lock=threading.Lock()
     with tempfile.TemporaryDirectory(prefix='fc47-') as short:
         host=Host(args,short)
