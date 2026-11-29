@@ -4496,7 +4496,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/e2_handoff.rs
-@@ -0,0 +1,663 @@
+@@ -0,0 +1,666 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! The sparse RAM file owns all guest and daemon aliases. Its slot table travels
 +//! in the VM's private metadata extent. The small semantic packet names the table.
@@ -4702,12 +4702,14 @@
 +    crate::cxl_ram::cache(ptr as usize,(words+8)*8,false);
 +    Ok(())
 +}
-+fn read_side(view:&crate::cxl_ram::View, epoch:u64, kind:u64, pages:usize) -> io::Result<Option<Vec<u64>>> {
++// Returns the record if its epoch is at least `min` and its kind matches.
++fn read_side(view:&crate::cxl_ram::View, min:u64, kind:u64, pages:usize) -> io::Result<Option<(u64,Vec<u64>)>> {
 +    let (ptr,words)=side_record(view,pages)?;
 +    crate::cxl_ram::cache(ptr as usize,64,true);
-+    if unsafe {ptr.read_volatile()!=epoch || ptr.add(1).read_volatile()!=kind} {return Ok(None);}
++    let epoch=unsafe {ptr.read_volatile()};
++    if epoch<min || unsafe {ptr.add(1).read_volatile()}!=kind {return Ok(None);}
 +    crate::cxl_ram::cache(ptr as usize,(words+8)*8,true);
-+    Ok(Some(unsafe {std::slice::from_raw_parts(ptr.add(8),words)}.to_vec()))
++    Ok(Some((epoch,unsafe {std::slice::from_raw_parts(ptr.add(8),words)}.to_vec())))
 +}
 +fn words(epoch:u64,host:u64,state:u64) -> io::Result<[u64;8]> {
 +    let id=std::env::var("FC_POOL_VM_ID").map_err(invalid)?;
@@ -4943,10 +4945,11 @@
 +    *PREINV.lock().unwrap()=None;
 +    if vmm.worker_prepared.is_none() {return Err(invalid("pre-invalidation needs a standby receiver"));}
 +    let pages=number("FC_EPT_DATA_BYTES")? as usize/4096;
-+    let epoch=EPOCH.load(Ordering::Acquire)+1;
-+    let Some(pre)=read_side(meta()?,epoch,SIDE_PRE,pages)? else {
++    // Any snapshot newer than what this host last saw; a standby that never
++    // held the VM has epoch 0 and the first export is epoch 2.
++    let Some((epoch,pre))=read_side(meta()?,EPOCH.load(Ordering::Acquire)+1,SIDE_PRE,pages)? else {
 +        times.mark("preinvalidate_skip");
-+        times.emit(epoch,"dest","preinvalidate");
++        times.emit(EPOCH.load(Ordering::Acquire)+1,"dest","preinvalidate");
 +        return Ok(());
 +    };
 +    let ptr=unsafe {meta()?.ptr.cast::<u32>().add(1024)};
@@ -5000,7 +5003,7 @@
 +    // Pages in the running snapshot were invalidated here before the stop;
 +    // only pages changed after it (or outside it) remain.
 +    if let Some((e,pre))=PREINV.lock().unwrap().take() && e==epoch && epoch==last.max(1)+1
-+        && let Some(late)=read_side(meta()?,epoch,SIDE_LATE,pages)? {
++        && let Some((le,late))=read_side(meta()?,epoch,SIDE_LATE,pages)? && le==epoch {
 +        for ((c,p),l) in changed.iter_mut().zip(&pre).zip(&late) { *c=(*c & !*p)|*l; }
 +    }
 +    let table=[slots.as_ptr() as u64,changed.as_ptr() as u64];
