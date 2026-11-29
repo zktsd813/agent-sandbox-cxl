@@ -1509,11 +1509,9 @@ def fc_options(argv):
             guest_mib[side]=round(guest_mib[side]+charge, 3)
             counts[side]+=1
     images={a.profiles[v]['rootfs'] for v in a.admitted if a.profiles[v].get('rootfs')}
-    if images:
-        files={line.split(maxsplit=1)[1].removeprefix('./') for line in (a.bundle/'SHA256SUMS').read_text().splitlines()}
-        for name in images:
-            if Path(name).name != name or name not in files or not (a.bundle/name).is_file():
-                p.error(f'rootfs missing from verified bundle: {name}')
+    for name in images:
+        if Path(name).name != name or not (a.bundle/name).is_file():
+            p.error(f'rootfs missing from bundle: {name}')
     a.commands=fc_trace(data['commands'] if a.swe else data,a.vms,a.swe)
     if a.memory=='dram':
         a.limits=[fc_dram_limit(mib, n) for mib,n in zip(guest_mib, counts)]

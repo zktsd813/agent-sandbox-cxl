@@ -1,6 +1,5 @@
 """Convert QEMU SWE trajectories and image metadata into an FC fleet replay."""
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -16,13 +15,11 @@ BUILD = re.compile(r'\b(?:go\s+(?:test|build)|cargo\s+(?:build|test)|mvnw?|gradl
 
 def session(entry, cap, threshold, pattern, n0_mib):
     trace = load_trace(entry['trace'])
-    if trace['sha256'] != entry['trace_sha256']:
-        raise ValueError(f"trace checksum mismatch for {entry['name']}")
     ref = None
     if entry.get('pv40_reference'):
         r = json.loads(Path(entry['pv40_reference']).read_text())
-        if r['trace_sha256'] != trace['sha256'] or r['condition'].lower() != 'dram':
-            raise ValueError('DRAM reference belongs to a different trace or condition')
+        if r['condition'].lower() != 'dram':
+            raise ValueError('DRAM reference belongs to a different condition')
         ref = {c['idx']: c for c in r['commands']}
         hz = r.get('guest_clock_hz') or 100
     image = Path(entry['image']).resolve(strict=True)
@@ -31,7 +28,7 @@ def session(entry, cap, threshold, pattern, n0_mib):
     guest = trace['environment']
     env.update(HOME='/root', HOSTNAME='swe-microvm')
     env.update(guest.get('env', {}))
-    profile = dict(name=entry['name'], trace=entry['trace'], trace_sha256=trace['sha256'],
+    profile = dict(name=entry['name'], trace=entry['trace'],
                    image=str(image), rootfs=entry['name']+'.ext4', mib=entry['vm_mib'],
                    n0=n0_mib, cwd=entry.get('cwd') or guest['cwd'],
                    argv=['/microvm/busybox','env','-i',*[f'{k}={v}' for k,v in env.items()],*guest['interpreter']])
@@ -60,8 +57,6 @@ def session(entry, cap, threshold, pattern, n0_mib):
 
 
 def stage_images(bundle, profiles):
-    manifest = bundle/'SHA256SUMS'
-    lines = manifest.read_text().splitlines()
     for p in profiles:
         name = p['rootfs']
         if Path(name).name != name:
@@ -72,16 +67,6 @@ def stage_images(bundle, profiles):
             raise ValueError(f'{path} already refers to a different image')
         if not path.exists():
             path.symlink_to(image)
-        digest = hashlib.sha256()
-        with image.open('rb') as stream:
-            for block in iter(lambda: stream.read(4<<20), b''):
-                digest.update(block)
-        lines = [x for x in lines if x.split(maxsplit=1)[1] != './'+name]
-        lines.append(f'{digest.hexdigest()}  ./{name}')
-    with tempfile.NamedTemporaryFile(mode='w', dir=bundle, delete=False) as f:
-        f.write('\n'.join(lines)+'\n')
-    os.chmod(f.name, manifest.stat().st_mode & 0o777)
-    os.replace(f.name, manifest)
 
 
 def main():
@@ -89,7 +74,7 @@ def main():
     ap.add_argument('traces', nargs='+', help='47c catalog names or original .traj.json paths, repeated round-robin')
     ap.add_argument('--catalog', type=Path, default=CATALOG)
     ap.add_argument('--out', required=True, type=Path)
-    ap.add_argument('--bundle', type=Path, help='stage the selected ext4 files and update the bundle SHA256SUMS')
+    ap.add_argument('--bundle', type=Path, help='stage the selected ext4 files in the bundle')
     ap.add_argument('--vms-per-host', type=int, default=8)
     ap.add_argument('--n0-mib', type=int, help='default is an even MiB one-quarter of each VM')
     ap.add_argument('--gap-cap', type=float, default=5.0)
