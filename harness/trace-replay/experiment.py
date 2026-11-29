@@ -1301,8 +1301,10 @@ def fc_options(argv):
         p.add_argument('--'+name,action='store_true')
     p.add_argument('--trace',type=Path)
     p.add_argument('--command-timeout',type=int,default=300,help='Seconds allowed for one guest command and its demote')
-    p.add_argument('--policy',choices=('least-active','static'),default='least-active',
-                   help='two-host placement at heavy commands: move to the host with fewer running commands, or never move')
+    p.add_argument('--policy',choices=('least-active','static','overload'),default='least-active',
+                   help='two-host placement at heavy commands: least-active = host with fewer running commands; '
+                        'overload = move only if running heavy vCPUs exceed --host-cores and the peer has room; static = never')
+    p.add_argument('--host-cores',type=int,default=8,help='physical cores per host for --policy overload')
     p.add_argument('--pool-overcommit',action='store_true',
                    help='allow --pool-mib below the worst-case sum; slots are allocated on first touch')
     p.add_argument('--allow-diverged',action='store_true',
@@ -1527,6 +1529,7 @@ def fc_experiment(argv):
                 handoff(vm,'A','B')
                 handoff(vm,'B','A')
         active={p:0 for p in physical}
+        heavy_active={p:0 for p in physical}  # running heavy commands (2 vCPUs each)
         reserved={p:0 for p in physical}
         committed={p:sum(a.profiles[v]['n0'] for v,h in owner.items() if h==p) for p in physical}
         capacity_lock=threading.Lock()
@@ -1546,8 +1549,18 @@ def fc_experiment(argv):
                 free={p:hosts[p].call('free') for p in physical} if compare else {}
                 with command_lock:
                     running=active.copy()
+                    running_heavy=heavy_active.copy()
                 if compare:
-                    dest=fc_place(source,True,running,free,reserved,n0*256)
+                    if a.policy=='overload':
+                        # Present state only: this command adds 2 vCPUs of demand where it runs.
+                        peer=next(h for h in physical if h!=source)
+                        need=2*(running_heavy[source]+1)
+                        dest=source
+                        if (need>a.host_cores and 2*(running_heavy[peer]+1)<=a.host_cores
+                                and free[peer]-reserved[peer]>=n0*256):
+                            dest=peer
+                    else:
+                        dest=fc_place(source,True,running,free,reserved,n0*256)
                     if dest!=source and (committed[dest]+n0>dram_budget[dest]
                             or hosts[dest].call('dram')<n0 or not call(source,vm,'reserve')):
                         dest=source
@@ -1572,12 +1585,16 @@ def fc_experiment(argv):
                 op,cmd='execfile',''
             with command_lock:
                 active[dest]+=1
+                if row['heavy']:
+                    heavy_active[dest]+=1
             try:
                 rc=call(dest,vm,'serial',name=op,command=cmd,command_timeout=a.command_timeout)
                 ended=time.monotonic()-start
             finally:
                 with command_lock:
                     active[dest]-=1
+                    if row['heavy']:
+                        heavy_active[dest]-=1
             messages.put(('ended',vm,ended))
             record('command',vm=vm,host=dest,command=row['command'],index=row.get('index'),
                    finished_s=ended,rc=rc,expected_rc=row.get('expected_rc',0))
