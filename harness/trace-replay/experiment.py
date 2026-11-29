@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 from queue import Empty, Queue
 import select
+import re
 import shlex
 import signal
 import subprocess
@@ -1322,6 +1323,48 @@ def fc_admission(profiles, stage, boot_jobs=1, *, expected=False):
     return limits
 
 
+HEAVY_RULE = re.compile(r'\b(?:go\s+(?:test|build)|cargo\s+(?:build|test)|mvnw?|gradlew?|pytest|phpunit|rspec|'
+                        r'rake\s+(?:test|spec)|composer\s+(?:install|update|dump-autoload)|make|ninja|ant|'
+                        r'npm\s+(?:test|run\s+(?:build|test\S*)))\b')
+
+
+class CommandHistory:
+    """Online per-command CPU history. Nothing is trained offline; unseen commands fall back."""
+
+    def __init__(self, rule_cpu_s):
+        self.rule_cpu_s = rule_cpu_s
+        self.same, self.family = {}, {}
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def keys(spec, command):
+        name = spec.get('name') or spec.get('kind') or ''
+        group = name.rsplit('-', 1)[0] if spec.get('kind') in ('coding', 'rl', None) else spec.get('kind')
+        text = ' '.join(command.split())
+        if text.startswith('/e2-replay/'):  # recorded-load VMs: key by the series, not the block range
+            text = ' '.join(text.split()[:2])
+        return (group, text[:200]), (group, ' '.join(text.split()[:2]))
+
+    def predict(self, spec, command):
+        same, family = self.keys(spec, command)
+        with self.lock:
+            for source, table, key in (('same', self.same, same), ('family', self.family, family)):
+                if table.get(key):
+                    seen = table[key]
+                    return sum(seen) / len(seen), source
+        if HEAVY_RULE.search(command):
+            return self.rule_cpu_s, 'rule'
+        return 0.0, 'none'
+
+    def observe(self, spec, command, cpu_s):
+        same, family = self.keys(spec, command)
+        with self.lock:
+            for table, key in ((self.same, same), (self.family, family)):
+                seen = table.setdefault(key, [])
+                seen.append(cpu_s)
+                del seen[:-8]  # recent executions only
+
+
 def fc_place(current, heavy, active, free, reserved, handoff_pages):
     # Only current observations and the worst-case capacity of this VM are used.
     if not heavy or free[current] - reserved[current] < handoff_pages:
@@ -1354,10 +1397,11 @@ def fc_options(argv):
         p.add_argument('--'+name,action='store_true')
     p.add_argument('--trace',type=Path)
     p.add_argument('--command-timeout',type=int,default=300,help='Seconds allowed for one guest command and its demote')
-    p.add_argument('--policy',choices=('least-active','static','overload','alternate'),default=None,
+    p.add_argument('--policy',choices=('least-active','static','overload','alternate','adaptive'),default=None,
                    help='two-host placement at heavy commands: least-active = host with fewer running commands; '
                         'overload = move only if running heavy vCPUs exceed --host-cores and the peer has room; '
-                        'static = never; alternate = force a hand-off at each heavy command (stress)')
+                        'static = never; alternate = force a hand-off at each heavy command (stress); '
+                        'adaptive = measured overload + history-predicted heavy command (see --heavy-cpu-s etc.)')
     p.add_argument('--host-cores',type=int,help='physical cores per host for --policy overload')
     p.add_argument('--pool-overcommit',action='store_true',
                    help='allow --pool-mib below the worst-case sum; slots are allocated on first touch')
@@ -1366,6 +1410,14 @@ def fc_options(argv):
     p.add_argument('--keep-going',action='store_true',help='finish the other VMs and report every failed VM')
     p.add_argument('--handoff-checks',action=argparse.BooleanOptionalAction,default=False,
                    help='run intermediate guest, disk and paused EPT proofs on each hand-off')
+    # adaptive policy: hand off only the VM starting a predicted-heavy command, only when its host is
+    # measured to be overloaded now and the peer is not. Prediction = same command's history,
+    # then the same command family's history, then the command-string rule (all present information).
+    p.add_argument('--heavy-cpu-s',type=float,default=5.0,help='adaptive: predicted command CPU (core-s) that counts as heavy')
+    p.add_argument('--src-wait-cores',type=float,default=1.0,help='adaptive: run-queue waiting cores that mean the source is overloaded')
+    p.add_argument('--dst-wait-cores',type=float,default=0.25,help='adaptive: the destination must wait less than this')
+    p.add_argument('--dst-busy-frac',type=float,default=0.8,help='adaptive: destination busy cores + the VM vCPUs must stay below this share of cores')
+    p.add_argument('--move-cooldown-s',type=float,default=60.0,help='adaptive: do not move the same VM again within this many seconds')
     p.add_argument('--promote-after-handoff',action='store_true',
                    help='copy node 0 residual homes back to destination DRAM after arrival (default: keep them on CXL)')
     p.add_argument('--handoff-checksums',action='store_true',
@@ -1779,6 +1831,9 @@ def fc_experiment(argv):
                         handoff(vm,'B','A')
         active={p:0 for p in physical}
         heavy_active={p:0 for p in physical}  # vCPUs claimed by dispatched heavy commands
+        moving={p:0 for p in physical}  # adaptive: hand-offs in flight per source host
+        last_move={}
+        history=CommandHistory(rule_cpu_s=a.heavy_cpu_s)
         reserved={p:0 for p in physical}
         committed={p:sum(a.profiles[v]['n0'] for v,h in owner.items() if h==p) for p in physical}
         capacity_lock=threading.Lock()
@@ -1808,8 +1863,14 @@ def fc_experiment(argv):
             n0=spec['n0']
             source=owner[vm]
             begin,cpu=time.monotonic_ns(),time.thread_time_ns()
-            compare=row['heavy'] and len(physical)>1 and a.policy!='static'
             peer='B' if source=='A' else 'A'
+            predicted,predicted_from=history.predict(spec,row['command'])
+            if a.policy=='adaptive':
+                compare=predicted>=a.heavy_cpu_s and len(physical)>1
+            else:
+                compare=row['heavy'] and len(physical)>1 and a.policy!='static'
+            loads={p:hosts[p].call('load') for p in physical} if compare and a.policy=='adaptive' else {}
+            decision=None
             # RPC may sleep behind this VM's mapper lock. Only local decisions
             # and accounting belong in the shared placement critical section.
             free={p:hosts[p].call('free') for p in physical} if compare else {}
@@ -1821,7 +1882,22 @@ def fc_experiment(argv):
                 vcpus=spec.get('vcpus',2)
                 previous_reserved=reserved.copy()
                 if compare:
-                    if a.policy=='overload':
+                    if a.policy=='adaptive':
+                        dest=source
+                        vcpus_needed=spec.get('vcpus',2)
+                        if loads[source]['wait']<a.src_wait_cores:
+                            decision='source_not_overloaded'
+                        elif loads[peer]['wait']>=a.dst_wait_cores or loads[peer]['busy']+vcpus_needed>a.dst_busy_frac*a.host_cores:
+                            decision='peer_busy'
+                        elif time.monotonic()-last_move.get(vm,-1e9)<a.move_cooldown_s:
+                            decision='cooldown'
+                        elif moving[source]:
+                            decision='source_moving'
+                        elif free[peer]-reserved[peer]<n0*256:
+                            decision='peer_pool'
+                        else:
+                            dest,decision=peer,'move'
+                    elif a.policy=='overload':
                         dest=source
                         if (running_heavy[source]+vcpus>a.host_cores and running_heavy[peer]+vcpus<=a.host_cores
                                 and free[peer]-reserved[peer]>=n0*256):
@@ -1840,6 +1916,8 @@ def fc_experiment(argv):
                 if dest!=source:
                     reserved[dest]+=n0*256
                     committed[dest]+=n0
+                    moving[source]+=1
+                    last_move[vm]=time.monotonic()
             claimed_dest=dest
             try:
                 if dest!=source and (hosts[dest].call('dram')<n0 or not call(source,vm,'reserve')):
@@ -1852,6 +1930,7 @@ def fc_experiment(argv):
                 if compare and a.policy=='alternate' and dest==source:
                     raise RuntimeError('forced hand-off reservation failed')
                 record('placement',vm=vm,source=source,dest=dest,active=running,free_pages=free,issued_s=begin/1e9-start,
+                       predicted_cpu_s=predicted,predicted_from=predicted_from,loads=loads,decision=decision,
                        reserved_pages=previous_reserved,heavy=row['heavy'],heavy_vcpus=running_heavy,due_s=due,
                        dispatch_s=time.monotonic()-start,decision_wall_ns=time.monotonic_ns()-begin,
                        decision_cpu_ns=time.thread_time_ns()-cpu)
@@ -1860,6 +1939,7 @@ def fc_experiment(argv):
             finally:
                 if claimed_dest!=source:
                     with capacity_lock:
+                        moving[source]-=1
                         reserved[claimed_dest]-=n0*256
                         # An unacknowledged transfer retains both DRAM budgets
                         # until teardown. A successful receive frees the source.
@@ -1878,16 +1958,22 @@ def fc_experiment(argv):
                 active[dest]+=1
             try:
                 exec_start=time.monotonic()-start
-                rc=call(dest,vm,'serial',name=op,command=cmd,command_timeout=a.command_timeout)
+                measured=call(dest,vm,'serial',name=op,command=cmd,command_timeout=a.command_timeout,measure_cpu=True)
+                if isinstance(measured,dict) and 'cpu_ns' in measured:
+                    rc,cmd_cpu_s=measured['result'],measured['cpu_ns']/1e9
+                else:  # agents without per-command CPU (older bundles, unit-test fakes)
+                    rc,cmd_cpu_s=measured,0.0
                 ended=time.monotonic()-start
             finally:
                 with command_lock:
                     active[dest]-=1
                 release_demand(ticket)
+            history.observe(spec,row['command'],cmd_cpu_s)
             messages.put(('ended',vm,ended))
             record('command',vm=vm,host=dest,command=row['command'],index=row.get('index'),
                    session_id=spec.get('id'),source=row.get('source'),source_index=row.get('source_index'),
-                   finished_s=ended,exec_s=ended-exec_start,rc=rc,expected_rc=row.get('expected_rc',0))
+                   finished_s=ended,exec_s=ended-exec_start,rc=rc,expected_rc=row.get('expected_rc',0),
+                   cpu_s=cmd_cpu_s,predicted_cpu_s=predicted,predicted_from=predicted_from)
             demote_rc=0
             if a.memory=='e2':
                 fence=call(dest,vm,'serial',name='demote',command_timeout=a.command_timeout)

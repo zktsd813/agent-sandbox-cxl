@@ -431,8 +431,38 @@ class Worker:
 
 
 class Host:
+    LOAD_PERIOD_S = 1.0  # schedstat reads of every FC thread once per second
+
+    def load_sample(self):
+        """Busy and run-queue-waiting cores of this host's FC threads over the last period."""
+        with self.load_lock:
+            return dict(self.load)
+
+    def load_loop(self):
+        prev, t0 = None, time.monotonic()
+        while not self.load_stop.wait(self.LOAD_PERIOD_S):
+            run = wait = 0
+            for w in list(self.workers.values()):
+                for path in list(getattr(w,'schedstat',{}) or ()):
+                    try:
+                        f = path.read_text().split()
+                        run += int(f[0]); wait += int(f[1])
+                    except (FileNotFoundError,ProcessLookupError,IndexError,ValueError):
+                        pass
+            now = time.monotonic()
+            if prev is not None and now > t0:
+                dt = (now-t0)*1e9
+                with self.load_lock:
+                    self.load = dict(busy=max(0,run-prev[0])/dt, wait=max(0,wait-prev[1])/dt,
+                                     t=time.monotonic_ns(), period_s=(now-t0))
+            prev, t0 = (run,wait), now
+
     def __init__(self, args, short):
         self.__dict__.update(vars(args))
+        self.load_lock = threading.Lock()
+        self.load = dict(busy=0.0, wait=0.0, t=0, period_s=0.0)
+        self.load_stop = threading.Event()
+        threading.Thread(target=self.load_loop, name='host_load', daemon=True).start()
         self.short = Path(short)
         self.control = self.short/'copy.sock'
         self.workers = {}
@@ -475,6 +505,8 @@ class Host:
                 buf=bytearray(struct.pack('=3I',*args['interval']))
                 fcntl.ioctl(ctl,0xc00c4534 if op=='lend_free' else 0x400c4535,buf)
                 return struct.unpack('=3I',buf)
+        if op == 'load':
+            return self.load_sample()
         if op == 'free':
             return free_pages()
         if op == 'finish':
@@ -594,6 +626,10 @@ class Host:
             if urgent:
                 rpc(self.control, dict(op='deadline', vm=w.vm, at_ns=time.monotonic_ns()))
             try:
+                if args.get('measure_cpu'):
+                    before = w.scheduled_cpu_ns()
+                    result = w.serial(args['name'],args.get('command',''),args.get('command_timeout',300))
+                    return dict(result=result, cpu_ns=w.scheduled_cpu_ns()-before)
                 return w.serial(args['name'],args.get('command',''),args.get('command_timeout',300))
             finally:
                 if urgent:
@@ -652,6 +688,7 @@ class Host:
         raise ValueError(op)
 
     def close(self):
+        self.load_stop.set()
         with ExitStack() as close:
             if self.daemon: close.callback(stop,self.daemon)
             for w in self.workers.values(): close.callback(w.close)
