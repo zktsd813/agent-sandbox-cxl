@@ -352,29 +352,35 @@
 
  use event_manager::{EventOps, Events, MutEventSubscriber, SubscriberOps};
  use vmm::logger::{ProcessTimeReporter, error_unrestricted, info_unrestricted, warn_unrestricted};
-@@ -48,6 +51,112 @@
+@@ -48,6 +51,139 @@
      request: Option<ApiRequest>,
  }
 
 +/// A bounded local command channel serviced by the VMM event loop itself.
 +/// Only resident send/receive are exposed; boot/configuration retain the API.
++const RESIDENT_LIMIT: usize = 1 << 20;
++
 +struct ResidentControl {
 +    listener: UnixListener,
 +    stream: Option<UnixStream>,
 +    request: Option<(u8, Vec<u8>)>,
 +    input: Vec<u8>,
++    reply: Vec<u8>,
++    sent: usize,
 +}
 +
 +impl ResidentControl {
 +    fn new() -> Option<Self> {
 +        if std::env::var("FC_RESIDENT_NATIVE").as_deref() != Ok("1") { return None; }
 +        let export = PathBuf::from(std::env::var_os("FC_EPT_PACKET").unwrap());
-+        let listener = UnixListener::bind(export.parent().unwrap().join("resident.sock")).unwrap();
++        let path = std::env::var_os("FC_RESIDENT_SOCK").map(PathBuf::from)
++            .unwrap_or_else(|| export.parent().unwrap().join("resident.sock"));
++        let listener = UnixListener::bind(path).unwrap();
 +        listener.set_nonblocking(true).unwrap();
-+        Some(Self { listener, stream: None, request: None, input: Vec::new() })
++        Some(Self { listener, stream: None, request: None, input: Vec::new(), reply: Vec::new(), sent: 0 })
 +    }
 +
-+    fn dispatch(&mut self, events: &mut EventManager, vmm: &Arc<Mutex<Vmm>>) {
++    fn dispatch(&mut self, events: &mut EventManager, vmm: &Arc<Mutex<Vmm>>, id: event_manager::SubscriberId) {
 +        let Some((command, input)) = self.request.take() else { return; };
 +        let start = Instant::now();
 +        let mut payload = Vec::new();
@@ -396,18 +402,35 @@
 +        response[..8].copy_from_slice(&status.to_le_bytes());
 +        let value = if command==9 { payload.len() as u64 } else { start.elapsed().as_nanos() as u64 };
 +        response[8..].copy_from_slice(&value.to_le_bytes());
-+        // This bounded reply must fit immediately; a stalled/broken controller
-+        // must not block device dispatch or cause a partially completed retry.
++        self.reply.extend_from_slice(&response);
++        self.reply.append(&mut payload);
++        self.flush_reply(&mut events.event_ops(id).unwrap(), false);
++    }
++
++    fn flush_reply(&mut self, ops: &mut EventOps, writable_event: bool) {
 +        let stream = self.stream.as_mut().unwrap();
-+        if payload.is_empty() { stream.write_all(&response).expect("resident reply"); }
-+        else {
-+            // Publish header and body in one write, avoiding an early wakeup
-+            // that makes the controller block again waiting for the payload.
-+            let mut wire = Vec::with_capacity(response.len() + payload.len());
-+            wire.extend_from_slice(&response);
-+            wire.extend_from_slice(&payload);
-+            stream.write_all(&wire).expect("resident payload reply");
++        while self.sent < self.reply.len() {
++            match stream.write(&self.reply[self.sent..]) {
++                Ok(n) if n > 0 => self.sent += n,
++                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
++                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
++                    if !writable_event { ops.modify(Events::new(stream, EventSet::OUT)).unwrap(); }
++                    return;
++                }
++                _ => {
++                    // The caller sees an ambiguous reply. The operation has
++                    // already committed; never dispatch it again on reconnect.
++                    ops.remove(Events::new(stream, EventSet::IN)).unwrap();
++                    self.stream = None;
++                    self.reply.clear();
++                    self.sent = 0;
++                    return;
++                }
++            }
 +        }
++        if writable_event { ops.modify(Events::new(stream, EventSet::IN)).unwrap(); }
++        self.reply.clear();
++        self.sent = 0;
 +    }
 +}
 +
@@ -426,6 +449,10 @@
 +            }
 +            return;
 +        }
++        if !self.reply.is_empty() {
++            self.flush_reply(ops, true);
++            return;
++        }
 +        let Some(stream) = self.stream.as_mut() else { return; };
 +        if event.fd() != stream.as_raw_fd() || self.request.is_some() { return; }
 +        let mut buffer = [0u8; 8192];
@@ -435,7 +462,7 @@
 +                Ok(0) => { closed = true; break; }
 +                Ok(n) => {
 +                    self.input.extend_from_slice(&buffer[..n]);
-+                    if self.input.len() > 65540 { closed = true; break; }
++                    if self.input.len() > RESIDENT_LIMIT + 4 { closed = true; break; }
 +                }
 +                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
 +                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -447,7 +474,7 @@
 +            let (header, length) = if command!=10 { (1, 0) }
 +                else if self.input.len() < 5 { return; }
 +                else { (5, u32::from_le_bytes(self.input[1..5].try_into().unwrap()) as usize) };
-+            if length >= 65536 || (command==10 && length == 0) || self.input.len() > header + length {
++            if length >= RESIDENT_LIMIT || (command==10 && length == 0) || self.input.len() > header + length {
 +                closed = true;
 +            } else if self.input.len() == header + length {
 +                self.request = Some((command, self.input[header..].to_vec()));
@@ -465,7 +492,7 @@
  impl ApiServerAdapter {
      /// Runs the vmm to completion, while any arising control events are deferred
      /// to a `RuntimeApiController`.
-@@ -58,6 +167,7 @@
+@@ -58,6 +194,7 @@
          vmm: Arc<Mutex<Vmm>>,
          event_manager: &mut EventManager,
      ) -> Result<(), ApiServerError> {
@@ -473,28 +500,28 @@
          let api_adapter = Arc::new(Mutex::new(Self {
              api_event_fd,
              from_api,
-@@ -66,10 +176,20 @@
+@@ -66,10 +203,20 @@
              request: None,
          }));
          event_manager.add_subscriber(api_adapter.clone());
 +        let resident_control = ResidentControl::new().map(|control| {
 +            let control = Arc::new(Mutex::new(control));
-+            event_manager.add_subscriber(control.clone());
-+            control
++            let id = event_manager.add_subscriber(control.clone());
++            (id, control)
 +        });
 +
          loop {
              event_manager
                  .run()
                  .expect("EventManager events driver fatal error");
-+            if let Some(control) = &resident_control {
++            if let Some((id, control)) = &resident_control {
 +                control.lock().unwrap().dispatch(
-+                    event_manager, &vmm);
++                    event_manager, &vmm, *id);
 +            }
              api_adapter
                  .lock()
                  .expect("Poisoned lock")
-@@ -84,33 +204,37 @@
+@@ -84,33 +231,37 @@
          Ok(())
      }
 
@@ -539,7 +566,7 @@
                          break;
                      }
                  }
-@@ -272,3 +396,39 @@
+@@ -272,3 +423,64 @@
 
      result
  }
@@ -556,10 +583,10 @@
 +        let listener = UnixListener::bind(&path).unwrap();
 +        listener.set_nonblocking(true).unwrap();
 +        let control = Arc::new(Mutex::new(ResidentControl {
-+            listener, stream: None, request: None, input: Vec::new(),
++            listener, stream: None, request: None, input: Vec::new(), reply: Vec::new(), sent: 0,
 +        }));
 +        let mut events = EventManager::new().unwrap();
-+        events.add_subscriber(control.clone());
++        let id = events.add_subscriber(control.clone());
 +        let mut client = UnixStream::connect(path).unwrap();
 +        events.run_with_timeout(100).unwrap();
 +        client.write_all(&[10, 3]).unwrap();
@@ -571,7 +598,32 @@
 +        client.write_all(b"z").unwrap();
 +        events.run_with_timeout(100).unwrap();
 +        assert_eq!(control.lock().unwrap().request.take(), Some((10, b"xyz".to_vec())));
-+        client.write_all(&[10, 0, 0, 1, 0]).unwrap(); // 65536 exceeds the bound.
++        // Exercise a legal reply larger than the nonblocking send buffer.
++        let response = vec![0x7a; RESIDENT_LIMIT-1];
++        {
++            let mut c = control.lock().unwrap();
++            let size: libc::c_int = 4096;
++            assert_eq!(unsafe { libc::setsockopt(c.stream.as_ref().unwrap().as_raw_fd(),
++                libc::SOL_SOCKET, libc::SO_SNDBUF, (&size as *const libc::c_int).cast(), 4) }, 0);
++            c.reply.extend_from_slice(&response);
++            c.flush_reply(&mut events.event_ops(id).unwrap(), false);
++            assert!(c.sent > 0 && c.sent < c.reply.len());
++        }
++        client.set_nonblocking(true).unwrap();
++        let mut received = Vec::new();
++        let mut buf = [0u8;16384];
++        while received.len() < response.len() {
++            match client.read(&mut buf) {
++                Ok(0) => panic!("resident EOF"),
++                Ok(n) => received.extend_from_slice(&buf[..n]),
++                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
++                    assert!(events.run_with_timeout(1000).unwrap() > 0);
++                }
++                Err(e) => panic!("resident read: {e}"),
++            }
++        }
++        assert_eq!(received, response);
++        client.write_all(&[10, 0, 0, 16, 0]).unwrap(); // 1 MiB exceeds the bound.
 +        events.run_with_timeout(100).unwrap();
 +        assert!(control.lock().unwrap().stream.is_none());
 +        assert!(control.lock().unwrap().request.is_none());
@@ -4300,12 +4352,13 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/e2.rs
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,224 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Stable per-VM RAM descriptor and pv-copy registration for the E2 runner.
 +use std::fs::File;
 +use std::io::{self, BufRead, BufReader, Write};
-+use std::os::fd::{AsRawFd, BorrowedFd};
++use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
++use vmm_sys_util::eventfd::EventFd;
 +use std::os::unix::net::UnixStream;
 +use std::sync::{Mutex, OnceLock};
 +use std::time::{Duration, Instant};
@@ -4369,14 +4422,14 @@
 +        json!({"node":node,"gpa":gpa,"size":size,"fd":0,"fd_offset":offset,"backing":"memfd"})
 +    ).collect()))
 +}
-+fn control(mut socket: UnixStream, request: Value, fd: Option<&File>) -> io::Result<Value> {
++fn control(mut socket: UnixStream, request: Value, fds: &[RawFd]) -> io::Result<Value> {
 +    let timeout = Some(Duration::from_secs(60));
 +    socket.set_read_timeout(timeout)?;
 +    socket.set_write_timeout(timeout)?;
 +    let mut line = serde_json::to_vec(&request)?;
 +    line.push(b'\n');
-+    let sent = if let Some(f) = fd {
-+        socket.send_with_fd(line.as_slice(), f.as_raw_fd()).map_err(invalid)?
++    let sent = if !fds.is_empty() {
++        socket.send_with_fds(&[line.as_slice()], fds).map_err(invalid)?
 +    } else { 0 };
 +    socket.write_all(&line[sent..])?;
 +    let mut reply = String::new();
@@ -4387,32 +4440,62 @@
 +}
 +static DAEMON_CPU: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 +pub(crate) fn daemon_cpu() -> u64 {DAEMON_CPU.load(std::sync::atomic::Ordering::Relaxed)}
-+static REGISTERED: Mutex<bool> = Mutex::new(false);
++enum Registration { Offline, Parked(EventFd), Live }
++static REGISTRATION: Mutex<Registration> = Mutex::new(Registration::Offline);
++
++pub(crate) fn stage_registration() -> io::Result<()> {
++    if std::env::var("FC_E2_SEPARATE_DAEMON").as_deref() == Ok("1") {
++        change_registration(true, true)?;
++    }
++    Ok(())
++}
 +pub(crate) fn registration(register: bool) -> io::Result<()> {
-+    let mut live = REGISTERED.lock().unwrap();
-+    if *live == register { return Ok(()); }
-+    // The standalone daemon owns the listener throughout the boot-only smoke.
++    change_registration(register, false)
++}
++fn change_registration(register: bool, park: bool) -> io::Result<()> {
++    let mut state = REGISTRATION.lock().unwrap();
++    match (&*state, register) {
++        (Registration::Offline, false) | (Registration::Live, true) => return Ok(()),
++        (Registration::Parked(gate), true) => {
++            if !park {
++                gate.write(1)?;
++                *state = Registration::Live;
++            }
++            return Ok(());
++        }
++        _ => {}
++    }
 +    if std::env::var("FC_E2_STANDALONE").as_deref() == Ok("1") {
 +        if !register { return Err(invalid("standalone daemon supports single-host boot")); }
-+        *live = true;
++        *state = Registration::Live;
 +        return Ok(());
 +    }
++    let gate = if park { Some(EventFd::new(libc::EFD_NONBLOCK | libc::EFD_CLOEXEC)?) } else { None };
 +    let vm = env("FC_POOL_VM_ID")?;
 +    let op = if register { "register" } else { "unregister" };
 +    let mut req = json!({"op":op,"vm":vm});
-+    let fd = if register {
++    let mut fds = Vec::new();
++    if register {
 +        let f = file()?;
 +        req["guest"] = json!({"transport":"firecracker","uds_path":env("FC_E2_VSOCK")?,
 +                              "cid":crate::ept_adopt::number("FC_E2_CID")?,"port":9407});
 +        req["e2pool"] = json!(crate::ept_adopt::enabled());
 +        req["regions"] = regions(f.metadata()?.len(), crate::ept_adopt::number("FC_GUEST_NODE0_BYTES")?, movable())?;
 +        req["policy"] = json!({"headroom_pages":8192});
-+        Some(f)
-+    } else { None };
++        fds.push(f.as_raw_fd());
++        if let Some(event) = &gate {
++            req["parked"] = json!(true);
++            fds.push(event.as_raw_fd());
++        }
++    }
 +    let start = Instant::now();
-+    let reply = control(UnixStream::connect(env("FC_E2_CONTROL")?)?, req, fd)?;
++    let reply = control(UnixStream::connect(env("FC_E2_CONTROL")?)?, req, &fds)?;
 +    DAEMON_CPU.fetch_add(reply["control_cpu_ns"].as_u64().unwrap_or(0),std::sync::atomic::Ordering::Relaxed);
-+    *live = register;
++    *state = match gate {
++        Some(event) => Registration::Parked(event),
++        None if register => Registration::Live,
++        None => Registration::Offline,
++    };
 +    crate::logger::info_unrestricted!("E2_DAEMON_JSON {}", json!({
 +        "vm":vm,"op":op,"wall_ns":start.elapsed().as_nanos(),"reply":reply}));
 +    Ok(())
@@ -4428,7 +4511,7 @@
 +        let count = (pages-first).min(1024);
 +        let src = base + (first*4096) as u64;
 +        let req = json!({"op":"copy_homes","vm":vm,"src":src,"dst":src+(n0_pages*4096) as u64,"bytes":count*4096});
-+        let reply = control(UnixStream::connect(&socket)?, req, Some(f))?;
++        let reply = control(UnixStream::connect(&socket)?, req, &[f.as_raw_fd()])?;
 +        cpu += reply["cpu_ns"].as_u64().ok_or_else(||invalid("home copy CPU receipt"))?;
 +        if reply["dsa"].as_bool().ok_or_else(||invalid("home copy engine receipt"))? {dsa_pages += count;}
 +    }
@@ -4490,13 +4573,13 @@
 +            fd.unwrap().read_exact(&mut data).unwrap();
 +            (&b).write_all(b"{\"ok\":true}\n").unwrap();
 +        });
-+        control(a,json!({"op":"register"}),Some(&f)).unwrap();
++        control(a,json!({"op":"register"}),&[f.as_raw_fd()]).unwrap();
 +        thread.join().unwrap();
 +    }
 +}
 --- /dev/null
 +++ b/src/vmm/src/e2_handoff.rs
-@@ -0,0 +1,677 @@
+@@ -0,0 +1,809 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! The sparse RAM file owns all guest and daemon aliases. Its slot table travels
 +//! in the VM's private metadata extent. The small semantic packet names the table.
@@ -4509,8 +4592,11 @@
 +
 +const PRECOPY: u64 = 0x4502;
 +const FINISH: u64 = 0x4503;
-+const TABLE: u64 = 0x4514;
++const DELTA_TABLE: u64 = 0x451e;
++const STAGE_TABLE: u64 = 0x451f;
++const IMPORT_DELTA: u64 = 0x4520;
 +const ARM_DIRTY: u64 = 0x4513;
++const HOST_DIRTY: u64 = 0x4512;
 +const COPY_DONE: u64 = 0x4516;
 +const WRITEBACK: u64 = 0x4519;
 +const ACQUIRE: u64 = 0x451a;
@@ -4535,7 +4621,13 @@
 +// Source: epoch whose running snapshot (PRE) was published. Destination: the
 +// PRE bitmap it already invalidated while the source was still running.
 +static PRE_EPOCH: AtomicU64 = AtomicU64::new(0);
-+static PREINV: Mutex<Option<(u64,Vec<u64>)>> = Mutex::new(None);
++struct PreparedTable {
++    epoch: u64,
++    pre: Vec<u64>,
++    slots: Vec<u32>,
++    occupied: Vec<u16>,
++}
++static PREINV: Mutex<Option<PreparedTable>> = Mutex::new(None);
 +// One record per operation. Wall uses CLOCK_MONOTONIC, CPU is the VMM
 +// thread plus joined work. No process-wide sampling across concurrent VMs.
 +struct Phases {
@@ -4711,6 +4803,66 @@
 +    crate::cxl_ram::cache(ptr as usize,(words+8)*8,true);
 +    Ok(Some((epoch,unsafe {std::slice::from_raw_parts(ptr.add(8),words)}.to_vec())))
 +}
++// One more bitmap after the side record names logical slots (including removals).
++// Data dirtiness and slot identity have different lifetimes on a discard.
++fn remap_record(view: &crate::cxl_ram::View, pages: usize) -> io::Result<*mut u64> {
++    let (side, words) = side_record(view, pages)?;
++    let ptr = unsafe { side.add(8 + words) };
++    if ptr as usize - view.ptr as usize + words * 8 > view.bytes {
++        return Err(invalid("slot delta outside metadata extent"));
++    }
++    Ok(ptr)
++}
++fn set_pages(bits: &[u64]) -> impl Iterator<Item=usize> + '_ {
++    bits.iter().enumerate().flat_map(|(word, &value)| {
++        let mut b = value;
++        std::iter::from_fn(move || {
++            if b == 0 { return None; }
++            let page = word * 64 + b.trailing_zeros() as usize;
++            b &= b - 1;
++            Some(page)
++        })
++    })
++}
++// One cache operation per touched 64-byte line, one fence for the set.
++fn cache_slots(ptr: *mut u32, remapped: &[u64], invalidate: bool) -> usize {
++    let mut previous = None;
++    let mut lines = 0;
++    for page in set_pages(remapped) {
++        let line = page / 16;
++        if previous == Some(line) { continue; }
++        previous = Some(line);
++        let address = unsafe { ptr.add(line * 16) };
++        unsafe {
++            if invalidate { std::arch::asm!("clflushopt [{p}]", p=in(reg)address, options(nostack,preserves_flags)); }
++            else { std::arch::asm!("clwb [{p}]", p=in(reg)address, options(nostack,preserves_flags)); }
++        }
++        lines += 1;
++    }
++    unsafe {
++        if invalidate { std::arch::asm!("mfence", options(nostack,preserves_flags)); }
++        else { std::arch::asm!("sfence", options(nostack,preserves_flags)); }
++    }
++    lines
++}
++fn chunk_counts(slots: &[u32], range: Range<usize>) -> Vec<u16> {
++    slots[range].chunks_exact(512).map(|chunk| chunk.iter().filter(|s| **s != NONE).count() as u16).collect()
++}
++impl PreparedTable {
++    fn apply(&mut self, ptr: *const u32, bits: &[u64], n: &Range<usize>) -> Vec<[u32;2]> {
++        let mut edits = Vec::new();
++        for page in set_pages(bits) {
++            let slot = unsafe { ptr.add(page).read_volatile() };
++            let old = std::mem::replace(&mut self.slots[page], slot);
++            if n.contains(&page) {
++                let count = &mut self.occupied[(page-n.start)/512];
++                *count = *count - u16::from(old != NONE) + u16::from(slot != NONE);
++            }
++            edits.push([page as u32, slot]);
++        }
++        edits
++    }
++}
 +fn words(epoch:u64,host:u64,state:u64) -> io::Result<[u64;8]> {
 +    let id=std::env::var("FC_POOL_VM_ID").map_err(invalid)?;
 +    Ok([MAGIC,number("FC_E2_GENERATION")?,fnv(id.bytes()),epoch,host,state,
@@ -4815,6 +4967,12 @@
 +            let (daemon_cpu,dsa_pages)=e2::copy_homes(copied,n0()?.len())?;
 +            times.mark("precopy_daemon");
 +            memop(COPY_DONE,0)?;
++            // Harvest writes made during the running copy. Local DRAM remains in
++            // the final recopy set; CXL homes can already be written back now.
++            // The stopped harvest still covers all later vCPU and device writes.
++            let running=crate::noncoherent::collect(vm)?;
++            memop(HOST_DIRTY,running.fresh.as_ptr() as usize)?;
++            times.mark("running_dirty_harvest");
 +            let wb_pages=memop(WRITEBACK,0)?;
 +            times.mark("running_writeback");
 +            // Publish what changed so far; the destination invalidates it
@@ -4875,11 +5033,17 @@
 +    times.mark("save_vcpu_state");
 +    vmm.device_manager.mark_virtio_queue_memory_dirty(vm.guest_memory());
 +    times.mark("device_drain");
-+    memop(REVOKE,0)?;
-+    times.mark("finish_revoke");
++    let n=n0()?;
++    let chunk_count=n.len()/512;
++    let mut local_chunks=vec![0u64;chunk_count.div_ceil(64)];
++    memop(REVOKE,local_chunks.as_mut_ptr() as usize)?;
++    // Kernel bitmap_fill may set padding bits in the final machine word.
++    if chunk_count%64!=0 {
++        *local_chunks.last_mut().unwrap() &= (1u64 << (chunk_count%64))-1;
++    }
++    times.mark("finish_revoke_local");
 +    let ledger=crate::noncoherent::collect(vm)?;
 +    times.mark("dirty_log");
-+    let n=n0()?;
 +    let dirty_pages=ledger.fresh[n.start/64..n.end/64].iter().map(|w|w.count_ones() as u64).sum::<u64>();
 +    let recopied=memop(FINISH,ledger.fresh.as_ptr() as usize)?;
 +    times.mark("finish_plan");
@@ -4887,34 +5051,37 @@
 +    times.mark("finish_daemon");
 +    memop(COPY_DONE,0)?;
 +    times.mark("finish_drop_dram");
-+    set_tier(vm,chunks()?,false)?;
++    set_tier(vm,set_pages(&local_chunks).map(|i| (n.start/512+i) as u64),false)?;
 +    times.mark("remove_local_ept");
 +    timing.mark("dirty_recopy");
 +    let VirtioDevices::Mmio(mmio)=&mut vmm.device_manager.virtio_devices else {unreachable!()};
 +    mmio.suspend_events(events);
 +    let pages=number("FC_EPT_DATA_BYTES")? as usize/4096;
-+    let mut slots=vec![NONE;pages];
-+    let mut changed=vec![0u64;pages.div_ceil(64)];
-+    let table=[slots.as_mut_ptr() as u64,changed.as_mut_ptr() as u64];
 +    let wb_pages=memop(WRITEBACK,0)?;
 +    times.mark("final_home_writeback");
-+    memop(TABLE,table.as_ptr() as usize)?;
-+    times.mark("table_copy");
 +    let pending=EPOCH.load(Ordering::Acquire)+1;
-+    if PRE_EPOCH.swap(0,Ordering::AcqRel)==pending {
-+        let mut late=vec![0u64;pages.div_ceil(64)];
-+        memop(LATE,late.as_mut_ptr() as usize)?;
-+        publish_side(meta()?,pending,SIDE_LATE,pages,&late)?;
-+    }
++    if PRE_EPOCH.swap(0,Ordering::AcqRel)!=pending {return Err(invalid("missing source PRE table"));}
++    let view=meta()?;
++    let ptr=unsafe {view.ptr.cast::<u32>().add(1024)};
++    let mut changed=vec![0u64;pages.div_ceil(64)];
++    let mut remapped=vec![0u64;changed.len()];
++    let q=[ptr as u64,changed.as_mut_ptr() as u64,remapped.as_mut_ptr() as u64];
++    let node0_pages=memop(DELTA_TABLE,q.as_ptr() as usize)?;
++    times.mark("table_delta_copy");
++    let lines=cache_slots(ptr,&remapped,false);
++    let record=remap_record(view,pages)?;
++    unsafe {std::ptr::copy_nonoverlapping(remapped.as_ptr(),record,remapped.len());}
++    crate::cxl_ram::cache(record as usize,remapped.len()*8,false);
++    times.mark("table_delta_publish");
++    let mut late=vec![0u64;changed.len()];
++    memop(LATE,late.as_mut_ptr() as usize)?;
++    publish_side(view,pending,SIDE_LATE,pages,&late)?;
 +    times.mark("late_log");
-+    let ptr=unsafe {meta()?.ptr.cast::<u32>().add(1024)};
-+    unsafe {std::ptr::copy_nonoverlapping(slots.as_ptr(),ptr,pages);}
-+    crate::cxl_ram::cache(ptr as usize,pages*4,false);
 +    let mut ept=Ept {window_bytes:window_bytes()?,..Default::default()};
 +    ioctl(vm,RELEASE,&mut ept)?;
 +    ept.flags=0;
 +    maintain(&ept,false)?;
-+    times.mark("table_publish_ept_release");
++    times.mark("ept_release_writeback");
 +    timing.mark("ept_release");
 +    let epoch=EPOCH.load(Ordering::Acquire).checked_add(1).ok_or_else(||invalid("epoch overflow"))?;
 +    publish_log(meta()?,epoch,pages,&changed)?;
@@ -4922,7 +5089,7 @@
 +    let marker=words(epoch,number("FC_NONCOHERENT_NODE")?,2)?;
 +    let root=ept.base+ept.root;
 +    let mapping_pages=ept.pages;
-+    let packet=bitcode::serialize(&Packet{version:50,marker,node0_start:n.start as u64,
++    let packet=bitcode::serialize(&Packet{version:60,marker,node0_start:n.start as u64,
 +        node0_pages:n.len() as u64,ept,state}).map_err(invalid)?;
 +    if packet.len()>=1 << 20 {return Err(invalid("sparse semantic packet exceeds RPC limit"));}
 +    times.mark("serialize");
@@ -4939,10 +5106,10 @@
 +    times.emit(epoch,"source","export");
 +    *PHASE.lock().unwrap()=Phase::Idle;
 +    crate::logger::info_unrestricted!("E2_EXPORT_JSON {}",serde_json::json!({
-+        "epoch":epoch,"pause_request_ns":pause_request,"paused_ns":paused,"ept_root":root,"mapping_pages":mapping_pages,"node0_pages":slots[n].iter().filter(|s|**s!=NONE).count(),
-+        "wb_pages":wb_pages,"logged_pages":changed.iter().map(|w|w.count_ones() as u64).sum::<u64>(),
++        "epoch":epoch,"pause_request_ns":pause_request,"paused_ns":paused,"packet_ready_ns":crate::persist::monotonic_ns(),"ept_root":root,"mapping_pages":mapping_pages,"node0_pages":node0_pages,
++        "local_chunks":local_chunks.iter().map(|w|w.count_ones()).sum::<u32>(),"wb_pages":wb_pages,"logged_pages":changed.iter().map(|w|w.count_ones() as u64).sum::<u64>(),
 +        "dsa_pages":dsa_pages,"daemon_cpu_ns":daemon_cpu,"dirty_pages":dirty_pages,"recopied_pages":recopied,"cpu_ns":cpu.elapsed(),
-+        "stopped_wall_ns":start.elapsed().as_nanos(),"table_bytes":pages*4,"packet_bytes":packet.len()}));
++        "stopped_wall_ns":start.elapsed().as_nanos(),"table_bytes":lines*64,"remap_bitmap_bytes":remapped.len()*8,"packet_bytes":packet.len()}));
 +    Ok(packet)
 +}
 +// Destination standby worker, while the source still runs the VM.
@@ -4950,6 +5117,8 @@
 +    let mut times=Phases::new();
 +    *PREINV.lock().unwrap()=None;
 +    if vmm.worker_prepared.is_none() {return Err(invalid("pre-invalidation needs a standby receiver"));}
++    e2::stage_registration()?;
++    times.mark("prepare_daemon");
 +    if std::env::var("FC_E2_FULL_INVALIDATE").as_deref()==Ok("1") {return Ok(());}
 +    let pages=number("FC_EPT_DATA_BYTES")? as usize/4096;
 +    // Any snapshot newer than what this host last saw; a standby that never
@@ -4961,7 +5130,10 @@
 +    };
 +    let ptr=unsafe {meta()?.ptr.cast::<u32>().add(1024)};
 +    crate::cxl_ram::cache(ptr as usize,pages*4,true);
-+    let table=unsafe {std::slice::from_raw_parts(ptr,pages)};
++    let table=unsafe {std::slice::from_raw_parts(ptr,pages)}.to_vec();
++    let occupied=chunk_counts(&table,n0()?);
++    memop(STAGE_TABLE,table.as_ptr() as usize)?;
++    times.mark("prestage_table");
 +    let mut list=Vec::new();
 +    for (w,bits) in pre.iter().enumerate() {
 +        let mut b=*bits;
@@ -4975,12 +5147,13 @@
 +    let q=[list.as_ptr() as u64,list.len() as u64];
 +    memop(INVAL_SLOTS,q.as_ptr() as usize)?;
 +    times.mark("preinvalidate");
-+    *PREINV.lock().unwrap()=Some((epoch,pre));
++    *PREINV.lock().unwrap()=Some(PreparedTable {epoch,pre,slots:table,occupied});
 +    times.emit(epoch,"dest","preinvalidate");
 +    crate::logger::info_unrestricted!("E2_PREINV_JSON {}",serde_json::json!({"epoch":epoch,"pages":list.len()}));
 +    Ok(())
 +}
 +pub(super) fn receive(vmm:&mut Vmm,events:&mut EventManager,bytes:&[u8]) -> io::Result<()> {
++    let import_start=crate::persist::monotonic_ns();
 +    let mut times=Phases::new();
 +    vmm.ept_retire(events)?;
 +    times.mark("retire_pending");
@@ -4992,7 +5165,7 @@
 +    let host=number("FC_NONCOHERENT_NODE")?;
 +    let epoch=p.marker[3];
 +    let published=marker()?;
-+    if p.version!=50 || !(1..=2).contains(&host) || epoch<=EPOCH.load(Ordering::Acquire)
++    if !matches!(p.version,50|60) || !(1..=2).contains(&host) || epoch<=EPOCH.load(Ordering::Acquire)
 +        || p.marker!=words(epoch,3-host,2)? || published!=p.marker
 +        || (p.node0_start,p.node0_pages)!=(n.start as u64,n.len() as u64)
 +        || p.ept.base!=number("FC_EPT_PHYS")? || p.ept.data_base!=number("FC_EPT_DATA_BASE")?
@@ -5001,25 +5174,39 @@
 +    }
 +    let pages=number("FC_EPT_DATA_BYTES")? as usize/4096;
 +    let ptr=unsafe {meta()?.ptr.cast::<u32>().add(1024)};
-+    crate::cxl_ram::cache(ptr as usize,pages*4,true);
-+    let slots=unsafe {std::slice::from_raw_parts(ptr,pages)}.to_vec();
 +    let vm=vmm.vm.as_kvm().unwrap();
-+    times.mark("deserialize_table");
++    times.mark("deserialize_marker");
 +    let last=CONSUMED.load(Ordering::Acquire);
 +    let full=std::env::var("FC_E2_FULL_INVALIDATE").as_deref()==Ok("1");
 +    let mut changed=if full {vec![u64::MAX;pages.div_ceil(64)]}
 +        else {consume_log(meta()?,last,epoch,pages)?};
-+    // Pages in the running snapshot were invalidated here before the stop;
-+    // only pages changed after it (or outside it) remain.
-+    if full {
-+        *PREINV.lock().unwrap()=None;
-+    } else if let Some((e,pre))=PREINV.lock().unwrap().take() && e==epoch && epoch==last.max(1)+1
-+        && let Some((le,late))=read_side(meta()?,epoch,SIDE_LATE,pages)? && le==epoch {
-+        for ((c,p),l) in changed.iter_mut().zip(&pre).zip(&late) { *c=(*c & !*p)|*l; }
++    let prepared=PREINV.lock().unwrap().take().filter(|t| p.version==60 && !full && t.epoch==epoch);
++    let occupied;
++    let late=if prepared.is_some() {
++        read_side(meta()?,epoch,SIDE_LATE,pages)?.filter(|(seq,_)| *seq==epoch)
++    } else { None };
++    if let Some((mut table,(_,late)))=prepared.zip(late) {
++        if epoch==last.max(1)+1 {
++            for ((c,p),l) in changed.iter_mut().zip(&table.pre).zip(&late) { *c=(*c & !*p)|*l; }
++        }
++        let record=remap_record(meta()?,pages)?;
++        crate::cxl_ram::cache(record as usize,changed.len()*8,true);
++        let bits=unsafe {std::slice::from_raw_parts(record,changed.len())};
++        cache_slots(ptr,bits,true);
++        let edits=table.apply(ptr,bits,&n);
++        times.mark("table_delta_read");
++        let q=[edits.as_ptr() as u64,edits.len() as u64,changed.as_ptr() as u64];
++        memop(IMPORT_DELTA,q.as_ptr() as usize)?;
++        occupied=table.occupied;
++        times.mark("import_delta_claim");
++    } else {
++        crate::cxl_ram::cache(ptr as usize,pages*4,true);
++        let slots=unsafe {std::slice::from_raw_parts(ptr,pages)};
++        occupied=chunk_counts(slots,n.clone());
++        let q=[ptr as u64,changed.as_ptr() as u64];
++        memop(IMPORT,q.as_ptr() as usize)?;
++        times.mark("import_full_table_claim");
 +    }
-+    let table=[slots.as_ptr() as u64,changed.as_ptr() as u64];
-+    memop(IMPORT,table.as_ptr() as usize)?;
-+    times.mark("import_claim_log");
 +    let inv_pages=memop(ACQUIRE,0)?;
 +    times.mark("home_invalidate");
 +    maintain(&p.ept,true)?;
@@ -5027,8 +5214,8 @@
 +    times.mark("ept_adopt");
 +    let mut pending=Vec::new();
 +    let mut empty=Vec::new();
-+    for c in chunks()? {
-+        if slots[c as usize*512..(c as usize+1)*512].iter().any(|s|*s!=NONE) { pending.push(c); }
++    for (c,count) in chunks()?.zip(occupied) {
++        if count!=0 { pending.push(c); }
 +        else {memop(PROMOTE,c as usize)?; empty.push(c);}
 +    }
 +    set_tier(vm,empty,true)?;
@@ -5042,10 +5229,12 @@
 +    block_irqs(vmm,true)?;
 +    let vm=vmm.vm.as_kvm().unwrap();
 +    let VirtioDevices::Mmio(mmio)=&mut vmm.device_manager.virtio_devices else {unreachable!()};
++    times.mark("bind_mmio_irqfds");
 +    mmio.resume_events(vm,events).map_err(invalid)?;
++    times.mark("bind_ioevents_subscribers");
 +    e2::registration(true)?;
 +    vmm.worker_restore_failed=false;
-+    times.mark("restore_devices");
++    times.mark("activate_daemon");
 +    let count=pending.len();
 +    let resume_request=crate::persist::monotonic_ns();
 +    vmm.resume_vm().map_err(invalid)?;
@@ -5054,7 +5243,7 @@
 +    times.emit(epoch,"dest","import");
 +    *PENDING.lock().unwrap()=pending;
 +    if count!=0 {crate::ept_tier::bg_event().write(1)?;}
-+    crate::logger::info_unrestricted!("E2_IMPORT_JSON {}",serde_json::json!({"epoch":epoch,"resume_request_ns":resume_request,"resumed_ns":resumed,"inv_pages":inv_pages,"ept_root":p.ept.base+p.ept.root,"mapping_pages":p.ept.pages,"promote_chunks":count}));
++    crate::logger::info_unrestricted!("E2_IMPORT_JSON {}",serde_json::json!({"epoch":epoch,"import_start_ns":import_start,"resume_request_ns":resume_request,"resumed_ns":resumed,"inv_pages":inv_pages,"ept_root":p.ept.base+p.ept.root,"mapping_pages":p.ept.pages,"promote_chunks":count}));
 +    Ok(())
 +}
 +pub(crate) fn promote(vmm:&mut Vmm) -> io::Result<()> {
@@ -5091,6 +5280,30 @@
 +mod tests {
 +    use super::*;
 +    #[test]
++    fn delta_applies_removal_reassignment_and_new_home() {
++        let mut slots = vec![NONE;1024];
++        slots[63] = 11;
++        slots[511] = 12;
++        let range=0..1024;
++        let mut table=PreparedTable {epoch:2, pre:vec![0;16], occupied:chunk_counts(&slots,range.clone()), slots:slots.clone()};
++        let mut changes=vec![0;16];
++        for (page, slot) in [(63,NONE),(511,11),(512,12),(1023,99)] {
++            changes[page/64] |= 1 << (page%64);
++            slots[page]=slot;
++        }
++        #[repr(align(64))]
++        struct Aligned([u32; 1024]);
++        let mut shared=Aligned(slots.as_slice().try_into().unwrap());
++        let ptr=shared.0.as_mut_ptr();
++        assert_eq!(cache_slots(ptr,&changes,false),4);
++        assert_eq!(cache_slots(ptr,&changes,true),4);
++        let edits=table.apply(ptr,&changes,&range);
++        assert_eq!(edits,[[63,NONE],[511,11],[512,12],[1023,99]]);
++        assert_eq!(table.occupied,[1,2]);
++        assert_eq!(table.slots,slots);
++        assert!(table.apply(slots.as_ptr(),&[0;16],&range).is_empty());
++    }
++    #[test]
 +    fn bundle_compact_tables_stay_inside_each_slot() {
 +        use std::os::unix::fs::FileExt;
 +        let file = vmm_sys_util::tempfile::TempFile::new().unwrap().into_file();
@@ -5114,6 +5327,8 @@
 +                let (record,words) = log_record(&view,epoch,pages).unwrap();
 +                unsafe {record.add(8+words-1).write_volatile(epoch);}
 +            }
++            let delta=remap_record(&view,pages).unwrap();
++            unsafe {delta.add(pages.div_ceil(64)-1).write_volatile(123);}
 +            assert_eq!(unsafe {tail.read_volatile()},91);
 +            drop(view);
 +            for (position,want) in [(offset-1,0x5a),(end,0xa5)] {

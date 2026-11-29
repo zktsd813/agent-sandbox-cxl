@@ -1210,7 +1210,7 @@ class FCHost:
                     promise.set_exception(failure)
                 self.pending.clear()
 
-    def call(self, op, **args):
+    def submit(self, op, **args):
         with self.lock:
             self.sequence += 1
             ident = self.sequence
@@ -1219,7 +1219,10 @@ class FCHost:
             line = json.dumps(dict(id=ident,request=dict(op=op,**args)))
             self.proc.stdin.write(line+'\n')
             self.proc.stdin.flush()
-        return future.result(timeout=340 + args.get('command_timeout', 0))
+        return future
+
+    def call(self, op, **args):
+        return self.submit(op, **args).result(timeout=340 + args.get('command_timeout', 0))
 
     def close(self):
         self.proc.stdin.close()
@@ -1426,6 +1429,10 @@ def fc_place(current, heavy, active, free, reserved, handoff_pages):
 
 def fc_options(argv):
     p = argparse.ArgumentParser(prog='experiment.py fc-e2',allow_abbrev=False)
+    p.add_argument('--handoff-link',choices=('direct','controller'),default='direct',
+                   help='two-host packet path (the controller always coordinates PRE)')
+    p.add_argument('--handoff-address-a',default='143.248.188.122',help='direct link address on host A')
+    p.add_argument('--handoff-address-b',default='143.248.188.22',help='direct link address on host B')
     p.add_argument('--stage',choices=['merge','guest','pool','method1','method2','two-host'],required=True)
     p.add_argument('--bundle',type=Path,required=True)
     p.add_argument('--out',type=Path,required=True)
@@ -1916,24 +1923,33 @@ def fc_experiment(argv):
         call(source,vm,'action',name='EptAdoptClean',**timed(source,'precopy'))
         # The destination invalidates what the running source has published so far.
         call(dest,vm,'action',name='EptAdoptPreinvalidate',**timed(dest,'preinvalidate'))
-        transfer = time.monotonic_ns()
-        owner[vm] = None  # After export starts an RPC failure leaves ownership uncertain.
-        send_cpu=time.thread_time_ns()
+        direct = a.handoff_link=='direct' and len(physical)==2
+        link = {}
+        if direct:
+            address = a.handoff_address_a if dest=='A' else a.handoff_address_b
+            endpoint = call(dest,vm,'listen',address=address)
+            importing = host(dest).submit('receive_from_peer', vm=vm,role=dest,**timed(dest,'import'))
         send_start=time.monotonic_ns()
-        packet = call(source,vm,'send',**timed(source,'export'))
-        send_ns=time.monotonic_ns()-send_start
-        rpc_cpu=time.thread_time_ns()-send_cpu
-        receive_cpu=time.thread_time_ns()
-        receive_start=time.monotonic_ns()
-        call(dest,vm,'receive',packet=packet,**timed(dest,'import'))
+        owner[vm] = None  # An ambiguous export/import has no automatic retry.
+        controller_cpu=time.thread_time_ns()
+        if direct:
+            outgoing=call(source,vm,'send_to_peer',endpoint=endpoint,**timed(source,'export'))
+            incoming=importing.result(timeout=340)
+            link['direct_link']={**outgoing, **incoming}
+            rpc_ns=time.monotonic_ns()-send_start
+        else:
+            packet=call(source,vm,'send',**timed(source,'export'))
+            send_ns=time.monotonic_ns()-send_start
+            receive_start=time.monotonic_ns()
+            call(dest,vm,'receive',packet=packet,**timed(dest,'import'))
+            rpc_ns=send_ns+time.monotonic_ns()-receive_start
         receive_end=time.monotonic_ns()
-        receive_ns=receive_end-receive_start
-        rpc_cpu+=time.thread_time_ns()-receive_cpu
+        rpc_cpu=time.thread_time_ns()-controller_cpu
         owner[vm] = dest
-        transport_ns = time.monotonic_ns()-transfer
-        elapsed = time.monotonic_ns()-start
-        record('handoff',vm=vm,source=source,dest=dest,bitmap=bitmap,epoch=epoch,stop_envelope_ns=receive_end-send_start,rpc_controller_cpu_ns=rpc_cpu,rpc_ns=send_ns+receive_ns,wall_ns=elapsed,export_to_import_ns=transport_ns,
-               ready_ns=time.monotonic_ns()-start)
+        envelope=receive_end-send_start
+        record('handoff',vm=vm,source=source,dest=dest,bitmap=bitmap,epoch=epoch,stop_envelope_ns=envelope,
+               rpc_controller_cpu_ns=rpc_cpu,rpc_ns=rpc_ns,wall_ns=receive_end-start,
+               export_to_import_ns=envelope,ready_ns=time.monotonic_ns()-start,**link)
 
     try:
         for vm,reason in a.skipped.items(): record('not_admitted',vm=vm,**reason)
@@ -1944,6 +1960,8 @@ def fc_experiment(argv):
                     'python3','-B',bundle/'e2_host.py','--bundle',bundle,'--out',out,
                     '--method',a.method,'--generation',generation,'--capacity',a.pool_mib<<20,
                     '--vms',a.vms,'--io-engine',a.io_engine,'--engine',a.engine,'--memory',a.memory]
+            if hops and len(physical)==2:
+                argv.append('--separate-daemon')
             if a.dram_overcommit:
                 argv.append('--dram-overcommit')
             if a.memory=='e2' and a.stage not in ('merge','guest'):

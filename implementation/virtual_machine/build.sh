@@ -194,6 +194,7 @@ test_sources() {
 }
 
 test_e2() {
+    fc_cargo test -p firecracker resident_control_reassembles_fragments_and_rejects_oversized_frames
     fc_cargo test -p vmm test_prepare_save_
     fc_cargo test -p vmm io_uring::tests::test_drain_
     fc_cargo test -p vmm e2::tests

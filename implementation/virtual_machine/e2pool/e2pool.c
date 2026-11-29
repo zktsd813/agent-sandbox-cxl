@@ -8,6 +8,7 @@
 #include <linux/falloc.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/idr.h>
 #include <linux/memremap.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
@@ -45,6 +46,10 @@ struct transfer { __u64 slots, changed; }; /* dense slot table + logical-page bi
 #define PRELOG  _IO('E', 27) /* running source: snapshot slots + changed, then track later changes */
 #define LATE    _IO('E', 28) /* sealed source: pages changed since PRELOG */
 #define INVAL_SLOTS _IO('E', 29) /* destination: invalidate listed homes ahead of the stop */
+#define DELTA_TABLE _IO('E', 30) /* CXL table, changed bits, remapped bits */
+#define STAGE_TABLE _IO('E', 31) /* frozen receiver, private PRE table */
+#define IMPORT_DELTA _IO('E', 32) /* edits, count, invalidation bits */
+struct slot_edit { u32 page, slot; };
 struct slot_list { __u64 slots, count; };
 #define REVOKE _IO('E', 23) /* before the final dirty-log harvest */
 #define COPY_DONE _IO('E', 22) /* all staged writes have completed */
@@ -60,6 +65,12 @@ struct slot_list { __u64 slots, count; };
 
 static DEFINE_MUTEX(pool_lock);
 static unsigned long *available, *busy, *virgin;
+/* Each busy directory entry names one (file, logical page). The file's
+ * slot_state distinguishes actual ownership from a revocable PRE or retired
+ * hint. File-state transitions publish/retire the whole set under pool_lock. */
+static u64 *booking;
+static DEFINE_IDR(ram_ids);
+static u32 busy_count;
 static struct dma_chan *scrub_chan;
 static DEFINE_MUTEX(submit_lock); /* idxd assigns channel cookies under caller serialization */
 static struct page *zero_source;
@@ -76,6 +87,7 @@ static void put_maps(void)
 		put_dev_pagemap(pgmaps[--nr_pgmaps]);
 }
 static u32 capacity, cursor, free_pages_count, reserved;
+enum slot_state { SLOTS_LIVE, SLOTS_PRE, SLOTS_RETIRED };
 struct ram {
 	struct mutex lock;
 	u32 pages, n0, n0pages, reservation;
@@ -86,10 +98,14 @@ struct ram {
 	 * changed also includes zero/reassigned homes for peer invalidation. */
 	unsigned long *local_dirty, *cached, *changed;
 	/* late: changed after PRELOG; the destination invalidated the rest early. */
-	unsigned long *late;
+	unsigned long *late, *remapped, *unbooked, *mapped;
+	/* held counts this file's live homes or revocable directory entries.
+	 * Retired entries never grant file faults or contribute to pool usage. */
+	u32 id, held, node0_homes;
+	enum slot_state slot_state;
 	bool pre_active;
 	u32 *plan, plan_count, dram_count;
-	bool copying, sealed;
+	bool copying, sealed, final_wb;
 	bool frozen, copied, stopped;
 	bool claimed;
 	u64 returned, scrub_ns, lock_calls, contended, wait_ns;
@@ -218,6 +234,10 @@ static bool scrub_slots(u32 slot, u32 nr)
 	return dma;
 }
 
+static u64 tag(struct ram *r, u32 i)
+{
+	return (u64)r->id << 32 | i;
+}
 /* Per-file counters for home allocation/return. The VM lock (or last file
  * release) serializes writers. The normal path has no per-fault clock read. */
 static void lock_home(struct ram *r)
@@ -256,6 +276,9 @@ static int allocate(struct ram *r, u32 i, bool overwrite)
 	first_use = test_bit(s, virgin);
 	__clear_bit(s, virgin);
 	free_pages_count--;
+	busy_count++;
+	r->held++;
+	booking[s] = tag(r, i);
 	if (node0(r,i) && r->reservation) {
 		r->reservation--;
 		reserved--;
@@ -266,6 +289,9 @@ static int allocate(struct ram *r, u32 i, bool overwrite)
 	if (first_use && !overwrite)
 		scrub_slots(s, 1);
 	r->slot[i] = s;
+	__set_bit(i, r->mapped);
+	if (node0(r, i)) r->node0_homes++;
+	if (r->pre_active) __set_bit(i, r->remapped);
 	__set_bit(i, r->changed);
 	if (r->pre_active) __set_bit(i, r->late);
 	return 0;
@@ -296,10 +322,18 @@ static void give_back(struct ram *r, u32 begin, u32 end)
 		r->scrub_ns += ktime_get_ns() - start;
 		r->returned += nr;
 		memset(r->slot + i, 0xff, nr * sizeof(*r->slot));
+		bitmap_clear(r->mapped, i, nr);
+		if (node0(r, i)) r->node0_homes -= min(nr, r->n0 + r->n0pages - i);
+		else if (i < r->n0 && nr > r->n0-i)
+			r->node0_homes -= min(r->n0pages, nr-(r->n0-i));
+		if (r->pre_active) bitmap_set(r->remapped, i, nr);
 		bitmap_clear(r->changed, i, nr);
 		if (r->late) bitmap_clear(r->late, i, nr);
 		bitmap_clear(r->cached, i, nr);
 		lock_home(r);
+		memset(booking + slot, 0, nr * sizeof(*booking));
+		busy_count -= nr;
+		r->held -= nr;
 		bitmap_clear(busy, slot, nr);
 		bitmap_set(available, slot, nr);
 		cursor = slot;
@@ -396,6 +430,7 @@ static long punch(struct file *f, int mode, loff_t off, loff_t len)
 static void drop_dram(struct ram *r)
 {
 	u32 i;
+	if (!r->dram_count) return;
 	for (i = 0; i < r->n0pages; i++)
 		if (r->dram[i]) {
 			put_page(r->dram[i]);
@@ -493,41 +528,141 @@ static void release_reservation(struct ram *r)
 	reserved -= r->reservation;
 	r->reservation = 0;
 }
-static int import_table(struct ram *r, const struct transfer *t)
+/* All booking and unbooked-bit operations hold pool_lock. A frozen file
+ * cannot fault; PRE is only a local prediction of the eventual slot owner.
+ * Loans and other real imports can displace a prediction without waiting. */
+static struct ram *prediction(u32 s)
 {
-	u32 *slots, i;
-	unsigned long *seen;
-	int ret = -EINVAL;
-	slots = vmemdup_user(u64_to_user_ptr(t->slots), array_size(r->pages,sizeof(*slots)));
-	if (IS_ERR(slots))
-		return PTR_ERR(slots);
-	if (copy_from_user(r->changed, u64_to_user_ptr(t->changed), BITS_TO_LONGS(r->pages)*sizeof(long))) {
-		kvfree(slots); return -EFAULT;
+	struct ram *r;
+	if (!booking[s]) return NULL;
+	r = idr_find(&ram_ids, booking[s] >> 32);
+	return r->slot_state == SLOTS_LIVE ? NULL : r;
+}
+static void displace(struct ram *r, u32 s)
+{
+	if (r->slot_state == SLOTS_PRE) __set_bit((u32)booking[s], r->unbooked);
+	r->held--;
+	booking[s] = 0;
+	__clear_bit(s, busy);
+}
+static bool book_slot(struct ram *r, u32 i, bool commit)
+{
+	u32 s = r->slot[i];
+	struct ram *other;
+
+	if (test_bit(s, available)) return false;
+	if (test_bit(s, busy)) {
+		other = prediction(s);
+		if (!other || other == r || (!commit && other->slot_state == SLOTS_PRE)) return false;
+		displace(other, s);
 	}
-	seen = bitmap_zalloc(capacity, GFP_KERNEL);
-	if (!seen) { kvfree(slots); return -ENOMEM; }
-	/* Parse the dense per-VM table before blocking unrelated VM faults. */
-	for (i = 0; i < r->pages; i++) {
-		u32 s = slots[i];
-		if (s != NONE && (s >= capacity || test_and_set_bit(s, seen)))
-			goto done;
+	booking[s] = tag(r, i);
+	__set_bit(s, busy);
+	r->held++;
+	return true;
+}
+static void unbook(struct ram *r, u32 i)
+{
+	u32 s = r->slot[i];
+	if (booking[s] == tag(r, i)) {
+		booking[s] = 0;
+		__clear_bit(s, busy);
+		r->held--;
 	}
+	__clear_bit(i, r->unbooked);
+}
+/* Discard only local predictions. Never scrub or free a peer's home. */
+static void cancel_stage(struct ram *r)
+{
+	unsigned long i;
+	unsigned int batch = 0;
+	if (r->slot_state == SLOTS_LIVE) return;
 	mutex_lock(&pool_lock);
-	if (!bitmap_intersects(available, seen, capacity) &&
-	    !bitmap_intersects(busy, seen, capacity)) {
-		bitmap_or(busy, busy, seen, capacity);
-		ret = 0;
+	for_each_set_bit(i, r->mapped, r->pages) {
+		unbook(r, i);
+		r->slot[i] = NONE;
+		if (++batch == 512) {
+			mutex_unlock(&pool_lock);
+			cond_resched();
+			mutex_lock(&pool_lock);
+			batch = 0;
+		}
 	}
+	r->slot_state = SLOTS_LIVE;
 	mutex_unlock(&pool_lock);
-done:
-	bitmap_free(seen);
-	if (!ret) {
-		memcpy(r->slot, slots, r->pages * sizeof(*slots));
-		r->claimed = true;
-	}
+	bitmap_zero(r->mapped, r->pages);
+	r->node0_homes = 0;
+}
+static int stage_table(struct ram *r, u64 ptr)
+{
+	u32 *slots, begin, i;
+
+	slots = vmemdup_user(u64_to_user_ptr(ptr), array_size(r->pages, sizeof(*slots)));
+	if (IS_ERR(slots)) return PTR_ERR(slots);
+	cancel_stage(r);
+	swap(r->slot, slots);
 	kvfree(slots);
+	mutex_lock(&pool_lock);
+	r->slot_state = SLOTS_PRE;
+	mutex_unlock(&pool_lock);
+	for (begin = 0; begin < r->pages; begin += 512) {
+		mutex_lock(&pool_lock);
+		for (i = begin; i < min(begin + 512, r->pages); i++) {
+			if (r->slot[i] == NONE) continue;
+			if (r->slot[i] >= capacity) {
+				mutex_unlock(&pool_lock);
+				memset(r->slot+i, 0xff, (r->pages-i)*sizeof(u32));
+				cancel_stage(r);
+				return -EINVAL;
+			}
+			__set_bit(i, r->mapped);
+			if (node0(r, i)) r->node0_homes++;
+			if (!book_slot(r, i, false)) __set_bit(i, r->unbooked);
+		}
+		mutex_unlock(&pool_lock);
+		cond_resched();
+	}
+	return 0;
+}
+static int commit_table(struct ram *r, const struct slot_edit *edit, u32 nr, u64 changed)
+{
+	unsigned long i;
+	u32 k;
+	int ret = -EINVAL;
+	if (copy_from_user(r->changed, u64_to_user_ptr(changed), BITS_TO_LONGS(r->pages)*sizeof(long)))
+		return -EFAULT;
+	/* Release old predictions before taking new ones (two pages can swap). */
+	mutex_lock(&pool_lock);
+	for (k = 0; k < nr; k++) {
+		i = edit[k].page;
+		if (i >= r->pages || (k && i <= edit[k-1].page) ||
+		    (edit[k].slot != NONE && edit[k].slot >= capacity)) goto out;
+		if (r->slot[i] != NONE) {
+			unbook(r, i);
+			__clear_bit(i, r->mapped);
+			if (node0(r, i)) r->node0_homes--;
+		}
+		r->slot[i] = edit[k].slot;
+		if (r->slot[i] != NONE) {
+			__set_bit(i, r->mapped);
+			__set_bit(i, r->unbooked);
+			if (node0(r, i)) r->node0_homes++;
+		}
+	}
+	for_each_set_bit(i, r->unbooked, r->pages) {
+		if (!book_slot(r, i, true)) goto out;
+		__clear_bit(i, r->unbooked);
+	}
+	busy_count += r->held;
+	r->slot_state = SLOTS_LIVE;
+	r->claimed = true;
+	ret = 0;
+out:
+	mutex_unlock(&pool_lock);
+	if (ret) cancel_stage(r);
 	return ret;
 }
+
 static int acquire_homes(struct ram *r)
 {
 	int ret = maintain_homes(r, r->changed, true);
@@ -571,8 +706,10 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 		ret = r->dram_count;
 		break;
 	case USAGE:
-		for (i = 0; i < r->pages; i++)
-			usage[node0(r,i) ? 0 : 1] += r->slot[i] != NONE;
+		if (r->slot_state == SLOTS_LIVE) {
+			usage[0] = r->node0_homes;
+			usage[1] = r->held - r->node0_homes;
+		}
 		usage[2] = READ_ONCE(free_pages_count);
 		usage[3] = r->returned;
 		usage[4] = r->scrub_ns;
@@ -590,6 +727,7 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 		bitmap_or(r->changed, r->changed, r->cached, r->pages);
 		if (r->pre_active) bitmap_or(r->late, r->late, r->cached, r->pages);
 		bitmap_zero(r->cached, r->pages);
+		if (r->sealed) r->final_wb = true;
 		break;
 	case PRELOG:
 		if (r->frozen || r->stopped || !r->copied || r->copying) { ret = -EBUSY; break; }
@@ -599,8 +737,25 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 			ret = -EFAULT; break;
 		}
 		bitmap_zero(r->late, r->pages);
+		bitmap_zero(r->remapped, r->pages);
 		r->pre_active = true;
 		break;
+	case DELTA_TABLE: {
+		u64 q[3];
+		unsigned long start, end;
+		size_t bytes = BITS_TO_LONGS(r->pages)*sizeof(long);
+		if (!r->sealed || r->frozen || !r->pre_active || !r->final_wb) {
+			ret = -EBUSY; break;
+		}
+		if (copy_from_user(q, (void __user *)arg, sizeof(q)) ||
+		    copy_to_user(u64_to_user_ptr(q[1]), r->changed, bytes) ||
+		    copy_to_user(u64_to_user_ptr(q[2]), r->remapped, bytes)) { ret = -EFAULT; break; }
+		ret = r->node0_homes;
+		for_each_set_bitrange(start, end, r->remapped, r->pages)
+			if (copy_to_user((u32 __user *)u64_to_user_ptr(q[0])+start, r->slot+start,
+					 (end-start)*sizeof(u32))) { ret = -EFAULT; break; }
+		break;
+	}
 	case LATE:
 		if (!r->sealed || r->frozen || !r->pre_active) { ret = -EBUSY; break; }
 		if (copy_to_user((void __user *)arg, r->late, BITS_TO_LONGS(r->pages)*sizeof(long)))
@@ -632,8 +787,20 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 	}
 	case REVOKE:
 		if (r->frozen || r->copying || !r->copied || r->stopped) { ret = -EBUSY; break; }
+		if (arg && copy_to_user((void __user *)arg, r->local_chunks,
+					BITS_TO_LONGS(r->n0pages/512)*sizeof(long))) { ret = -EFAULT; break; }
 		r->stopped = true;
-		unmap_mapping_range(f->f_mapping, (loff_t)r->n0<<PAGE_SHIFT, (loff_t)r->n0pages<<PAGE_SHIFT, 1);
+		if (arg) {
+			unsigned long start, end;
+			/* CXL-backed chunks have the same lifetime as node 1. DETACH
+			 * still revokes every remaining alias before marker release. */
+			for_each_set_bitrange(start, end, r->local_chunks, r->n0pages/512)
+				unmap_mapping_range(f->f_mapping, (loff_t)(r->n0 + start*512)<<PAGE_SHIFT,
+						    (loff_t)(end-start)*SZ_2M, 1);
+		} else {
+			unmap_mapping_range(f->f_mapping, (loff_t)r->n0<<PAGE_SHIFT,
+					    (loff_t)r->n0pages<<PAGE_SHIFT, 1);
+		}
 		break;
 	case PRECOPY:
 	case FINISH:
@@ -654,6 +821,7 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 		r->plan_count = 0;
 		if (r->stopped) {
 			r->sealed = true;
+			r->final_wb = false;
 			drop_dram(r);
 			bitmap_zero(r->local_chunks, r->n0pages/512);
 		}
@@ -677,28 +845,40 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 		if (op == DETACH) {
 			mutex_lock(&pool_lock);
 			release_reservation(r);
+			/* All aliases are revoked. Retire this file's entire set in
+			 * one operation. Neither retirement nor lazy tag removal
+			 * ever adds a transferred home to the local free interval. */
+			busy_count -= r->held;
+			r->slot_state = SLOTS_RETIRED;
 			mutex_unlock(&pool_lock);
-			/* Detached slots never enter the local free map. Other VM
-			 * faults can proceed between 2 MiB chunks of this table. */
-			for (begin = 0; begin < r->pages; begin += 512) {
-				u32 end = min_t(u32, r->pages, begin + 512);
-				mutex_lock(&pool_lock);
-				for (i = begin; i < end; i++)
-					if (r->slot[i] != NONE) {
-						__clear_bit(r->slot[i],busy);
-						r->slot[i] = NONE;
-					}
-				mutex_unlock(&pool_lock);
-				cond_resched();
-			}
 		} else {
 			give_back(r, 0, r->pages);
 		}
 		break;
+	case STAGE_TABLE:
+		if (!r->frozen || r->claimed) { ret = -EBUSY; break; }
+		ret = stage_table(r, arg);
+		break;
+	case IMPORT_DELTA: {
+		struct slot_edit *edits;
+		u64 q[3];
+		if (!r->frozen || r->claimed || r->slot_state != SLOTS_PRE) { ret = -EBUSY; break; }
+		if (copy_from_user(q, (void __user *)arg, sizeof(q))) { ret = -EFAULT; break; }
+		if (q[1] > r->pages) { ret = -EINVAL; break; }
+		edits = NULL;
+		if (q[1]) {
+			edits = vmemdup_user(u64_to_user_ptr(q[0]), q[1] * sizeof(*edits));
+			if (IS_ERR(edits)) { ret = PTR_ERR(edits); break; }
+		}
+		ret = commit_table(r, edits, q[1], q[2]);
+		kvfree(edits);
+		break;
+	}
 	case IMPORT:
 		if (!r->frozen || r->claimed) { ret = -EBUSY; break; }
 		if (copy_from_user(&t, (void __user *)arg, sizeof(t))) { ret = -EFAULT; break; }
-		ret = import_table(r, &t);
+		ret = stage_table(r, t.slots);
+		if (!ret) ret = commit_table(r, NULL, 0, t.changed);
 		break;
 	case ACQUIRE:
 		if (!r->frozen || !r->claimed) { ret = -EBUSY; break; }
@@ -739,10 +919,17 @@ static int release(struct inode *inode, struct file *f)
 	mutex_lock(&pool_lock);
 	release_reservation(r);
 	mutex_unlock(&pool_lock);
-	if (r->slot && r->changed && r->cached)
+	if (r->slot_state != SLOTS_LIVE) cancel_stage(r);
+	else if (r->slot && r->mapped && r->changed && r->cached)
 		give_back(r, 0, r->pages);
 	if (r->dram) drop_dram(r);
+	mutex_lock(&pool_lock);
+	if (r->id) idr_remove(&ram_ids, r->id);
+	mutex_unlock(&pool_lock);
 	kvfree(r->plan);
+	bitmap_free(r->mapped);
+	bitmap_free(r->unbooked);
+	bitmap_free(r->remapped);
 	bitmap_free(r->local_dirty);
 	bitmap_free(r->cached);
 	bitmap_free(r->changed);
@@ -785,8 +972,16 @@ static int transfer_free(unsigned int op, void __user *arg)
 		bitmap_clear(virgin, start, pages);
 		free_pages_count -= pages;
 	} else {
-		if (start > capacity-pages || find_next_bit(available, capacity, start) < start+pages ||
-		    find_next_bit(busy, capacity, start) < start+pages) { ret = -EINVAL; goto out; }
+		unsigned long s;
+		if (start > capacity-pages || find_next_bit(available, capacity, start) < start+pages) {
+			ret = -EINVAL; goto out;
+		}
+		for (s = find_next_bit(busy, start+pages, start); s < start+pages;
+		     s = find_next_bit(busy, start+pages, s+1)) {
+			struct ram *r = prediction(s);
+			if (!r) { ret = -EINVAL; goto out; }
+			displace(r, s);
+		}
 		/* First use on the new host performs the normal zero and flush. */
 		bitmap_set(virgin, start, pages);
 		bitmap_set(available, start, pages);
@@ -809,7 +1004,7 @@ static long create(struct file *ctl, unsigned int op, unsigned long arg)
 		mutex_lock(&pool_lock);
 		sample[0] = free_pages_count;
 		sample[1] = reserved;
-		sample[2] = bitmap_weight(busy, capacity);
+		sample[2] = busy_count;
 		mutex_unlock(&pool_lock);
 		return copy_to_user((void __user *)arg, sample, sizeof(sample)) ? -EFAULT : 0;
 	}
@@ -846,7 +1041,15 @@ static long create(struct file *ctl, unsigned int op, unsigned long arg)
 	r->cached = bitmap_zalloc(r->pages, GFP_KERNEL);
 	r->changed = bitmap_zalloc(r->pages, GFP_KERNEL);
 	r->late = bitmap_zalloc(r->pages, GFP_KERNEL);
-	if (!r->slot || !r->dram || !r->local_chunks || !r->local_dirty || !r->cached || !r->changed || !r->late) { fput(f); return -ENOMEM; }
+	r->remapped = bitmap_zalloc(r->pages, GFP_KERNEL);
+	r->unbooked = bitmap_zalloc(r->pages, GFP_KERNEL);
+	r->mapped = bitmap_zalloc(r->pages, GFP_KERNEL);
+	if (!r->remapped || !r->unbooked || !r->mapped || !r->slot || !r->dram || !r->local_chunks || !r->local_dirty || !r->cached || !r->changed || !r->late) { fput(f); return -ENOMEM; }
+	mutex_lock(&pool_lock);
+	fd = idr_alloc(&ram_ids, r, 1, 0, GFP_KERNEL);
+	if (fd > 0) r->id = fd;
+	mutex_unlock(&pool_lock);
+	if (fd < 0) { fput(f); return fd; }
 	bitmap_fill(r->local_chunks,r->n0pages/512);
 	fd = get_unused_fd_flags(O_CLOEXEC);
 	if (fd < 0) { fput(f); return fd; }
@@ -884,7 +1087,8 @@ static int __init pool_init(void)
 	available=bitmap_zalloc(capacity,GFP_KERNEL);
 	busy=bitmap_zalloc(capacity,GFP_KERNEL);
 	virgin=bitmap_zalloc(capacity,GFP_KERNEL);
-	if (!available || !busy || !virgin) { ret=-ENOMEM; goto fail; }
+	booking=kvcalloc(capacity, sizeof(*booking), GFP_KERNEL);
+	if (!booking || !available || !busy || !virgin) { ret=-ENOMEM; goto fail; }
 	bitmap_set(available,first,count);
 	bitmap_set(virgin,first,count);
 	start_scrub();
@@ -893,14 +1097,15 @@ static int __init pool_init(void)
 	if (!ret) return 0;
 fail:
 	stop_scrub();
-	bitmap_free(virgin); bitmap_free(available); bitmap_free(busy); put_maps();
+	kvfree(booking); bitmap_free(virgin); bitmap_free(available); bitmap_free(busy); put_maps();
 	return ret;
 }
 static void __exit pool_exit(void)
 {
 	misc_deregister(&device);
 	stop_scrub();
-	bitmap_free(virgin); bitmap_free(available); bitmap_free(busy); put_maps();
+	idr_destroy(&ram_ids);
+	kvfree(booking); bitmap_free(virgin); bitmap_free(available); bitmap_free(busy); put_maps();
 }
 module_init(pool_init);
 module_exit(pool_exit);

@@ -102,7 +102,7 @@ struct Guest {
     string id_json;
     struct vm memory{};
     std::vector<Region> regions;
-    int listener = -1, drain_client = -1;
+    int listener = -1, drain_client = -1, gate = -1;
     bool draining = false;
     u64 deadline = 0, drain_cpu = 0;
     std::deque<Stream *> queue;
@@ -120,7 +120,18 @@ struct Guest {
         }
         have_writes = true;
     }
+    bool accepting() {
+        if (gate < 0) return true;
+        uint64_t value;
+        ssize_t n;
+        do { n = read(gate, &value, sizeof(value)); } while (n < 0 && errno == EINTR);
+        if (n != sizeof(value)) return false;
+        close(gate);
+        gate = -1;
+        return true;
+    }
     ~Guest() {
+        if (gate >= 0) close(gate);
         for (unsigned i = 0; i < memory.nmap; ++i) {
             auto &m = memory.maps[i];
             munmap(m.ptr, m.len);
@@ -274,7 +285,13 @@ class Server {
         g->memory.id_json = g->id_json.c_str();
         for (const auto &m : maps) register_map(*g, m.as_object(), c.fds, guests);
         if (auto sparse = request.if_contains("e2pool"); sparse && sparse->as_bool()) {
-            check(c.fds.size()==1, "sparse VM needs one RAM file");
+            bool parked = request.if_contains("parked") && request.at("parked").as_bool();
+            check(c.fds.size() == (parked ? 2U : 1U), "sparse RAM and optional activation fd");
+            if (parked) {
+                check((fcntl(c.fds[1], F_GETFL) & O_NONBLOCK) != 0, "activation fd must be nonblocking");
+                g->gate = fcntl(c.fds[1], F_DUPFD_CLOEXEC, 0);
+                syscheck(g->gate >= 0, "dup activation fd");
+            }
             struct stat st{};
             syscheck(fstat(c.fds[0], &st)==0, "stat sparse RAM");
             g->written.resize((st.st_size/PVCP_PAGE+63)/64);
@@ -333,7 +350,7 @@ class Server {
                 for (const auto &kv : guests)
                     if (kv.second->listener == listen_fd && kv.second->memory.cid == cid) g = kv.second.get();
             }
-            if (!g || g->draining || stopping) { close(fd); return; }
+            if (!g || g->draining || stopping || !g->accepting()) { close(fd); return; }
             streams.try_emplace(fd,fd,*g);
         }
         watch(fd,EPOLL_CTL_ADD,EPOLLIN);

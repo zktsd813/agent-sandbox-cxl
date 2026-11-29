@@ -30,6 +30,7 @@ class ArrivalOptions(unittest.TestCase):
                                           sparse=False, bundle=directory)
             worker.fd = None
             worker.rootfs = None
+            worker.sparse_dram = False
             worker.directory = directory
             worker.api_sock = directory / "api.sock"
             with patch.dict(os.environ, dict(OPTIONS, FC_EPT_PHYS="unrelated")), \

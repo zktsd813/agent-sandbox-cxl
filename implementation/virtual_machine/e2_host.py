@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import resource
 import select
+import secrets
 import signal
 import socket
 import struct
@@ -21,21 +22,38 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
-from metal import api
+from metal import api, exact
 
 def normal_priority():
     # Children of the high-priority agent run at the default priority.
     os.setpriority(os.PRIO_PROCESS,0,0)
 
-def realtime(pid, on):
-    # Only for the stopped hand-off window: the VMM and vCPU threads of this
-    # VM preempt other VMs' vCPUs so the stop is not spent in run queues.
-    policy,param=(os.SCHED_FIFO,os.sched_param(1)) if on else (os.SCHED_OTHER,os.sched_param(0))
-    for task in Path(f'/proc/{pid}/task').iterdir():
-        try:
-            os.sched_setscheduler(int(task.name),policy,param)
-        except (ProcessLookupError,FileNotFoundError):
-            pass
+@contextmanager
+def realtime(pid):
+    boosted = []
+    try:
+        for tid in os.listdir(f'/proc/{pid}/task'):
+            try:
+                os.sched_setscheduler(int(tid), os.SCHED_FIFO, os.sched_param(1))
+                boosted.append(int(tid))
+            except ProcessLookupError:
+                pass
+        yield
+    finally:
+        for tid in boosted:
+            try:
+                os.sched_setscheduler(tid, os.SCHED_OTHER, os.sched_param(0))
+            except ProcessLookupError:
+                pass
+
+
+PACKET_LIMIT = 1 << 20
+
+def packet_size(size):
+    if not 0 < size < PACKET_LIMIT:
+        raise ValueError(f'invalid hand-off packet length {size}')
+    return size
+
 
 MIB = 1 << 20
 PAGE = 4096
@@ -182,6 +200,8 @@ class Worker:
         self.proc = None
         self.fd = None if legacy or self.tier == 'dram' else memory(self.mib*256, self.n0*256, host.method == 2, host.sparse)
         self.cid = ident + 30
+        self.resident = None
+        self.listener = None
         self.phases = []
         self.seq = 0
         self.pos = 0
@@ -212,7 +232,8 @@ class Worker:
             ept = meta_devices[lane]
             ept_offset = offset_mib * MIB
             data_phys, ept_phys = h.geometry(ept)
-            env.update(FC_EPT_ADOPT='1',FC_NONCOHERENT='1',FC_DIRTY_LEDGER='1',
+            env.update(FC_RESIDENT_NATIVE='1', FC_RESIDENT_SOCK=str(self.short/'resident.sock'),
+                       FC_E2_SEPARATE_DAEMON=str(int(h.separate_daemon)), FC_EPT_ADOPT='1',FC_NONCOHERENT='1',FC_DIRTY_LEDGER='1',
                        FC_NONCOHERENT_NODE='1' if self.role == 'A' else '2',
                        FC_EPT_DEVICE=ept,FC_EPT_OFFSET=str(ept_offset),
                        FC_EPT_PHYS=str(ept_phys+ept_offset),FC_EPT_DATA_BASE=str(data_phys),
@@ -254,6 +275,12 @@ class Worker:
             api(self.directory,'/vsock','PUT',dict(guest_cid=self.cid,uds_path=str(self.vsock)))
         self.action('InstanceStart')
         ready = self.wait('FC_DRAM ' if self.tier=='dram' else 'FC_LEGACY ' if self.fd is None else 'E2_READY ',120)
+        if 'FC_RESIDENT_SOCK' in env:
+            path = Path(env['FC_RESIDENT_SOCK'])
+            wait_socket(self.proc, path)
+            self.resident = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.resident.settimeout(180)
+            self.resident.connect(str(path))
         if h.tuned and self.fd is not None and not standby:
             rpc(h.control, dict(op='headroom', vm=self.vm, node=1, pages=2048))
         self.schedstat = dict.fromkeys(Path(f"/proc/{self.proc.pid}/task").glob("*/schedstat"),0)
@@ -335,8 +362,94 @@ class Worker:
                 until(end)
         raise RuntimeError(f'promotion did not finish: {path}')
 
+    def export_packet(self):
+        self.resident.sendall(b'\x09')
+        status, size = struct.unpack('<QQ', exact(self.resident, 16))
+        if status:
+            raise RuntimeError(f'resident export failed: {status}')
+        return exact(self.resident, packet_size(size))
+
+    def import_packet(self, data):
+        self.resident.sendall(struct.pack('<BI', 10, packet_size(len(data))) + data)
+        status, _ = struct.unpack('<QQ', exact(self.resident, 16))
+        if status:
+            raise RuntimeError(f'resident import failed: {status}')
+
+    def retire_async(self):
+        def retire():
+            try:
+                self.action('EptAdoptRetire')
+            except Exception as err:
+                print(f'{self.vm}/{self.role} retire failed: {err}',file=sys.stderr,flush=True)
+        threading.Thread(target=retire,name=f'retire-{self.vm}',daemon=True).start()
+
+    def listen_for_packet(self, address):
+        if self.listener is not None:
+            raise RuntimeError('hand-off listener already armed')
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            listener.bind((address, 0))
+            listener.listen(1)
+            listener.settimeout(15)
+            self.listener = listener
+            self.ticket = secrets.token_bytes(32)
+            return dict(address=listener.getsockname(), ticket=self.ticket.hex())
+        except BaseException:
+            listener.close()
+            raise
+
+    def receive_from_peer(self):
+        # One endpoint and ticket per VM epoch, exchanged over controller RPC.
+        with self.listener as listener:
+            try:
+                conn, _ = listener.accept()
+            finally:
+                self.listener = None
+        with conn:
+            conn.settimeout(180)
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.sendall(b'R')  # Exclude accept/dispatch queuing from the clock bracket.
+            ticket = exact(conn, 16)
+            arrived = time.monotonic_ns()
+            if not secrets.compare_digest(ticket, self.ticket[:16]):
+                raise ValueError('unexpected hand-off sender')
+            with realtime(self.proc.pid):
+                ready = time.monotonic_ns()
+                conn.sendall(self.ticket[16:] + struct.pack('!QQ', arrived, ready))
+                size, = struct.unpack('!I', exact(conn, 4))
+                packet = exact(conn, packet_size(size))
+                received = time.monotonic_ns()
+                self.import_packet(packet)
+                imported = time.monotonic_ns()
+        return dict(received_ns=received, import_reply_ns=imported)
+
+    def send_to_peer(self, endpoint):
+        ticket = bytes.fromhex(endpoint['ticket'])
+        with socket.create_connection(endpoint['address'], timeout=15) as conn:
+            conn.settimeout(180)
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if exact(conn, 1) != b'R':
+                raise ValueError('invalid hand-off greeting')
+            sent = time.monotonic_ns()
+            conn.sendall(ticket[:16])
+            reply = exact(conn, 32)
+            ack = time.monotonic_ns()
+            if not secrets.compare_digest(reply[:16], ticket[16:]):
+                raise ValueError('unexpected hand-off receiver')
+            arrived, ready = struct.unpack('!QQ', reply[16:])
+            with realtime(self.proc.pid):
+                export_begin = time.monotonic_ns()
+                packet = self.export_packet()
+                sending = time.monotonic_ns()
+                conn.sendall(struct.pack('!I', len(packet)) + packet)
+        self.retire_async()
+        # Bounds on destination CLOCK_MONOTONIC minus source CLOCK_MONOTONIC.
+        return dict(export_begin_ns=export_begin, sending_ns=sending, offset_low_ns=ready-ack, offset_high_ns=arrived-sent)
+
     def close(self):
         with ExitStack() as close:
+            if self.listener is not None: close.callback(self.listener.close)
+            if self.resident is not None: close.callback(self.resident.close)
             if self.fd is not None: close.callback(os.close,self.fd)
             if self.proc:
                 close.callback(self.proc.stdin.close)
@@ -544,31 +657,23 @@ class Host:
                 raise RuntimeError('guest hand-off bitmap failed')
             (w.directory/'bitmap.json').write_text(json.dumps(descriptor))
             return descriptor
+        if op == 'listen':
+            return w.listen_for_packet(args['address'])
+        if op == 'send_to_peer':
+            return w.send_to_peer(args['endpoint'])
         if op == 'send':
-            realtime(w.proc.pid,True)
-            try:
-                w.action('EptAdoptExport')
-                data = (w.directory/'packet').read_bytes()
-            finally:
-                realtime(w.proc.pid,False)
-            # Retiring the source worker (irqfd/ioeventfd teardown) waits on
-            # KVM SRCU grace periods. It is off the stopped path: the FC API
-            # serializes it before any later request to this worker.
-            def retire():
-                try:
-                    w.action('EptAdoptRetire')
-                except Exception as err:
-                    print(f'{w.vm}/{w.role} retire failed: {err}',file=sys.stderr,flush=True)
-            threading.Thread(target=retire,name=f'retire-{w.vm}',daemon=True).start()
+            with realtime(w.proc.pid):
+                data = w.export_packet()
+            w.retire_async()
             return base64.b64encode(data).decode()
-        if op == 'receive':
-            (w.directory/'packet').write_bytes(base64.b64decode(args['packet'],validate=True))
-            w.import_offset=(w.directory/'fc.log').stat().st_size
-            realtime(w.proc.pid,True)
-            try:
-                result = w.action('EptAdoptImport')
-            finally:
-                realtime(w.proc.pid,False)
+        if op in ('receive', 'receive_from_peer'):
+            if op == 'receive':
+                data = base64.b64decode(args['packet'], validate=True)
+                with realtime(w.proc.pid):
+                    w.import_packet(data)
+                result = dict(status=204)
+            else:
+                result = w.receive_from_peer()
             if self.tuned:
                 rpc(self.control, dict(op='headroom', vm=w.vm, node=1, pages=2048))
             return result
@@ -588,6 +693,7 @@ def serve():
     # dispatch path, so it must not queue behind the VMs' vCPUs.
     os.setpriority(os.PRIO_PROCESS,0,-20)
     p=argparse.ArgumentParser()
+    p.add_argument('--separate-daemon', action='store_true')
     p.add_argument('--dram-overcommit',action='store_true')
     p.add_argument('--memory',choices=('dram','e2'),default='e2')
     p.add_argument('--promote-after-handoff',action='store_true',

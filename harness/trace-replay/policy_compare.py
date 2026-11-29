@@ -37,6 +37,7 @@ def phase_table(run):
     epoch_receipts=bool(completed) or 'memory' in run['res']
     outside_fc = defaultdict(int)
     pages = defaultdict(list)
+    export_work = defaultdict(list)
     def add(group, side, name, hop, wall, cpu):
         pair = samples[group, side, name][hop]
         pair[0] += wall
@@ -61,6 +62,9 @@ def phase_table(run):
                     edges[hop][kind]=d
                     for field in ('recopied_pages','wb_pages','logged_pages','inv_pages','dsa_pages'):
                         if field in d: pages[field].append(d[field])
+                    if kind == 'E2_EXPORT':
+                        for field in ('local_chunks', 'table_bytes', 'remap_bitmap_bytes', 'packet_bytes'):
+                            if field in d: export_work[field].append(d[field])
                 elif kind == 'E2_PRECOPY':
                     for field in ('copied_pages','wb_pages','dsa_pages'):
                         if field in d: pages['precopy_'+field].append(d[field])
@@ -69,12 +73,36 @@ def phase_table(run):
     for (side,op,hop),cpu in outside_fc.items():
         if hop in samples['host RPC',side,op]: samples['host RPC',side,op][hop][1]+=cpu
     stops=[]
+    direct_stops=[]
     for h in run['hand']:
         if 'rpc_ns' not in h: continue
         hop = h['vm'], h['epoch']
         local = [samples['host RPC',side,name].get(hop) for side,name in
                  [('source','export'),('dest','import')]]
-        if all(local):
+        if all(local) and 'direct_link' in h:
+            e=edges[hop]
+            wire=h['direct_link']
+            if 'paused_ns' not in e.get('E2_EXPORT', {}) or 'resume_request_ns' not in e.get('E2_IMPORT', {}):
+                continue
+            x,y=e['E2_EXPORT'],e['E2_IMPORT']
+            before=wire['sending_ns']-x['paused_ns']
+            after=y['resume_request_ns']-wire['received_ns']
+            span=wire['received_ns']-wire['sending_ns']
+            low=max(0,span-wire['offset_high_ns'])
+            high=span-wire['offset_low_ns']
+            add('host detail','source','resident_export',hop,wire['sending_ns']-wire['export_begin_ns'],0)
+            add('host detail','dest','resident_import',hop,wire['import_reply_ns']-wire['received_ns'],0)
+            if 'packet_ready_ns' in x:
+                add('host detail','source','export_tail_to_send',hop,wire['sending_ns']-x['packet_ready_ns'],0)
+            if 'import_start_ns' in y:
+                add('host detail','dest','packet_to_fc_import',hop,y['import_start_ns']-wire['received_ns'],0)
+            add('transport','source','pause_to_packet',hop,before,0)
+            add('transport','link','clock_probe_rtt',hop,wire['offset_high_ns']-wire['offset_low_ns'],0)
+            add('transport','link','packet_low',hop,low,h['rpc_controller_cpu_ns'])
+            add('transport','link','packet_high',hop,high,0)
+            add('transport','dest','packet_to_resume_request',hop,after,0)
+            direct_stops.append(((before+low+after)/1e6,(before+high+after)/1e6))
+        elif all(local):
             add('transport','A','rpc_outside_host',hop,h['rpc_ns']-sum(v[0] for v in local),
                 h['rpc_controller_cpu_ns'])
             e=edges[hop]
@@ -91,6 +119,17 @@ def phase_table(run):
         print('  hand-off pages                   median          sum')
         for field,values in pages.items():
             print(f'  {field:27} {st.median(values):10.1f} {sum(values):12d}')
+    if export_work:
+        print('  export work                      median          sum')
+        for field,values in export_work.items():
+            print(f'  {field:27} {st.median(values):10.1f} {sum(values):12d}')
+    if direct_stops:
+        lo,hi=zip(*direct_stops)
+        print(f'  VM paused to resume request ms ({len(lo)} direct hops, clock bounds)')
+        for label,fn in [('median',st.median),('mean',st.mean),
+                         ('p95',lambda v: sorted(v)[(95*len(v)+99)//100-1]),
+                         ('p99',lambda v: sorted(v)[(99*len(v)+99)//100-1])]:
+            print(f'    {label}: [{fn(lo):.3f}, {fn(hi):.3f}]')
     if stops:
         lo,hi=zip(*stops)
         print(f'  VM stop bounds ms: median [{st.median(lo):.3f}, {st.median(hi):.3f}], sum [{sum(lo):.3f}, {sum(hi):.3f}]')
