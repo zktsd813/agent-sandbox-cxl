@@ -4494,7 +4494,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/e2_handoff.rs
-@@ -0,0 +1,571 @@
+@@ -0,0 +1,609 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! The sparse RAM file owns all guest and daemon aliases. Its slot table travels
 +//! in the VM's private metadata extent. The small semantic packet names the table.
@@ -4600,12 +4600,9 @@
 +fn meta() -> io::Result<&'static crate::cxl_ram::View> {
 +    static META: OnceLock<crate::cxl_ram::View> = OnceLock::new();
 +    if let Some(v) = META.get() {return Ok(v);}
-+    // Both layouts fit the same 80 MiB slot. The wide table takes 16 MiB
-+    // plus its marker page and space for the per-epoch write logs.
 +    let wide = number("FC_EPT_DATA_BYTES")? > 8 << 30;
-+    let skip = if wide {32} else {52}; // FC_E2_META_OFFSET is slot base + 16 MiB
-+    let size = (64 - skip) << 20;
-+    let offset = number("FC_E2_META_OFFSET")?.checked_add(skip << 20).ok_or_else(||invalid("metadata overflow"))?;
++    let compact = std::env::var("FC_E2_COMPACT_META").as_deref() == Ok("1");
++    let (offset,size) = table_region(number("FC_E2_META_OFFSET")?,wide,compact)?;
 +    let (_,dev_size) = crate::cxl_ram::dax_device_geometry(&device())?;
 +    if offset % 4096 != 0 || offset.checked_add(size).is_none_or(|end|end>dev_size) {
 +        return Err(invalid("sparse metadata outside EPT device"));
@@ -4616,6 +4613,13 @@
 +    if ptr == libc::MAP_FAILED {return Err(io::Error::last_os_error());}
 +    let _ = META.set(crate::cxl_ram::View{ptr,bytes:size as usize});
 +    Ok(META.get().unwrap())
++}
++// FC_E2_META_OFFSET is the slot base + 16 MiB. Wide EPTs occupy 48 MiB.
++fn table_region(meta_offset: u64, wide: bool, compact: bool) -> io::Result<(u64,u64)> {
++    let skip = if wide {32} else if compact {0} else {52};
++    let size = (if wide {32} else {12}) << 20;
++    let start = meta_offset.checked_add(skip << 20).ok_or_else(||invalid("metadata overflow"))?;
++    Ok((start,size))
 +}
 +fn marker() -> io::Result<[u64;8]> {
 +    let p=meta()?.ptr.cast::<u64>();
@@ -5010,6 +5014,40 @@
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++    #[test]
++    fn bundle_compact_tables_stay_inside_each_slot() {
++        use std::os::unix::fs::FileExt;
++        let file = vmm_sys_util::tempfile::TempFile::new().unwrap().into_file();
++        file.set_len(2048 << 20).unwrap();
++        for (base, ram, slot, ept) in [(0u64,8192,32,16), (32,16384,80,48), (112,2048,32,16)] {
++            let end = (base + slot) << 20;
++            let (offset,size) = table_region((base+16)<<20, ram>8192, true).unwrap();
++            assert_eq!(offset, (base+ept)<<20);
++            assert!(offset + size <= end);
++            file.write_all_at(&[0x5a], offset-1).unwrap();
++            file.write_all_at(&[0xa5], end).unwrap();
++            let ptr = unsafe {libc::mmap(std::ptr::null_mut(),size as usize,libc::PROT_READ|libc::PROT_WRITE,
++                libc::MAP_SHARED,file.as_raw_fd(),offset as libc::off_t)};
++            assert_ne!(ptr,libc::MAP_FAILED);
++            let view = crate::cxl_ram::View {ptr,bytes:size as usize};
++            let pages = ram*256;
++            unsafe {ptr.cast::<u64>().write_volatile(MAGIC);}
++            let tail = unsafe {ptr.cast::<u8>().add(4096).cast::<u32>().add(pages-1)};
++            unsafe {tail.write_volatile(91);}
++            for epoch in 0..LOG_DEPTH {
++                let (record,words) = log_record(&view,epoch,pages).unwrap();
++                unsafe {record.add(8+words-1).write_volatile(epoch);}
++            }
++            assert_eq!(unsafe {tail.read_volatile()},91);
++            drop(view);
++            for (position,want) in [(offset-1,0x5a),(end,0xa5)] {
++                let mut byte=[0];
++                file.read_exact_at(&mut byte,position).unwrap();
++                assert_eq!(byte,[want]);
++            }
++        }
++        assert_eq!(table_region(16<<20,false,false).unwrap(), (68<<20,12<<20));
++    }
 +    #[test]
 +    fn tier_ranges_skip_mmio_and_unrequested_chunks() {
 +        assert_eq!(tier_runs([1534,1535,1536,1538,1539]),[1534..1536,2048..2049,2050..2052]);
@@ -7979,7 +8017,7 @@
      create(
          regions,
          libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | huge_pages.mmap_flags(),
-@@ -1287,6 +1417,30 @@
+@@ -1287,6 +1417,44 @@
      use crate::vstate::memory::test_utils::into_region_ext;
 
      #[test]
@@ -8004,6 +8042,20 @@
 +            }
 +            assert_eq!(dense,bytes);
 +        }
++    }
++
++    #[test]
++    fn e2_swe_memslots_dram_memfd_is_lazy() {
++        let bytes = 16usize << 30;
++        let r = memfd_backed(&crate::arch::arch_memory_regions(bytes),false,HugePageConfig::None).unwrap();
++        let file = r[0].file_offset().unwrap().file();
++        assert_eq!(file.metadata().unwrap().len(),bytes as u64);
++        assert_eq!(file.metadata().unwrap().blocks(),0);
++        for region in &r {
++            region.write_slice(&[1],MemoryRegionAddress(region.len()-1)).unwrap();
++        }
++        let touched = file.metadata().unwrap().blocks()*512;
++        assert!(touched >= 4096 && touched <= (4<<20));
 +    }
 +
 +    #[test]
@@ -9027,3 +9079,14 @@
              },
              SerialOut::new(SerialOutInner::Stdout(std::io::stdout()), None),
          ),
+--- a/src/vmm/src/resources.rs
++++ b/src/vmm/src/resources.rs
+@@ -500,7 +500,7 @@
+         // because that would require running a backend process. If in the future we converge to
+         // a single way of backing guest memory for vhost-user and non-vhost-user cases,
+         // that would not be worth the effort.
+-        if vhost_user_device_used {
++        if vhost_user_device_used || std::env::var("FC_DRAM_MEMFD").as_deref() == Ok("1") {
+             memory::memfd_backed(
+                 regions,
+                 self.machine_config.track_dirty_pages,

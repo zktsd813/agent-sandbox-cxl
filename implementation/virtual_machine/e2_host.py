@@ -246,6 +246,7 @@ class Worker:
     def __init__(self, host, ident, role, shape, legacy=False):
         self.mib, self.n0, self.rootfs = shape["mib"], shape["n0"], shape.get("rootfs")
         self.vcpus = shape.get("vcpus", 2)
+        self.meta_slot = shape.get("meta_slot")
         self.host = host
         self.role = role
         self.vm = f'vm-{ident}'
@@ -272,10 +273,21 @@ class Worker:
                    FC_POOL_VM_ID=self.vm, FC_E2_METHOD=str(h.method), FC_E2_CID=str(self.cid),
                    FC_E2_VSOCK=str(self.vsock), FC_E2_CONTROL=str(h.control),
                    FC_E2_STANDBY=str(int(standby)), FC_DAX_FIXED_HVA='0x400000000000')
+        if h.memory == 'dram' and h.dram_overcommit:
+            env['FC_DRAM_MEMFD'] = '1'
         if h.sparse:
             meta_devices=h.ept.split(',')
-            ept=meta_devices[ident%len(meta_devices)]
-            ept_offset=(ident//len(meta_devices))*80*MIB
+            if self.meta_slot is None:
+                lane = ident % len(meta_devices)
+                offset_mib = (ident // len(meta_devices)) * 80
+            else:
+                lane, offset_mib, size = self.meta_slot
+                if not (0 <= lane < len(meta_devices) and offset_mib >= 0 and offset_mib % 16 == 0
+                        and size == (80 if self.mib > 8192 else 32) and offset_mib + size <= 2048):
+                    raise ValueError(f'invalid private metadata extent: {self.meta_slot}')
+                env['FC_E2_COMPACT_META'] = '1'
+            ept = meta_devices[lane]
+            ept_offset = offset_mib * MIB
             data_phys, ept_phys = h.geometry(ept)
             env.update(FC_EPT_ADOPT='1',FC_NONCOHERENT='1',FC_DIRTY_LEDGER='1',
                        FC_NONCOHERENT_NODE='1' if self.role == 'A' else '2',
@@ -530,15 +542,16 @@ class Host:
                     registered=rpc(self.control,{'op':'stats'})['vms']
                     cpu['sync_requests']=sum(v['sync_requests'] for v in registered.values())
                 return cpu
-            rss = anon = hwm = 0
+            rss = anon = shmem = hwm = 0
             for w in self.workers.values():
                 if not w.proc or w.proc.poll() is not None: continue
                 fields = dict(line.split(':',1) for line in Path(f'/proc/{w.proc.pid}/status').read_text().splitlines())
                 rss += int(fields['VmRSS'].split()[0])
                 anon += int(fields['RssAnon'].split()[0])
+                shmem += int(fields['RssShmem'].split()[0])
                 hwm += int(fields['VmHWM'].split()[0])
             info = node0_meminfo()
-            memory = dict(fc_rss_mib=rss/1024,fc_anon_mib=anon/1024,fc_sum_high_water_mib=hwm/1024,
+            memory = dict(fc_rss_mib=rss/1024,fc_anon_mib=anon/1024,fc_shmem_mib=shmem/1024,fc_sum_high_water_mib=hwm/1024,
                           node0_used_mib=(info['MemTotal']-info['MemFree'])/1024)
             if self.sparse:
                 memory['guest_local_dram_mib']=sum(fcntl.ioctl(w.fd,0x4518) for w in self.workers.values())/256
@@ -648,6 +661,7 @@ class Host:
 
 def serve():
     p=argparse.ArgumentParser()
+    p.add_argument('--dram-overcommit',action='store_true')
     p.add_argument('--memory',choices=('dram','e2'),default='e2')
     p.add_argument('--handoff-checks',action='store_true')
     p.add_argument('--bundle',type=Path,required=True)
