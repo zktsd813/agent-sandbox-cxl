@@ -1,11 +1,9 @@
-diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
 --- a/arch/x86/include/asm/kvm_host.h
 +++ b/arch/x86/include/asm/kvm_host.h
 @@ -1246,0 +1247,3 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    struct kvm_ept_adopt_state *ept_adopt;
 +#endif
-diff --git a/arch/x86/kvm/Kconfig b/arch/x86/kvm/Kconfig
 --- a/arch/x86/kvm/Kconfig
 +++ b/arch/x86/kvm/Kconfig
 @@ -65,0 +66,11 @@
@@ -20,7 +18,6 @@ diff --git a/arch/x86/kvm/Kconfig b/arch/x86/kvm/Kconfig
 +      All other KVM allocations remain ordinary host-local memory.
 +      Private laboratory ABI; never enable on production kernels.
 +
-diff --git a/arch/x86/kvm/mmu/mmu.c b/arch/x86/kvm/mmu/mmu.c
 --- a/arch/x86/kvm/mmu/mmu.c
 +++ b/arch/x86/kvm/mmu/mmu.c
 @@ -3674,0 +3675 @@
@@ -40,7 +37,6 @@ diff --git a/arch/x86/kvm/mmu/mmu.c b/arch/x86/kvm/mmu/mmu.c
 +    }
 +}
 +#endif
-diff --git a/arch/x86/kvm/mmu/mmu_internal.h b/arch/x86/kvm/mmu/mmu_internal.h
 --- a/arch/x86/kvm/mmu/mmu_internal.h
 +++ b/arch/x86/kvm/mmu/mmu_internal.h
 @@ -131,0 +132,4 @@
@@ -48,7 +44,6 @@ diff --git a/arch/x86/kvm/mmu/mmu_internal.h b/arch/x86/kvm/mmu/mmu_internal.h
 +    struct kvm_ept_adopt_state *ept_adopt;
 +    struct list_head ept_adopt_link;
 +#endif
-diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 --- a/arch/x86/kvm/mmu/tdp_mmu.c
 +++ b/arch/x86/kvm/mmu/tdp_mmu.c
 @@ -12,0 +13,85 @@
@@ -822,7 +817,6 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    return ret;
 +}
 +#endif
-diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
 @@ -6783,0 +6784,7 @@
@@ -839,8 +833,6 @@ diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 +    if (!kvm_ept_adopt_can_run(vcpu->kvm) && !kvm_run->immediate_exit)
 +        return -EIO;
 +#endif
-diff --git a/include/linux/kvm_dax.h b/include/linux/kvm_dax.h
-new file mode 100644
 --- /dev/null
 +++ b/include/linux/kvm_dax.h
 @@ -0,0 +1,15 @@
@@ -859,13 +851,10 @@ new file mode 100644
 +void kvm_ept_adopt_nested_sync(u64 root);
 +#endif
 +#endif
-diff --git a/include/linux/kvm_host.h b/include/linux/kvm_host.h
 --- a/include/linux/kvm_host.h
 +++ b/include/linux/kvm_host.h
 @@ -40,0 +41 @@
 +#include <linux/kvm_dax.h>
-diff --git a/include/uapi/linux/kvm_dax.h b/include/uapi/linux/kvm_dax.h
-new file mode 100644
 --- /dev/null
 +++ b/include/uapi/linux/kvm_dax.h
 @@ -0,0 +1,31 @@
@@ -900,7 +889,6 @@ new file mode 100644
 +struct kvm_ept_tier { __u64 chunk, dram, flags, local_pt, cxl_pt, eager_pages; };
 +#define KVM_EPT_TIER _IOWR(0xae, 0xfc, struct kvm_ept_tier)
 +#endif
-diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
 --- a/virt/kvm/kvm_main.c
 +++ b/virt/kvm/kvm_main.c
 @@ -6266,0 +6267,28 @@

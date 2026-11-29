@@ -187,7 +187,8 @@ class Worker:
     def start(self, ident, standby):
         h = self.host
         fd = str(self.fd)
-        env = {k:v for k,v in os.environ.items() if not k.startswith('FC_')}
+        env = {k:v for k,v in os.environ.items() if not k.startswith('FC_') or
+               k in ('FC_E2_FULL_INVALIDATE', 'FC_E2_SYNC_RETIRE')}
         if self.fd is not None:
             env.update(FC_ACK_CPU=str(min(os.sched_getaffinity(0))), FC_E2_RAM_FD=fd, FC_GUEST_NODE0_BYTES=str(self.n0*MIB),
                    FC_POOL_VM_ID=self.vm, FC_E2_METHOD=str(h.method), FC_E2_CID=str(self.cid),
