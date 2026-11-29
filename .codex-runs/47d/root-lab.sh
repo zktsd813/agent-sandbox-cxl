@@ -42,7 +42,7 @@ shape=$("${N[@]}" python3 "$repo/harness/trace-replay/experiment.py" fc-e2 "${ar
 read -r vms pool_mib dram_a dram_b <<< "$shape"
 if [[ $stage == lanes ]]; then pool_mib=23808; fi
 # Each VM owns an 80 MiB EPT/metadata area; a 2 GiB lane holds 25 of them.
-meta_lanes=$(( (vms*80 + 2047) / 2048 ))
+meta_lanes=$(( (vms + 24) / 25 ))
 data= meta= peer_data= peer_meta=
 mkdir -p "$root"
 printf 'Stage %s, results %s\n' "$stage" "$root"
@@ -95,7 +95,7 @@ precheck() {
     if [[ $4 = B ]]; then
         [[ $(hostname -s) = bud04 || " $(hostname -I) " = *" 143.248.188.22 "* ]]
     fi
-    test "$(modinfo -F srcversion "$mods/kvm.ko")" = 047DCEE263C776938CA260A  # TLB flush after EPT import (Codex 49)
+    test "$(modinfo -F srcversion "$mods/kvm.ko")" = 35E2CCD6199F3C9759D6806  # TLB flush after import and wide sparse EPT
     test "$(modinfo -F srcversion "$mods/kvm-intel.ko")" = 390AC658FAB3461BDC5A951
     (cd "$mods" && sha256sum --strict -c SHA256SUMS >&2)
     if [[ $stage != scrub ]]; then

@@ -51,7 +51,7 @@ diff --git a/arch/x86/kvm/mmu/mmu_internal.h b/arch/x86/kvm/mmu/mmu_internal.h
 diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 --- a/arch/x86/kvm/mmu/tdp_mmu.c
 +++ b/arch/x86/kvm/mmu/tdp_mmu.c
-@@ -12,0 +13,83 @@
+@@ -12,0 +13,85 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +#include <linux/memremap.h>
 +#include <linux/uaccess.h>
@@ -59,22 +59,24 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +#include "../smm.h"
 +
 +/* Only EPT tables are shared. All lifetime state below is host-local DRAM. */
++#define EPT_WIDE_BYTES (48ULL << 20)
++
 +struct kvm_ept_adopt_state {
 +    struct dev_pagemap *pgmap;
-+    u64 base, bump, data_base, data_bytes, window_bytes;
++    u64 base, bump, data_base, data_bytes, window_bytes, extent;
 +    bool released, failed, sparse;
 +    spinlock_t lock;
 +    atomic_t pending_callbacks;
 +    struct list_head pages;
 +    unsigned long *dram; /* One bit per 2 MiB, never shared. */
-+    DECLARE_BITMAP(reusable, KVM_EPT_ADOPT_BYTES / PAGE_SIZE);
++    DECLARE_BITMAP(reusable, EPT_WIDE_BYTES / PAGE_SIZE);
 +};
 +
 +static bool ept_cxl_page(struct kvm_mmu_page *sp)
 +{
 +    struct kvm_ept_adopt_state *s = sp->ept_adopt;
 +    return s && __pa(sp->spt) >= s->base &&
-+           __pa(sp->spt) - s->base < KVM_EPT_ADOPT_BYTES;
++           __pa(sp->spt) - s->base < s->extent;
 +}
 +
 +bool kvm_ept_adopt_can_run(struct kvm *kvm)
@@ -88,11 +90,11 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    void *table = NULL;
 +    unsigned long flags;
 +    spin_lock_irqsave(&s->lock, flags);
-+    if (!s->released && !s->failed && !bitmap_empty(s->reusable, KVM_EPT_ADOPT_BYTES / PAGE_SIZE)) {
-+        unsigned long page = find_first_bit(s->reusable, KVM_EPT_ADOPT_BYTES / PAGE_SIZE);
++    if (!s->released && !s->failed && !bitmap_empty(s->reusable, s->extent / PAGE_SIZE)) {
++        unsigned long page = find_first_bit(s->reusable, s->extent / PAGE_SIZE);
 +        __clear_bit(page, s->reusable);
 +        table = __va(s->base + page * PAGE_SIZE);
-+    } else if (!s->released && !s->failed && s->bump < KVM_EPT_ADOPT_BYTES) {
++    } else if (!s->released && !s->failed && s->bump < s->extent) {
 +        table = __va(s->base + s->bump);
 +        s->bump += PAGE_SIZE;
 +    } else {
@@ -121,7 +123,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    ept_adopt_forget(sp);
 +    set_page_private(virt_to_page(sp->spt), 0);
 +    if (__pa(sp->spt) >= sp->ept_adopt->base &&
-+        __pa(sp->spt) - sp->ept_adopt->base < KVM_EPT_ADOPT_BYTES) {
++        __pa(sp->spt) - sp->ept_adopt->base < sp->ept_adopt->extent) {
 +        unsigned long flags;
 +        /* The unlink flushed translations; this is the RCU free callback. */
 +        spin_lock_irqsave(&sp->ept_adopt->lock, flags);
@@ -135,7 +137,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    return true;
 +}
 +#endif
-@@ -51,0 +135,8 @@
+@@ -51,0 +137,8 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (kvm->arch.ept_adopt) {
 +        struct kvm_ept_adopt_state *s = kvm->arch.ept_adopt;
@@ -144,12 +146,12 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +        kfree(kvm->arch.ept_adopt);
 +    }
 +#endif
-@@ -55,0 +147,4 @@
+@@ -55,0 +149,4 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (ept_adopt_free(sp))
 +        return;
 +#endif
-@@ -67,0 +163,10 @@
+@@ -67,0 +165,10 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +static void ept_header_free_rcu(struct rcu_head *head)
 +{
@@ -160,22 +162,22 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +
 +#endif
 +
-@@ -72,0 +178,3 @@
+@@ -72,0 +180,3 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    struct kvm_ept_adopt_state *s = ept_cxl_page(sp) ? sp->ept_adopt : NULL;
 +#endif
-@@ -73,0 +182,3 @@
+@@ -73,0 +184,3 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (s) atomic_dec(&s->pending_callbacks);
 +#endif
-@@ -93,0 +205,3 @@
+@@ -93,0 +207,3 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (ept_cxl_page(root)) atomic_inc(&root->ept_adopt->pending_callbacks);
 +#endif
-@@ -181 +295 @@
+@@ -181 +297 @@
 -static struct kvm_mmu_page *tdp_mmu_alloc_sp(struct kvm_vcpu *vcpu)
 +static struct kvm_mmu_page *tdp_mmu_alloc_sp(struct kvm_vcpu *vcpu, int level, gfn_t gfn)
-@@ -187 +301,14 @@
+@@ -187 +303,14 @@
 -
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    sp->ept_adopt = vcpu->kvm->arch.ept_adopt;
@@ -191,7 +193,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    }
 +    INIT_LIST_HEAD(&sp->ept_adopt_link);
 +#endif
-@@ -201,0 +329,9 @@
+@@ -201,0 +331,9 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (sp->ept_adopt) {
 +        unsigned long flags;
@@ -201,21 +203,21 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    }
 +#endif
 +
-@@ -238 +374,4 @@
+@@ -238 +376,4 @@
 -	root = tdp_mmu_alloc_sp(vcpu);
 +	root = tdp_mmu_alloc_sp(vcpu, role.level, 0);
 +    if (!root) {
 +        return INVALID_PAGE;
 +    }
-@@ -286,0 +426,3 @@
+@@ -286,0 +428,3 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    ept_adopt_forget(sp);
 +#endif
-@@ -399,0 +542,3 @@
+@@ -399,0 +544,3 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (ept_cxl_page(sp)) atomic_inc(&sp->ept_adopt->pending_callbacks);
 +#endif
-@@ -1049,0 +1195,21 @@
+@@ -1049,0 +1197,21 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (kvm->arch.ept_adopt && !is_error_noslot_pfn(fault->pfn)) {
 +        struct kvm_ept_adopt_state *s = kvm->arch.ept_adopt;
@@ -230,24 +232,24 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +            fault->goal_level != PG_LEVEL_4K ||
 +            (dram ? ((fault->pfn >= first && fault->pfn - first < window) ||
 +                       ((fault->pfn << PAGE_SHIFT) >= s->base &&
-+                        (fault->pfn << PAGE_SHIFT) - s->base < KVM_EPT_ADOPT_BYTES)) :
++                        (fault->pfn << PAGE_SHIFT) - s->base < s->extent)) :
 +            (fault->pfn < first || fault->pfn - first >= window ||
 +             pages > window - (fault->pfn - first))))
 +            return -EXDEV;
 +    }
 +#endif
 +
-@@ -1080 +1246,2 @@
+@@ -1080 +1248,2 @@
 -		sp = tdp_mmu_alloc_sp(vcpu);
 +		sp = tdp_mmu_alloc_sp(vcpu, iter.level - 1, fault->gfn);
 +        if (!sp) { ret = -ENOMEM; goto retry; }
-@@ -1324 +1491 @@
+@@ -1324 +1493 @@
 -static struct kvm_mmu_page *__tdp_mmu_alloc_sp_for_split(gfp_t gfp)
 +static struct kvm_mmu_page *__tdp_mmu_alloc_sp_for_split(struct kvm *kvm, gfp_t gfp)
-@@ -1330 +1497 @@
+@@ -1330 +1499 @@
 -	sp = kmem_cache_alloc(mmu_page_header_cache, gfp);
 +	sp = kmem_cache_zalloc(mmu_page_header_cache, gfp);
-@@ -1334 +1501,11 @@
+@@ -1334 +1503,11 @@
 -	sp->spt = (void *)__get_free_page(gfp);
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    sp->ept_adopt = kvm->arch.ept_adopt;
@@ -260,13 +262,13 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +#else
 +    sp->spt = (void *)get_zeroed_page(gfp);
 +#endif
-@@ -1358 +1535 @@
+@@ -1358 +1537 @@
 -	sp = __tdp_mmu_alloc_sp_for_split(GFP_NOWAIT | __GFP_ACCOUNT);
 +	sp = __tdp_mmu_alloc_sp_for_split(kvm, GFP_NOWAIT | __GFP_ACCOUNT);
-@@ -1370 +1547 @@
+@@ -1370 +1549 @@
 -	sp = __tdp_mmu_alloc_sp_for_split(GFP_KERNEL_ACCOUNT);
 +	sp = __tdp_mmu_alloc_sp_for_split(kvm, GFP_KERNEL_ACCOUNT);
-@@ -1817,0 +1995,656 @@
+@@ -1817,0 +1997,657 @@
 +
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +/* Walk only non-leaf tables. Leaf contents never participate in adoption. */
@@ -315,7 +317,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +{
 +    struct kvm_ept_adopt_state *s;
 +    struct dev_pagemap *pgmap;
-+    u64 end;
++    u64 end, extent = q->flags & KVM_EPT_ADOPT_WIDE ? EPT_WIDE_BYTES : KVM_EPT_ADOPT_BYTES;
 +    int i;
 +    if (!q->window_bytes)
 +        q->window_bytes = q->data_bytes;
@@ -328,7 +330,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +        !IS_ALIGNED(q->window_bytes, SZ_2M) ||
 +        (!(q->flags & KVM_EPT_ADOPT_SPARSE) && q->window_bytes < q->data_bytes) ||
 +        q->data_bytes > (64ULL << 30) ||
-+        check_add_overflow(q->base, KVM_EPT_ADOPT_BYTES - 1, &end))
++        check_add_overflow(q->base, extent - 1, &end))
 +        return -EINVAL;
 +    if (kvm_ept_adopt_mapped(kvm, q->data_bytes, q->flags & KVM_EPT_ADOPT_SPARSE))
 +        return -EXDEV;
@@ -342,14 +344,14 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +            break;
 +    if (i == pgmap->nr_range)
 +        goto bad;
-+    for (i = 0; i < KVM_EPT_ADOPT_BYTES / PAGE_SIZE; i++) {
++    for (i = 0; i < extent / PAGE_SIZE; i++) {
 +        unsigned long pfn = (q->base >> PAGE_SHIFT) + i;
 +        if (!pfn_valid(pfn) || !is_zone_device_page(pfn_to_page(pfn)) ||
 +            !virt_addr_valid(__va(pfn << PAGE_SHIFT)))
 +            goto bad;
 +    }
 +    if (check_add_overflow(q->data_base, q->window_bytes - 1, &end) ||
-+        !(end < q->base || q->data_base >= q->base + KVM_EPT_ADOPT_BYTES))
++        !(end < q->base || q->data_base >= q->base + extent))
 +        goto bad;
 +    s = kzalloc(sizeof(*s), GFP_KERNEL_ACCOUNT);
 +    if (!s) { put_dev_pagemap(pgmap); return -ENOMEM; }
@@ -357,6 +359,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    if (!s->dram) { kfree(s); put_dev_pagemap(pgmap); return -ENOMEM; }
 +    s->pgmap = pgmap;
 +    s->base = q->base;
++    s->extent = extent;
 +    s->data_base = q->data_base;
 +    s->data_bytes = q->data_bytes;
 +    s->window_bytes = q->window_bytes;
@@ -469,22 +472,22 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    if (q->flags || q->base != s->base || q->data_base != s->data_base ||
 +        q->data_bytes != s->data_bytes || q->window_bytes != s->window_bytes ||
 +        !q->bump ||
-+        q->bump > KVM_EPT_ADOPT_BYTES || q->bump < s->bump ||
++        q->bump > s->extent || q->bump < s->bump ||
 +        !IS_ALIGNED(q->bump, PAGE_SIZE) || !role.direct || role.invalid ||
 +        role.guest_mode || role.smm || role.ad_disabled ||
 +        role.level < PG_LEVEL_4K || role.level > PT64_ROOT_5LEVEL)
 +        return -EINVAL;
-+    seen = bitmap_zalloc(KVM_EPT_ADOPT_BYTES / PAGE_SIZE, GFP_KERNEL);
++    seen = bitmap_zalloc(s->extent / PAGE_SIZE, GFP_KERNEL);
 +    if (!seen)
 +        return -ENOMEM;
 +    s->bump = q->bump; /* Packet high-water mark; only the owner changes it. */
 +    ret = ept_adopt_walk(s, q->root, role, 0, NULL, seen, &pages);
 +    if (!ret) {
 +        /* Previous owner drained RCU before release. Unreachable tables are free. */
-+        bitmap_zero(s->reusable, KVM_EPT_ADOPT_BYTES / PAGE_SIZE);
++        bitmap_zero(s->reusable, s->extent / PAGE_SIZE);
 +        bitmap_complement(s->reusable, seen, s->bump >> PAGE_SHIFT);
 +        bitmap_clear(s->reusable, s->bump >> PAGE_SHIFT,
-+                     (KVM_EPT_ADOPT_BYTES - s->bump) >> PAGE_SHIFT);
++                     (s->extent - s->bump) >> PAGE_SHIFT);
 +    }
 +    bitmap_free(seen);
 +    if (ret)
@@ -770,7 +773,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +        read_lock(&kvm->mmu_lock);
 +        list_for_each_entry(sp, &s->pages, ept_adopt_link)
 +            if (sp->role.level == PG_LEVEL_4K && (sp->gfn >> 9) == q.chunk) {
-+                if (__pa(sp->spt) >= s->base && __pa(sp->spt) - s->base < KVM_EPT_ADOPT_BYTES)
++                if (__pa(sp->spt) >= s->base && __pa(sp->spt) - s->base < s->extent)
 +                    q.cxl_pt++;
 +                else q.local_pt++;
 +            }
@@ -865,7 +868,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +            goto out;
 +    s = kvm->arch.ept_adopt;
 +    if (cmd == KVM_EPT_ADOPT && q.flags & KVM_EPT_ADOPT_INIT) {
-+        if (q.flags & ~(KVM_EPT_ADOPT_INIT | KVM_EPT_ADOPT_WAIT | KVM_EPT_ADOPT_SPARSE))
++        if (q.flags & ~(KVM_EPT_ADOPT_INIT | KVM_EPT_ADOPT_WAIT | KVM_EPT_ADOPT_SPARSE | KVM_EPT_ADOPT_WIDE))
 +            goto out;
 +    } else if (!s || s->failed ||
 +               (cmd == KVM_EPT_RELEASE ? s->released : !s->released)) {
@@ -973,7 +976,7 @@ diff --git a/include/linux/kvm_host.h b/include/linux/kvm_host.h
 diff --git a/include/uapi/linux/kvm_dax.h b/include/uapi/linux/kvm_dax.h
 --- /dev/null
 +++ b/include/uapi/linux/kvm_dax.h
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,40 @@
 +/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 +#ifndef _UAPI_LINUX_KVM_DAX_H
 +#define _UAPI_LINUX_KVM_DAX_H
@@ -984,6 +987,7 @@ diff --git a/include/uapi/linux/kvm_dax.h b/include/uapi/linux/kvm_dax.h
 +/* Sparse only: data_bytes is the GPA span, including the x86 MMIO hole.
 + * The physical window and dense RAM file have independent lengths. */
 +#define KVM_EPT_ADOPT_SPARSE 16
++#define KVM_EPT_ADOPT_WIDE 32 /* 48 MiB EPT inside an 80 MiB VM extent */
 +#define KVM_EPT_ADOPT_INIT 1
 +#define KVM_EPT_ADOPT_WAIT 2
 +#define KVM_EPT_RELEASE_RCU_WAITED 4

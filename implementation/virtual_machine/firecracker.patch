@@ -4336,7 +4336,7 @@
 +}
 +// The RAM inode, mapper and wire slot table use dense RAM offsets. Only GPA,
 +// KVM chunk IDs and fixed HVA addresses include the x86 MMIO aperture.
-+pub(crate) const MAX_RAM: u64 = 8 << 30;
++pub(crate) const MAX_RAM: u64 = 16 << 30;
 +use crate::arch::x86_64::layout::{MMIO32_MEM_START as LOW, MMIO32_MEM_SIZE as GAP};
 +
 +pub(crate) fn gpa(offset: u64) -> u64 {
@@ -4426,7 +4426,7 @@
 +    }
 +    #[test]
 +    fn swe_regions_span_both_memslots_with_dense_file_offsets() {
-+        for mib in [4608u64, 5632] {
++        for mib in [4608u64, 5632, 16384] {
 +            let size=mib<<20;
 +            let n0=size/4;
 +            for high in [false,true] {
@@ -4472,7 +4472,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/e2_handoff.rs
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,388 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! The sparse RAM file owns all guest and daemon aliases. Its slot table travels
 +//! in the VM's private metadata extent. The small semantic packet names the table.
@@ -4527,8 +4527,12 @@
 +fn meta() -> io::Result<&'static crate::cxl_ram::View> {
 +    static META: OnceLock<crate::cxl_ram::View> = OnceLock::new();
 +    if let Some(v) = META.get() {return Ok(v);}
-+    let offset = number("FC_E2_META_OFFSET")?.checked_add(52<<20).ok_or_else(||invalid("metadata overflow"))?;
-+    let size = 12<<20; // last 12 MiB of this VM’s 64 MiB metadata extent
++    // Both layouts fit the same 80 MiB slot. The wide table takes 16 MiB
++    // plus its marker page and space for the per-epoch write logs.
++    let wide = number("FC_EPT_DATA_BYTES")? > 8 << 30;
++    let skip = if wide {32} else {52}; // FC_E2_META_OFFSET is slot base + 16 MiB
++    let size = (64 - skip) << 20;
++    let offset = number("FC_E2_META_OFFSET")?.checked_add(skip << 20).ok_or_else(||invalid("metadata overflow"))?;
 +    let (_,dev_size) = crate::cxl_ram::dax_device_geometry(&device())?;
 +    if offset % 4096 != 0 || offset.checked_add(size).is_none_or(|end|end>dev_size) {
 +        return Err(invalid("sparse metadata outside EPT device"));
@@ -4727,7 +4731,7 @@
 +    let root=ept.base+ept.root;
 +    let packet=bitcode::serialize(&Packet{version:47,marker,node0_start:n.start as u64,
 +        node0_pages:n.len() as u64,ept,state}).map_err(invalid)?;
-+    if packet.len()>=65536 {return Err(invalid("sparse semantic packet exceeds mailbox"));}
++    if packet.len()>=1 << 20 {return Err(invalid("sparse semantic packet exceeds RPC limit"));}
 +    let mut published=marker;
 +    published[7]=packet_digest(&packet,&slots);
 +    memop(DETACH,0)?;
@@ -4743,7 +4747,7 @@
 +}
 +pub(super) fn receive(vmm:&mut Vmm,events:&mut EventManager,bytes:&[u8]) -> io::Result<()> {
 +    vmm.ept_retire(events)?;
-+    if vmm.worker_prepared.is_none() || vmm.worker_restore_failed || bytes.len()>=65536 {
++    if vmm.worker_prepared.is_none() || vmm.worker_restore_failed || bytes.len()>=1 << 20 {
 +        return Err(invalid("sparse receiver is not ready"));
 +    }
 +    let mut p:Packet=bitcode::deserialize(bytes).map_err(invalid)?;
@@ -4859,7 +4863,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/ept_adopt.rs
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,373 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! CXL RAM/EPT only. Semantic state enters an ordinary prepared KVM worker.
 +use std::fs::OpenOptions;
@@ -4877,7 +4881,11 @@
 +
 +#[path="e2_handoff.rs"]
 +pub(crate) mod sparse;
-+const BYTES: u64 = 16 << 20;
++// The KVM extent stays 16 MiB aligned. A fully populated 16 GiB guest
++// needs 32 MiB of leaf tables plus the upper levels.
++fn ept_bytes() -> io::Result<u64> {
++    Ok(if crate::e2::enabled() && number("FC_EPT_DATA_BYTES")? > 8 << 30 { 48 << 20 } else { 16 << 20 })
++}
 +const RELEASE: libc::c_ulong = 0xc050aefa;
 +const ADOPT: libc::c_ulong = 0xc050aefb;
 +#[repr(C)]
@@ -4927,7 +4935,7 @@
 +    }
 +    let (phys,bytes)=crate::cxl_ram::dax_geometry(&device())?;
 +    let offset=number("FC_EPT_OFFSET")?;
-+    if offset>bytes || BYTES>bytes-offset || phys.checked_add(offset)!=Some(number("FC_EPT_PHYS")?) {
++    if offset>bytes || ept_bytes()?>bytes-offset || phys.checked_add(offset)!=Some(number("FC_EPT_PHYS")?) {
 +        return Err(invalid("EPT maintenance mapping differs from the kernel extent"));
 +    }
 +    if !crate::noncoherent::enabled() {
@@ -4938,7 +4946,7 @@
 +    if baseline() { let mut r=RECEIPT.lock().unwrap();r[6]=1;r[7]=1;return Ok(()); }
 +    let mut q=Ept {base:number("FC_EPT_PHYS")?,data_base:number("FC_EPT_DATA_BASE")?,
 +        data_bytes:if crate::e2::enabled() {crate::e2::span(number("FC_EPT_DATA_BYTES")?)} else {number("FC_EPT_DATA_BYTES")?},
-+        window_bytes:window_bytes()?,flags:1 | if wait {2} else {0} | if crate::e2::enabled() {16} else {0},..Default::default()};
++        window_bytes:window_bytes()?,flags:1 | if ept_bytes()? > 16 << 20 {32} else {0} | if wait {2} else {0} | if crate::e2::enabled() {16} else {0},..Default::default()};
 +    ioctl(vm,ADOPT,&mut q)
 +}
 +
@@ -4949,16 +4957,16 @@
 +    let mut guard=VIEW.get_or_init(||Mutex::new(None)).lock().unwrap();
 +    if guard.is_none() {
 +        let file=OpenOptions::new().read(true).write(true).open(device())?;
-+        let ptr=unsafe {libc::mmap(std::ptr::null_mut(),BYTES as usize,libc::PROT_READ|libc::PROT_WRITE,
++        let ptr=unsafe {libc::mmap(std::ptr::null_mut(),ept_bytes()? as usize,libc::PROT_READ|libc::PROT_WRITE,
 +            libc::MAP_SHARED|libc::MAP_POPULATE,file.as_raw_fd(),number("FC_EPT_OFFSET")? as libc::off_t)};
 +        if ptr==libc::MAP_FAILED {return Err(io::Error::last_os_error())}
-+        *guard=Some(std::sync::Arc::new(crate::cxl_ram::View{ptr,bytes:BYTES as usize}));
++        *guard=Some(std::sync::Arc::new(crate::cxl_ram::View{ptr,bytes:ept_bytes()? as usize}));
 +    }
 +    Ok(guard.as_ref().unwrap().clone())
 +}
 +
 +fn maintain(ept: &Ept, invalidate: bool) -> io::Result<()> {
-+    if ept.bump==0 || ept.bump>BYTES || ept.bump%4096!=0 {return Err(invalid("EPT bump geometry"));}
++    if ept.bump==0 || ept.bump>ept_bytes()? || ept.bump%4096!=0 {return Err(invalid("EPT bump geometry"));}
 +    if std::arch::x86_64::__cpuid_count(7,0).ebx & (3<<23) != 3<<23 {return Err(invalid("cache instructions absent"));}
 +    let view=cache_view()?;let address=view.ptr;
 +    let start=Instant::now();let mut emitted=0;
@@ -5164,7 +5172,7 @@
 +        timing.mark("invalidate");
 +        crate::metal::verify(vm.guest_memory(), p.ept.bump, false)?;
 +        match std::env::var("FC_EPT_FAIL").as_deref() {
-+            Ok("outside")=>p.ept.root=BYTES,
++            Ok("outside")=>p.ept.root=ept_bytes()?,
 +            Ok("bump")=>p.ept.bump=0,
 +            _=>(),
 +        }

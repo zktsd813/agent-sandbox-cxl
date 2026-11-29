@@ -31,7 +31,7 @@ module_param(first, ulong, 0400); /* initially local slot interval, in pages */
 module_param(count, ulong, 0400);
 
 #define NONE U32_MAX
-#define MAX_PAGES (8U << 18)
+#define MAX_PAGES (16U << 18)
 #define CREATE _IOW('E', 1, __u64[3]) /* pages, first node0 page, node0 pages */
 #define PRECOPY _IO('E', 2) /* node0-relative bitmap pointer, NULL = faulted */
 #define FINISH  _IO('E', 3) /* dirty bitmap in dense file page order */
