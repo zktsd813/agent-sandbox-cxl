@@ -2108,7 +2108,8 @@ def fc_experiment(argv):
                     continue
                 events=receipts[role if role in physical else 'A'][f'{vm}-{role}']
                 checks=[e['data'] for e in events if e['event']=='METAL_EPT_HVA_CHECK' and e['data']['phase']=='after_guest_work']
-                if not checks or not checks[-1]['equal'] or (a.method==1 and not checks[-1]['present']):
+                # Without promotion the node 0 residual may stay entirely on CXL; equality is still required.
+                if not checks or not checks[-1]['equal'] or (a.method==1 and a.promote_after_handoff and not checks[-1]['present']):
                     vm_error(vm,'final_EPT',RuntimeError(f'no final node 0 EPT/HVA proof for VM {vm}'))
                     continue
                 local_proofs[vm]=checks[-1]['present']

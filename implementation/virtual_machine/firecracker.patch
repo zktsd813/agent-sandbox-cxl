@@ -5638,7 +5638,7 @@
 +            let n=q.pfns.iter().filter(|p|**p!=u64::MAX).count();present+=n;absent+=512-n;
 +        }
 +    }
-+    if phase=="after_guest_work" && crate::e2::enabled() && !crate::e2::movable() && present==0 {
++    if phase=="after_guest_work" && crate::e2::enabled() && !crate::e2::movable() && present==0 && crate::ept_tier::bg_enabled() {
 +        return Err(invalid("no present node 0 EPT leaf after guest work"));
 +    }
 +    crate::logger::info_unrestricted!("METAL_EPT_HVA_CHECK_JSON {}",serde_json::json!({
