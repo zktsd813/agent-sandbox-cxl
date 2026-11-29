@@ -32,7 +32,7 @@ check: all
 # Keep the legacy static guest/test builds independent of host Boost.JSON.
 $(OUT)/pvcopy-core.o: pvcopyd.c pvcopy-core.h pvcp.h | $(OUT)
 	$(CC) $(CFLAGS) -DPVCOPY_FLEET -Dmain=pvcopyd_legacy_main -ffunction-sections -fdata-sections -c -o $@ $<
-$(OUT)/pvcopyd-fleet: pvcopyd-fleet.cpp $(OUT)/pvcopy-core.o Makefile
+$(OUT)/pvcopyd-fleet: pvcopyd-fleet.cpp e2-clone-copy.h $(OUT)/pvcopy-core.o Makefile
 	$(CXX) $(CXXFLAGS) -std=c++17 -Wall -Wextra -Werror -Wl,--gc-sections $(LDFLAGS) -static -pthread -o $@ $< $(OUT)/pvcopy-core.o
 fleet: $(OUT)/pvcopyd-fleet $(OUT)/pvcopyd $(OUT)/trx3
 check-fleet: fleet

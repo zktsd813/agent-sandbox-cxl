@@ -96,6 +96,8 @@ struct Stats {
                 {"fallback",fallback}, {"errors",failures}, {"rejected",invalid}};
     }
 };
+#include "e2-clone-copy.h"
+
 struct Stream;
 struct Guest {
     string id;
@@ -434,6 +436,11 @@ class Server {
     void command(int fd, const Object &o) {
         auto &c = controls.at(fd);
         string op = field(o,"op");
+        if (op == "clone_pages") {
+            check(c.fds.size()==2 && !guests.count(field(o,"vm")), "clone requires a drained VM and image/RAM fds");
+            reply_control(fd,clone_pages(c.fds[0],c.fds[1],o));
+            return;
+        }
         if (op == "copy_homes") {
             string id = field(o,"vm");
             check(!guests.count(id) && c.fds.size()==1, "home copy requires drained VM and one RAM fd");

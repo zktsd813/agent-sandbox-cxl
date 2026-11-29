@@ -1,0 +1,38 @@
+[
+  {
+    "vm": 0,
+    "at_s": 0,
+    "heavy": false,
+    "command": "printf 'owner-0\\n' > /tmp/e256-live"
+  },
+  {
+    "vm": 0,
+    "at_s": 1,
+    "heavy": true,
+    "command": "test \"$(cat /tmp/e256-live)\" = owner-0"
+  },
+  {
+    "vm": 0,
+    "at_s": 2,
+    "heavy": true,
+    "command": "test \"$(cat /tmp/e256-live)\" = owner-0"
+  },
+  {
+    "vm": 1,
+    "at_s": 0,
+    "heavy": false,
+    "command": "printf 'owner-1\\n' > /tmp/e256-live"
+  },
+  {
+    "vm": 1,
+    "at_s": 1,
+    "heavy": true,
+    "command": "test \"$(cat /tmp/e256-live)\" = owner-1"
+  },
+  {
+    "vm": 1,
+    "at_s": 2,
+    "heavy": true,
+    "command": "test \"$(cat /tmp/e256-live)\" = owner-1"
+  }
+]
