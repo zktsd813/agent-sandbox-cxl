@@ -4494,7 +4494,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/e2_handoff.rs
-@@ -0,0 +1,609 @@
+@@ -0,0 +1,614 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! The sparse RAM file owns all guest and daemon aliases. Its slot table travels
 +//! in the VM's private metadata extent. The small semantic packet names the table.
@@ -4586,6 +4586,11 @@
 +    runs
 +}
 +fn set_tier(vm: &KvmVm, chunks: impl IntoIterator<Item=u64>, dram: bool) -> io::Result<()> {
++    // Per-chunk tier change with its own flush, as in 49, unless the batched range ABI is requested.
++    if std::env::var("FC_TIER_RANGE").as_deref()!=Ok("1") {
++        for c in chunks {crate::ept_tier::kernel(vm,guest_chunk(c),u64::from(dram),false)?;}
++        return Ok(());
++    }
 +    for r in tier_runs(chunks) {
 +        let mut q=[r.start,u64::from(dram),8,0,0,r.end-r.start];
 +        if unsafe {libc::ioctl(vm.fd().as_raw_fd(),0xc030aefcu32 as _,q.as_mut_ptr())}<0 {
