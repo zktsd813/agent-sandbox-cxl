@@ -303,7 +303,7 @@ class Worker:
         ready = self.wait('FC_DRAM ' if h.memory=='dram' else 'FC_LEGACY ' if self.fd is None else 'E2_READY ',120)
         if h.tuned and self.fd is not None and not standby:
             rpc(h.control, dict(op='headroom', vm=self.vm, node=1, pages=2048))
-        self.schedstat = list(Path(f"/proc/{self.proc.pid}/task").glob("*/schedstat"))
+        self.schedstat = dict.fromkeys(Path(f"/proc/{self.proc.pid}/task").glob("*/schedstat"),0)
         return ready
 
     def wait(self, marker, timeout):
@@ -330,6 +330,14 @@ class Worker:
                     break
                 until(end)
         raise RuntimeError(f'{self.vm}/{self.role} missed {marker}, see {self.directory}')
+
+    def scheduled_cpu_ns(self):
+        for path in self.schedstat:
+            try:
+                self.schedstat[path]=int(path.read_text().split()[0])
+            except (FileNotFoundError,ProcessLookupError):
+                pass  # Retain the last observed runtime of an exited thread.
+        return sum(self.schedstat.values())
 
     def action(self, name):
         return api(self.directory,'/actions','PUT',{'action_type':name})
@@ -629,7 +637,7 @@ def serve():
                     def sample():
                         # schedstat is ns per FC thread. Other workers and the
                         # shared daemon's unrelated requests never enter it.
-                        fc = sum(int(path.read_text().split()[0]) for path in worker.schedstat if path.exists())
+                        fc = worker.scheduled_cpu_ns()
                         return time.monotonic_ns(), time.thread_time_ns(), fc
                     begin, runner, fc = sample()
                 value = host.call(**request)

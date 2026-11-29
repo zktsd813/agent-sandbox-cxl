@@ -33,7 +33,10 @@ def phase_table(run):
     # before taking medians. Host RPC envelopes and VMM details overlap.
     samples = defaultdict(lambda: defaultdict(lambda: [0, 0]))
     edges = defaultdict(dict)
+    completed={(h['vm'],h['epoch']) for h in run['hand'] if 'epoch' in h}
+    epoch_receipts=bool(completed) or 'memory' in run['res']
     outside_fc = defaultdict(int)
+    pages = defaultdict(list)
     def add(group, side, name, hop, wall, cpu):
         pair = samples[group, side, name][hop]
         pair[0] += wall
@@ -46,6 +49,7 @@ def phase_table(run):
                 kind, d = event['event'], event['data']
                 if 'epoch' not in d: continue
                 hop = (vm, d['epoch'])
+                if epoch_receipts and hop not in completed: continue
                 if kind == 'E2_HOST_PHASE':
                     add('host RPC',d['side'],d['name'],hop,d['wall_ns'],d['cpu_ns'])
                     if d['name'] in ('export','import'): edges[hop][d['name']]=d
@@ -55,6 +59,11 @@ def phase_table(run):
                         if daemon: outside_fc[d['side'],d['operation'],hop]+=daemon[0]
                 elif kind in ('E2_EXPORT','E2_IMPORT'):
                     edges[hop][kind]=d
+                    for field in ('recopied_pages','wb_pages','logged_pages','inv_pages','dsa_pages'):
+                        if field in d: pages[field].append(d[field])
+                elif kind == 'E2_PRECOPY':
+                    for field in ('copied_pages','wb_pages','dsa_pages'):
+                        if field in d: pages['precopy_'+field].append(d[field])
                 elif kind == 'E2_PROMOTE':
                     add('VMM detail','dest','background_promotion',hop,d['wall_ns'],d['cpu_ns'])
     for (side,op,hop),cpu in outside_fc.items():
@@ -78,6 +87,10 @@ def phase_table(run):
                 lower=e['export']['end_ns']-x['paused_ns']+gap+y['resume_request_ns']-e['import']['start_ns']
                 upper=h['stop_envelope_ns']-(x['pause_request_ns']-e['export']['start_ns'])-(e['import']['end_ns']-y['resumed_ns'])
                 stops.append((lower/1e6,upper/1e6))
+    if pages:
+        print('  hand-off pages                   median          sum')
+        for field,values in pages.items():
+            print(f'  {field:27} {st.median(values):10.1f} {sum(values):12d}')
     if stops:
         lo,hi=zip(*stops)
         print(f'  VM stop bounds ms: median [{st.median(lo):.3f}, {st.median(hi):.3f}], sum [{sum(lo):.3f}, {sum(hi):.3f}]')
@@ -146,5 +159,37 @@ def main(a, b=None):
         print(f"  vm{k[0]:>2} #{k[1]:>3} A {x['wall']:7.1f}s@{x['host']} B {y['wall']:7.1f}s@{y['host']}{' moved' if y['moved'] else ''}  {x['command']}")
 
 
+def tcg_table(log):
+    # The host timestamps each guest boundary and charges the whole QEMU
+    # process. All five stages must exist before using a warm return hop.
+    samples=defaultdict(dict)
+    pages=defaultdict(list)
+    for line in Path(log).read_text(errors='replace').splitlines():
+        if line.startswith('TCG_HOST '):
+            r=json.loads(line[9:])
+            if not r['checksums'] and r['epoch']>1:
+                samples[r['version'],r.get('trial',0),r['epoch']][r['phase']]=(r['wall_ns'],r['host_cpu_ns'])
+        elif line.startswith('TCG_HOP '):
+            r=json.loads(line[8:])
+            if not r['checksums'] and r['epoch']>1: pages[r['version']].append(r)
+    stages=('precopy','finish','table','import','promotion')
+    for rev in (49,50):
+        hops=[v for (version,_,_),v in samples.items() if version==rev]
+        if len(hops)!=len(pages[rev]) or not hops or any(set(h)!=set(stages) for h in hops):
+            raise ValueError(f'incomplete TCG phases for {rev}')
+        print(f'[{rev}] {len(hops)} warm transfers, host QEMU process')
+        print('  phase                      wall med ms   wall sum ms   CPU med core-s   CPU sum core-s')
+        for title,names in [(k,(k,)) for k in stages]+[('stopped mapper',stages[1:4]),('all measured',stages)]:
+            wall=[sum(h[k][0] for k in names)/1e6 for h in hops]
+            cpu=[sum(h[k][1] for k in names)/1e9 for h in hops]
+            print(f'  {title:25} {st.median(wall):11.3f} {sum(wall):13.3f} {st.median(cpu):16.6f} {sum(cpu):16.6f}')
+        print('  pages                  median       sum')
+        for k in ('allocated','recopy','wb','inv'):
+            v=[r[k] for r in pages[rev]]
+            print(f'  {k:20} {st.median(v):8.0f} {sum(v):9d}')
+
+
 if __name__ == '__main__':
-    main(*sys.argv[1:3])
+    if len(sys.argv)==3 and sys.argv[1]=='--tcg': tcg_table(sys.argv[2])
+    elif len(sys.argv) in (2,3): main(*sys.argv[1:])
+    else: sys.exit('usage: policy_compare.py RUN [RUN] | --tcg MAPPER_LOG')

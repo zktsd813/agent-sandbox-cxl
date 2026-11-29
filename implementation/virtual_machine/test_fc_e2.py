@@ -158,6 +158,9 @@ class DispatchTest(unittest.TestCase):
         src=[rpc('source','export',100,110,4),
              event('E2_PHASES',side='source',operation='export',stages=[['finish_daemon',3*ms,3*ms,2*ms]]),
              event('E2_EXPORT',pause_request_ns=102*ms,paused_ns=103*ms)]
+        interrupted=rpc('source','incomplete_handoff',101,105,4)
+        interrupted['data']['epoch']=3
+        src.append(interrupted)
         dst=[rpc('dest','import',900,920,6),event('E2_IMPORT',resume_request_ns=915*ms,resumed_ns=917*ms),
              rpc('dest','verification',930,935,4),rpc('dest','verification',950,960,2)]
         run=dict(res=dict(receipts={'A':{'7-A':src},'B':{'7-B':dst}}),
@@ -165,9 +168,21 @@ class DispatchTest(unittest.TestCase):
         buf=io.StringIO()
         with redirect_stdout(buf): report.phase_table(run)
         text=buf.getvalue()
+        self.assertNotIn('incomplete_handoff',text)
         self.assertIn('median [25.000, 31.000]',text)
         self.assertIn('median 0.013000, sum 0.013000',text)
         self.assertRegex(text,r'verification\s+1\s+15.000\s+15.000\s+0.006000')
+
+    def test_fc_runtime_keeps_the_last_sample_from_an_exited_thread(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths=[Path(tmp)/str(i) for i in range(2)]
+            worker=object.__new__(e2_host.Worker)
+            worker.schedstat=dict.fromkeys(paths,0)
+            for p in paths: p.write_text('50 0 1')
+            self.assertEqual(worker.scheduled_cpu_ns(),100)
+            paths[0].unlink()
+            paths[1].write_text('65 0 2')
+            self.assertEqual(worker.scheduled_cpu_ns(),115)
 
     def test_live_load_and_both_capacity_checks(self):
         args=({'A':2,'B':0},{'A':100,'B':90},{'A':0,'B':0},80)
