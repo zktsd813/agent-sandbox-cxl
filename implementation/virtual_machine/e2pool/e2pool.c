@@ -33,11 +33,17 @@ module_param(count, ulong, 0400);
 #define NONE U32_MAX
 #define MAX_PAGES (8U << 18)
 #define CREATE _IOW('E', 1, __u64[3]) /* pages, first node0 page, node0 pages */
-#define PRECOPY _IO('E', 2) /* node0-relative bitmap pointer, NULL = faulted */
-#define FINISH  _IO('E', 3) /* dirty bitmap in dense file page order */
-#define TABLE   _IO('E', 4) /* export u32 slot per file page and flush data */
-#define DETACH  _IO('E', 5) /* called after KVM has released the shared root */
-#define IMPORT  _IO('E', 6) /* import u32 slot per GPA while stopped */
+#define PRECOPY _IO('E', 2) /* node0-relative guest bitmap; returns packed copy page count */
+#define FINISH  _IO('E', 3) /* dense KVM/device bitmap; revoke aliases, prepare final copy */
+struct transfer { __u64 slots, changed; }; /* dense slot table + logical-page bitmap */
+#define TABLE   _IO('E', 20)
+#define IMPORT  _IO('E', 21)
+#define DETACH  _IO('E', 5)
+#define HOST_DIRTY _IO('E', 18) /* accumulated daemon destinations, dense file order */
+#define ARM_DIRTY _IO('E', 19) /* first harvest before the running precopy */
+#define PRECLEAN _IO('E', 25) /* write back the first harvest while running */
+#define REVOKE _IO('E', 23) /* before the final dirty-log harvest */
+#define COPY_DONE _IO('E', 22) /* all staged writes have completed */
 #define PROMOTE _IO('E', 7) /* node0 chunk, in dense file chunks */
 #define PROMOTE_CHECK _IO('E', 12) /* stopped copy and compare */
 #define STANDBY _IO('E', 8) /* dispose of disposable destination boot */
@@ -77,6 +83,11 @@ struct ram {
 	u32 *slot;
 	struct page **dram;
 	unsigned long *local_chunks;
+	/* local_dirty selects DRAM for recopy. cached selects homes for WB.
+	 * changed also includes zero/reassigned homes for peer invalidation. */
+	unsigned long *local_dirty, *cached, *changed;
+	u32 *plan, plan_count, dram_count;
+	bool copying, sealed;
 	bool frozen, copied, stopped;
 	bool auditing, import_failed;
 	struct handoff_audit audit;
@@ -193,8 +204,13 @@ static bool scrub_slots(u32 slot, u32 nr)
 	size_t len = (size_t)nr << PAGE_SHIFT;
 	bool dma = dma_zero(slot, len);
 
-	if (!dma)
-		memset(address(slot), 0, len);
+	if (!dma) {
+		unsigned long *p = address(slot);
+		size_t i;
+		for (i = 0; i < len/sizeof(*p); i++)
+			asm volatile("movnti %1,%0" : "=m"(p[i]) : "r"(0UL));
+		asm volatile("sfence" ::: "memory");
+	}
 	/* idxd CC=0 is only a placement hint. Write back and invalidate every
 	 * local CPU line, with the x86 helper's fences, before advertising zero.
 	 * The peer invalidates on IMPORT and cannot write these local slots. */
@@ -219,7 +235,7 @@ static void lock_home(struct ram *r)
 	r->contended++;
 	r->wait_ns += ktime_get_ns() - start;
 }
-static int allocate(struct ram *r, u32 i)
+static int allocate(struct ram *r, u32 i, bool overwrite)
 {
 	unsigned long s;
 	bool first_use;
@@ -247,9 +263,10 @@ static int allocate(struct ram *r, u32 i)
 	cursor = (s + 1) % capacity;
 	mutex_unlock(&pool_lock);
 	/* Initial free slots may contain bytes left by an earlier lab run. */
-	if (first_use)
+	if (first_use && !overwrite)
 		scrub_slots(s, 1);
 	r->slot[i] = s;
+	__set_bit(i, r->changed);
 	return 0;
 }
 /* All aliases and EPT mappings for this range have been invalidated.
@@ -278,6 +295,8 @@ static void give_back(struct ram *r, u32 begin, u32 end)
 		r->scrub_ns += ktime_get_ns() - start;
 		r->returned += nr;
 		memset(r->slot + i, 0xff, nr * sizeof(*r->slot));
+		bitmap_clear(r->changed, i, nr);
+		bitmap_clear(r->cached, i, nr);
 		lock_home(r);
 		bitmap_clear(busy, slot, nr);
 		bitmap_set(available, slot, nr);
@@ -293,14 +312,34 @@ static vm_fault_t ram_fault(struct vm_fault *vmf)
 	unsigned long i = vmf->pgoff;
 	vm_fault_t ret = VM_FAULT_SIGBUS;
 	mutex_lock(&r->lock);
-	if (i >= r->pages || r->frozen || r->stopped)
+	/* Only the drained copy daemon maps these packed apertures. Their
+	 * offsets never overlap a guest alias or a KVM memslot. */
+	if (i >= r->pages) {
+		unsigned long j = i - r->pages;
+		bool dst = j >= r->n0pages;
+		if (dst) j -= r->n0pages;
+		if (!r->copying || j >= r->plan_count || r->frozen)
+			goto out;
+		i = r->plan[j];
+		if (dst) {
+			pfn_t pfn = phys_to_pfn_t(base + ((unsigned long)r->slot[i] << PAGE_SHIFT),
+						 PFN_DEV | PFN_MAP);
+			ret = vmf_insert_mixed(vmf->vma, vmf->address, pfn);
+		} else {
+			ret = vmf_insert_page(vmf->vma, vmf->address, r->dram[i-r->n0]);
+		}
+		goto out;
+	}
+	if (r->frozen || r->stopped)
 		goto out;
 	if (node0(r, i) && test_bit((i-r->n0)/512, r->local_chunks)) {
 		struct page **p = &r->dram[i-r->n0];
-		if (!*p)
+		if (!*p) {
 			*p = alloc_page(GFP_KERNEL | __GFP_ZERO);
+			if (*p) r->dram_count++;
+		}
 		ret = *p ? vmf_insert_page(vmf->vma, vmf->address, *p) : VM_FAULT_OOM;
-	} else if (!allocate(r, i)) {
+	} else if (!allocate(r, i, false)) {
 		pfn_t pfn = phys_to_pfn_t(base + ((unsigned long)r->slot[i] << PAGE_SHIFT),
 					  PFN_DEV | PFN_MAP);
 		ret = vmf_insert_mixed(vmf->vma, vmf->address, pfn);
@@ -313,8 +352,15 @@ static const struct vm_operations_struct vmops = { .fault = ram_fault };
 static int ram_mmap(struct file *f, struct vm_area_struct *vma)
 {
 	struct ram *r = f->private_data;
-	if (!(vma->vm_flags & VM_SHARED) || vma->vm_pgoff >= r->pages ||
-	    vma_pages(vma) > r->pages - vma->vm_pgoff)
+	unsigned long start = vma->vm_pgoff, limit = r->pages;
+	if (start >= limit) {
+		unsigned long off = start - limit;
+		bool dst = off >= r->n0pages;
+		if (!dst && (vma->vm_flags & VM_WRITE)) return -EINVAL;
+		if (!dst) vm_flags_clear(vma, VM_MAYWRITE);
+		limit += (dst ? r->n0pages : 0) + READ_ONCE(r->plan_count);
+	}
+	if (!(vma->vm_flags & VM_SHARED) || start >= limit || vma_pages(vma) > limit - start)
 		return -EINVAL;
 	vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTDUMP | VM_NOHUGEPAGE);
 	vma->vm_ops = &vmops;
@@ -353,53 +399,69 @@ static void drop_dram(struct ram *r)
 			put_page(r->dram[i]);
 			r->dram[i] = NULL;
 		}
+	r->dram_count = 0;
 }
-static int copy_local(struct ram *r, unsigned long arg, bool final, u32 *done)
+/* The daemon reports before unregister ACK. PML and the FC device ledger
+ * are harvested at arm and after pause. Classify by the physical backing
+ * while holding the same lock that changes it during promotion. */
+static int note_writes(struct ram *r, unsigned long arg)
 {
-	unsigned int n = final ? r->pages : r->n0pages;
-	unsigned long *mask = NULL;
-	u32 j;
-	int ret = 0;
-	if (arg) {
-		mask = vmemdup_user((void __user *)arg, BITS_TO_LONGS(n) * sizeof(unsigned long));
-		if (IS_ERR(mask))
-			return PTR_ERR(mask);
-	} else if (final) {
-		return -EINVAL;
-	}
-	for (j = 0; j < r->n0pages; j++) {
-		u32 i = r->n0+j;
-		void *src;
+	unsigned long *bits, i;
 
-		if (!r->dram[j])
-			continue;
-		src = page_address(r->dram[j]);
-		if (mask && !test_bit(final ? i : j, mask)) {
-			if (!final)
-				continue;
-			/* With all writers stopped, a hole represents exactly one
-			 * zero page. A clean dirty-log bit is insufficient proof that
-			 * a running precopy still matches (or that a hole is zero). */
-			if (r->slot[i] == NONE) {
-				if (!memchr_inv(src, 0, PAGE_SIZE))
-					continue;
-				if (r->auditing && !r->audit.extra_nonzero++)
-					r->audit.first_extra = i;
-			} else {
-				if (!memcmp(src, address(r->slot[i]), PAGE_SIZE))
-					continue;
-				if (r->auditing && !r->audit.stale_precopy++)
-					r->audit.first_stale = i;
-			}
-		}
-		ret = allocate(r, i);
-		if (ret)
-			break;
-		copy_page(address(r->slot[i]), src);
-		(*done)++;
+	bits = vmemdup_user((void __user *)arg, BITS_TO_LONGS(r->pages) * sizeof(*bits));
+	if (IS_ERR(bits)) return PTR_ERR(bits);
+	for_each_set_bit(i, bits, r->pages) {
+		if (node0(r, i) && test_bit((i-r->n0)/512, r->local_chunks))
+			__set_bit(i-r->n0, r->local_dirty);
+		else if (r->slot[i] != NONE)
+			__set_bit(i, r->cached);
 	}
-	kvfree(mask);
-	return ret;
+	kvfree(bits);
+	return 0;
+}
+
+/* Build the two packed VMAs in matching order. Guest execution can overlap
+ * PRECOPY. Every write since ARM is harvested again at the stopped fence. */
+static int plan_copy(struct ram *r, unsigned long arg, bool final)
+{
+	unsigned long *selected = NULL, j;
+	u32 count = 0;
+	int ret = 0;
+
+	if (final) {
+		ret = note_writes(r, arg);
+		if (ret) return ret;
+	} else if (arg) {
+		selected = vmemdup_user((void __user *)arg, BITS_TO_LONGS(r->n0pages) * sizeof(*selected));
+		if (IS_ERR(selected)) return PTR_ERR(selected);
+	} else {
+		bitmap_fill(r->local_dirty, r->n0pages);
+	}
+	if (selected) bitmap_or(r->local_dirty, r->local_dirty, selected, r->n0pages);
+	r->plan = kvmalloc_array(bitmap_weight(r->local_dirty, r->n0pages), sizeof(u32), GFP_KERNEL);
+	if (!r->plan) { ret = -ENOMEM; goto out; }
+	for_each_set_bit(j, r->local_dirty, r->n0pages) {
+		u32 i = r->n0+j;
+		if (!r->dram[j]) continue;
+		/* A historically dirty page outside the guest's live set can be
+		 * a zero hole. Only inspect such candidates while the VM runs. */
+		if (selected && !test_bit(j, selected) && r->slot[i] == NONE &&
+		    !memchr_inv(page_address(r->dram[j]), 0, PAGE_SIZE))
+			continue;
+		ret = allocate(r, i, true);
+		if (ret) break;
+		r->plan[count++] = i;
+		__set_bit(i, r->cached);
+	}
+	if (!ret) {
+		bitmap_zero(r->local_dirty, r->n0pages);
+		r->plan_count = count;
+		r->copying = true;
+	}
+out:
+	if (ret) { kvfree(r->plan); r->plan = NULL; }
+	kvfree(selected);
+	return ret ? ret : count;
 }
 /* Hash in dense page order, binding the content to both the GPA offset and
  * physical home. Never fault in a hole or touch another VM's free slots. */
@@ -413,13 +475,19 @@ static void audit_source_dram(struct ram *r)
 	u64 hash = 0;
 	for (i = r->n0; i < r->n0 + r->n0pages; i++) {
 		struct page *p = r->dram[i-r->n0];
-		if (r->slot[i] != NONE)
+		if (r->slot[i] == NONE && p && memchr_inv(page_address(p), 0, PAGE_SIZE)) {
+			if (!r->audit.extra_nonzero++) r->audit.first_extra = i;
+		}
+		if (r->slot[i] != NONE) {
+			if (p && memcmp(page_address(p), address(r->slot[i]), PAGE_SIZE) &&
+			    !r->audit.stale_precopy++) r->audit.first_stale = i;
 			hash = hash_page_at(p ? page_address(p) : address(r->slot[i]),
 					    i, r->slot[i], hash);
+		}
 	}
 	r->audit.source_node0 = hash;
 }
-static void flush_homes(struct ram *r)
+static void audit_homes(struct ram *r)
 {
 	u32 i;
 	memset(r->audit.pages, 0, sizeof(r->audit.pages));
@@ -429,12 +497,31 @@ static void flush_homes(struct ram *r)
 		unsigned int node = !node0(r, i);
 		if (slot == NONE)
 			continue;
-		clflush_cache_range(address(slot), PAGE_SIZE);
-		if (r->auditing) {
-			r->audit.pages[node]++;
-			r->audit.home[node] = hash_page_at(address(slot), i, slot, r->audit.home[node]);
-		}
+		r->audit.pages[node]++;
+		r->audit.home[node] = hash_page_at(address(slot), i, slot, r->audit.home[node]);
 	}
+}
+/* PML has 4 KiB granularity. Fence once per set, including an empty set. */
+static unsigned int maintain_homes(struct ram *r, const unsigned long *bits, bool invalidate)
+{
+	unsigned long i;
+	unsigned int count = 0;
+
+	mb();
+	for_each_set_bit(i, bits, r->pages) {
+		char *p;
+		unsigned int off;
+
+		if (r->slot[i] == NONE) continue;
+		p = address(r->slot[i]);
+		for (off = 0; off < PAGE_SIZE; off += 64) {
+			if (invalidate) clflushopt(p+off);
+			else clwb(p+off);
+		}
+		count++;
+	}
+	mb();
+	return count;
 }
 /* Caller owns pool_lock. Consumed reservations became real busy slots. */
 static void release_reservation(struct ram *r)
@@ -442,14 +529,17 @@ static void release_reservation(struct ram *r)
 	reserved -= r->reservation;
 	r->reservation = 0;
 }
-static int import_table(struct ram *r, unsigned long arg)
+static int import_table(struct ram *r, const struct transfer *t)
 {
 	u32 *slots, i;
 	unsigned long *seen;
 	int ret = -EINVAL;
-	slots = vmemdup_user((void __user *)arg, array_size(r->pages,sizeof(*slots)));
+	slots = vmemdup_user(u64_to_user_ptr(t->slots), array_size(r->pages,sizeof(*slots)));
 	if (IS_ERR(slots))
 		return PTR_ERR(slots);
+	if (copy_from_user(r->changed, u64_to_user_ptr(t->changed), BITS_TO_LONGS(r->pages)*sizeof(long))) {
+		kvfree(slots); return -EFAULT;
+	}
 	seen = bitmap_zalloc(capacity, GFP_KERNEL);
 	if (!seen) { kvfree(slots); return -ENOMEM; }
 	/* Parse the dense per-VM table before blocking unrelated VM faults. */
@@ -469,14 +559,18 @@ done:
 	bitmap_free(seen);
 	if (!ret) {
 		memcpy(r->slot, slots, r->pages * sizeof(*slots));
-		flush_homes(r);
+		ret = maintain_homes(r, r->changed, true);
+		bitmap_zero(r->changed, r->pages);
+		bitmap_zero(r->cached, r->pages);
+		bitmap_zero(r->local_dirty, r->n0pages);
+		if (r->auditing) audit_homes(r);
 		if (r->auditing && memcmp(r->audit.home, r->expected, sizeof(r->expected))) {
 			/* We own the slots. Keep faults disabled until file release. */
 			r->import_failed = true;
 			ret = -EILSEQ;
 		} else {
 			bitmap_zero(r->local_chunks,r->n0pages/512);
-			r->frozen = r->stopped = r->copied = false;
+			r->frozen = r->stopped = r->copied = r->sealed = false;
 		}
 		r->auditing = false;
 	}
@@ -486,7 +580,8 @@ done:
 static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 {
 	struct ram *r = f->private_data;
-	u32 i, begin, copied = 0;
+	u32 i, begin;
+	struct transfer t;
 	long ret = 0;
 	u64 usage[5] = {};
 	mutex_lock(&r->lock);
@@ -523,6 +618,9 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 		if (copy_to_user((void __user *)arg,usage,3*sizeof(*usage)))
 			ret = -EFAULT;
 		break;
+	case _IO('E', 24):
+		ret = r->dram_count;
+		break;
 	case USAGE:
 		for (i = 0; i < r->pages; i++)
 			usage[node0(r,i) ? 0 : 1] += r->slot[i] != NONE;
@@ -532,41 +630,67 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 		if (copy_to_user((void __user *)arg,usage,sizeof(usage)))
 			ret = -EFAULT;
 		break;
-	case PRECOPY:
-		if (r->frozen || r->copied || r->stopped) { ret = -EBUSY; break; }
-		ret = copy_local(r,arg,false,&copied);
-		if (!ret) {
-			r->copied = true;
-			ret = copied;
-		}
+	case HOST_DIRTY:
+	case ARM_DIRTY:
+		if (r->frozen || r->stopped) { ret = -EBUSY; break; }
+		ret = note_writes(r, arg);
 		break;
-	case FINISH:
-		if (r->frozen || !r->copied || r->stopped) { ret = -EBUSY; break; }
-		/* The VMM has paused every vCPU and drained devices and PV COPY.
-		 * Revoke local aliases before taking the final source image. */
-		unmap_mapping_range(f->f_mapping,(loff_t)r->n0<<PAGE_SHIFT,
-				    (loff_t)r->n0pages<<PAGE_SHIFT,1);
-		ret = copy_local(r,arg,true,&copied);
-		if (ret) break;
-		if (r->auditing)
-			audit_source_dram(r);
-		drop_dram(r);
-		bitmap_zero(r->local_chunks,r->n0pages/512);
+	case PRECLEAN:
+		if (!r->copied || r->copying || r->stopped || r->frozen) { ret = -EBUSY; break; }
+		ret = maintain_homes(r, r->cached, false);
+		bitmap_or(r->changed, r->changed, r->cached, r->pages);
+		bitmap_zero(r->cached, r->pages);
+		break;
+	case REVOKE:
+		if (r->frozen || r->copying || !r->copied || r->stopped) { ret = -EBUSY; break; }
 		r->stopped = true;
-		ret = copied;
+		unmap_mapping_range(f->f_mapping, (loff_t)r->n0<<PAGE_SHIFT, (loff_t)r->n0pages<<PAGE_SHIFT, 1);
+		break;
+	case PRECOPY:
+	case FINISH:
+		if (r->frozen || r->copying || r->sealed ||
+		    r->stopped != (op == FINISH) || r->copied != (op == FINISH)) {
+			ret = -EBUSY; break;
+		}
+		ret = plan_copy(r, arg, op == FINISH);
+		break;
+	case COPY_DONE:
+		if (!r->copying) { ret = -EBUSY; break; }
+		r->copying = false;
+		r->copied = true;
+		/* The daemon unmaps both windows before ACK. */
+		unmap_mapping_range(f->f_mapping, (loff_t)r->pages<<PAGE_SHIFT, 0, 1);
+		kvfree(r->plan);
+		r->plan = NULL;
+		r->plan_count = 0;
+		if (r->stopped) {
+			if (r->auditing) {
+				audit_source_dram(r);
+				if (r->audit.extra_nonzero || r->audit.stale_precopy) {
+					ret = -EILSEQ; break;
+				}
+			}
+			r->sealed = true;
+			drop_dram(r);
+			bitmap_zero(r->local_chunks, r->n0pages/512);
+		}
 		break;
 	case TABLE:
-		if (!r->stopped || r->frozen) { ret = -EBUSY; break; }
-		flush_homes(r);
-		if (r->auditing && r->audit.home[0] != r->audit.source_node0) {
-			ret = -EILSEQ; break;
+		if (!r->sealed || r->frozen) { ret = -EBUSY; break; }
+		if (copy_from_user(&t, (void __user *)arg, sizeof(t))) { ret = -EFAULT; break; }
+		ret = maintain_homes(r, r->cached, false);
+		bitmap_or(r->changed, r->changed, r->cached, r->pages);
+		if (r->auditing) {
+			audit_homes(r);
+			if (r->audit.home[0] != r->audit.source_node0) { ret = -EILSEQ; break; }
 		}
-		if (copy_to_user((void __user *)arg,r->slot,r->pages*sizeof(u32)))
+		if (copy_to_user(u64_to_user_ptr(t.slots), r->slot, r->pages*sizeof(u32)) ||
+		    copy_to_user(u64_to_user_ptr(t.changed), r->changed, BITS_TO_LONGS(r->pages)*sizeof(long)))
 			ret = -EFAULT;
 		break;
 	case DETACH:
 	case STANDBY:
-		if (r->frozen || (op == DETACH && !r->stopped)) { ret = -EBUSY; break; }
+		if (r->frozen || (op == DETACH && !r->sealed)) { ret = -EBUSY; break; }
 		r->frozen = true;
 		r->auditing = false;
 		unmap_mapping_range(f->f_mapping,0,0,1);
@@ -593,7 +717,9 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 		}
 		break;
 	case IMPORT:
-		ret = r->frozen && !r->import_failed ? import_table(r,arg) : -EBUSY;
+		if (!r->frozen || r->import_failed) { ret = -EBUSY; break; }
+		if (copy_from_user(&t, (void __user *)arg, sizeof(t))) { ret = -EFAULT; break; }
+		ret = import_table(r, &t);
 		break;
 	case PROMOTE_CHECK:
 	case PROMOTE:
@@ -606,9 +732,13 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 		for (i = begin; i < begin+512; i++)
 			if (r->slot[i] != NONE) {
 				struct page **p = &r->dram[i-r->n0];
-				if (!*p) *p = alloc_page(GFP_KERNEL);
+				if (!*p) {
+					*p = alloc_page(GFP_KERNEL);
+					if (*p) r->dram_count++;
+				}
 				if (!*p) { ret = -ENOMEM; break; }
 				copy_page(page_address(*p),address(r->slot[i]));
+				__set_bit(i-r->n0, r->local_dirty);
 				if (op == PROMOTE_CHECK && memcmp(page_address(*p),
 						address(r->slot[i]), PAGE_SIZE)) {
 					ret = -EIO;
@@ -632,9 +762,13 @@ static int release(struct inode *inode, struct file *f)
 	mutex_lock(&pool_lock);
 	release_reservation(r);
 	mutex_unlock(&pool_lock);
-	if (r->slot)
+	if (r->slot && r->changed && r->cached)
 		give_back(r, 0, r->pages);
 	if (r->dram) drop_dram(r);
+	kvfree(r->plan);
+	bitmap_free(r->local_dirty);
+	bitmap_free(r->cached);
+	bitmap_free(r->changed);
 	kvfree(r->dram);
 	kvfree(r->slot);
 	bitmap_free(r->local_chunks);
@@ -680,7 +814,10 @@ static long create(struct file *ctl, unsigned int op, unsigned long arg)
 	if (r->slot) memset(r->slot,0xff,r->pages*sizeof(u32));
 	r->dram = kvcalloc(r->n0pages,sizeof(struct page *),GFP_KERNEL);
 	r->local_chunks = bitmap_zalloc(r->n0pages/512,GFP_KERNEL);
-	if (!r->slot || !r->dram || !r->local_chunks) { fput(f); return -ENOMEM; }
+	r->local_dirty = bitmap_zalloc(r->n0pages, GFP_KERNEL);
+	r->cached = bitmap_zalloc(r->pages, GFP_KERNEL);
+	r->changed = bitmap_zalloc(r->pages, GFP_KERNEL);
+	if (!r->slot || !r->dram || !r->local_chunks || !r->local_dirty || !r->cached || !r->changed) { fput(f); return -ENOMEM; }
 	bitmap_fill(r->local_chunks,r->n0pages/512);
 	fd = get_unused_fd_flags(O_CLOEXEC);
 	if (fd < 0) { fput(f); return fd; }
