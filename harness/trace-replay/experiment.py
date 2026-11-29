@@ -1467,6 +1467,10 @@ def fc_options(argv):
     p.add_argument('--dst-wait-cores',type=float,default=0.25,help='adaptive: the destination must wait less than this')
     p.add_argument('--dst-busy-frac',type=float,default=0.8,help='adaptive: destination busy cores + the VM vCPUs must stay below this share of cores')
     p.add_argument('--move-cooldown-s',type=float,default=60.0,help='adaptive: do not move the same VM again within this many seconds')
+    p.add_argument('--tiering',choices=('step','kernel'),default='step',
+                   help='step: pool guests demote node 0 to CXL at every command end; kernel: no command-end demotion, '
+                        'the guest kernel demotes under node 0 pressure and NUMA balancing promotes (traditional tiering). '
+                        'A hand-off still demotes the moving guest first.')
     p.add_argument('--promote-after-handoff',action='store_true',
                    help='copy node 0 residual homes back to destination DRAM after arrival (default: keep them on CXL)')
     p.add_argument('--rootfs',help='ext4 filename in each bundle, e.g. swe-{vm}.raw')
@@ -1771,7 +1775,7 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
                finished_s=ended,exec_s=ended-exec_start,rc=rc,expected_rc=row.get('expected_rc',0),
                cpu_s=cmd_cpu_s,predicted_cpu_s=predicted,predicted_from=predicted_from)
         demote_rc=0
-        if tier=='pool':
+        if tier=='pool' and a.tiering=='step':
             fence=call(dest,vm,'serial',name='demote',command_timeout=a.command_timeout)
             record('demote',vm=vm,host=dest,cause='command',**fence['demote'])
             demote_rc=fence['rc']
@@ -2014,7 +2018,7 @@ def fc_experiment(argv):
             prime=fc_prime_command(a.profiles[vm])
             if prime and call(source,vm,'serial',name='exec',command=prime,command_timeout=a.command_timeout):
                 raise RuntimeError('cannot initialize the recorded working set')
-            if prime and a.mixed and tier == 'pool':
+            if prime and a.mixed and tier == 'pool' and a.tiering == 'step':
                 fence = call(source, vm, 'serial', name='demote', command_timeout=a.command_timeout)
                 record('demote', vm=vm, host=source, cause='prime', **fence['demote'])
                 if fence['rc']:
