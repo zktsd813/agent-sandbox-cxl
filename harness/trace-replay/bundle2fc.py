@@ -21,6 +21,7 @@ LATEST = Path('/home/ijkim/agent-sandbox-cxl-latest')
 STORE = Path('/Serverless/agent-sandbox-cxl')
 SHARES = dict(coding=45, rl=20, desktop=15, browser=10, terminal=8, android=2)
 LABELS = dict(desktop='desk-slow', browser='web', android='android')
+TIER_LABELS = dict(coding='chain', rl='swe4x4', terminal='tb2rec', **LABELS)
 LANE_MIB = 2048
 
 
@@ -102,7 +103,10 @@ class Inputs:
         with np.load(args.library) as z:
             self.lib = {k:z[k] for k in ('wl','group','trace','names','offsets','cpu','rss')}
         self.library_sha = digest(args.library.read_bytes())
-        self.ids = {k:np.flatnonzero(self.lib['wl']==label).tolist() for k,label in LABELS.items()}
+        self.ids = {k:np.flatnonzero(self.lib['wl']==label).tolist() for k,label in TIER_LABELS.items()}
+        offsets=self.lib['offsets']; rss=self.lib['rss']
+        self.rss75 = {k:round(float(np.percentile(np.concatenate([rss[offsets[i]:offsets[i+1]] for i in ids]),75)),3)
+                      for k,ids in self.ids.items()}
         self.android = defaultdict(list)
         for i in self.ids['android']:
             self.android[int(self.lib['group'][i])].append(i)
@@ -234,34 +238,53 @@ def layout(inputs,total):
     metadata_lanes=(total+24)//25 if a.memory=='e2' else 0
     data_mib=a.pool_gib*1024-metadata_lanes*LANE_MIB if metadata_lanes else 0
     if metadata_lanes and data_mib<LANE_MIB: return None
-    budget=int(a.dram_gib*1024); share=data_mib/(2*budget+data_mib) if data_mib else 0
-    used=dict(A=0,B=0); profiles=[]; units=[]
+    budget=int(a.dram_gib*1024)
+    groups=[]
     for kind,n in sizes.items():
         width=8 if kind in ('rl','android') else 1
-        for i in range(0,n,width): units.append((i/SHARES[kind],kind,i,min(width,n-i)))
-    for _,kind,first,size in sorted(units):
-        group=[]
-        for i in range(first,first+size):
-            p=inputs.profile(kind,i).copy(); mib=p['mib']
-            slow=max(128,min(mib-128,round(mib*share/128)*128)) if data_mib else 0
-            p.update(n0=mib-slow,n1=slow); group.append(p)
-        # Observe only reservations already placed. All siblings get one owner.
-        owner=min(used,key=used.get)
-        used[owner]+=sum(p['mib'] if a.memory=='dram' else p['n0'] for p in group)
-        profiles.extend(dict(p,owner=owner) for p in group)
-    if a.memory=='dram':
-        limits=[dict(dram_mib=used[h]+64*sum(v['owner']==h for v in profiles),pool_mib=0) for h in used]
-    else:
-        limits=fc_admission(profiles,'two-host',a.boot_jobs)
-    spare=data_mib-sum(l.get('boot_pool_mib',0) for l in limits)
-    if spare<0 or any(l['dram_mib']>budget for l in limits): return None
+        for i in range(0,n,width):
+            groups.append((i/SHARES[kind],kind,i,[inputs.profile(kind,j) for j in range(i,min(n,i+width))]))
+    groups=[g for _,_,_,g in sorted(groups)]
+    shapes=Counter((p['kind'],p['mib']) for g in groups for p in g)
+    if sum(mib*n for (_,mib),n in shapes.items())>2*budget+data_mib: return None
+    # Size the slow tier from previous runs of the whole material, without
+    # using the selected session's future. Keep at least a quarter in DRAM.
+    last=None
+    for pct in (range(100,-1,-1) if data_mib else [0]):
+        tier={}
+        for kind,mib in shapes:
+            if data_mib:
+                demand=min(inputs.rss75[kind],mib)*pct/100
+                limit=(mib*3//4)//128*128
+                tier[kind,mib]=max(128,min(limit,round(demand/128)*128))
+            else:
+                tier[kind,mib]=0
+        if tier==last: continue
+        last=tier
+        if sum(tier[s]*n for s,n in shapes.items())>data_mib: continue
+        used=dict(A=0,B=0); profiles=[]
+        for group in groups:
+            # Placement observes current reservations only. All siblings get one owner.
+            owner=min(used,key=used.get)
+            for p in group:
+                mib=p['mib']; slow=tier[p['kind'],mib]
+                used[owner]+=mib-slow
+                profiles.append(dict(p,owner=owner,n0=mib-slow,n1=slow))
+        if a.memory=='dram':
+            limits=[dict(dram_mib=used[h]+64*sum(v['owner']==h for v in profiles),pool_mib=0) for h in used]
+        else:
+            limits=fc_admission(profiles,'two-host',a.boot_jobs)
+        spare=data_mib-sum(l.get('boot_pool_mib',0) for l in limits)
+        if spare>=0 and all(l['dram_mib']<=budget for l in limits): break
+    else: return None
     # At creation, grant each host its live node 1 commitment and boot transient.
     # Split the remaining slots equally. These disjoint ranges can cross a lane.
     first=limits[0].get('boot_pool_mib',0)+spare//2
     grants={'A':first,'B':data_mib-first}
     return profiles,dict(memory=a.memory,dram_mib_per_host=budget,pool_mib=a.pool_gib*1024 if metadata_lanes else 0,
                          data_mib=data_mib,initial_pool_mib=grants,metadata_lanes=metadata_lanes,boot_jobs=a.boot_jobs,
-                         limits=dict(zip(used,limits)),counts=sizes,host_cores=32)
+                         limits=dict(zip(used,limits)),counts=sizes,host_cores=32,
+                         tier_rss_p75_mib=inputs.rss75 if data_mib else {},tier_percent=pct)
 
 
 def main():

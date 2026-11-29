@@ -37,7 +37,8 @@ class BundleTest(unittest.TestCase):
         a=SimpleNamespace(memory='e2',dram_gib=1024,pool_gib=64,smoke=False,boot_jobs=2)
         def profile(kind,index):
             return dict(id=f'{kind}-{index}',kind=kind,mib=16384 if kind=='coding' else 2048)
-        inputs=SimpleNamespace(a=a,profile=profile)
+        prior=dict(coding=2289,rl=1349,desktop=3561,browser=1412,terminal=990,android=3838)
+        inputs=SimpleNamespace(a=a,profile=profile,rss75=prior)
         for total in (25,26,50,51,160):
             fleet,plan=bundle2fc.layout(inputs,total)
             self.assertEqual(plan['data_mib']+(total+24)//25*2048,65536)
@@ -46,6 +47,16 @@ class BundleTest(unittest.TestCase):
                 self.assertLessEqual(limit['boot_pool_mib'],plan['initial_pool_mib'][host])
             rl=[v['owner'] for v in fleet if v['kind']=='rl']
             self.assertTrue(all(len(set(rl[i:i+8]))==1 for i in range(0,len(rl),8)))
+        # The measured class prior lets co-located short sessions use more
+        # than a fixed half even without a move. The guest sizes stay fixed.
+        def measured_profile(kind,index):
+            mib=16384 if kind=='coding' else 4096 if kind in ('desktop','browser') else 2048
+            return dict(id=f'{kind}-{index}',kind=kind,mib=mib)
+        inputs.profile=measured_profile
+        a.dram_gib=116; a.boot_jobs=1
+        fleet,plan=bundle2fc.layout(inputs,29)
+        self.assertGreater(max(sum(v['n1'] for v in fleet if v['owner']==h) for h in 'AB'),plan['data_mib']/2)
+        self.assertTrue(all(v['n0']+v['n1']==v['mib'] and v['n0']>=v['mib']/4 for v in fleet))
         a.memory='dram'
         fleet,plan=bundle2fc.layout(inputs,25)
         self.assertTrue(all(v['n0']==v['mib'] and v['n1']==0 for v in fleet))
