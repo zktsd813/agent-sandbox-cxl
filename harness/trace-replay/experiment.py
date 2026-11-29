@@ -1301,8 +1301,11 @@ def fc_options(argv):
         p.add_argument('--'+name,action='store_true')
     p.add_argument('--trace',type=Path)
     p.add_argument('--command-timeout',type=int,default=300,help='Seconds allowed for one guest command and its demote')
-    p.add_argument('--policy',choices=('least-active','static','alternate'),default='least-active',
-                   help='least-active or static placement; alternate requires a hand-off at each two-host heavy command')
+    p.add_argument('--policy',choices=('least-active','static','overload','alternate'),default='least-active',
+                   help='two-host placement at heavy commands: least-active = host with fewer running commands; '
+                        'overload = move only if running heavy vCPUs exceed --host-cores and the peer has room; '
+                        'static = never; alternate = force a hand-off at each heavy command (stress)')
+    p.add_argument('--host-cores',type=int,default=8,help='physical cores per host for --policy overload')
     p.add_argument('--pool-overcommit',action='store_true',
                    help='allow --pool-mib below the worst-case sum; slots are allocated on first touch')
     p.add_argument('--allow-diverged',action='store_true',
@@ -1577,6 +1580,7 @@ def fc_experiment(argv):
                         handoff(vm,'A','B')
                         handoff(vm,'B','A')
         active={p:0 for p in physical}
+        heavy_active={p:0 for p in physical}  # running heavy commands (2 vCPUs each)
         reserved={p:0 for p in physical}
         committed={p:sum(a.profiles[v]['n0'] for v,h in owner.items() if h==p) for p in physical}
         capacity_lock=threading.Lock()
@@ -1597,11 +1601,18 @@ def fc_experiment(argv):
             free={p:hosts[p].call('free') for p in physical} if compare else {}
             with command_lock:
                 running=active.copy()
+                running_heavy=heavy_active.copy()
             dest=source
             with capacity_lock:
                 previous_reserved=reserved.copy()
                 if compare:
-                    if a.policy=='alternate':
+                    if a.policy=='overload':
+                        # Present state only: this command adds 2 vCPUs of demand where it runs.
+                        dest=source
+                        if (2*(running_heavy[source]+1)>a.host_cores and 2*(running_heavy[peer]+1)<=a.host_cores
+                                and free[peer]-reserved[peer]>=n0*256):
+                            dest=peer
+                    elif a.policy=='alternate':
                         if any(free[h]-reserved[h]<n0*256 for h in physical):
                             raise RuntimeError('forced hand-off lacks pool headroom')
                         dest=peer
@@ -1643,12 +1654,16 @@ def fc_experiment(argv):
                 op,cmd='execfile',''
             with command_lock:
                 active[dest]+=1
+                if row['heavy']:
+                    heavy_active[dest]+=1
             try:
                 rc=call(dest,vm,'serial',name=op,command=cmd,command_timeout=a.command_timeout)
                 ended=time.monotonic()-start
             finally:
                 with command_lock:
                     active[dest]-=1
+                    if row['heavy']:
+                        heavy_active[dest]-=1
             messages.put(('ended',vm,ended))
             record('command',vm=vm,host=dest,command=row['command'],index=row.get('index'),
                    finished_s=ended,rc=rc,expected_rc=row.get('expected_rc',0))
