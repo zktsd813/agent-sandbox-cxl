@@ -1,6 +1,6 @@
 --- a/experiments/tier-ratio/tier.py
 +++ b/experiments/tier-ratio/tier.py
-@@ -19,12 +19,14 @@
+@@ -19,12 +19,13 @@
  
  import argparse
  import contextlib
@@ -8,14 +8,14 @@
  import ctypes
  import mmap
  import fcntl
- import hashlib
+-import hashlib
  import json
  import os
 +import queue
  from pathlib import Path
  import random
  import shlex
-@@ -57,6 +59,10 @@
+@@ -57,6 +58,10 @@
  # bud05 measured 11-12 (memlat.c, 4 KiB pages): DRAM 119 ns / 116 GB/s, DCD 661 ns / 10.3 GB/s. SLIT 0->2 is 14.
  HMAT = {0: (119, "116G"), 1: (661, "10G")}
  SLIT_01 = 14
@@ -26,7 +26,7 @@
  NET = "10.0.2.15/24 10.0.2.2 10.0.2.3"  # QEMU user networking (slirp)
  
  
-@@ -147,7 +153,7 @@
+@@ -147,7 +152,7 @@
      print(out, sum(e["cells"] for e in chosen), "cells from", len(chosen), "traces")
  
  
@@ -35,7 +35,7 @@
      trace = sb.replay.load_trace(str(trace_path(entry)))
      environment = trace["environment"]
      env = dict(item.split("=", 1) for item in image["env"])
-@@ -162,9 +168,13 @@
+@@ -162,9 +167,13 @@
      if turnend:
          (job / "turnend").write_text("h\n" if turnend < 0 else f"{turnend}\n")
      if pv_condition:
@@ -51,7 +51,18 @@
          if pv_condition == "E":
              (job / "turnend").write_text("h\n")
      commands = []
-@@ -268,9 +278,9 @@
+@@ -254,8 +263,8 @@
+ def qmp_socket(directory):
+     """QMP socket for the pv conditions. A UNIX socket path must be under 108 bytes, so it lives in /tmp under a name
+     derived from the run directory, not in the run directory itself."""
+-    tag = hashlib.sha1(str(directory.resolve()).encode()).hexdigest()[:16]
+-    return Path(f"/tmp/tier-qmp-{tag}.sock")
++    stat = directory.stat()
++    return Path(f"/tmp/tier-qmp-{stat.st_dev:x}-{stat.st_ino:x}.sock")
+ 
+ 
+ def qemu_command(args, directory, base, job_disk, upper):
+@@ -268,9 +277,9 @@
      if args.pv_condition:
          command += ["-S", "-qmp", f"unix:{qmp_socket(directory)},server=on,wait=off"]
          # vCPUs stay stopped until shared maps and the listener are ready.
@@ -63,7 +74,7 @@
      host1 = 0 if args.node1_dram else 2
      mem = "memory-backend-memfd,id=m{},size={}M,host-nodes={},policy=bind,prealloc=on,prealloc-threads=4,share=on"
      if n0 >= total:
-@@ -307,12 +317,12 @@
+@@ -307,12 +316,12 @@
          time.sleep(.05)
      qmp, daemon = QMP(qmp_path), None
      try:
@@ -79,7 +90,7 @@
                         "--cid", str(args.guest_cid), "--engine", engine, "--wait", args.pv_wait,
                         "--log", str(directory.resolve() / "pvcopyd.jsonl")]
              if engine == "dsa":
-@@ -383,12 +393,8 @@
+@@ -383,12 +392,8 @@
  
  
  def parse_post_demote(out):
@@ -94,7 +105,7 @@
  
  
  def cached_pages(path):
-@@ -410,14 +416,15 @@
+@@ -410,14 +415,15 @@
                  libc = ctypes.CDLL(None, use_errno=True)
                  if libc.mincore(ctypes.c_void_p(address), ctypes.c_size_t(size), vector):
                      raise OSError(ctypes.get_errno(), "mincore")
@@ -112,7 +123,7 @@
  
  
  def add_fairness(rows, snapshots, post, directory):
-@@ -449,15 +456,20 @@
+@@ -449,13 +455,17 @@
  def replay(args, directory):
      if args.pv_condition:
          if args.mode != 2 or args.turnend or args.node0_mib >= args.vm_mib:
@@ -131,11 +142,8 @@
 +        raise ValueError("promote_max_pages must be nonnegative")
      if not 3 <= args.guest_cid < 0xffffffff:
          raise ValueError("guest CID must be in 3..4294967294")
-+    kernel_sha256 = hashlib.sha256(Path(args.kernel or KERNEL).read_bytes()).hexdigest()
      kvm = kvm_state()
-     entry = find_entry(args.name)
-     image = json.loads((image_dir(entry) / "image.json").read_text())
-@@ -465,7 +477,7 @@
+@@ -465,7 +475,7 @@
      trace, commands, job_disk = make_job(entry, image, directory, args.gap_cap, args.timeout, args.mode,
                                           args.max_commands, args.turnend,
                                           {int(x) for x in args.heavy_idx.split(",") if x} if args.heavy_idx else (),
@@ -144,7 +152,7 @@
      upper = directory / "upper.ext4"
      sb.run(["truncate", "-s", f"{args.upper_gib}G", upper])
      sb.run(["mkfs.ext4", "-q", "-F", "-L", "swe-upper", upper])
-@@ -477,12 +489,26 @@
+@@ -477,12 +487,26 @@
              "affinity": sorted(os.sched_getaffinity(0))[:4] + ["..."]}
      serial = (directory / "serial.log").open("w", buffering=1)
      markers, complete = [], threading.Event()
@@ -172,7 +180,7 @@
  
      def read_serial():
          for line in process.stdout:
-@@ -491,9 +517,20 @@
+@@ -491,9 +515,20 @@
              if line.startswith(("SWE_CMD_START ", "SWE_CMD_END ", "SWE_STEP_END ")):
                  fields = line.split()
                  phase = fields[0].removeprefix("SWE_CMD_").removeprefix("SWE_")
@@ -194,7 +202,7 @@
              if line.startswith("SWE_"):
                  markers.append((now, line.strip()))
                  if line.startswith(("SWE_COMPLETE", "SWE_OVERLAY_FAILED", "SWE_JOB_MOUNT_FAILED", "SWE_NET_FAILED",
-@@ -518,16 +555,17 @@
+@@ -518,16 +553,17 @@
                          comm = (task / "comm").read_text().strip()
                      except OSError:
                          continue
@@ -215,7 +223,7 @@
              others = [int(x) for x in subprocess.run(["pgrep", "-x", "firecracker|qemu-system-x86"], capture_output=True,
                                                       text=True).stdout.split() if int(x) != process.pid]
              host["other_vmms_max"] = max(host.get("other_vmms_max", 0), len(others))
-@@ -546,6 +584,9 @@
+@@ -546,6 +582,9 @@
                      process.kill()
                      process.wait()
          reader.join(timeout=10)
@@ -225,7 +233,7 @@
          serial.close()
          if not args.keep_upper:
              upper.unlink(missing_ok=True)
-@@ -558,6 +599,8 @@
+@@ -558,56 +597,110 @@
                     stderr=subprocess.DEVNULL)
      job_disk.unlink(missing_ok=True)
      rows = parse_cmds(out, commands)
@@ -234,12 +242,18 @@
      post = parse_post_demote(out)
      add_fairness(rows, cache_events, post, directory)
      result = {"name": args.name, "condition": condition(args), "vm_mib": args.vm_mib, "node0_mib": args.node0_mib,
-@@ -570,10 +613,16 @@
+               "mode": args.mode, "node1_dram": args.node1_dram, "rep": args.rep, "vcpus": len(vcpu_cpus),
+               "vcpu_cpus": args.vcpu_cpus, "vmm_cpus": args.vmm_cpus, "gap_cap": args.gap_cap, "timeout": args.timeout,
+-              "trace_sha256": trace["sha256"], "image": image.get("repo_digest"), "kernel": str(args.kernel or KERNEL),
++              "trace_file": str(trace_path(entry)), "image": image.get("repo_digest"), "kernel": str(args.kernel or KERNEL),
+               "turnend": args.turnend, "turns": parse_turns(out),
+               "started_ns": started, "qemu_rc": process.returncode, "pinned": pinned,
+               "completed": any(m.startswith("SWE_COMPLETE") for _, m in markers),
                "ready_ns": next((t for t, m in markers if m.startswith("SWE_READY")), None),
                "layout": (out / "layout.txt").read_text() if (out / "layout.txt").exists() else None,
                "host": host, "kvm": kvm, "commands": rows, "markers": markers}
 -    result.update(pv_condition=args.pv_condition, drop_clean=args.drop_clean, guest_cid=args.guest_cid,
-+    result.update(schema_version=40, kernel_sha256=kernel_sha256, guest_clock_hz=int((out / "clock-ticks.txt").read_text()) if (out / "clock-ticks.txt").exists() else None,
++    result.update(schema_version=40, guest_clock_hz=int((out / "clock-ticks.txt").read_text()) if (out / "clock-ticks.txt").exists() else None,
 +                  promotions=read_tsv(out / "promote-back.tsv"), promote_records=read_tsv(out / "records.tsv"),
 +                  boundaries=read_tsv(out / "boundaries.tsv"), operations=read_tsv(out / "operations.tsv"),
 +                  schedule=read_tsv(out / "schedule.tsv"), bg_overlap=read_tsv(out / "bg-overlap.tsv"),
@@ -249,11 +263,18 @@
                    demotions=[{**row, **post.get(row["idx"], {})} for row in parse_demotions(out)], pvcopyd=pv_result(directory),
                    pv_stats=parse_pv_stats(out))
 -    if args.pv_condition in ("C", "D", "E"):
-+    if args.pv_condition in PV_OFFLOAD:
-         total = result["pvcopyd"] or {}
-         guest = result["pv_stats"] or {}
-         result["pv_valid"] = bool(total.get("requests", 0) and not total.get("fallback", 0)
-@@ -589,25 +638,83 @@
+-        total = result["pvcopyd"] or {}
+-        guest = result["pv_stats"] or {}
+-        result["pv_valid"] = bool(total.get("requests", 0) and not total.get("fallback", 0)
+-                                  and not total.get("errors", 0) and not total.get("rejected", 0)
+-                                  and guest.get("bytes") == total.get("bytes")
+-                                  and guest.get("requests") == total.get("requests")
+-                                  and guest.get("entries") == total.get("entries")
+-                                  and guest.get("host_wall_ns") == total.get("wall_ns")
+-                                  and guest.get("host_cpu_ns") == total.get("cpu_ns")
+-                                  and not guest.get("fallback_batches", 0) and not guest.get("fallback_pages", 0)
+-                                  and result["completed"] and pv_daemon is not None and pv_daemon.returncode == 0)
+     sb.save_json(directory / "result.json", result)
      return result
  
  
@@ -351,7 +372,7 @@
  
  
  def parse_turns(out):
-@@ -636,7 +743,8 @@
+@@ -636,7 +729,8 @@
      tag = f"n0-{args.node0_mib}m-nb{args.mode}"
      te = "-teh" if args.turnend < 0 else (f"-te{args.turnend}" if args.turnend else "")
      pv = f"-{args.pv_condition}-drop{args.drop_clean}" if args.pv_condition else ""
@@ -361,7 +382,7 @@
  
  
  def warm(args):
-@@ -773,7 +881,8 @@
+@@ -773,7 +867,8 @@
      p.add_argument("--max-commands", type=int)
      p.add_argument("--keep-upper", action="store_true")
      p.add_argument("--turnend", type=int, default=0, help="turn-end demotion: pages untouched for K turns (0 = off)")
@@ -371,7 +392,7 @@
      p.add_argument("--drop-clean", type=int, choices=(0, 1), default=0)
      p.add_argument("--guest-cid", type=int, default=1939, help="unique live VM CID, >=3")
      p.add_argument("--pv-dir", type=Path, default=PV_DIR)
-@@ -826,6 +935,36 @@
+@@ -826,6 +921,36 @@
          queue(args)
  
  
@@ -408,7 +429,7 @@
  def queue(args):
      """PLAN: {"out": dir, "reps": 3, "defaults": {...run args...}, "runs": [{"name", "vm_mib", "node0_mib", ...}]}.
      Each rep round runs every condition once, in a random order; finished runs (result.json) are skipped."""
-@@ -835,7 +974,7 @@
+@@ -835,7 +960,7 @@
      rng = random.Random(args.seed)
      log = (out / "queue.log").open("a")
      for rep in range(plan.get("reps", 3)):
@@ -417,7 +438,7 @@
          rng.shuffle(order)
          for spec in order:
              p = argparse.ArgumentParser()
-@@ -860,7 +999,7 @@
+@@ -860,7 +985,7 @@
              log.write(f"{time.strftime('%H:%M:%S')} start {directory.relative_to(out)}\n")
              log.flush()
              try:

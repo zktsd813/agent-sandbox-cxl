@@ -6,8 +6,8 @@
 A child process maps 512 MiB like Firecracker guest RAM (anonymous private, 2 MiB aligned, PROT_NONE guards) and fills
 pages [0, 65536) with unique content, 1000 identical pages and 2000 zero pages (68536 present pages). It then writes
 pages [0, 16384) (64 MiB) and reads pages [16384, 24576) (32 MiB) every 4 s, and lists itself in DIR/live.json.
-memscan.py runs as root against it (idle 5 s, hash 15 s, settle 10 s, 2 shards). The test checks idle.csv, the access records,
-the hash file and compress.csv, and reports the scanner's cost per GiB. Before memscan starts, the child measures the
+memscan.py runs as root against it (idle 5 s, sample 15 s, settle 10 s, 2 shards). The test checks idle.csv, the access records,
+the page sample and compress.csv, and reports the scanner's cost per GiB. Before memscan starts, the child measures the
 soft-dirty cost on host PTEs: rewriting 64 MiB after `echo 4 > /proc/self/clear_refs` vs without (DIR/child.json).
 """
 
@@ -128,7 +128,7 @@ def main():
         time.sleep(0.2)
     with open(run / "memscan.out", "w") as out:
         scan = subprocess.Popen(["sudo", "-n", sys.executable, str(HERE / "memscan.py"), "--run", str(run),
-                                 "--idle-interval", "5", "--hash-interval", "15", "--settle", "10", "--cpus", cpus,
+                                 "--idle-interval", "5", "--sample-interval", "15", "--settle", "10", "--cpus", cpus,
                                  "--shards", "2"],
                                 stdout=out, stderr=subprocess.STDOUT)
         time.sleep(args.seconds)
@@ -183,16 +183,12 @@ def report(run, maxrss_mib):
           f"{len(records)} records; last: present mismatches {np.count_nonzero(pres != resident)}, accessed "
           f"mismatches {np.count_nonzero(acc != hot)}, written mismatches {np.count_nonzero(wr != dirty)}")
 
-    files = sorted((out / "hash").glob("*.npz"))
-    check("hash files", len(files) >= 2, f"{[f.name for f in files]}")
+    files = sorted((out / "sample").glob("*.npz"))
+    check("sample files", len(files) >= 2, f"{[f.name for f in files]}")
     z = np.load(files[-1])
-    idx, h, zero, age = z["idx"], z["h"], z["zero"], z["age"]
-    _, counts = np.unique(h[~zero], return_counts=True)
-    unique_ok = len(np.unique(h[(idx < UNIQUE[1])])) == UNIQUE[1] - UNIQUE[0]
-    check("hash", len(idx) == PRESENT and zero.sum() == ZERO[1] - ZERO[0] and counts.max() >= DUP[1] - DUP[0]
-          and unique_ok, f"{len(idx)} pages, zero={int(zero.sum())}, largest duplicate set={counts.max()}, "
-          f"unique pages distinct={unique_ok}, reasons={list(z['reason'])}")
-    check("hash ages", np.all(age[idx < READ[1]] < 6) and np.nanmin(age[idx >= READ[1]]) > 6,
+    idx, zero, age = z["idx"], z["zero"], z["age"]
+    check("present and zero pages", len(idx) == PRESENT and zero.sum() == ZERO[1] - ZERO[0], str(len(idx)))
+    check("sample ages", np.all(age[idx < READ[1]] < 6) and np.nanmin(age[idx >= READ[1]]) > 6,
           f"hot slice max age {age[idx < READ[1]].max():.1f}s, others min age {np.nanmin(age[idx >= READ[1]]):.1f}s")
     comp = list(csv.DictReader(open(out / "compress.csv")))
     cold = [r for r in comp if r["kind"] == "cold" and int(r["pages"])]

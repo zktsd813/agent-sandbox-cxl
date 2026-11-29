@@ -2,7 +2,6 @@
 from collections import Counter
 from contextlib import ExitStack, redirect_stderr
 import io
-import hashlib
 import json
 import os
 import socket
@@ -73,10 +72,8 @@ class BundleTest(unittest.TestCase):
             plan=dict(memory='dram',tier_rss_p75_mib={'desktop':1500.25},node0_cap_mib={'desktop':2048},
                       dram_mib_per_host=3001,initial_pool_mib={'A':0,'B':0})
             trace=root/'trace'
-            trace.write_text(json.dumps(dict(format='fc-e2-bundle-v3',seed=51,library_sha256='fixture',
+            trace.write_text(json.dumps(dict(format='fc-e2-bundle-v3',seed=51,library='fixture',
                 admission=plan,vms=profiles,commands=[dict(vm=0,heavy=False,gap_s=0,command='true')])))
-            digest=hashlib.sha256(trace.read_bytes()).hexdigest()
-            (root/'bundle-manifests.json').write_text(json.dumps(dict(manifests=[digest])))
             args=['--stage','two-host','--trace',str(trace),'--bundle',temp,'--out',temp,'--peer-bundle',temp,
                   '--peer-out',temp,'--memory','dram','--dram-budget-gib',str(3001/1024)]
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit): fc.fc_options(args)
@@ -95,11 +92,9 @@ class BundleTest(unittest.TestCase):
                    metadata_lanes=1,metadata_used_mib=[128])
             trace=root/'trace'
             def pack():
-                trace.write_text(json.dumps(dict(format='fc-e2-bundle-v3',seed=51,library_sha256='fixture',
+                trace.write_text(json.dumps(dict(format='fc-e2-bundle-v3',seed=51,library='fixture',
                     admission=a,vms=vms,commands=[dict(vm=i,index=0,source='fixture',source_index=0,
                         expected_rc=0,heavy=False,gap_s=0,command='true') for i in range(4)])))
-                sha=hashlib.sha256(trace.read_bytes()).hexdigest()
-                (root/'bundle-manifests.json').write_text(json.dumps(dict(manifests=[sha])))
             args=['--stage','two-host','--trace',str(trace),'--bundle',temp,'--out',temp,'--peer-bundle',temp,'--peer-out',temp]
             pack()
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit): fc.fc_options(args)
@@ -132,13 +127,12 @@ class BundleTest(unittest.TestCase):
     def test_measured_cpu_accounts_for_idle_samples(self):
         with tempfile.TemporaryDirectory() as tmp:
             d=Path(tmp); run=d/'code-v4'; run.mkdir()
-            inv=d/'inv'; inv.write_text(json.dumps(dict(traces=[dict(name='x',trace_sha256='sha')])))
-            (run/'run.json').write_text(json.dumps(dict(candidates=str(inv),sample_ms=100)))
+            (run/'run.json').write_text(json.dumps(dict(sample_ms=100)))
             (run/'vcpu.csv').write_text('t_ns,vm,run_ns,wait_ns\n'
                '100000000,0,70000000,0\n100000000,0,80000000,0\n200000000,1,10,0\n300000000,0,50000000,0\n')
             rows=[dict(index=i,host_start_ns=i*100000000,host_end_ns=(i+1)*100000000,rc=0,expected=0) for i in range(3)]
             (run/'sandboxes.jsonl').write_text(json.dumps(dict(trace='x',vm=0,commands=rows))+'\n')
-            result,_=bundle2fc.measured_cpu(d,{'x':{'trace_sha256':'sha'}})
+            result=bundle2fc.measured_cpu(d,{'x':{}})
             self.assertEqual([result['x',i] for i in range(3)],[.15,0.,.05])
 
     def test_160_dispatch_with_a_failed_guest(self):
@@ -151,7 +145,7 @@ class BundleTest(unittest.TestCase):
         grants=dict(A=25600,B=25600)
         plan=dict(data_mib=sum(grants.values()),pool_mib=65536,metadata_lanes=7,dram_mib_per_host=131072,initial_pool_mib=grants,
                   host_cores=32,boot_jobs=4,memory='e2',counts={'desktop':count})
-        commands=[dict(vm=i,index=j,source='sha',source_index=j,heavy=False,gap_s=0,expected_rc=0,command='true')
+        commands=[dict(vm=i,index=j,source='x',source_index=j,heavy=False,gap_s=0,expected_rc=0,command='true')
                   for i in range(count) for j in range(2)]
         class Host(FakeHost):
             def call(self,op,vm=0,role='A',**args):
@@ -170,12 +164,11 @@ class BundleTest(unittest.TestCase):
                 return super().call(op,vm,role,**args)
         with tempfile.TemporaryDirectory() as tmp,patch.object(fc,'FCHost',Host):
             d=Path(tmp); trace=d/'trace.json'
-            trace.write_text(json.dumps(dict(format='fc-e2-bundle-v2',seed=51,library_sha256='fixture',admission=plan,vms=profiles,commands=commands)))
-            (d/'bundle-manifests.json').write_text(json.dumps(dict(manifests=[hashlib.sha256(trace.read_bytes()).hexdigest()],images=[])))
+            trace.write_text(json.dumps(dict(format='fc-e2-bundle-v2',seed=51,library='fixture',admission=plan,vms=profiles,commands=commands)))
             self.assertTrue(all(l['boot_pool_mib']<=grants['A'] for l in limits))
             with self.assertRaisesRegex(RuntimeError,r'failed VMs \[51\]'):
                 fc.fc_experiment(['--stage','two-host','--bundle',tmp,'--peer-bundle',tmp,'--out',tmp,'--peer-out',tmp,
-                                  '--keep-going','--no-handoff-checks','--policy','static','--trace',str(trace),
+                                  '--keep-going','--policy','static','--trace',str(trace),
                                   '--engine','cpu','--idle-seconds','0'])
             run=analyze.fc_bundle_run(d)
             self.assertEqual((run['admitted'],run['boot'],run['failed'],len(run['commands'])),(160,160,{51},318))
@@ -210,7 +203,7 @@ class BundleTest(unittest.TestCase):
             for k,(memory,policy) in enumerate([('dram','static'),('e2','static'),('e2','overload')]):
                 d=root/str(k); d.mkdir()
                 profiles=[dict(id='s',kind='coding',rootfs='disk')]
-                plan=dict(memory=memory,data_mib=0 if k==0 else 61440,dram_mib_per_host=10000,seed=51,library_sha256='lib',host_cores=32,manifest_sha256=memory)
+                plan=dict(memory=memory,data_mib=0 if k==0 else 61440,dram_mib_per_host=10000,seed=51,library='lib',host_cores=32,manifest=memory)
                 (d/'results.json').write_text(json.dumps(dict(bundle_plan=plan,policy=policy,profiles=profiles)))
                 events=[dict(event='boot',vm=0),dict(event='placement',vm=0,dispatch_s=1,issued_s=.5),
                         dict(event='command',vm=0,source='trace',session_id='s',source_index=0,command='cmd',

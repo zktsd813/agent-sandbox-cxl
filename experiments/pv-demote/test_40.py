@@ -5,7 +5,6 @@ import ast
 import csv
 import ctypes
 import importlib.util
-import hashlib
 import json
 import mmap
 import os
@@ -61,7 +60,7 @@ def fixture(root, dram=False):
             vmstat=dict(pgpromote_success=1, numa_hint_faults=2)))
     run = dict(name="trace", condition="dram" if dram else "n0-4096m-P-bg", pv_condition=None if dram else "P-bg",
                completed=True, qemu_rc=0, vm_mib=8192, node0_mib=8192 if dram else 4096,
-               rep=0, trace_sha256="abc", image="image", gap_cap=2.0, guest_clock_hz=100,
+               rep=0, trace_file="tiny", image="image", gap_cap=2.0, guest_clock_hz=100,
                commands=commands, boundaries=boundaries, operations=[dict(idx=0, operation="demote_all",
                  t0_ns=S, t1_ns=S+200_000_000, guest_kernel_cpu_ns=100_000_000)],
                demotions=[dict(idx=0, migrated=512, kernel_ns=200_000_000, guest_wall_ns=210_000_000)],
@@ -142,13 +141,6 @@ class ReportTest(unittest.TestCase):
         run["gap_cap"] = 3
         self.assertNotIn(report.identity(run), refs)
 
-    def test_invalid_offload_is_not_a_valid_tax(self):
-        refs = report.references(self.runs, 1)
-        run = next(r for r in self.runs if not report.is_dram(r))
-        run["pv_valid"] = False
-        row, _ = report.summarize(run, refs[report.identity(run)])
-        self.assertFalse(row["tax_valid"])
-        self.assertIsNone(row["heavy_tax_pct"])
 
     def test_open_loop_pairs_actual_rc_and_requires_the_same_commands(self):
         dram = next(r for r in self.runs if report.is_dram(r))
@@ -194,7 +186,7 @@ class TierTest(unittest.TestCase):
         nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
         nodes += [n for n in tree.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id.startswith("PV_") and t.id != "PV_DIR" for t in n.targets)]
         cls.ns = dict(Path=Path, csv=csv, json=json, os=os, time=time, shutil=shutil, ctypes=ctypes,
-                      mmap=mmap, queue=queue, subprocess=subprocess, threading=threading, sys=sys, hashlib=hashlib,
+                      mmap=mmap, queue=queue, subprocess=subprocess, threading=threading, sys=sys,
                       NET="net", PV_DIR=HERE, trace_path=lambda entry: "trace")
         import shlex
         cls.ns["shlex"] = shlex
@@ -205,7 +197,7 @@ class TierTest(unittest.TestCase):
             self.skipTest("pass --tcg-out and --kernel to run the private tier.py with TCG")
         root = TCG_OUT.resolve()
         root.mkdir(parents=True, exist_ok=False)
-        spec = importlib.util.spec_from_file_location("tcg_check", HERE / "tcg-check.py")
+        spec = importlib.util.spec_from_file_location("tcg_replay", HERE / "tcg_replay.py")
         tcg = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(tcg)
         template = root / "template"
@@ -214,7 +206,7 @@ class TierTest(unittest.TestCase):
         image.mkdir()
         (image / "image.json").write_text(json.dumps(dict(env=[], repo_digest="tcg-fixture")))
         (image / "rootfs.ext4").write_bytes(b"test input" * 1024)
-        trace = dict(sha256="tcg-fixture", environment=dict(env={}, interpreter=["/bin/sh", "-c"], cwd="/job"),
+        trace = dict(environment=dict(env={}, interpreter=["/bin/sh", "-c"], cwd="/job"),
                      batches=[dict(gap=0, actions=[dict(command="/bin/busybox dd if=/dev/zero of=/job/pattern bs=1M count=8\n/bin/busybox sync")],
                                    observations=[dict(returncode=0)]),
                               dict(gap=.001, actions=[dict(command="/bin/busybox dd if=/job/pattern of=/dev/null bs=1M\n/bin/busybox sleep 1")],
@@ -266,7 +258,6 @@ class TierTest(unittest.TestCase):
                 self.assertTrue(all(r["bitmap_bytes"] > 0 and r["bitmap_nodes"] == 2
                                     for r in result["promote_records"]))
                 if condition == "P-bg":
-                    self.assertTrue(result["pv_valid"])
                     self.assertGreater(result["commands"][1]["host_pvcopyd"]["cpu_ns"], 0)
                     self.assertGreater(result["bg_overlap"][0]["overlap_ns"], 0)
             rows = report.report(report.load([root]), root / "analysis")

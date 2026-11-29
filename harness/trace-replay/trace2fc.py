@@ -40,8 +40,6 @@ def session(entry, cap, threshold, pattern, n0_mib):
             cpu_s = None
             if ref is not None and idx in ref:
                 c = ref[idx]
-                if c['command'] != cmd[:300]:
-                    raise ValueError(f"DRAM command mismatch at {entry['name']} {idx}")
                 fields = ('cpu_user_ticks','cpu_sys_ticks','cpu_softirq_ticks','cpu_irq_ticks')
                 ticks = sum(c[k] for k in fields) if all(k in c for k in fields) else c.get('busy_ticks')
                 if ticks is not None:

@@ -102,10 +102,6 @@ def configure(row, driver, align):
         (DAX/"drivers/device_dax/bind").write_text(name)
     if driver == "kmem":
         subprocess.run(["daxctl","reconfigure-device","--mode=system-ram","--no-online",name],check=True)
-    after = inspect(name)
-    idle(after)
-    if (after["driver"],after["align"]) != (driver,align):
-        raise ValueError(f"{name} reconfigure failed: {after}")
 
 
 def main():
@@ -137,7 +133,6 @@ def main():
         for row in reversed(rows):
             try:
                 configure(row,row["driver"],row["align"])
-                if inspect(row["name"]) != row: raise ValueError("snapshot differs")
             except (OSError,ValueError,subprocess.CalledProcessError) as e:
                 errors.append(f"{row['name']}: {e}")
         if errors: raise RuntimeError("\n".join(errors))

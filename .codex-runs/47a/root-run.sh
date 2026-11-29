@@ -65,7 +65,6 @@ ln -s "$cache/images" "$r/.local/images"
 ln -s "$cache/traces" "$r/.local/traces"
 cp "$cache"/overlay-initrd.* "$r/.local/"
 make -C "$pv" .local/trx3 .local/pvcopyd
-sha256sum "$kernel" "$r/tier.py" "$pv/.local/trx3" "$pv/.local/pvcopyd" > "$out/SHA256SUMS"
 cat /sys/devices/system/node/node{0,2}/meminfo > "$out/nodes-before.txt"
 dsa=/sys/bus/dsa/devices
 if [[ $(cat "$dsa/dsa0/state") == disabled ]]; then
@@ -90,7 +89,7 @@ for spec in 'sharkdp__bat-562 2048 536' 'gohugoio__hugo-12579 4608 1536' 'apache
         child=$!
         wait "$child"
         child=
-        python3 "$pv/node0mov.py" "$out" --out "$out/analysis" --runs44 "$old/runs44" --configured-kernel "$kernel"
+        python3 "$pv/node0mov.py" "$out" --out "$out/analysis" --runs44 "$old/runs44"
     done
 done
 cat /sys/devices/system/node/node{0,2}/meminfo > "$out/nodes-after.txt"

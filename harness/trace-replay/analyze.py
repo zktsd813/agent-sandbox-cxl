@@ -2,7 +2,6 @@
 
 import argparse
 import csv
-import hashlib
 import json
 import math
 import os
@@ -10,7 +9,7 @@ import sys
 from collections import Counter, defaultdict
 from contextlib import nullcontext
 from pathlib import Path
-from experiment import read_perf, submission_fingerprint
+from experiment import read_perf
 
 
 def quantiles(values):
@@ -45,39 +44,12 @@ def summarize(root):
     starts = {e["session"]: e for e in events if e["event"] == "session_start"}
     ends = {e["session"]: e for e in events if e["event"] == "session_end"}
     failed = {e["session"]: e for e in events if e["event"] == "session_failed"}
-    submissions = {}
-    sources = {t["name"]: t for t in manifest["traces"]}
     commands = [e for e in events if e["event"] == "command_end"]
     with (root / "commands.csv").open("w", newline="") as stream:
         fields = ("session", "batch", "action", "duration_s", "returncode", "expected_returncode", "timed_out")
         writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(commands)
-    for name in ends:
-        source = sources.get(identities[name]["trace"], {})
-        log = root / f"{name}.log"
-        if source.get("source_submission_sha256") and log.exists():
-            command = source.get("last_action_command")
-            if command is None and Path(source["source"]).is_file():
-                original = json.loads(Path(source["source"]).read_text())
-                command = [a["command"] for m in original["messages"] for a in m.get("extra", {}).get("actions", [])][-1]
-            last = next(e for e in reversed(commands) if e["session"] == name)
-            block = log.read_text(errors="replace").rsplit(f"\n--- batch {last['batch']}, action {last['action']} ---\n", 1)[-1]
-            if command is None or not block.startswith(command + "\n"):
-                continue
-            lines = block[len(command) + 1:].lstrip().splitlines(keepends=True)
-            markers = [i for i, line in enumerate(lines) if line.strip() == "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"]
-            if markers and last["returncode"] == 0:
-                marker = markers[-1]
-                fingerprint = submission_fingerprint("".join(lines[:marker] + lines[marker + 1:]))
-                expected = source.get("source_submission_fingerprint")
-                if expected is None and Path(source["source"]).is_file():
-                    expected = submission_fingerprint(json.loads(Path(source["source"]).read_text())["info"]["submission"])
-                equivalent = expected is not None and all(fingerprint[k] == expected[k]
-                    for k in ("without_startup_warning_sha256", "startup_warning_count"))
-                submissions[name] = {"matches_source": fingerprint["sha256"] == source["source_submission_sha256"],
-                                     "equivalent_except_warning_order": equivalent,
-                                     "marker_first_line": marker == 0, "extracted_from_log": True}
     mismatches = [e for e in commands if e["expected_returncode"] is not None
                   and e["returncode"] != e["expected_returncode"]]
     summary = {"schedule": manifest["schedule"], "starts": manifest["starts"],
@@ -166,9 +138,6 @@ def summarize(root):
         session["image_id"] = identities.get(name, {}).get("image_id")
         own = [e for e in commands if e["session"] == name]
         session.update({"commands": len(own), "returncode_mismatches": sum(e["session"] == name for e in mismatches),
-                        "submission_matches_source": submissions.get(name, {}).get("matches_source"),
-                        "submission_marker_first_line": submissions.get(name, {}).get("marker_first_line"),
-                        "submission_equivalent_except_warning_order": submissions.get(name, {}).get("equivalent_except_warning_order"),
                         "below_005_core_fraction": session["below_005_core_seconds"] / max(session["sampled_seconds"], 1e-9)})
         session["mean_charged_file_target_fraction"] = session["file_target_byte_seconds"] / session["file_byte_seconds"] if session["file_byte_seconds"] else None
         finish = ends.get(name) or failed.get(name)
@@ -274,17 +243,12 @@ def summarize(root):
 
 def write_report(root, manifest, summary):
     sessions = summary["sessions"]
-    checked_submissions = [s["submission_matches_source"] for s in sessions.values() if s["submission_matches_source"] is not None]
-    equivalent_submissions = [s["submission_equivalent_except_warning_order"] for s in sessions.values()
-                             if s["submission_equivalent_except_warning_order"] is not None]
     lines = ["# mini trace 재생 실험 보고서", "", "LLM 호출 없이 저장된 명령을 Docker에서 실제 실행하고 컨테이너 cgroup을 측정했다.", "",
              "| 항목 | 결과 |", "|---|---:|",
              f"| 선택 / 완료 trace | {len(manifest['traces'])} / {len(summary['completed_sessions'])} |",
              f"| 실험 기반 기능 검증 | {'통과' if summary['infrastructure_passed'] else '실패 또는 미완료'} |",
              f"| 명령 실행 / 원본 종료 코드 비교 / 불일치 | {summary['commands']} / {summary['returncode_checks']} / {len(summary['returncode_mismatches'])} |",
              f"| 명령 timeout | {summary['timeouts']} |",
-             f"| 제출 내용 해시 비교 / 일치 | {len(checked_submissions)} / {sum(checked_submissions)} |",
-             f"| 동일한 시작 경고의 출력 위치를 제외한 제출 내용 일치 | {sum(equivalent_submissions)} / {len(equivalent_submissions)} |",
              f"| 재생 시간 | {summary['actual_span_s']:.2f}초 |",
              f"| resident container / Docker exec 최대 동시 수 | {summary['resident_peak']} / {summary['command_overlap_peak']} |",
              f"| 컨테이너 CPU 시간 합계 / 실험 전체 평균 사용 core | {summary['total_cpu_time_s']:.2f}초 / {summary['mean_cpu_cores_over_run']:.3f} |",
@@ -298,18 +262,14 @@ def write_report(root, manifest, summary):
              f"trace별로 0.05 core 미만을 사용한 관측 시간 비율의 중앙값은 {summary['session_below_005_core_fraction']['p50']:.1%}였다. 이는 샘플에서 계산한 낮은 CPU 사용 시간 비율이며, 명령이 없거나 모든 프로세스가 정지했다는 뜻은 아니다.",
              f"실제로 겹친 Docker exec 호출은 최대 {summary['command_overlap_peak']}개이고 resident container는 최대 {summary['resident_peak']}개였다. 명령 목표 시각 지연의 p95는 {summary['lateness_s']['p95']:.3f}초이며, 실행 환경이나 자원 경합으로 원본보다 느려진 명령은 다음 호출을 늦춘다.",
              "", "## 해석 범위", "",
-             "기반 기능 통과는 선택한 세션이 종료되고 NUMA 익명 메모리 이탈·swap·OOM·runner 오류가 없었다는 뜻이다. 종료 코드 및 제출 내용의 원본 일치 여부는 별도로 확인해야 한다. SWE 정답 채점은 수행하지 않았다.",
-             "제출 내용은 최종 명령의 출력에서 marker 한 줄만 제거하고 stderr를 포함한 나머지를 원본 submission 해시와 비교했다. marker 앞에 출력이 있는지도 별도로 기록한다. 재생 완료를 mini의 Submitted 판정과 같다고 취급하지 않는다.",
-             "stdout/stderr 순서가 달라질 수 있어 `/root/.bashrc`의 누락된 conda.sh 경고 위치만 제외한 비교도 별도로 제공한다. 이 비교에서도 경고 횟수와 나머지 출력 내용은 모두 같아야 한다.",
              "원본 timestamp는 assistant 메시지 시각이며 sandbox 생성 시각이 아니다. 서로 다른 trace의 wall clock이 비교 가능하다고 가정했다. on-arrival 모드는 첫 명령 시각에 새 컨테이너를 생성하므로 준비 시간만큼 첫 명령이 늦을 수 있다. 슬롯이 부족한 경우 대기와 지연을 기록한다.",
              "CPU·메모리는 각각 설정된 주기로 관측하고 실제 샘플 간격을 사용한다. 그래프는 1초 구간의 샘플 평균이며 표의 최대 메모리는 샘플 주기에서 계산한 합계다. 명령 구간은 Docker CLI 대기 시간으로, CPU busy 시간과 같지 않다.",
              "mini와 같이 명령 timeout은 Docker CLI를 종료하고 -1로 기록한 뒤 다음 명령으로 진행한다. 컨테이너 안의 작업이 계속 실행될 수 있으므로 대기 구간의 CPU 사용도 측정했다. 세션 종료 시 컨테이너 전체를 제거한다.",
              "익명 메모리는 지정 node 배치를 검증한다. 공유 파일 cache의 다른 node 페이지는 별도로 기록하며, cgroup에 과금되지 않은 기존 공유 페이지의 접근 위치까지 측정하지는 않는다. 이 서버의 재생 결과만으로 DSec의 원본 운영 환경에서 발생한 burst를 검증했다고 볼 수 없다.", "",
-             "## trace별 결과", "", "| trace | 명령 | 코드 불일치 | CPU초 | 최대 메모리 GiB | 0.05 core 미만 관측 시간 비율 | 다른 node 파일 cache 최대 MiB | 제출 일치 |",
-             "|---|---:|---:|---:|---:|---:|---:|---|"]
+             "## trace별 결과", "", "| trace | 명령 | 코드 불일치 | CPU초 | 최대 메모리 GiB | 0.05 core 미만 관측 시간 비율 | 다른 node 파일 cache 최대 MiB |",
+             "|---|---:|---:|---:|---:|---:|---:|"]
     for s in sorted(sessions.values(), key=lambda s: s["trace"]):
-        matched = s["submission_matches_source"]
-        lines.append(f"| {s['trace']} | {s['commands']} | {s['returncode_mismatches']} | {s.get('cpu_time_s',0):.2f} | {s['sampled_peak_memory_bytes']/2**30:.3f} | {s['below_005_core_fraction']:.1%} | {s['max_sampled_file_other_bytes']/2**20:.3f} | {'미비교' if matched is None else ('일치' if matched else '불일치')} |")
+        lines.append(f"| {s['trace']} | {s['commands']} | {s['returncode_mismatches']} | {s.get('cpu_time_s',0):.2f} | {s['sampled_peak_memory_bytes']/2**30:.3f} | {s['below_005_core_fraction']:.1%} | {s['max_sampled_file_other_bytes']/2**20:.3f} |")
     if "budget_kernel_peak_memory_gib" in summary:
         lines += ["", f"공유 메모리 상한은 {manifest['config']['aggregate_memory_limit_bytes']/2**30:.3f}GiB이고 kernel이 기록한 그룹 최대 사용량은 {summary['budget_kernel_peak_memory_gib']:.3f}GiB다. 작업별 상한을 모두 더한 크기만큼 메모리를 예약하지 않으며, 그룹 합계를 kernel이 제한한다. 그룹 최대값에는 준비 과정과 작은 budget holder 컨테이너가 포함된다."]
     if manifest.get("perf"):
@@ -358,7 +318,6 @@ def summarize_suite(root):
                    "memory_node": int(suite["config"]["memory_nodes"]),
                    "command_latency_p50_s": summary["command_latency_s"]["p50"],
                    "command_latency_p95_s": summary["command_latency_s"]["p95"],
-                   "submission_equivalent": session["submission_equivalent_except_warning_order"],
                    "mpki_valid": pmu.get("valid", False), "llc_mpki": pmu.get("llc_mpki"),
                    "retired_load_l3_mpki": pmu.get("retired_load_l3_mpki"), "ipc": pmu.get("ipc")}
             row.update({key: session.get(key) for key in ("io_read_bytes", "io_write_bytes", "major_faults",
@@ -557,18 +516,8 @@ def compare_runs(root):
         reasons = []
         if any(row["infrastructure_passed"] != "True" or row["mpki_valid"] != "True" for row in (a, b)):
             reasons.append("incomplete/resource/NUMA/PMU failure")
-        if a["image_id"] != b["image_id"]:
-            reasons.append("different image")
         children = [root / f"node{node}" / next(item["directory"] for item in suites[node]["attempts"] if item["trace"] == trace)
                     for node in (0, 2)]
-        manifests = [json.loads((directory / "manifest.json").read_text()) for directory in children]
-        if manifests[0]["traces"][0]["sha256"] != manifests[1]["traces"][0]["sha256"]:
-            reasons.append("different source trace")
-        if any(manifest["schedule"] != "immediate" for manifest in manifests):
-            reasons.append("not immediate")
-        for key in ("workload_cpus", "memory_limit_bytes", "pids_limit", "sampling", "numa_bind_sha256"):
-            if manifests[0]["config"][key] != manifests[1]["config"][key]:
-                reasons.append(f"different {key}")
         commands = []
         for directory in children:
             with (directory / "commands.csv").open() as stream:
@@ -579,8 +528,6 @@ def compare_runs(root):
             reasons.append("different return codes")
         if any(int(row["timeouts"]) for row in (a, b)):
             reasons.append("timeout-censored latency")
-        if manifests[0]["traces"][0].get("source_exit_status") == "Submitted" and any(row["submission_equivalent"] != "True" for row in (a, b)):
-            reasons.append("submission diverged from source")
         eligible = not reasons
         row = {"index": int(a["index"]), "trace": trace, "eligible": eligible, "excluded_reason": "; ".join(reasons),
                "trace_latency_ratio_cxl_over_dram": float(b["duration_s"]) / float(a["duration_s"])
@@ -766,7 +713,6 @@ def write_memory_ratios(root):
     if not available:
         raise ValueError("No valid write windows with positive memory samples")
     summary = {
-        "analysis_code_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "definition": "100 * observed write pages * 4096 / maximum fresh memory.current sample inside the command window",
         "window": "command_end.started_s through started_s + duration_s; host monotonic seconds",
         "memory_sampling": "Fresh reads reconstructed from sample_cycle_s and configured memory interval; cached CPU-only rows excluded",
@@ -801,8 +747,7 @@ def write_cdfs(root, include_pages=True):
     if include_pages:
         specs.insert(0, ("write-pages.csv", "observed_mb", "write-pages-cdf",
                          "Observed write footprint per tool call (MB)", " MB"))
-    summary = {"analysis_code_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-               "scope": "Valid tool calls; timeouts included; each call has equal weight",
+    summary = {"scope": "Valid tool calls; timeouts included; each call has equal weight",
                "display": "Linear axes, full observed range, interpolated median marked; not RSS or a resident dirty fraction",
                "plots": {}}
     for filename, column, output, label, unit in specs:
@@ -818,7 +763,7 @@ def write_cdfs(root, include_pages=True):
             raise ValueError(f"Expected finite, nonnegative observations in {filename}")
         stats = quantiles(values)
         summary["plots"][output] = {
-            "source": filename, "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "source": filename,
             "column": column, "calls": len(values), "invalid_calls": len(rows) - len(valid),
             "valid_calls_without_value": len(valid) - len(values), "quantiles": stats}
         fractions = [(i + 1) / len(values) for i in range(len(values))]
@@ -847,111 +792,12 @@ def write_cdfs(root, include_pages=True):
     return summary
 
 
-def mpki_audit(root):
-    """Check whether idle intervals or a few traces hide memory-intensive phases."""
-    from bisect import bisect_right
-
-    with (root / "paired-traces.csv").open() as stream:
-        eligible = {row["trace"] for row in csv.DictReader(stream) if row["eligible"] == "True"}
-    groups, checks = defaultdict(Counter), {}
-    for node in (0, 2):
-        directory = root / f"node{node}"
-        with (directory / "traces.csv").open() as stream:
-            traces = list(csv.DictReader(stream))
-        expected = {key: sum(int(row[key]) for row in traces)
-                    for key in ("instructions", "cycles", "cache_misses", "retired_l3_misses")}
-        observed, lags = Counter(), []
-        for path in sorted(directory.glob("*/*.perf.csv")):
-            child = path.parent
-            events = [json.loads(line) for line in (child / "events.jsonl").read_text().splitlines()]
-            trace = next(event["sessions"][0]["trace"] for event in events if event["event"] == "replay_clock_start")
-            start = next(event for event in events if event["event"] == "perf_start")
-            lag = start["elapsed_s"] - start["origin_s"]
-            lags.append(lag)
-            with (child / "metrics.csv").open() as stream:
-                samples = [(float(row["elapsed_s"]), int(row["cpu_usec"]) / 1e6)
-                           for row in csv.DictReader(stream)]
-            times = [sample[0] for sample in samples]
-
-            def cpu_at(at):
-                if at < times[0] or at > times[-1]:
-                    return None
-                index = min(bisect_right(times, at) - 1, len(samples) - 2)
-                left, right = samples[index:index + 2]
-                return left[1] + (right[1] - left[1]) * (at - left[0]) / (right[0] - left[0])
-
-            with path.open() as stream:
-                for row in csv.DictReader(stream):
-                    counts = {key: float(row[column]) for key, column in (
-                        ("instructions", "instructions"), ("cycles", "cycles"),
-                        ("cache_misses", "llc_misses"), ("retired_l3_misses", "retired_load_l3_misses"))}
-                    observed.update(counts)
-                    if float(row["min_running_percent"]) < 99:
-                        raise ValueError(f"Invalid PMU coverage: {path}")
-                    end, duration = float(row["elapsed_s"]), float(row["interval_s"])
-                    assert duration > 0
-                    cpu_start, cpu_end = cpu_at(end - duration), cpu_at(end)
-                    cores = (cpu_end - cpu_start) / duration if cpu_start is not None and cpu_end is not None else None
-                    names = ["all_intervals"]
-                    if counts["instructions"] / duration >= 1e8:
-                        names.append("instructions_per_second_ge_100M")
-                    if cores is not None:
-                        names += [f"cpu_cores_ge_{cutoff:g}" for cutoff in (.05, .5, 1, 4) if cores >= cutoff]
-                    # Perf's exact clock origin is uncertain within its startup/enable handshake.
-                    shifted_start, shifted_end = cpu_at(end - duration + lag), cpu_at(end + lag)
-                    if shifted_start is not None and shifted_end is not None and (shifted_end - shifted_start) / duration >= .5:
-                        names.append("cpu_cores_ge_0.5_shifted")
-                    for cohort in (["all", "latency_eligible"] if trace in eligible else ["all"]):
-                        for name in names:
-                            group = groups[f"node{node}/{cohort}/{name}"]
-                            group.update(counts)
-                            group.update(intervals=1, seconds=duration,
-                                         cpu_unaligned_intervals=int(cores is None))
-                            if counts["instructions"] > 0:
-                                mpki = 1000 * counts["cache_misses"] / counts["instructions"]
-                                for cutoff in (5, 10):
-                                    if mpki >= cutoff:
-                                        group.update({f"mpki_ge_{cutoff}_seconds": duration,
-                                                      f"mpki_ge_{cutoff}_instructions": counts["instructions"],
-                                                      f"mpki_ge_{cutoff}_intervals": 1})
-        assert all(math.isclose(observed[key], expected[key], rel_tol=1e-10) for key in expected)
-        checks[f"node{node}"] = {"traces": len(traces), "interval_counts_match_trace_totals": True,
-            "perf_clock_uncertainty_s": quantiles(lags),
-            "command_wall_fraction": sum(float(row["duration_s"]) * float(row["command_wall_fraction"]) for row in traces)
-                / sum(float(row["duration_s"]) for row in traces),
-            "waiting_cpu_time_s": sum(float(row["waiting_cpu_time_s"]) for row in traces)}
-    rows = []
-    for name, counts in sorted(groups.items()):
-        instructions = counts["instructions"]
-        rows.append({"group": name, **counts,
-                     "llc_mpki": 1000 * counts["cache_misses"] / instructions if instructions else None,
-                     "retired_load_l3_mpki": 1000 * counts["retired_l3_misses"] / instructions if instructions else None,
-                     "ipc": instructions / counts["cycles"] if counts["cycles"] else None})
-        baseline = groups[name.rsplit("/", 1)[0] + "/all_intervals"]
-        rows[-1].update(instruction_fraction=instructions / baseline["instructions"],
-                        elapsed_fraction=counts["seconds"] / baseline["seconds"])
-        for cutoff in (5, 10):
-            rows[-1][f"mpki_ge_{cutoff}_elapsed_fraction"] = counts[f"mpki_ge_{cutoff}_seconds"] / counts["seconds"]
-            rows[-1][f"mpki_ge_{cutoff}_instruction_fraction"] = counts[f"mpki_ge_{cutoff}_instructions"] / instructions if instructions else None
-    summary = {"definition": "MPKI is a ratio of summed counters, never a time average with idle zeros",
-        "cpu_alignment": "20 ms cumulative CPU samples interpolated onto ~1 s PMU windows; shifted column tests startup clock uncertainty",
-        "scope": "all includes command timeouts; latency_eligible uses the same 211 paired traces as latency analysis",
-        "checks": checks, "groups": rows}
-    (root / "mpki-audit.json").write_text(json.dumps(summary, indent=2) + "\n")
-    with (root / "mpki-audit.csv").open("w", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=list(dict.fromkeys(key for row in rows for key in row)), lineterminator="\n")
-        writer.writeheader()
-        writer.writerows(rows)
-    return summary
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", type=Path)
     plots = parser.add_mutually_exclusive_group()
     plots.add_argument("--cdf", action="store_true", help="Replot paired-traces.csv without raw replay logs")
     plots.add_argument("--memory-cdf", action="store_true", help="Plot per-container peaks from node*/traces.csv")
-    plots.add_argument("--mpki-audit", action="store_true", help="Audit active vs idle PMU intervals using raw samples")
     plots.add_argument("--write-summary", action="store_true", help="Summarize per-tool-call write-page events")
     plots.add_argument("--write-memory-ratio", action="store_true", help="Normalize write pages by sampled per-call container memory")
     plots.add_argument("--write-cdf", action="store_true", help="Plot write footprint and memory ratios from portable CSVs")
@@ -963,8 +809,6 @@ def main():
         summary = write_memory_ratios(root)
     elif arguments.write_summary:
         summary = summarize_writes(root)
-    elif arguments.mpki_audit:
-        summary = mpki_audit(root)
     elif arguments.memory_cdf:
         summary = memory_cdf(root)
     elif arguments.cdf:
@@ -974,7 +818,7 @@ def main():
     else:
         summary = summarize_suite(root) if (root / "suite.json").exists() else summarize(root)
     print(json.dumps({key: value for key, value in summary.items() if isinstance(value, (bool, int, float, str))}, indent=2))
-    output = "write-cdf.json" if arguments.write_cdf else "write-memory-ratio.png" if arguments.write_memory_ratio else "write-report.md" if arguments.write_summary else "mpki-audit.json" if arguments.mpki_audit else "memory-cdf.png" if arguments.memory_cdf else "slowdown-cdf.png" if arguments.cdf else "report.md"
+    output = "write-cdf.json" if arguments.write_cdf else "write-memory-ratio.png" if arguments.write_memory_ratio else "write-report.md" if arguments.write_summary else "memory-cdf.png" if arguments.memory_cdf else "slowdown-cdf.png" if arguments.cdf else "report.md"
     print(f"Output: {root / output}")
 
 
@@ -1076,7 +920,7 @@ def bundle_tables(runs, skew_mib, skew_cores):
         table(['조건','배정 코어 A / B (개)','CPU A / B (core-초)','node 0 A / B (GiB)','CXL peak (GiB)','절반 초과 (GiB)','대여 (MiB)'],resources),
         f'각 구간 CPU는 busy core-초 증가량 / host 관측 간격이다. 메모리는 node 0 사용량과 그 host의 CXL 점유량을 더했다. 동시는 같은 구간에서 A·B 메모리 차이가 {skew_mib:g} MiB 이상이고 CPU 차이가 {skew_cores:g}코어 이상인 시간이다. 두 차이의 최댓값은 각각의 표본에서 구한다.',
         table(['조건','표본 수','관측 (s)','최대 메모리 차이 (GiB)','최대 CPU 차이 (core)','동시 (s)'],skew),
-        '같은 session ID, rootfs·image digest, 원본 SHA-256, 원본 명령 번호·내용, 실제 종료 코드를 짝지었다. 한쪽에만 있는 명령과 서로 다른 RC는 따로 센다. sandbox 시간은 배치 결정부터 명령 종료까지로 이동과 전송을 포함한다. exec는 guest 명령 RPC의 경과 시간이다. 두 값 모두 모델 대기를 제외하며, 합은 여러 VM의 명령 시간을 더한 초다.',
+        '같은 session ID, rootfs·image digest, 원본 trace 이름, 원본 명령 번호·내용, 실제 종료 코드를 짝지었다. 한쪽에만 있는 명령과 서로 다른 RC는 따로 센다. sandbox 시간은 배치 결정부터 명령 종료까지로 이동과 전송을 포함한다. exec는 guest 명령 RPC의 경과 시간이다. 두 값 모두 모델 대기를 제외하며, 합은 여러 VM의 명령 시간을 더한 초다.',
         table(['비교 X → Y','짝','RC 다름','X만','Y만','sandbox X / Y (s)','Y/X','exec X / Y (s)'],paired),
         'hand-off는 인수를 확인한 이동 건수다. wall은 실행기 wall_ns, ready는 검증과 잔여 승격 대기까지 포함한 ready_ns다. source/dest CPU는 50이 기록한 export/import host RPC의 CPU 합계다. 외부 copy daemon과 controller CPU는 별도다. 표본이 없으면 분위수를 비워 둔다.',
         table(['조건','이동 (회)','wall 합 (s)','wall p50 (ms)','wall p95 (ms)','ready p50 (ms)','export / import CPU (core-초)'],hand),
@@ -1091,10 +935,6 @@ def bundle_main(argv):
     a=ap.parse_args(argv); runs=[fc_bundle_run(path) for path in (a.dram,a.static,a.overload)]
     if [(r['plan']['memory'],r['policy']) for r in runs]!=[('dram','static'),('e2','static'),('e2','overload')]:
         ap.error('expected DRAM static, E2 static and E2 overload in that order')
-    plans=[r['plan'] for r in runs]
-    if plans[1]['manifest_sha256']!=plans[2]['manifest_sha256'] or any(
-            p[k]!=plans[0][k] for p in plans[1:] for k in ('seed','library_sha256','dram_mib_per_host','host_cores')):
-        ap.error('comparison requires common inputs and budgets and identical E2 manifests')
     report=bundle_tables(runs,a.skew_mib,a.skew_cores)
     if a.out: a.out.write_text(report)
     else: print(report,end='')

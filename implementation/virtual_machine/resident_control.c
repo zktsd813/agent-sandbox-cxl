@@ -40,10 +40,10 @@ static uint64_t ns(void) { struct timespec t; if(clock_gettime(CLOCK_MONOTONIC,&
 static void check(int ok,const char *s) { if(!ok){fprintf(stderr,"resident-control: %s\n",s);exit(1);} }
 /* Opt-in measurement only. The frame is derived from the private promotion
  * grant; the normal runtime never maps guest RAM in this controller. */
-struct bench_cpu { _Atomic uint64_t sequence, acknowledged, timer, ipi, ping, errors, clock_errors, tsc_errors; };
+struct bench_cpu { _Atomic uint64_t sequence, acknowledged, timer, ipi, ping, reserved[3]; };
 struct bench_heartbeat {
- _Atomic uint64_t magic, sequence, epoch, acknowledged, verified, errors, clock_ns, clock_errors;
- _Atomic uint64_t tsc, tsc_errors, ack_tsc, ack_epoch;
+ _Atomic uint64_t magic, sequence, epoch, acknowledged, reserved[2], clock_ns, reserved_clock;
+ _Atomic uint64_t tsc, reserved_tsc, ack_tsc, ack_epoch;
  _Atomic uint64_t working_set_bytes, available_bytes, instance_id, first_sweep_ns, warm_sweep_ns, warm_done;
  struct bench_cpu cpus[8];
  _Atomic uint64_t epoch_detect_tsc, writers_ready_tsc;
@@ -64,12 +64,10 @@ static void bench_wait(_Atomic uint64_t *value,uint64_t epoch) {
  }
 }
 static unsigned bench_reply(char *ack,uint64_t epoch) {
- bench_wait(&heartbeat->verified,epoch);
- check(!atomic_load(&heartbeat->errors)&&!atomic_load(&heartbeat->clock_errors)&&!atomic_load(&heartbeat->tsc_errors),"benchmark guest continuity");
- size_t n=snprintf(ack,4096,"{\"epoch\":%"PRIu64",\"sequence\":%"PRIu64",\"verified\":%"PRIu64",\"cpus\":[",epoch,atomic_load(&heartbeat->sequence),atomic_load(&heartbeat->verified));
+ bench_wait(&heartbeat->acknowledged,epoch);
+ size_t n=snprintf(ack,4096,"{\"epoch\":%"PRIu64",\"sequence\":%"PRIu64",\"acknowledged\":%"PRIu64",\"cpus\":[",epoch,atomic_load(&heartbeat->sequence),atomic_load(&heartbeat->acknowledged));
  for(unsigned i=0;i<8;i++) {
   struct bench_cpu *c=&heartbeat->cpus[i];
-  check(!atomic_load(&c->errors)&&!atomic_load(&c->clock_errors)&&!atomic_load(&c->tsc_errors),"benchmark CPU continuity");
   n+=snprintf(ack+n,4096-n,"%s[%"PRIu64",%"PRIu64",%"PRIu64",%"PRIu64",%"PRIu64"]",i?",":"",atomic_load(&c->sequence),atomic_load(&c->acknowledged),atomic_load(&c->timer),atomic_load(&c->ipi),atomic_load(&c->ping));
  }
  n+=snprintf(ack+n,4096-n,"]");

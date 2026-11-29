@@ -1,13 +1,16 @@
 --- a/experiments/tier-ratio/tier.py
 +++ b/experiments/tier-ratio/tier.py
-@@ -19,4 +19,6 @@
-
+@@ -18,6 +18,8 @@
+ """
+ 
  import argparse
 +import ctypes
 +import mmap
  import fcntl
  import json
-@@ -43,6 +45,7 @@
+ import os
+@@ -42,8 +44,9 @@
+ sb.IMAGES = LOCAL / "images"
  IMAGE_ROOTS = [LOCAL / "images", OLD / "experiments/contention/.local/images"]
  KERNEL = LOCAL / "kernel/build/arch/x86/boot/bzImage"
 -TRX = LOCAL / "bin/trx2"  # trx2: run rows carry node-0 MemFree; `turn` subcommand
@@ -17,14 +20,18 @@
 +INIT = PV_DIR / "tier-init3.sh"
  QEMU = "qemu-system-x86_64"
  LOCKS = LATEST / ".codex-runs"
-@@ -143,5 +146,5 @@
-
-
+ CANDIDATES = [OLD / "experiments/contention/candidates-all.json", OLD / "experiments/contention/candidates-plan.json",
+@@ -142,7 +145,7 @@
+     print(out, sum(e["cells"] for e in chosen), "cells from", len(chosen), "traces")
+ 
+ 
 -def make_job(entry, image, directory, gap_cap, timeout, mode, max_commands=None, turnend=0, heavy=()):
 +def make_job(entry, image, directory, gap_cap, timeout, mode, max_commands=None, turnend=0, heavy=(), pv_condition=None, drop_clean=0, pv_dir=None):
      trace = sb.replay.load_trace(str(trace_path(entry)))
      environment = trace["environment"]
-@@ -151,10 +154,16 @@
+     env = dict(item.split("=", 1) for item in image["env"])
+@@ -150,12 +153,18 @@
+     env.update(environment.get("env", {}))
      job = directory / "job"
      (job / "cmd").mkdir(parents=True)
 -    shutil.copy2(INIT, job / "init")
@@ -43,7 +50,9 @@
 +            (job / "turnend").write_text("h\n")
      commands = []
      for b, batch in enumerate(trace["batches"]):
-@@ -248,6 +257,12 @@
+         for a, action in enumerate(batch["actions"]):
+@@ -247,8 +256,14 @@
+                "-serial", "stdio", "-monitor", "none", "-cpu", "host", "-smp", str(vcpus), "-m", f"{total}M",
                 "-kernel", str(args.kernel or KERNEL), "-initrd", str(sb.overlay_initrd()),
                 "-append", "console=ttyS0 reboot=k panic=1 transparent_hugepage=madvise"]
 +    if args.pv_condition:
@@ -57,9 +66,11 @@
 +    mem = "memory-backend-memfd,id=m{},size={}M,host-nodes={},policy=bind,prealloc=on,prealloc-threads=4,share=on"
      if n0 >= total:
          command += ["-machine", "q35,accel=kvm", "-object", mem.format(0, total, 0),
-@@ -272,5 +287,167 @@
-
-
+                     "-numa", f"node,nodeid=0,cpus=0-{vcpus - 1},memdev=m0"]
+@@ -271,14 +286,177 @@
+     return ["numactl", "--membind=0", "taskset", "-c", args.vmm_cpus, *command]
+ 
+ 
 +def start_pv(args, directory, qemu):
 +    """Called with the guest stopped and the lab locks already held."""
 +    sys.path.insert(0, str(args.pv_dir.resolve()))
@@ -225,7 +236,8 @@
 +        raise ValueError("guest CID must be in 3..4294967294")
      kvm = kvm_state()
      entry = find_entry(args.name)
-@@ -279,5 +456,6 @@
+     image = json.loads((image_dir(entry) / "image.json").read_text())
+     directory.mkdir(parents=True)
      trace, commands, job_disk = make_job(entry, image, directory, args.gap_cap, args.timeout, args.mode,
                                           args.max_commands, args.turnend,
 -                                         {int(x) for x in args.heavy_idx.split(",") if x} if args.heavy_idx else ())
@@ -233,13 +245,17 @@
 +                                         args.pv_condition, args.drop_clean, args.pv_dir)
      upper = directory / "upper.ext4"
      sb.run(["truncate", "-s", f"{args.upper_gib}G", upper])
-@@ -291,4 +469,5 @@
+     sb.run(["mkfs.ext4", "-q", "-F", "-L", "swe-upper", upper])
+@@ -290,6 +468,7 @@
+             "affinity": sorted(os.sched_getaffinity(0))[:4] + ["..."]}
      serial = (directory / "serial.log").open("w", buffering=1)
      markers, complete = [], threading.Event()
 +    cache_events, host_samples = {}, []
      started = time.monotonic_ns()
      process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-@@ -299,8 +478,14 @@
+                                text=True, errors="replace")
+@@ -298,17 +477,26 @@
+         for line in process.stdout:
              now = time.monotonic_ns()
              serial.write(f"{now}\t{line}")
 +            if line.startswith(("SWE_CMD_START ", "SWE_CMD_END ", "SWE_STEP_END ")):
@@ -255,7 +271,8 @@
 +                                    "SWE_CWD_FAILED", "SWE_PV_FAILED", "SWE_DEMOTE_FAILED")):
                      complete.set()
          complete.set()
-@@ -309,5 +494,8 @@
+ 
+     reader = threading.Thread(target=read_serial, daemon=True)
      reader.start()
      pinned, node2 = {}, []
 +    pv_daemon = None
@@ -264,7 +281,9 @@
 +            pv_daemon = start_pv(args, directory, process)
          while not complete.is_set():
              now = time.monotonic_ns()
-@@ -326,5 +514,8 @@
+             if (now - started) / 1e9 > args.run_limit:
+@@ -325,13 +513,17 @@
+                         pinned[int(task.name)] = cpu
              if "maps_ready" not in host and any(m.startswith("SWE_READY") for _, m in markers):
                  host["maps_ready"] = numa_maps(process.pid)
 +                host["cache_at_ready"] = cache_snapshot(upper)
@@ -273,62 +292,66 @@
 +                                 "node0_file_kib": node_meminfo(0)["FilePages"]})
              others = [int(x) for x in subprocess.run(["pgrep", "-x", "firecracker|qemu-system-x86"], capture_output=True,
                                                       text=True).stdout.split() if int(x) != process.pid]
-@@ -333,4 +524,5 @@
+             host["other_vmms_max"] = max(host.get("other_vmms_max", 0), len(others))
+             complete.wait(1.0)
          time.sleep(0.5)
      finally:
 +        stop_pv(pv_daemon)
          if process.poll() is None:
              try:
-@@ -348,4 +540,6 @@
+                 process.wait(timeout=20)
+@@ -347,22 +539,29 @@
+         if not args.keep_upper:
              upper.unlink(missing_ok=True)
      host["node0_after"], host["node2_after"] = node_meminfo(0), node_meminfo(2)
 +    host["samples_1s"] = host_samples
 +    host["node0_file_delta_after_teardown_kib"] = host["node0_after"]["FilePages"] - host["node0_before"]["FilePages"]
      host["node2_free_min_kib"] = min((f for _, f in node2), default=None)
      out = directory / "out"
-@@ -354,4 +548,6 @@
+     subprocess.run(["debugfs", "-R", f"rdump /out {directory}", str(job_disk)], stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL)
      job_disk.unlink(missing_ok=True)
      rows = parse_cmds(out, commands)
 +    post = parse_post_demote(out)
 +    add_fairness(rows, cache_events, post, directory)
      result = {"name": args.name, "condition": condition(args), "vm_mib": args.vm_mib, "node0_mib": args.node0_mib,
                "mode": args.mode, "node1_dram": args.node1_dram, "rep": args.rep, "vcpus": len(vcpu_cpus),
-@@ -364,4 +560,19 @@
+               "vcpu_cpus": args.vcpu_cpus, "vmm_cpus": args.vmm_cpus, "gap_cap": args.gap_cap, "timeout": args.timeout,
+-              "trace_sha256": trace["sha256"], "image": image.get("repo_digest"), "kernel": str(args.kernel or KERNEL),
++              "trace_file": str(trace_path(entry)), "image": image.get("repo_digest"), "kernel": str(args.kernel or KERNEL),
+               "turnend": args.turnend, "turns": parse_turns(out),
+               "started_ns": started, "qemu_rc": process.returncode, "pinned": pinned,
+               "completed": any(m.startswith("SWE_COMPLETE") for _, m in markers),
+               "ready_ns": next((t for t, m in markers if m.startswith("SWE_READY")), None),
                "layout": (out / "layout.txt").read_text() if (out / "layout.txt").exists() else None,
                "host": host, "kvm": kvm, "commands": rows, "markers": markers}
 +    result.update(pv_condition=args.pv_condition, drop_clean=args.drop_clean, guest_cid=args.guest_cid,
 +                  demotions=[{**row, **post.get(row["idx"], {})} for row in parse_demotions(out)], pvcopyd=pv_result(directory),
 +                  pv_stats=parse_pv_stats(out))
-+    if args.pv_condition in ("C", "D", "E"):
-+        total = result["pvcopyd"] or {}
-+        guest = result["pv_stats"] or {}
-+        result["pv_valid"] = bool(total.get("requests", 0) and not total.get("fallback", 0)
-+                                  and not total.get("errors", 0) and not total.get("rejected", 0)
-+                                  and guest.get("bytes") == total.get("bytes")
-+                                  and guest.get("requests") == total.get("requests")
-+                                  and guest.get("entries") == total.get("entries")
-+                                  and guest.get("host_wall_ns") == total.get("wall_ns")
-+                                  and guest.get("host_cpu_ns") == total.get("cpu_ns")
-+                                  and not guest.get("fallback_batches", 0) and not guest.get("fallback_pages", 0)
-+                                  and result["completed"] and pv_daemon is not None and pv_daemon.returncode == 0)
      sb.save_json(directory / "result.json", result)
      return result
-@@ -379,4 +590,6 @@
+ 
+@@ -378,6 +577,8 @@
+     rows = []
      for line in path.read_text().splitlines():
          values = [int(x) for x in line.split("\t")]
 +        if len(values) != len(base) + len(names):
 +            raise ValueError("unexpected trx3 command field count")
          row = dict(zip(base, values[:len(base)]))
          row["vmstat"] = dict(zip(names, values[len(base):]))
-@@ -412,5 +625,6 @@
+         meta = commands[row["idx"]]
+@@ -411,7 +612,8 @@
+         return "dram"
      tag = f"n0-{args.node0_mib}m-nb{args.mode}"
      te = "-teh" if args.turnend < 0 else (f"-te{args.turnend}" if args.turnend else "")
 -    return tag + ("-n1dram" if args.node1_dram else "") + te
 +    pv = f"-{args.pv_condition}-drop{args.drop_clean}" if args.pv_condition else ""
 +    return tag + ("-n1dram" if args.node1_dram else "") + te + pv
-
-
-@@ -549,4 +763,11 @@
+ 
+ 
+ def warm(args):
+@@ -548,6 +750,13 @@
+     p.add_argument("--max-commands", type=int)
      p.add_argument("--keep-upper", action="store_true")
      p.add_argument("--turnend", type=int, default=0, help="turn-end demotion: pages untouched for K turns (0 = off)")
 +    p.add_argument("--pv-condition", choices=list("ABCDE"), help="39: A tiering / B guest / C DSA / D host CPU / E heavy turn K=1 + DSA")
@@ -340,3 +363,4 @@
 +    p.add_argument("--pv-wait", choices=("sleep", "spin"), default="sleep")
      p.add_argument("--kernel", type=Path, help="guest bzImage (default: the plain 6.12.119 build)")
      p.add_argument("--heavy-idx", default="", help="turnend -1: demote only after these commands (heavy in the reference)")
+ 

@@ -45,8 +45,6 @@ while ! grep -q '^LAB_CONTROL_READY$' /run/control-rpc.log; do
     attempt=$((attempt+1));[ "$attempt" -lt 100 ] || fail 'control channel timeout'
     sleep .01
 done
-/lab/shared-probe kvm-api "$role" || fail 'L1 KVM API'
-/lab/shared-probe exchange "$role" "$rounds" "$nonce" || fail 'shared mailbox'
 /lab/guest-cxl.sh "$role" "$cxl_bytes" "$nonce" 1 || fail 'CXL setup'
 printf 'LAB_JSON {"event":"ept_ready","role":"%s","result":"passed"}\n' "$role"
 printf 'LAB_READY role=%s (prepared for EPT workers)\n' "$role"

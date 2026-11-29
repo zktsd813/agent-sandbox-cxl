@@ -1,6 +1,6 @@
 import unittest
 
-from handoff_bench import PAGE, FrameAllocator, promotion_layout, validate_export
+from handoff_bench import PAGE, FrameAllocator, promotion_layout, allocation_usage
 
 
 class AllocationTests(unittest.TestCase):
@@ -23,10 +23,7 @@ class AllocationTests(unittest.TestCase):
             def __iter__(self):
                 raise AssertionError('handoff scanned allocation')
         self.a.grants['v1'].frames = NoIteration(self.a.grants['v1'].frames)
-        manifest = {'version': 4, 'allocation_generation': self.a.grants['v1'].generation, 'run_epoch': '1',
-            'handle': {'abi': 4, 'count': 4, 'owner_epoch': 1, 'state': 1,
-                       'allocation_generation': self.a.grants['v1'].generation}}
-        validate_export(self.a, 'v1', manifest, 4*PAGE)
+        allocation_usage(self.a, 'v1', 4*PAGE)
 
 
 class RunnerLaunchTest(unittest.TestCase):
@@ -41,7 +38,7 @@ class RunnerLaunchTest(unittest.TestCase):
             root=Path(temporary)
             (root/'manifest.json').write_text(json.dumps({'traces':{'sample':{'name':'sample'}}}))
             args=SimpleNamespace(name='sample',memory_mib=2048,vcpus=2,workload='dirty',
-                noncoherent=True,dirty_oracle=False,restore_timing=True,fail=None,native=True,baseline=False)
+                noncoherent=True,restore_timing=True,native=True,baseline=False)
             c=HandoffController({'assets':str(root),'cxl_mib':4096,'vms':{'A':{},'B':{}}},root,args)
             c.ept_phys={'A':0x100000000,'B':0x100000000}
             c.shell=Mock();c.write_bytes=Mock(return_value=('', 'launch'))

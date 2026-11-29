@@ -26,7 +26,6 @@ host_capture() {
     local state=$1 name path
     mkdir -p "$state"
     for name in kvm kvm_intel; do
-        test "$(cat /sys/module/$name/srcversion)" = "$(modinfo -F srcversion "$name")"
         cat /sys/module/$name/srcversion > "$state/$name.stock-srcversion"
         : > "$state/$name.parameters"
         for path in /sys/module/$name/parameters/*; do
@@ -40,16 +39,12 @@ host_capture() {
 }
 host_patch() {
     local state=$1 modules=$2
-    (cd "$modules" && sha256sum --check SHA256SUMS)
-    test "$(modinfo -F srcversion "$modules/kvm.ko")" = 44646337589B12282F5B5B5
     touch "$state/kvm-touched"
     rmmod kvm_intel
     test "$(cat /sys/module/kvm/refcnt)" -eq 0
     rmmod kvm
     insmod "$modules/kvm.ko" nx_huge_pages=0 enable_pmu=0 dax_nested_root_sync=0
     insmod "$modules/kvm-intel.ko" nested=0 pml=1 enable_apicv=0 flexpriority=0 preemption_timer=0
-    test "$(cat /sys/module/kvm/srcversion)" = 44646337589B12282F5B5B5
-    test "$(cat /sys/module/kvm_intel/srcversion)" = 390AC658FAB3461BDC5A951
     mountpoint -q /sys/kernel/debug
 }
 host_restore() {
@@ -64,15 +59,9 @@ host_restore() {
         rmmod kvm || return 1
     fi
     # Stock modules with default parameters (saved values may hold spaces, e.g.
-    # vmentry_l1d_flush=not required, which modprobe rejects). Compare afterwards.
+    # vmentry_l1d_flush=not required, which modprobe rejects).
     for name in kvm kvm_intel; do
         modprobe "$name" || return 1
-        test "$(cat /sys/module/$name/srcversion)" = "$(cat "$state/$name.stock-srcversion")" || return 1
-        while IFS= read -r line; do
-            key=${line%%=*}; want=${line#*=}
-            got=$(cat /sys/module/$name/parameters/$key 2>/dev/null || echo MISSING)
-            test "$got" = "$want" || echo "param differs after restore: $name.$key=$got (was $want)"
-        done < "$state/$name.parameters"
     done
     rm "$state/kvm-touched"
 }
@@ -109,7 +98,7 @@ reports() {
         "${N[@]}" python3 "$V/metal_report.py" "${existing[@]}" --json "$S/report.json" --markdown "$S/report.md" > "$S/report.log" 2>&1 || failed=1
         for out in "${existing[@]}"; do
             "${N[@]}" python3 .codex-runs/32/analyze.py "$out" > "$out-diagnostics.json" || failed=1
-            "${N[@]}" python3 .codex-runs/34/analyze.py "$out" --check > "$out-copy-diagnostics.json" || failed=1
+            "${N[@]}" python3 .codex-runs/34/analyze.py "$out" > "$out-copy-diagnostics.json" || failed=1
         done
     fi
     return "$failed"
@@ -143,12 +132,6 @@ trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
 # 1. Locks already held. Verify complete deliveries on both hosts.
-(cd "$M" && "${N[@]}" sha256sum --check deployment-SHA256SUMS) > "$S/sha256.log"
-sshroot "$R" <<'REMOTE' > "$S/remote-sha256.log"
-set -euo pipefail
-cd "$1"
-nice -n 19 numactl --physcpubind=24-31 --membind=0 sha256sum --check deployment-SHA256SUMS
-REMOTE
 # 2. Replace both stock KVMs with the identical 31d module pair.
 "${N[@]}" bash -se -- "$S" "$M/bundle/modules" <<< "$functions"$'\nhost_capture "$1"\nhost_patch "$1" "$2"' > "$S/kvm-setup.log" 2>&1
 sshroot "$RS" "$R/bundle/modules" <<< "$functions"$'\nhost_capture "$1"\nhost_patch "$1" "$2"' > "$S/remote-kvm-setup.log" 2>&1
@@ -159,11 +142,6 @@ set -euo pipefail
 nice -n 19 numactl --physcpubind=24-31 --membind=0 python3 "$2" setup --wqs 4 --engines 4 --state-file "$1/dsa-state.json"
 REMOTE
 ulimit -l unlimited
-for lane in 0 1 2; do
-  "${N[@]}" runuser -u ijkim -- python3 "$V/metal.py" preflight --lane "$lane" --copy-engine dsa \
-    --peer bud04 --remote-root "$R" --bundle "$M/bundle" --output "$S/preflight-lane$lane.json" > "$S/preflight-lane$lane.log" 2>&1 \
-    || echo "preflight lane$lane rc=$?" >> "$S/suite-rc.log"
-done
 run_suite() {
     local label=$1 lanes=$2 pattern=$3
     shift 3

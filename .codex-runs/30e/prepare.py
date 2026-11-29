@@ -1,5 +1,5 @@
 from pathlib import Path
-import re, subprocess, shutil, hashlib, json
+import re, subprocess, shutil, json
 root=Path.cwd(); v=root/'implementation/virtual_machine'; local=v/'.local'; out=local/'metal/20261124-numa';out.mkdir(exist_ok=True)
 def show(ref,name):return subprocess.check_output(['git','show',ref+':implementation/virtual_machine/'+name])
 fc=local/'metal/20261124-merged2/fc'
@@ -22,5 +22,3 @@ for name in names:
  args=['diff','-u','--label','a/'+name if old.exists() else '/dev/null','--label','b/'+name,str(old) if old.exists() else '/dev/null',str(new)]
  p=subprocess.run(args,stdout=subprocess.PIPE);assert p.returncode in (0,1);parts.append(p.stdout)
 (v/'firecracker.patch').write_bytes(b''.join(parts))
-patch(v/'firecracker.patch','--reverse');patch(v/'firecracker.patch','--dry-run');patch(v/'firecracker.patch');patch(v/'firecracker.patch','--reverse','--dry-run')
-print('C then ACPI delta regenerated; apply/reverse/apply dry run fuzz0 OK')

@@ -1,3 +1,26 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -418,12 +418,6 @@
+  "libc",
+ ]
+
+-[[package]]
+-name = "crc64"
+-version = "2.0.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "2707e3afba5e19b75d582d88bc79237418f2a2a2d673d01cf9b03633b46e98f3"
+-
+ [[package]]
+ name = "criterion"
+ version = "0.8.2"
+@@ -1654,7 +1648,6 @@
+  "bitflags 2.13.1",
+  "bitvec",
+  "byteorder",
+- "crc64",
+  "criterion",
+  "derive_more",
+  "device_tree",
 --- a/src/acpi-tables/src/lib.rs
 +++ b/src/acpi-tables/src/lib.rs
 @@ -11,6 +11,7 @@
@@ -1267,6 +1290,16 @@
 +    }
 +    Ok(())
 +}
+--- a/src/vmm/Cargo.toml
++++ b/src/vmm/Cargo.toml
+@@ -24,7 +24,6 @@
+ bitflags = "2.12.1"
+ bitvec = { version = "1.0.1", features = ["atomic", "serde"] }
+ byteorder = "1.5.0"
+-crc64 = "2.0.0"
+ derive_more = { version = "2.1.1", default-features = false, features = [
+   "from",
+   "display",
 --- a/src/vmm/src/acpi/mod.rs
 +++ b/src/vmm/src/acpi/mod.rs
 @@ -2,8 +2,9 @@
@@ -1577,20 +1610,7 @@
      /// Failed to set KVM vcpu regs: {0}
      VcpuSetRegs(kvm_ioctls::Error),
      /// Failed to set KVM vcpu sregs: {0}
-@@ -166,6 +178,12 @@
- }
-
- impl KvmVcpu {
-+    /// Immutable snapshot MSR schema used to validate a prepared worker.
-+    pub(crate) fn snapshot_msr_indices(&self) -> Vec<u32> {
-+        let mut indices = self.msrs_to_save.clone();
-+        indices.sort_unstable();
-+        indices
-+    }
-     /// Constructs a new kvm vcpu with arch specific functionality.
-     ///
-     /// # Arguments
-@@ -217,7 +235,31 @@
+@@ -217,7 +229,31 @@
              u8::from(vcpu_count > 1 && smt),
          )?;
 
@@ -1623,7 +1643,7 @@
          self.fd
              .set_cpuid2(&kvm_cpuid)
              .map_err(KvmVcpuConfigureError::SetCpuid)?;
-@@ -631,6 +673,7 @@
+@@ -631,6 +667,7 @@
              .get_vcpu_events()
              .map_err(KvmVcpuError::VcpuGetVcpuEvents)?;
 
@@ -1631,7 +1651,7 @@
          Ok(VcpuState {
              cpuid,
              saved_msrs,
-@@ -680,6 +723,42 @@
+@@ -680,6 +717,42 @@
          self.fd.set_tsc_khz(tsc_freq).map_err(SetTscError)
      }
 
@@ -1674,7 +1694,7 @@
      /// Use provided state to populate KVM internal state.
      pub fn restore_state(&self, state: &VcpuState) -> Result<(), KvmVcpuError> {
          // Ordering requirements:
-@@ -740,6 +819,14 @@
+@@ -740,6 +813,14 @@
              if nmsrs < msrs.as_fam_struct_ref().nmsrs as usize {
                  return Err(KvmVcpuError::VcpuSetMsrsIncomplete);
              }
@@ -1709,7 +1729,7 @@
          state: &VmState,
          clock_realtime: bool,
      ) -> Result<(), KvmVmError> {
-@@ -162,11 +162,20 @@
+@@ -162,11 +162,16 @@
          self.fd()
              .set_irqchip(&state.ioapic)
              .map_err(KvmVmError::SetIrqChipIoAPIC)?;
@@ -1723,10 +1743,6 @@
 +        let mut pit = kvm_pit_state2::default();
 +        for channel in &mut pit.channels { channel.mode = 0xff; }
 +        self.fd().set_pit2(&pit).map_err(KvmVmError::SetPit2)
-+    }
-+
-+    pub(crate) fn worker_pit_disabled(state: &VmState) -> bool {
-+        state.pitstate.channels[0].mode == 0xff
 +    }
 +
      /// Creates the irq chip and an in-kernel device model for the PIT.
@@ -1834,7 +1850,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/cxl_ram.rs
-@@ -0,0 +1,1167 @@
+@@ -0,0 +1,1029 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Linear node1 RAM and process-local node0 CXL homes. Ownership is a cooperative stopped-worker protocol.
 +use std::fs::{File, OpenOptions};
@@ -1866,10 +1882,9 @@
 +    #[serde(default)] pub(crate) node0_bytes:u64, #[serde(default)] pub(crate) homes:Vec<u64>,
 +}
 +impl Manifest {
-+    pub(crate) fn noncoherent_identity(&self) -> io::Result<crate::noncoherent::Identity> {
-+        self.validate()?;
-+        Ok(crate::noncoherent::Identity {cookie:[self.allocation_generation,0],metadata:self.metadata,
-+            phys_base:self.phys_base,device_bytes:self.device_bytes,pages:(self.ram_bytes/PAGE) as usize,ram_offset:self.ram_offset,node0_bytes:self.node0_bytes,homes:self.homes.clone()})
++    pub(crate) fn noncoherent_identity(&self) -> crate::noncoherent::Identity {
++        crate::noncoherent::Identity {cookie:[self.allocation_generation,0],metadata:self.metadata,
++            phys_base:self.phys_base,device_bytes:self.device_bytes,pages:(self.ram_bytes/PAGE) as usize,ram_offset:self.ram_offset,node0_bytes:self.node0_bytes,homes:self.homes.clone()}
 +    }
 +    fn validate(&self) -> io::Result<()> {
 +        let end=self.ram_offset.checked_add(self.ram_bytes).ok_or_else(||invalid("RAM overflow"))?;
@@ -1907,10 +1922,6 @@
 +fn node0_bytes(ram:u64)->io::Result<u64> {
 +    let n=std::env::var("FC_GUEST_NODE0_BYTES").unwrap_or_else(|_|"0".into()).parse().map_err(invalid)?;
 +    validate_node0(n,ram)?;Ok(n)
-+}
-+pub(crate) fn homes_hash(homes:&[u64])->u64 {
-+    if homes.is_empty() {return 0}
-+    homes.iter().flat_map(|v|v.to_le_bytes()).fold(0xcbf29ce484222325,|h,b|(h^u64::from(b)).wrapping_mul(0x100000001b3))
 +}
 +// Translate data-base-relative homes into offsets in the device span.
 +// Missing homes are DRAM and have no CXL alias.
@@ -1963,13 +1974,6 @@
 +pub(crate) fn pool_counts()->(usize,usize) {
 +    let homes=manifest_for_profile().map_or(0,|m|m.homes.iter().filter(|h|**h!=u64::MAX).count());
 +    let free=pool().lock().unwrap().as_ref().map_or(0,|p|p.free.len());(homes,free)
-+}
-+pub(crate) fn pool_state()->io::Result<()> {
-+    if let Ok(path)=std::env::var("FC_POOL_STATE") {
-+        let homes=manifest_for_profile().map_or_else(Vec::new,|m|m.homes);
-+        let free=pool().lock().unwrap().as_ref().map_or_else(Vec::new,|p|p.free.iter().copied().collect::<Vec<_>>());
-+        std::fs::write(path,serde_json::to_vec(&serde_json::json!({"free":free,"homes":homes})).map_err(invalid)?)?;
-+    } Ok(())
 +}
 +pub(crate) fn preflight_demote(chunks:&BTreeSet<u64>)->io::Result<()> {
 +    let guard=state().lock().unwrap();let a=guard.as_ref().ok_or_else(||invalid("CXL absent"))?;
@@ -2027,20 +2031,20 @@
 +    let file=OpenOptions::new().read(true).write(true).open(env("FC_METADATA_DEVICE")?)?;
 +    Ok(View{ptr:map(&file,crate::metal::metadata_offset(m.metadata)?,4096,None,libc::MAP_SHARED)?,bytes:4096})
 +}
-+fn owner_words(m:&Manifest)->[u64;8] {[OWNER_MAGIC,m.allocation_generation,m.owner,m.generation,m.state,m.ram_offset,m.ram_bytes,homes_hash(&m.homes)]}
-+fn read_owner(v:&View)->[u64;8] {
++fn owner_words(m:&Manifest)->[u64;7] {[OWNER_MAGIC,m.allocation_generation,m.owner,m.generation,m.state,m.ram_offset,m.ram_bytes]}
++fn read_owner(v:&View)->[u64;7] {
 +    cache(v.ptr as usize,64,true);
 +    std::array::from_fn(|i|unsafe {v.ptr.cast::<u64>().add(i).read_volatile()})
 +}
 +fn write_owner(v:&View,m:&Manifest) {
-+    for (i,x) in owner_words(m).iter().enumerate() {unsafe {v.ptr.cast::<u64>().add(i).write_volatile(*x);}}
++    let words = owner_words(m);
++    // The last word of the cache line is reserved.
++    for (i, word) in words.into_iter().chain([0]).enumerate() {
++        unsafe { v.ptr.cast::<u64>().add(i).write_volatile(word) };
++    }
 +    cache(v.ptr as usize,64,false);
 +}
-+fn released(words:[u64;8],m:&Manifest,local:u64)->io::Result<u64> {
-+    if words[7]!=homes_hash(&m.homes) {
-+        crate::logger::error_unrestricted!("METAL_HOMES_REJECT guest_stopped=true");
-+        return Err(invalid("homes owner marker mismatch"))
-+    }
++fn released(words:[u64;7],m:&Manifest,local:u64)->io::Result<u64> {
 +    if m.state!=2 || m.owner==local || words!=owner_words(m) {return Err(invalid("released owner marker/packet mismatch"))}
 +    m.generation.checked_add(1).ok_or_else(||invalid("owner generation overflow"))
 +}
@@ -2107,18 +2111,12 @@
 +fn premapped()-> &'static Mutex<Option<Manifest>> {static P:OnceLock<Mutex<Option<Manifest>>>=OnceLock::new();P.get_or_init(||Mutex::new(None))}
 +pub(crate) fn premap(mem:&GuestMemoryMmap,m:&Manifest)->io::Result<(usize,usize)> {
 +    validate_local(m,mem)?;init_pool(m)?;
-+    if m.homes.iter().any(|off|pool().lock().unwrap().as_ref().unwrap().free.contains(off)) {
-+        return Err(invalid("incoming homes overlap local free pool"))
-+    }
 +    let mut previous=premapped().lock().unwrap();
 +    let runs=mapping_runs(m,previous.as_ref());let mut calls=0;let mut chunks=0;
 +    FAILED.store(true,std::sync::atomic::Ordering::Release);
 +    for (start,offset,bytes) in runs {calls+=map_span(offset,start,bytes)?;chunks+=bytes/CHUNK;}
 +    *previous=Some(m.clone());FAILED.store(false,std::sync::atomic::Ordering::Release);
 +    Ok((chunks,calls))
-+}
-+pub(crate) fn verify_released(m:&Manifest)->io::Result<()> {
-+    let metadata=metadata(m)?;released(read_owner(&metadata),m,host()?)?;m.validate()
 +}
 +pub(crate) fn check_execution_owner()->io::Result<()> {
 +    if let Some(a)=state().lock().unwrap().as_ref() {
@@ -2128,9 +2126,8 @@
 +    }
 +    Ok(())
 +}
-+pub(crate) fn seal_for_handoff_memory(mem:&GuestMemoryMmap)->io::Result<Manifest> {
++pub(crate) fn seal_for_handoff_memory()->io::Result<Manifest> {
 +    let mut guard=state().lock().unwrap();let a=guard.as_mut().ok_or_else(||invalid("CXL absent"))?;
-+    validate_local(&a.manifest,mem)?;a.manifest.release_ready()?;
 +    if a.manifest.state!=1 || !a.local.is_empty() || read_owner(&a.metadata)!=owner_words(&a.manifest) {return Err(invalid("release owner/tier mismatch"))}
 +    a.manifest.state=2;write_owner(&a.metadata,&a.manifest);Ok(a.manifest.clone())
 +}
@@ -2141,8 +2138,7 @@
 +    if p==libc::MAP_FAILED {return Err(io::Error::last_os_error())}
 +    reclaim_staging(r.as_ptr() as usize,r.len() as usize);Ok(())
 +}
-+pub(crate) fn import_worker_mapping(mem:&GuestMemoryMmap,mut m:Manifest)->io::Result<()> {
-+    validate_local(&m,mem)?;
++pub(crate) fn import_worker_mapping(mut m:Manifest)->io::Result<()> {
 +    let mut guard=state().lock().unwrap();
 +    if let Some(old)=guard.as_ref() {
 +        if old.manifest.allocation_generation!=m.allocation_generation || old.manifest.generation>=m.generation || !old.local.is_empty() {return Err(invalid("stale CXL packet"))}
@@ -2154,7 +2150,7 @@
 +    m.owner=host()?;m.generation=generation;m.state=1;
 +    write_owner(&metadata,&m);
 +    *guard=Some(Active{manifest:m,home,metadata,local:BTreeSet::new()});
-+    FAILED.store(false,std::sync::atomic::Ordering::Release);drop(guard);pool_state()?;Ok(())
++    FAILED.store(false,std::sync::atomic::Ordering::Release);drop(guard);Ok(())
 +}
 +pub(crate) fn checkpoint_ready(_mem:&GuestMemoryMmap)->io::Result<()> {
 +    check_execution_owner()?;
@@ -2178,7 +2174,7 @@
 +                node0_bytes:node0_bytes(number("FC_EPT_DATA_BYTES")?)?,homes:vec![u64::MAX;node0_bytes(number("FC_EPT_DATA_BYTES")?)? as usize/CHUNK]};
 +            validate_local(&m,mem)?;
 +            init_pool(&m)?;let metadata=metadata(&m)?;
-+            if read_owner(&metadata)!=[0;8] {return Err(invalid("CXL metadata not reset"))}
++            if read_owner(&metadata)!=[0;7] {return Err(invalid("CXL metadata not reset"))}
 +            let home=home_view()?;let src=mem.get_host_address(GuestAddress(0)).map_err(invalid)?;
 +            let n0=m.node0_bytes as usize;
 +            unsafe {crate::noncoherent::copy_non_temporal(src.add(n0),home.ptr.cast::<u8>().add(m.ram_offset as usize+n0),m.ram_bytes as usize-n0);}
@@ -2189,12 +2185,12 @@
 +            FAILED.store(false,std::sync::atomic::Ordering::Release);
 +            for r in mem.iter() {r.bitmap().mark_dirty(0,r.len() as usize);}
 +            checkpoint_ready(mem)?;
-+            crate::noncoherent::require(crate::noncoherent::boundary(mem,1,0,None));
++            crate::noncoherent::initialize()?;
 +        },
 +        "export"=>checkpoint_ready(mem)?,
 +        _=>return Err(invalid("CXL operation")),
 +    }
-+    std::fs::write(env("FC_POOL_MEMORY_REPORT")?,br#"{"result":"passed","ram_snapshot_bytes":0}"#)?;pool_state()?;Ok(())
++    std::fs::write(env("FC_POOL_MEMORY_REPORT")?,br#"{"result":"passed","ram_snapshot_bytes":0}"#)?;Ok(())
 +}
 +// One populated/locked memfd and persistent DMA VA mappings for this worker's
 +// lifetime. Guest overlays alias file offsets; installed slots remain unavailable
@@ -2283,7 +2279,7 @@
 +    Ok((overlay.copy_ns,start.elapsed().as_nanos() as u64-overlay.copy_ns))
 +}
 +/// Staging leases an arena slot and keeps the old home alias alive through flush.
-+pub(crate) struct Promotion {pub chunk:u64,pub(crate) offset:u64,span:usize,home:std::sync::Arc<View>,overlay:Overlay,dsa_ready:bool,proof:Option<CopyProof>,recopied:std::cell::Cell<[u64;8]>}
++pub(crate) struct Promotion {pub chunk:u64,pub(crate) offset:u64,span:usize,home:std::sync::Arc<View>,overlay:Overlay,dsa_ready:bool}
 +pub(crate) fn promotion_chunks()->Vec<u64> {
 +    manifest_for_profile().map_or_else(Vec::new,|m|m.homes.iter().enumerate()
 +        .filter_map(|(c,h)|(*h!=u64::MAX).then_some(c as u64)).collect())
@@ -2305,12 +2301,8 @@
 +    let ranges:Vec<_>=batch.iter().map(|p|crate::dsa::CopyRange {
 +        source:unsafe {p.home.ptr.cast::<u8>().add(p.span)},target:p.overlay.view.ptr.cast(),populated:p.dsa_ready,
 +    }).collect();
-+    let proof=std::env::var_os("FC_METAL_PROOF").is_some();
-+    let before=if proof {batch.iter().map(|p|page_hashes(p.overlay.view.ptr.cast())).collect()} else {Vec::new()};
 +    // All DMA mappings remain fixed even after the leases become guest overlays.
-+    let stats=unsafe {crate::dsa::copy(&ranges)};
-+    if proof {for (p,old) in batch.iter_mut().zip(before) {p.record_copy(old);}}
-+    stats
++    unsafe {crate::dsa::copy(&ranges)}
 +}
 +/// Used by the real pause boundary and tests; dirty bits are GPA page bits.
 +fn recopy_pages(source:*const u8,target:*mut u8,dirty:&[u64])->u64 {
@@ -2331,62 +2323,12 @@
 +        // Populate PTEs without fetching CXL cache lines or changing cache ownership.
 +        let dsa_ready=unsafe {libc::madvise(source.cast(),CHUNK,libc::MADV_POPULATE_READ)}==0;
 +        let overlay=Overlay::empty()?;
-+        Ok(Self{chunk,offset,span,home,overlay,dsa_ready,proof:None,recopied:std::cell::Cell::new([0;8])})
++        Ok(Self{chunk,offset,span,home,overlay,dsa_ready})
 +    }
 +    pub(crate) fn install(&self,dirty:&[u64])->io::Result<u64> {
 +        if dirty.len()!=8 {return Err(invalid("promotion dirty bitmap length"))}
-+        self.recopied.set(dirty.try_into().unwrap());
 +        let copied=recopy_pages(unsafe {self.home.ptr.cast::<u8>().add(self.span)},self.overlay.view.ptr.cast(),dirty);
 +        self.overlay.install(HVA+self.chunk as usize*CHUNK)?;Ok(copied)
-+    }
-+    pub(crate) fn verify_copy(&self)->io::Result<()> {
-+        if std::env::var_os("FC_METAL_PROOF").is_none() {return Ok(())}
-+        let pages=promotion_mismatches(unsafe {self.home.ptr.cast::<u8>().add(self.span)},
-+            (HVA+self.chunk as usize*CHUNK) as *const u8);
-+        if !pages.is_empty() {
-+            crate::logger::error_unrestricted!("METAL_BGPROMOTE_MISMATCH {}",serde_json::json!({
-+                "chunk":self.chunk,"home_offset":self.offset,
-+                "gpa_pages":pages.iter().map(|p|self.chunk*512+*p as u64).collect::<Vec<_>>(),
-+                "guest_stopped":true,"source_va":self.home.ptr as usize+self.span,
-+                "staging_va":self.overlay.view.ptr as usize,"guest_va":HVA+self.chunk as usize*CHUNK,
-+                "arena_offset":self.overlay.slot*CHUNK,
-+                "evidence":pages.iter().take(8).map(|page|self.mismatch_evidence(*page)).collect::<Vec<_>>() }));
-+            return Err(invalid("promotion DRAM/CXL mismatch; keep guest stopped"))
-+        }
-+        Ok(())
-+    }
-+    fn record_copy(&mut self,before:Vec<u64>) {
-+        let source=page_hashes(unsafe {self.home.ptr.cast::<u8>().add(self.span)});
-+        let target=page_hashes(self.overlay.view.ptr.cast());
-+        crate::logger::info_unrestricted!("METAL_PROMOTION_COPY_JSON {}",serde_json::json!({
-+            "chunk":self.chunk,"home_offset":self.offset,"source_va":self.home.ptr as usize+self.span,
-+            "staging_va":self.overlay.view.ptr as usize,"arena_offset":self.overlay.slot*CHUNK,
-+            "unequal_pages_at_return":source.iter().zip(&target).enumerate().filter_map(|(i,(a,b))|(a!=b).then_some(i)).collect::<Vec<_>>() }));
-+        self.proof=Some(CopyProof{before,source,target});
-+    }
-+    fn mismatch_evidence(&self,page:usize)->serde_json::Value {
-+        let source=unsafe {self.home.ptr.cast::<u8>().add(self.span+page*4096)};
-+        let guest=(HVA+self.chunk as usize*CHUNK+page*4096) as *const u8;
-+        let staging=unsafe {self.overlay.view.ptr.cast::<u8>().add(page*4096)};
-+        let hash=page_hash(guest);let home_hash=page_hash(source);
-+        let manifest=manifest_for_profile();
-+        let matches=manifest.as_ref().map(|m|m.homes.iter().copied().filter(|offset| {
-+            if *offset==u64::MAX {return false}
-+            let span=m.ram_offset+*offset+page as u64*PAGE;
-+            span.checked_add(PAGE).is_some_and(|end|end<=self.home.bytes as u64)
-+                && unsafe {libc::memcmp(self.home.ptr.cast::<u8>().add(span as usize).cast(),guest.cast(),4096)==0}
-+        }).take(8).collect::<Vec<_>>()).unwrap_or_default();
-+        serde_json::json!({"page":page,"recopied":self.recopied.get()[page/64]&(1<<(page%64))!=0,
-+            "dram_hash":hash,"home_hash":home_hash,"staging_hash":page_hash(staging),
-+            "matching_current_homes_same_page":matches,
-+            "current_home_offset":manifest.as_ref().and_then(|m|m.homes.get(self.chunk as usize)).copied(),
-+            "dram_zero":unsafe {std::slice::from_raw_parts(guest,4096)}.iter().all(|b|*b==0),
-+            "dram_first64":unsafe {std::slice::from_raw_parts(guest,64)},
-+            "home_first64":unsafe {std::slice::from_raw_parts(source,64)},
-+            "copy_return":self.proof.as_ref().map(|p|serde_json::json!({
-+                "destination_before":p.before[page],"source_after":p.source[page],"destination_after":p.target[page],
-+                "dram_equals_before":hash==p.before[page],"dram_equals_source_after":hash==p.source[page],
-+                "dram_equals_destination_after":hash==p.target[page],"home_changed_after":home_hash!=p.source[page]}))})
 +    }
 +    pub(crate) fn commit(&self)->io::Result<()> {
 +        let mut guard=state().lock().unwrap();let a=guard.as_mut().unwrap();
@@ -2405,18 +2347,6 @@
 +        // The guest has resumed on DRAM. Flush before another allocation can use this home.
 +        return_home(pool().lock().unwrap().as_mut().unwrap(),&self.home,self.span,self.offset)
 +    }
-+}
-+// Hashes are diagnostic only; the correctness decision remains full-page memcmp.
-+struct CopyProof {before:Vec<u64>,source:Vec<u64>,target:Vec<u64>}
-+fn page_hash(page:*const u8)->u64 {
-+    unsafe {std::slice::from_raw_parts(page,4096)}.iter().fold(0xcbf29ce484222325,|h,b|(h^u64::from(*b)).wrapping_mul(0x100000001b3))
-+}
-+fn page_hashes(base:*const u8)->Vec<u64> {(0..512).map(|p|page_hash(unsafe {base.add(p*4096)})).collect()}
-+// Page-wise memcmp keeps the diagnostic bounded to 512 page numbers per chunk.
-+fn promotion_mismatches(home:*const u8,dram:*const u8)->Vec<usize> {
-+    (0..512).filter(|p|unsafe {
-+        libc::memcmp(home.add(p*4096).cast(),dram.add(p*4096).cast(),4096)!=0
-+    }).collect()
 +}
 +fn return_home(pool:&mut Pool,home:&View,span:usize,offset:u64)->io::Result<()> {
 +    if std::env::var("FC_CPU_ACCOUNTING").as_deref()!=Ok("0") {return return_home_saving(pool,home,span,offset,false)}
@@ -2541,7 +2471,6 @@
 +    }}
 +    copied
 +}
-+pub(crate) fn tier_pfns(_chunk:u64,_pfns:&mut [u64;512])->io::Result<()> {Err(invalid("nested mapper oracle removed; use metal path"))}
 +
 +#[cfg(test)]
 +mod tests {
@@ -2591,41 +2520,6 @@
 +        assert_eq!(arena.slots.lock().unwrap().free.len(),2);
 +    }
 +    #[test]
-+    fn copy_evidence_distinguishes_previous_target_source_change_and_missed_recopy() {
-+        let (_file,source)=memfd_view(CHUNK);let (_target_file,target)=memfd_view(CHUNK);
-+        unsafe {std::ptr::write_bytes(source.ptr,0x31,CHUNK);std::ptr::write_bytes(target.ptr,0x19,CHUNK);}
-+        let old=page_hashes(target.ptr.cast());
-+        let range=crate::dsa::CopyRange{source:source.ptr.cast(),target:target.ptr.cast(),populated:true};
-+        unsafe {crate::dsa::copy(&[range]);}
-+        let source_after=page_hashes(source.ptr.cast());let target_after=page_hashes(target.ptr.cast());
-+        assert_ne!(old,target_after);assert_eq!(source_after,target_after);
-+        unsafe {std::ptr::write_bytes(source.ptr,0x72,4096);}
-+        assert_ne!(page_hash(source.ptr.cast()),source_after[0]);
-+        assert_eq!(promotion_mismatches(source.ptr.cast(),target.ptr.cast()),vec![0]);
-+        assert_eq!(recopy_pages(source.ptr.cast(),target.ptr.cast(),&[1,0,0,0,0,0,0,0]),1);
-+        assert!(promotion_mismatches(source.ptr.cast(),target.ptr.cast()).is_empty());
-+    }
-+    #[test]
-+    fn actual_promotion_evidence_checks_installed_alias_and_recopy_history() {
-+        let (_file,view)=memfd_view(CHUNK);let home=Arc::new(view);
-+        unsafe {std::ptr::write_bytes(home.ptr,0x31,CHUNK);}
-+        let reserve=unsafe {libc::mmap(HVA as *mut _,CHUNK,libc::PROT_NONE,
-+            libc::MAP_PRIVATE|libc::MAP_ANONYMOUS|libc::MAP_FIXED_NOREPLACE,-1,0)};
-+        assert_ne!(reserve,libc::MAP_FAILED);let guest=View{ptr:reserve,bytes:CHUNK};
-+        let mut batch=vec![Promotion::stage(0,0,0,home.clone()).unwrap()];
-+        let before=page_hashes(batch[0].overlay.view.ptr.cast());copy_promotions(&mut batch);
-+        batch[0].record_copy(before);batch[0].install(&[0;8]).unwrap();
-+        unsafe {std::ptr::write_bytes(home.ptr,0x72,4096);}
-+        let proof=batch[0].mismatch_evidence(0);
-+        assert_eq!(proof["recopied"],false);assert_eq!(proof["copy_return"]["home_changed_after"],true);
-+        assert_eq!(proof["copy_return"]["dram_equals_source_after"],true);
-+        assert_eq!(proof["staging_hash"],proof["dram_hash"]);
-+        assert_eq!(promotion_mismatches(home.ptr.cast(),guest.ptr.cast()),vec![0]);
-+        assert_eq!(recopy_pages(home.ptr.cast(),batch[0].overlay.view.ptr.cast(),&[1,0,0,0,0,0,0,0]),1);
-+        assert!(promotion_mismatches(home.ptr.cast(),guest.ptr.cast()).is_empty());
-+        drop(batch);drop(guest);reclaim_staging(HVA,CHUNK);
-+    }
-+    #[test]
 +    fn prepared_batch_copies_actual_memfd_aliases_and_populates_staging() {
 +        let (_file,view)=memfd_view(2*CHUNK);
 +        unsafe {std::ptr::write_bytes(view.ptr,0x19,CHUNK);std::ptr::write_bytes(view.ptr.cast::<u8>().add(CHUNK),0xa3,CHUNK);}
@@ -2660,21 +2554,6 @@
 +        assert_eq!(recopy_pages(source.ptr.cast(),overlay.view.ptr.cast(),&[0;8]),0);
 +    }
 +    #[test]
-+    fn background_memcmp_detects_missed_recopy_and_accepts_repaired_overlay() {
-+        let (_file,source)=memfd_view(CHUNK);
-+        unsafe {std::ptr::write_bytes(source.ptr,0x31,CHUNK);}
-+        let overlay=Overlay::copy(source.ptr.cast()).unwrap();
-+        assert!(promotion_mismatches(source.ptr.cast(),overlay.view.ptr.cast()).is_empty());
-+        for page in [0,63,511] {unsafe {
-+            std::ptr::write_bytes(source.ptr.cast::<u8>().add(page*4096),0x72,4096);
-+        }}
-+        let dirty=[1|(1<<63),0,0,0,0,0,0,0]; // Deliberately miss page511.
-+        assert_eq!(recopy_pages(source.ptr.cast(),overlay.view.ptr.cast(),&dirty),2);
-+        assert_eq!(promotion_mismatches(source.ptr.cast(),overlay.view.ptr.cast()),vec![511]);
-+        assert_eq!(recopy_pages(source.ptr.cast(),overlay.view.ptr.cast(),&[0,0,0,0,0,0,0,1<<63]),1);
-+        assert!(promotion_mismatches(source.ptr.cast(),overlay.view.ptr.cast()).is_empty());
-+    }
-+    #[test]
 +    fn background_cancel_preserves_committed_remaining_homes_and_pool() {
 +        let (_file,view)=memfd_view(4*CHUNK);let home=std::sync::Arc::new(view);
 +        let (_meta,metadata)=memfd_view(4096);
@@ -2687,7 +2566,6 @@
 +        let abandoned_slot=abandoned.overlay.slot;let arena=abandoned.overlay.arena.clone();
 +        commit_promotion(&mut active,promoted.chunk,promoted.offset).unwrap();
 +        assert_eq!(read_owner(&active.metadata),owner_words(&active.manifest));
-+        assert_eq!(read_owner(&active.metadata)[7],homes_hash(&[u64::MAX,CHUNK as u64,2*CHUNK as u64]));
 +        // Commit changes homes before post-resume cleanup makes the old home free.
 +        assert_eq!(active.manifest.homes,vec![u64::MAX,CHUNK as u64,2*CHUNK as u64]);
 +        assert!(!pool.free.contains(&0));
@@ -2716,7 +2594,7 @@
 +            source:source.ptr as usize+c*CHUNK,target:target+c*CHUNK,
 +            dirty:[0x8000000000000001;8],node0:c%2==0}).collect::<Vec<_>>();
 +        let mut serial=jobs(one.ptr as usize);let mut parallel=jobs(many.ptr as usize);
-+        copy_jobs(&mut serial,&[]).unwrap();copy_jobs(&mut parallel,&[24,25,26]).unwrap();
++        copy_jobs(&mut serial,&[]).unwrap();copy_jobs(&mut parallel,&crate::noncoherent::test_cpus().into_iter().take(3).collect::<Vec<_>>()).unwrap();
 +        assert_eq!(unsafe {std::slice::from_raw_parts(one.ptr.cast::<u8>(),bytes)},
 +            unsafe {std::slice::from_raw_parts(many.ptr.cast::<u8>(),bytes)});
 +        assert_eq!(serial.iter().map(|j|j.dirty).collect::<Vec<_>>(),parallel.iter().map(|j|j.dirty).collect::<Vec<_>>());
@@ -2788,19 +2666,15 @@
 +        unsafe {assert_eq!(target.read(),0x19);assert_eq!(target.add(PAGE as usize).read(),0x5a);}
 +    }
 +    #[test]
-+    fn fnv_little_endian_manifest_roundtrip_release_and_tamper() {
-+        assert_eq!(homes_hash(&[]),0);
-+        assert_eq!(homes_hash(&[0]),0xa8c7f832281a39c5);
-+        assert_eq!(homes_hash(&[0x0706050403020100]),0xa4dc49e2b28ecb7d);
++    fn manifest_roundtrip_release_and_geometry() {
 +        let mut m=pooled_manifest();assert!(m.validate().is_ok());assert!(m.release_ready().is_err());
 +        m.homes=vec![0,2<<20,32<<20,34<<20];m.state=2;m.validate().unwrap();m.release_ready().unwrap();
 +        assert_eq!(serde_json::from_slice::<Manifest>(&serde_json::to_vec(&m).unwrap()).unwrap(),m);
 +        assert_eq!(bitcode::deserialize::<Manifest>(&bitcode::serialize(&m).unwrap()).unwrap(),m);
 +        let words=owner_words(&m);assert_eq!(released(words,&m,2).unwrap(),4);
-+        m.homes[0]=36<<20;assert!(released(words,&m,2).is_err()); // actual receiver checker
 +        m.homes[0]=m.homes[1];assert!(m.validate().is_err());
 +        m.homes[0]=u64::MAX;assert!(m.validate().is_err());
-+        m.node0_bytes=0;m.homes.clear();assert_eq!(owner_words(&m)[7],0);m.validate().unwrap();
++        m.node0_bytes=0;m.homes.clear();m.validate().unwrap();
 +    }
 +    #[test]
 +    fn translates_chunk_edges_and_skips_dram() {
@@ -2849,11 +2723,15 @@
 +        let mut owned=m.clone();owned.state=1;write_owner(&a,&owned);
 +        assert!(released(read_owner(&b),&m,2).is_err());
 +        write_owner(&a,&m);
++        let reserved = unsafe { b.ptr.cast::<u64>().add(7) };
++        assert_eq!(unsafe { reserved.read_volatile() }, 0);
++        unsafe { reserved.write_volatile(1) };
++        cache(b.ptr as usize,64,false);
 +        let next=released(read_owner(&b),&m,2).unwrap();assert_eq!(next,4);
 +        owned.owner=2;owned.generation=next;write_owner(&b,&owned);
 +        assert!(released(read_owner(&a),&m,2).is_err());
 +        assert!(released(owner_words(&m),&m,1).is_err());
-+        for i in 0..8 {let mut words=owner_words(&m);words[i]^=1;assert!(released(words,&m,2).is_err());}
++        for i in 0..owner_words(&m).len() {let mut words=owner_words(&m);words[i]^=1;assert!(released(words,&m,2).is_err());}
 +    }
 +    #[test]
 +    fn fixed_overlay_preserves_home_and_only_copies_dirty_pages() {
@@ -2979,7 +2857,7 @@
 +        unsafe {std::ptr::write_bytes(source.ptr.cast::<u8>(),0x5a,CHUNK*2);}
 +        let mut jobs=(0..2).map(|i|CopyJob{chunk:i as u64,offset:i as u64*CHUNK as u64,
 +            source:source.ptr as usize+i*CHUNK,target:target.ptr as usize+i*CHUNK,dirty:[0;8],node0:true}).collect::<Vec<_>>();
-+        let cpu=crate::cpu_time::Timer::new();copy_jobs_saving(&mut jobs,&[24,25]).unwrap();
++        let cpu=crate::cpu_time::Timer::new();copy_jobs_saving(&mut jobs,&crate::noncoherent::test_cpus().into_iter().take(2).collect::<Vec<_>>()).unwrap();
 +        assert!(cpu.elapsed()>0);assert!(jobs.iter().all(|j|j.dirty==[u64::MAX;8]));
 +        assert_eq!(unsafe {libc::memcmp(source.ptr,target.ptr,CHUNK*2)},0);
 +        let offset=0x3800_0000;clean_credits().lock().unwrap().remove(&offset);
@@ -3095,7 +2973,7 @@
  }
 
  /// Holds the states of the non-virtio (platform) devices connected over the MMIO transport.
-@@ -266,6 +266,44 @@
+@@ -266,6 +266,40 @@
      }
  }
 
@@ -3112,18 +2990,14 @@
 +    pub(crate) fn restore_worker(&mut self, mem: &GuestMemoryMmap, state: &DeviceStates) -> Result<(), String> {
 +        if let Some(s) = &state.vsock_device {
 +            let dev = self.virtio_devices.get(&(VirtioDeviceType::Vsock,s.device_id.clone())).ok_or("resident vsock missing")?;
-+            if !crate::e2::enabled() || dev.resources != s.device_info { return Err("resident vsock MMIO mismatch".into()); }
++            if !crate::e2::enabled() { return Err("resident vsock requires E2".into()); }
 +            let mut transport = dev.inner.lock().unwrap();
 +            transport.locked_device().as_mut_any().downcast_mut::<Vsock<VsockUnixBackend>>()
 +                .ok_or("resident vsock type")?.restore_worker(mem,&s.device_state)?;
 +            transport.restore_worker(&s.transport_state);
 +        }
-+        if self.virtio_devices.len() != state.block_devices.len() + usize::from(state.vsock_device.is_some()) {
-+            return Err("resident device count mismatch".into());
-+        }
 +        for s in &state.block_devices {
 +            let device = self.virtio_devices.get(&(VirtioDeviceType::Block, s.device_id.clone())).ok_or("resident block missing")?;
-+            if device.resources != s.device_info { return Err("resident MMIO layout changed".into()); }
 +            let mut transport = device.inner.lock().unwrap();
 +            {
 +                let mut backend = transport.locked_device();
@@ -3613,192 +3487,23 @@
              check_flush_requests_batch(5, &vq);
 --- a/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs
 +++ b/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs
-@@ -40,23 +40,36 @@
-     file: File,
-     ring: IoUring<WrappedRequest>,
-     completion_evt: EventFd,
-+    proof: bool,
-+    queued: Vec<BlockTrace>,
- }
-
-+#[derive(Clone, Debug, serde::Serialize)]
-+struct BlockTrace {id:u64,op:&'static str,gpa:u64,count:u32,offset:u64,queued_ns:u64,promotion:bool}
-+impl BlockTrace {
-+    fn new(op:&'static str,gpa:u64,count:u32,offset:u64)->Self {
-+        static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(1);
-+        Self{id:NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed),op,gpa,count,offset,
-+            queued_ns:crate::persist::monotonic_ns(),promotion:crate::ept_tier::block_window()}
-+    }
-+}
- #[derive(Debug)]
- pub struct WrappedRequest {
-     addr: Option<GuestAddress>,
-     req: PendingRequest,
-+    trace: Option<BlockTrace>,
- }
-
- impl WrappedRequest {
-     fn new(req: PendingRequest) -> Self {
--        WrappedRequest { addr: None, req }
-+        WrappedRequest { addr: None, req, trace:None }
-     }
-
-     fn new_with_dirty_tracking(addr: GuestAddress, req: PendingRequest) -> Self {
-         WrappedRequest {
-             addr: Some(addr),
-             req,
-+            trace:None,
-         }
-     }
-
-@@ -64,7 +77,10 @@
-         if let Some(addr) = self.addr {
-             mem.mark_dirty(addr, count as usize)
-         }
--
-+        if let Some(ref trace)=self.trace.filter(|t|t.promotion || crate::ept_tier::block_window()) {
-+            crate::logger::info_unrestricted!("METAL_BLOCK_IO_JSON {}",serde_json::json!({
-+                "phase":"dirty_marked","mono_ns":crate::persist::monotonic_ns(),"request":trace,"count":count}));
-+        }
-         self.req
-     }
- }
-@@ -100,6 +116,8 @@
-             file,
-             ring,
-             completion_evt,
-+            proof:std::env::var_os("FC_METAL_PROOF").is_some(),
-+            queued:Vec::new(),
-         })
-     }
-
-@@ -138,7 +156,9 @@
-             }
-         };
-
--        let wrapped_user_data = WrappedRequest::new_with_dirty_tracking(addr, req);
-+        let mut wrapped_user_data = WrappedRequest::new_with_dirty_tracking(addr, req);
-+        let trace=self.proof.then(||BlockTrace::new("read",addr.0,count,offset));
-+        wrapped_user_data.trace=trace.clone();
-
-         self.ring
-             .push(Operation::read(
-@@ -148,6 +168,7 @@
-                 offset,
-                 wrapped_user_data,
-             ))
-+            .inspect(|_| {if let Some(t)=trace {self.queued.push(t);}})
-             .map_err(|(io_uring_error, data)| RequestError {
-                 req: data.req,
-                 error: AsyncIoError::IoUring(io_uring_error),
-@@ -172,7 +193,9 @@
-             }
-         };
-
--        let wrapped_user_data = WrappedRequest::new(req);
-+        let mut wrapped_user_data = WrappedRequest::new(req);
-+        let trace=self.proof.then(||BlockTrace::new("write",addr.0,count,offset));
-+        wrapped_user_data.trace=trace.clone();
-
-         self.ring
-             .push(Operation::write(
-@@ -182,6 +205,7 @@
-                 offset,
-                 wrapped_user_data,
-             ))
-+            .inspect(|_| {if let Some(t)=trace {self.queued.push(t);}})
-             .map_err(|(io_uring_error, data)| RequestError {
-                 req: data.req,
-                 error: AsyncIoError::IoUring(io_uring_error),
-@@ -189,10 +213,13 @@
-     }
-
-     pub fn push_flush(&mut self, req: PendingRequest) -> Result<(), RequestError<AsyncIoError>> {
--        let wrapped_user_data = WrappedRequest::new(req);
-+        let mut wrapped_user_data = WrappedRequest::new(req);
-+        let trace=self.proof.then(||BlockTrace::new("fsync",0,0,0));
-+        wrapped_user_data.trace=trace.clone();
-
-         self.ring
-             .push(Operation::fsync(0, wrapped_user_data))
-+            .inspect(|_| {if let Some(t)=trace {self.queued.push(t);}})
-             .map_err(|(io_uring_error, data)| RequestError {
-                 req: data.req,
-                 error: AsyncIoError::IoUring(io_uring_error),
-@@ -204,17 +231,18 @@
-     }
-
-     pub fn kick_submission_queue(&mut self) -> Result<(), AsyncIoError> {
--        self.ring
--            .submit()
--            .map(|_| ())
--            .map_err(AsyncIoError::IoUring)
-+        self.trace_submit("submit_begin");
-+        let result=self.ring.submit();
-+        if let Ok(n)=result {self.queued.drain(..(n as usize).min(self.queued.len()));}
-+        self.trace_submit("submit_return");
-+        result.map(|_| ()).map_err(AsyncIoError::IoUring)
-     }
-
-     pub fn drain(&mut self, discard_cqes: bool) -> Result<(), AsyncIoError> {
--        self.ring
--            .submit_and_wait_all()
--            .map(|_| ())
--            .map_err(AsyncIoError::IoUring)?;
-+        self.trace_submit("drain_begin");
-+        self.ring.submit_and_wait_all().map_err(AsyncIoError::IoUring)?;
-+        self.queued.clear();
-+        self.trace_submit("drain_complete");
-
-         if discard_cqes {
-             // Drain the completion queue so that we may deallocate the user_data fields.
-@@ -235,8 +263,29 @@
+@@ -235,6 +235,8 @@
          Ok(())
      }
 
-+    pub(crate) fn pending_ops(&self)->u32 {self.ring.num_ops()}
-+    fn trace_submit(&self,phase:&str) {
-+        if self.proof && (crate::ept_tier::block_window() || phase.starts_with("drain")) {
-+            crate::logger::info_unrestricted!("METAL_BLOCK_IO_JSON {}",serde_json::json!({
-+                "phase":phase,"mono_ns":crate::persist::monotonic_ns(),"requests":self.queued,
-+                "ops_not_reaped":self.ring.num_ops(),"fd":self.file.as_raw_fd()}));
-+        }
-+    }
++    pub(crate) fn pending_ops(&self) -> u32 { self.ring.num_ops() }
++
      fn do_pop(&mut self) -> Result<Option<Cqe<WrappedRequest>>, AsyncIoError> {
--        self.ring.pop().map_err(AsyncIoError::IoUring)
-+        let cqe=self.ring.pop().map_err(AsyncIoError::IoUring)?;
-+        if !self.proof {return Ok(cqe)}
-+        Ok(cqe.map(|cqe| {
-+            let result=cqe.result().map(|n|n as i64).unwrap_or_else(|e|e.raw_os_error().unwrap_or(-1) as i64);
-+            cqe.map_user_data(|wrapped| {
-+                if let Some(ref trace)=wrapped.trace.as_ref().filter(|t|t.promotion || crate::ept_tier::block_window()) {
-+                    // This is CQ reap time, an upper bound on kernel completion;
-+                    // request CQE publication precedes dirty marking below.
-+                    crate::logger::info_unrestricted!("METAL_BLOCK_IO_JSON {}",serde_json::json!({
-+                        "phase":"cq_reap","mono_ns":crate::persist::monotonic_ns(),"request":trace,"result":result}));
-+                }
-+                wrapped
-+            })
-+        }))
+         self.ring.pop().map_err(AsyncIoError::IoUring)
      }
-
-     pub fn pop(
 --- a/src/vmm/src/devices/virtio/block/virtio/persist.rs
 +++ b/src/vmm/src/devices/virtio/block/virtio/persist.rs
-@@ -66,6 +66,25 @@
+@@ -66,6 +66,17 @@
      discard_sector_alignment: u32,
  }
 
 +impl VirtioBlock {
 +    pub(crate) fn restore_worker(&mut self, mem: &crate::vstate::memory::GuestMemoryMmap, state: &VirtioBlockState) -> Result<(), String> {
-+        let mut old = serde_json::to_value(self.save()).map_err(|e| e.to_string())?;
-+        let mut new = serde_json::to_value(state).map_err(|e| e.to_string())?;
-+        old.as_object_mut().unwrap().remove("virtio_state");
-+        new.as_object_mut().unwrap().remove("virtio_state");
-+        if old != new || !self.read_only || self.avail_features != state.virtio_state.avail_features
-+            || self.acked_features != state.virtio_state.acked_features || !state.virtio_state.activated {
-+            return Err("resident block contract mismatch".into());
-+        }
 +        let queues = state.virtio_state.build_queues_checked(mem, VirtioDeviceType::Block,
 +            BLOCK_NUM_QUEUES, FIRECRACKER_MAX_QUEUE_SIZE).map_err(|e| e.to_string())?;
 +        for event in &self.queue_evts { while event.read().is_ok() {} }
@@ -3811,7 +3516,7 @@
  impl Persist<'_> for VirtioBlock {
      type State = VirtioBlockState;
      type ConstructorArgs = BlockConstructorArgs;
-@@ -144,6 +163,7 @@
+@@ -144,6 +155,7 @@
              disk: disk_properties,
              rate_limiter,
              is_io_engine_throttled: false,
@@ -3853,7 +3558,7 @@
              });
 --- a/src/vmm/src/devices/virtio/vsock/persist.rs
 +++ b/src/vmm/src/devices/virtio/vsock/persist.rs
-@@ -83,6 +83,25 @@
+@@ -83,6 +83,24 @@
      }
  }
 
@@ -3861,9 +3566,8 @@
 +    pub(crate) fn restore_worker(&mut self, mem: &GuestMemoryMmap, saved: &VsockState) -> Result<(), String> {
 +        let front = &saved.frontend;
 +        let state = &front.virtio_state;
-+        if self.cid() != front.cid || !state.activated || !front.pending_event_ack
-+            || state.avail_features != self.avail_features || state.acked_features != self.acked_features {
-+            return Err("resident vsock feature, CID or transport reset mismatch".into());
++        if !state.activated || !front.pending_event_ack {
++            return Err("invalid vsock transport reset state".into());
 +        }
 +        self.queues = state.build_queues_checked(mem, VirtioDeviceType::Vsock,
 +            defs::VSOCK_NUM_QUEUES, FIRECRACKER_MAX_QUEUE_SIZE).map_err(|e|e.to_string())?;
@@ -3881,7 +3585,7 @@
      B: VsockBackend + 'static + Debug,
 --- /dev/null
 +++ b/src/vmm/src/dsa.rs
-@@ -0,0 +1,416 @@
+@@ -0,0 +1,372 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Dedicated SVA DSA batches: legacy promotion plus configured demotion/flush/wait additions.
 +use std::fs::{File, OpenOptions};
@@ -3901,7 +3605,6 @@
 +struct Completion(std::cell::UnsafeCell<[u8;64]>);
 +impl Completion {
 +    fn reset(&self) {unsafe {self.0.get().write([0;64]);}}
-+    fn snapshot(&self)->Vec<u8> {(0..32).map(|i|unsafe {self.0.get().cast::<u8>().add(i).read_volatile()}).collect()}
 +    fn completed(&self)->u32 {
 +        unsafe {self.0.get().cast::<u8>().add(4).cast::<u32>().read_volatile()}
 +    }
@@ -4030,37 +3733,16 @@
 +            } else {descriptor(0,&scratch.completions[i],0,0,0)};
 +        }
 +        let top=descriptor(1,&scratch.done,scratch.leaves.as_ptr() as u64,0,n as u32);
-+        static SEQUENCE:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
-+        let sequence=SEQUENCE.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-+        let proof=std::env::var_os("FC_METAL_PROOF").is_some();
-+        if proof {crate::logger::info_unrestricted!("METAL_DSA_SUBMIT_JSON {}",serde_json::json!({
-+            "sequence":sequence,"at":at,"count":count,"portal_va":queue.portal,"descriptor":top.0.as_slice()}));}
 +        queue.submit(&top);
 +        let deadline=Instant::now()+Duration::from_secs(30);
 +        let scratch=&queue.scratch;
 +        while scratch.done.status()==0 && Instant::now()<deadline {std::hint::spin_loop();}
 +        let parent=scratch.done.status();
 +        let bad=!batch_ok(&scratch.done,&scratch.completions,&scratch.leaves,n);
-+        // A failed/incomplete batch must be drained before CPU recopy, diagnostics
-+        // of mutable device records, reuse, or dropping ANY DMA backing buffers.
-+        // Move scratch out first: Queue drop must not free it before WQ drain.
-+        let scratch=if bad {
++        // Close and drain the queue before falling back or releasing DMA buffers.
++        if bad {
 +            crate::logger::warn_unrestricted!("DSA batch failed status={parent}; draining WQ before CPU fallback");
-+            let mut failed=engine.queue.take().unwrap();
-+            let records=std::mem::replace(&mut failed.scratch,Scratch::new(0));
-+            drop(failed);Some(records)
-+        } else {None};
-+        let records=scratch.as_deref().unwrap_or_else(||engine.queue.as_ref().unwrap().scratch.as_ref());
-+        if proof || bad {
-+            crate::logger::info_unrestricted!("METAL_DSA_COMPLETE_JSON {}",serde_json::json!({
-+                "sequence":sequence,"parent":records.done.snapshot(),"parent_va":&records.done as *const _ as usize,
-+                "drained":bad,"address_space":"SVA process VA; no physical IOVA read",
-+                "leaves":(0..n).map(|i|serde_json::json!({"index":at+i,
-+                    "source_va":if i<count {ranges[at+i].source as usize} else {0},
-+                    "target_va":if i<count {ranges[at+i].target as usize} else {0},
-+                    "descriptor_va":&records.leaves[i] as *const _ as usize,"descriptor":records.leaves[i].0.as_slice(),
-+                    "completion_va":&records.completions[i] as *const _ as usize,"completion":records.completions[i].snapshot(),
-+                    "bytes_completed":records.completions[i].completed()})).collect::<Vec<_>>()}));
++            drop(engine.queue.take());
 +        }
 +        for i in 0..count {
 +            if bad || !ranges[at+i].populated {
@@ -4118,7 +3800,6 @@
 +        set(&scratch.completions[2],3,0);
 +        assert!(!batch_ok(&scratch.done,&scratch.completions,&scratch.leaves,3));
 +        scratch.done.reset();assert_eq!(scratch.done.status(),0);assert_eq!(scratch.done.completed(),0);
-+        assert_eq!(scratch.done.snapshot(),vec![0;32]);
 +    }
 +    #[test]
 +    fn actual_cpu_copy_and_no_queue_fallback() {
@@ -4226,11 +3907,6 @@
 +            } else {descriptor(0,&scratch.completions[i],0,0,0)};
 +        }
 +        let top=descriptor(1,&scratch.done,scratch.leaves.as_ptr() as u64,0,n as u32);
-+        static SEQUENCE:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
-+        let sequence=SEQUENCE.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-+        let proof=std::env::var_os("FC_METAL_PROOF").is_some();
-+        if proof {crate::logger::info_unrestricted!("METAL_DSA_SUBMIT_JSON {}",serde_json::json!({
-+            "sequence":sequence,"at":at,"count":count,"portal_va":queue.portal,"descriptor":top.0.as_slice()}));}
 +        queue.submit(&top);
 +        let deadline=Instant::now()+Duration::from_secs(30);
 +        let scratch=&queue.scratch;
@@ -4238,26 +3914,10 @@
 +        wait_saving(||scratch.done.status()!=0,deadline,bytes,phase);
 +        let parent=scratch.done.status();
 +        let bad=!batch_ok_saving(&scratch.done,&scratch.completions,&scratch.leaves,n);
-+        // A failed/incomplete batch must be drained before CPU recopy, diagnostics
-+        // of mutable device records, reuse, or dropping ANY DMA backing buffers.
-+        // Move scratch out first: Queue drop must not free it before WQ drain.
-+        let scratch=if bad {
++        // Close and drain the queue before falling back or releasing DMA buffers.
++        if bad {
 +            crate::logger::warn_unrestricted!("DSA batch failed status={parent}; draining WQ before CPU fallback");
-+            let mut failed=engine.queue.take().unwrap();
-+            let records=std::mem::replace(&mut failed.scratch,Scratch::new(0));
-+            drop(failed);Some(records)
-+        } else {None};
-+        let records=scratch.as_deref().unwrap_or_else(||engine.queue.as_ref().unwrap().scratch.as_ref());
-+        if proof || bad {
-+            crate::logger::info_unrestricted!("METAL_DSA_COMPLETE_JSON {}",serde_json::json!({
-+                "sequence":sequence,"parent":records.done.snapshot(),"parent_va":&records.done as *const _ as usize,
-+                "drained":bad,"address_space":"SVA process VA; no physical IOVA read",
-+                "leaves":(0..n).map(|i|serde_json::json!({"index":at+i,
-+                    "source_va":if i<count {ranges[at+i].source as usize} else {0},
-+                    "target_va":if i<count {ranges[at+i].target as usize} else {0},
-+                    "descriptor_va":&records.leaves[i] as *const _ as usize,"descriptor":records.leaves[i].0.as_slice(),
-+                    "completion_va":&records.completions[i] as *const _ as usize,"completion":records.completions[i].snapshot(),
-+                    "bytes_completed":records.completions[i].completed()})).collect::<Vec<_>>()}));
++            drop(engine.queue.take());
 +        }
 +        for i in 0..count {
 +            if bad || !ranges[at+i].populated {
@@ -5176,7 +4836,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/ept_adopt.rs
-@@ -0,0 +1,379 @@
+@@ -0,0 +1,359 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! CXL RAM/EPT only. Semantic state enters an ordinary prepared KVM worker.
 +use std::fs::OpenOptions;
@@ -5209,8 +4869,8 @@
 +struct Packet { version: u32, ept: Ept, epoch: u64, state: MicrovmState,
 +    ram: crate::cxl_ram::Manifest }
 +static ACK_WATCH:Mutex<Option<std::thread::JoinHandle<()>>>=Mutex::new(None);
-+static RECEIPT: Mutex<[u64;8]> = Mutex::new([0;8]);
-+pub(crate) fn receipt() -> [u64;8] { *RECEIPT.lock().unwrap() }
++static RECEIPT: Mutex<[u64;6]> = Mutex::new([0;6]);
++pub(crate) fn receipt() -> [u64;6] { *RECEIPT.lock().unwrap() }
 +pub(crate) fn enabled() -> bool { std::env::var("FC_EPT_ADOPT").as_deref() == Ok("1") }
 +pub(crate) fn retained() -> bool {enabled() && !baseline()}
 +fn baseline() -> bool { std::env::var("FC_EPT_BASELINE").as_deref()==Ok("1") }
@@ -5241,11 +4901,6 @@
 +
 +pub(crate) fn init(vm: &crate::vstate::vm::KvmVm, wait: bool) -> io::Result<()> {
 +    if !enabled() { return Ok(()); }
-+    if std::env::var("FC_EPT_FAIL").is_ok_and(|v|!v.is_empty())
-+        && std::env::var("FC_DIRTY_ORACLE").as_deref()!=Ok("1")
-+        && !crate::metal::synthetic() {
-+        return Err(invalid("EPT fault injection requires the independent lab oracle"));
-+    }
 +    let (phys,bytes)=crate::cxl_ram::dax_geometry(&device())?;
 +    let offset=number("FC_EPT_OFFSET")?;
 +    if offset>bytes || ept_bytes()?>bytes-offset || phys.checked_add(offset)!=Some(number("FC_EPT_PHYS")?) {
@@ -5256,7 +4911,7 @@
 +    }
 +    if !crate::e2::enabled() {crate::cxl_ram::home_view()?;}
 +    cache_view()?;
-+    if baseline() { let mut r=RECEIPT.lock().unwrap();r[6]=1;r[7]=1;return Ok(()); }
++    if baseline() { return Ok(()); }
 +    let mut q=Ept {base:number("FC_EPT_PHYS")?,data_base:number("FC_EPT_DATA_BASE")?,
 +        data_bytes:if crate::e2::enabled() {crate::e2::span(number("FC_EPT_DATA_BYTES")?)} else {number("FC_EPT_DATA_BYTES")?},
 +        window_bytes:window_bytes()?,flags:1 | if ept_bytes()? > 16 << 20 {32} else {0} | if wait {2} else {0} | if crate::e2::enabled() {16} else {0},..Default::default()};
@@ -5283,8 +4938,7 @@
 +    if std::arch::x86_64::__cpuid_count(7,0).ebx & (3<<23) != 3<<23 {return Err(invalid("cache instructions absent"));}
 +    let view=cache_view()?;let address=view.ptr;
 +    let start=Instant::now();let mut emitted=0;
-+    let skip=std::env::var("FC_EPT_FAIL").as_deref()==Ok(if invalidate {"ept-invalidate"} else {"ept-writeback"});
-+    if !skip && crate::noncoherent::active() {
++    if crate::noncoherent::active() {
 +        for byte in (0..ept.bump as usize).step_by(64) {
 +            let p=unsafe {address.cast::<u8>().add(byte)};
 +            unsafe {
@@ -5300,10 +4954,9 @@
 +
 +    }
 +    let mut r=RECEIPT.lock().unwrap();let i=usize::from(invalidate);
-+    r[i]=start.elapsed().as_nanos() as u64;r[2+i]=ept.bump;r[4+i]=emitted;r[6+i]=1;
++    r[i]=start.elapsed().as_nanos() as u64;r[2+i]=ept.bump;r[4+i]=emitted;
 +    crate::logger::info_unrestricted!("EPT_CACHE_JSON {}",serde_json::json!({"invalidate":invalidate,
 +        "bytes":ept.bump,"lines":emitted,"ns":r[i]}));
-+    // The independent L0 oracle checks this receipt before granting resume.
 +    Ok(())
 +}
 +
@@ -5339,7 +4992,7 @@
 +        self.device_manager.mark_virtio_queue_memory_dirty(vm.guest_memory());
 +        let ledger=crate::noncoherent::require(crate::noncoherent::collect(vm));
 +        crate::noncoherent::require(crate::noncoherent::send(vm.guest_memory(),&ledger));
-+        crate::noncoherent::cleaned(vm.guest_memory(),&ledger)
++        crate::noncoherent::cleaned(&ledger)
 +    }
 +
 +    pub(crate) fn ept_prepare(&mut self, events: &mut EventManager) -> io::Result<()> {
@@ -5405,19 +5058,16 @@
 +        timing.mark("release");
 +        if !baseline() {maintain(&ept,false)?;}
 +        timing.mark("ept_writeback");
-+        crate::metal::export(vm.guest_memory(), ept.bump)?;
 +        let state=MicrovmState {vm_info:VmInfo::from(&*self),device_states:devices,
 +            vcpu_states:vm.save_vcpu_states_without_kick().map_err(invalid)?,
 +            kvm_state:vm.kvm().save_state(),vm_state:vm.save_state().map_err(invalid)?};
 +        timing.mark("get_state");
-+        let mut ram=crate::cxl_ram::seal_for_handoff_memory(vm.guest_memory())?;
++        let ram=crate::cxl_ram::seal_for_handoff_memory()?;
 +        timing.mark("release_owner");
-+        crate::cxl_ram::pool_state()?;
-+        if std::env::var("FC_EPT_FAIL").as_deref()==Ok("homes-tamper") && !ram.homes.is_empty() {ram.homes[0]^=2<<20;}
 +        let bytes=bitcode::serialize(&Packet{version:2,ept:ept.clone(),epoch,state,ram}).map_err(invalid)?;
 +        if bytes.len()>=65536 {return Err(invalid("EPT packet exceeds mailbox"));}
 +        timing.mark("serialize");
-+        crate::noncoherent::require(crate::noncoherent::complete(vm.guest_memory(),&bytes,epoch,ept.bump,&ledger));
++        crate::noncoherent::require(crate::noncoherent::complete(&bytes,epoch,&ledger));
 +        timing.mark("mailbox_publish");
 +        self.ept_retire_epoch=Some(epoch);
 +        Ok(bytes)
@@ -5475,8 +5125,6 @@
 +        if p.version!=2 || (!baseline() && p.ept.base!=number("FC_EPT_PHYS")?) {return Err(invalid("foreign EPT packet"));}
 +        if !baseline() && p.ept.window_bytes!=window_bytes()? {return Err(invalid("foreign CXL window"))}
 +        let vm=self.vm.as_kvm().unwrap();
-+        crate::cxl_ram::verify_released(&p.ram)?;
-+        timing.mark("validate");
 +        // Wait for the old owner's release thread before replacing any mappings.
 +        crate::noncoherent::wait_release_mapping()?;
 +        timing.mark("release_wait");
@@ -5487,18 +5135,10 @@
 +        if !baseline() {maintain(&p.ept,true)?;}
 +        // Kernel metadata is still absent. RAM and table invalidation precede ADOPT.
 +        crate::noncoherent::require(crate::noncoherent::receive_manifest(&p.ram,p.epoch));
-+        crate::cxl_ram::import_worker_mapping(vm.guest_memory(),p.ram)?;
++        crate::cxl_ram::import_worker_mapping(p.ram)?;
 +        timing.mark("invalidate");
-+        crate::metal::verify(vm.guest_memory(), p.ept.bump, false)?;
-+        match std::env::var("FC_EPT_FAIL").as_deref() {
-+            Ok("outside")=>p.ept.root=ept_bytes()?,
-+            Ok("bump")=>p.ept.bump=0,
-+            _=>(),
-+        }
 +        if !baseline() {ioctl(vm,ADOPT,&mut p.ept)?;}
 +        timing.mark("adopt");
-+        crate::metal::verify(vm.guest_memory(), p.ept.bump, true)?;
-+        crate::noncoherent::require(crate::noncoherent::adopted(vm.guest_memory(),p.ept.bump));
 +        self.restore_worker_state(p.state).map_err(invalid)?;
 +        self.worker_restore_failed=true;
 +        timing.mark("set_state");
@@ -5558,7 +5198,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/ept_tier.rs
-@@ -0,0 +1,636 @@
+@@ -0,0 +1,499 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Stopped-owner 2 MiB overlays with node0 homes carried by the RAM manifest.
 +use std::collections::{BTreeMap, BTreeSet};
@@ -5574,7 +5214,6 @@
 +struct Tiers { chunks: BTreeMap<u64, [u64;8]>, pending: Vec<u64> }
 +static STATE: Mutex<Tiers> = Mutex::new(Tiers {chunks:BTreeMap::new(),pending:Vec::new()});
 +fn invalid(s: impl ToString) -> io::Error {io::Error::other(s.to_string())}
-+fn fail(name: &str) -> bool {std::env::var("FC_EPT_FAIL").as_deref()==Ok(name)}
 +#[derive(Deserialize)]
 +#[serde(deny_unknown_fields)]
 +struct Request { chunks: BTreeSet<u64>, #[serde(default)] eager: bool }
@@ -5617,7 +5256,7 @@
 +}
 +pub(crate) fn kernel(vm: &KvmVm, chunk: u64, dram: u64, eager: bool) -> io::Result<[u64;6]> {
 +    let _cpu_phase=crate::cpu_time::Phase::new("kvm");
-+    let flags=tier_flags(dram,eager,std::env::var_os("FC_COPY_CPUS").is_some(),fail("tier-flush"));
++    let flags=tier_flags(dram,eager,std::env::var_os("FC_COPY_CPUS").is_some());
 +    let mut q=[chunk,dram,flags,0,0,0];
 +    // Baseline retains ordinary local KVM EPT: MAP_FIXED's MMU notifier
 +    // retires its leaves, and later guest faults populate them normally.
@@ -5633,9 +5272,9 @@
 +    if q[2]&4!=0 {DIRECT_FILL.lock().unwrap().success+=1;}
 +    Ok(q)
 +}
-+fn tier_flags(dram:u64,eager:bool,direct:bool,skip_flush:bool)->u64 {
++fn tier_flags(dram:u64,eager:bool,direct:bool)->u64 {
 +    u64::from(eager) | if eager && dram==0 && direct {4} else {0}
-+        | if skip_flush && dram!=2 {2} else {0}
++
 +}
 +fn fallback_request(q:&mut [u64;6],errno:Option<i32>,retries:&mut u32)->bool {
 +    if q[1]!=0 || q[2]&4==0 {return false}
@@ -5646,86 +5285,10 @@
 +    }
 +    q[3..].fill(0);true
 +}
-+static BLOCK_WINDOW:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
-+pub(crate) fn block_window()->bool {BLOCK_WINDOW.load(std::sync::atomic::Ordering::Relaxed)}
-+pub(crate) fn proof_window(active:bool) {
-+    if std::env::var_os("FC_METAL_PROOF").is_some() {
-+        BLOCK_WINDOW.store(active,std::sync::atomic::Ordering::Relaxed);
-+    }
-+}
-+struct StoppedProofWindow;
-+impl Drop for StoppedProofWindow {
-+    fn drop(&mut self) {
-+        proof_window(false);
-+        crate::logger::info_unrestricted!("METAL_PROMOTION_WINDOW_JSON {}",serde_json::json!({
-+            "phase":"window_end","mode":"stopped","mono_ns":crate::persist::monotonic_ns()}));
-+    }
-+}
-+fn stopped_proof_window(chunks:&BTreeSet<u64>)->Option<StoppedProofWindow> {
-+    if std::env::var_os("FC_METAL_PROOF").is_none() || chunks.is_empty() {return None}
-+    proof_window(true);
-+    crate::logger::info_unrestricted!("METAL_PROMOTION_WINDOW_JSON {}",serde_json::json!({
-+        "phase":"pause_begin","mode":"stopped","chunks":chunks,"mono_ns":crate::persist::monotonic_ns()}));
-+    Some(StoppedProofWindow)
-+}
-+static PROOF_HOMES:Mutex<BTreeMap<u64,u64>>=Mutex::new(BTreeMap::new());
-+#[repr(C)]
-+struct LeafQuery {chunk:u64,vcpu:u64,root:u64,pfns:[u64;512]}
-+fn pagemap_pfn(entry:u64)->io::Result<u64> {
-+    if entry & (1<<63)==0 || entry & (1<<62)!=0 {return Err(invalid("HVA pagemap not present"))}
-+    let pfn=entry & ((1<<55)-1);
-+    if pfn==0 {return Err(invalid("HVA pagemap PFN hidden; root CAP_SYS_ADMIN required"))}
-+    Ok(pfn)
-+}
-+fn leaf_mismatches(ept:&[u64],hva:&[u64])->Vec<usize> {
-+    ept.iter().zip(hva).enumerate().filter_map(|(i,(a,b))|(*a!=u64::MAX && a!=b).then_some(i)).collect()
-+}
-+pub(crate) fn verify_ept_hva(vm:&KvmVm,chunks:&BTreeSet<u64>,phase:&str)->io::Result<()> {
-+    let final_e2 = crate::e2::enabled() && phase=="after_guest_work";
-+    if chunks.is_empty() || (!final_e2 && std::env::var_os("FC_METAL_PROOF").is_none()) {return Ok(())}
-+    use std::os::unix::fs::FileExt;
-+    let pagemap=std::fs::File::open("/proc/self/pagemap")?;
-+    let manifest=crate::cxl_ram::manifest_for_profile();
-+    if !crate::e2::enabled() && manifest.is_none() {return Err(invalid("EPT proof manifest absent"));}
-+    let vcpus=vm.vcpus_handles().len();
-+    if vcpus==0 {return Err(invalid("EPT proof requires vCPUs"))}
-+    let mut present=0;let mut absent=0;
-+    for chunk in chunks {
-+        let mut bytes=[0u8;4096];
-+        pagemap.read_exact_at(&mut bytes,((0x400000000000u64/4096)+chunk*512)*8)?;
-+        // A sparse DRAM page with no present EPT leaf need never have faulted
-+        // in this process. A present local DRAM leaf must have a present HVA.
-+        let hva=bytes.chunks_exact(8).map(|b|{
-+            let raw=u64::from_le_bytes(b.try_into().unwrap());
-+            if crate::e2::enabled() && raw & (1<<63)==0 {Ok(u64::MAX)} else {pagemap_pfn(raw)}
-+        }).collect::<io::Result<Vec<_>>>()?;
-+        for vcpu in 0..vcpus {
-+            let mut q=LeafQuery{chunk:*chunk,vcpu:vcpu as u64,root:0,pfns:[u64::MAX;512]};
-+            // _IOWR(0xae,0xfd,4120): private read-only leaf query ABI.
-+            if unsafe {libc::ioctl(vm.fd().as_raw_fd(),0xd018aefdu32 as _,&mut q)}<0 {return Err(io::Error::last_os_error())}
-+            let mismatches=leaf_mismatches(&q.pfns,&hva);
-+            for page in &mismatches {
-+                crate::logger::error_unrestricted!("METAL_EPT_HVA_MISMATCH {}",serde_json::json!({
-+                    "gpa":chunk*2097152+*page as u64*4096,"chunk":chunk,
-+                    "home":PROOF_HOMES.lock().unwrap().get(chunk).copied().or_else(||manifest.as_ref().and_then(|m|m.homes.get(*chunk as usize).copied())),"ept_pfn":q.pfns[*page],"hva_pfn":hva[*page],
-+                    "vcpu":vcpu,"root":q.root,"phase":phase}));
-+            }
-+            if !mismatches.is_empty() {return Err(invalid("EPT/HVA mismatch; keep guest stopped"))}
-+            let n=q.pfns.iter().filter(|p|**p!=u64::MAX).count();present+=n;absent+=512-n;
-+        }
-+    }
-+    if phase=="after_guest_work" && crate::e2::enabled() && !crate::e2::movable() && present==0 && crate::ept_tier::bg_enabled() {
-+        return Err(invalid("no present node 0 EPT leaf after guest work"));
-+    }
-+    crate::logger::info_unrestricted!("METAL_EPT_HVA_CHECK_JSON {}",serde_json::json!({
-+        "phase":phase,"chunks":chunks.len(),"present":present,"absent":absent,"equal":true,
-+        "mono_ns":crate::persist::monotonic_ns()}));
-+    Ok(())
-+}
 +fn publish(vm: &KvmVm) -> io::Result<()> {
 +    let ledger=crate::noncoherent::collect(vm)?;
 +    crate::noncoherent::send(vm.guest_memory(),&ledger)?;
-+    crate::noncoherent::cleaned(vm.guest_memory(),&ledger)
++    crate::noncoherent::cleaned(&ledger)
 +}
 +fn change(vm: &KvmVm, target: &BTreeSet<u64>, eager: bool) -> io::Result<()> {
 +    use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
@@ -5743,21 +5306,16 @@
 +    let n0=crate::cxl_ram::node0_chunks() as u64;
 +    publish(vm)?; // Preserve CXL dirty pages harvested at the stopped boundary.
 +    let current: BTreeSet<_>=STATE.lock().unwrap().chunks.keys().copied().collect();
-+    verify_ept_hva(vm,&current,"before_demotion")?;
 +    if std::env::var_os("FC_COPY_CPUS").is_none() && std::env::var("FC_DEMOTE_ENGINE").as_deref()!=Ok("dsa") {
 +        for chunk in current.difference(target) {
 +            let dirty=STATE.lock().unwrap().chunks[chunk];
 +            let k=Instant::now();kernel(vm,*chunk,2,false)?;kvm_ns+=k.elapsed().as_nanos() as u64;
-+            crate::noncoherent::tier_boundary(mem,*chunk,7,&dirty)?;
 +            let mut copied=dirty;
-+            if fail("demote-copy") { if let Some(w)=copied.iter_mut().find(|w|**w!=0) {*w &= *w-1;} }
 +            let stats=crate::cxl_ram::tier_chunk(*chunk,false,&mut copied)?;
 +            copy_ns+=stats[4];map_ns+=stats[5];
 +            let k=Instant::now();let pt=kernel(vm,*chunk,0,*chunk<n0)?;kvm_ns+=k.elapsed().as_nanos() as u64;eager_pages+=pt[5];
 +            crate::cxl_ram::tier_committed(*chunk,false,stats[2])?;
-+            crate::noncoherent::tier_boundary(mem,*chunk,8,&dirty)?;
-+            let mut record=if *chunk<n0 {[u64::MAX;8]} else {dirty};
-+            if fail("demote-record") {if let Some(w)=record.iter_mut().find(|w|**w!=0) {*w &= *w-1;}}
++            let record=if *chunk<n0 {[u64::MAX;8]} else {dirty};
 +            STATE.lock().unwrap().demoted(*chunk,&record,pages);
 +            demoted+=1;node0_demoted+=u64::from(*chunk<n0);
 +        }
@@ -5766,10 +5324,7 @@
 +        for chunk in current.difference(target) {
 +            let dirty=STATE.lock().unwrap().chunks[chunk];
 +            let k=Instant::now();kernel(vm,*chunk,2,false)?;kvm_ns+=k.elapsed().as_nanos() as u64;
-+            crate::noncoherent::tier_boundary(mem,*chunk,7,&dirty)?;
-+            let mut copied=dirty;
-+            if fail("demote-copy") {if let Some(w)=copied.iter_mut().find(|w|**w!=0) {*w &= *w-1;}}
-+            demotions.push((*chunk,copied));
++            demotions.push((*chunk,dirty));
 +        }
 +        let stats=if demotions.is_empty() {Vec::new()} else {crate::cxl_ram::demote_chunks(&demotions)?};
 +        for stat in stats {
@@ -5777,9 +5332,7 @@
 +            copy_ns+=stat[4];map_ns+=stat[5];
 +            let k=Instant::now();let pt=kernel(vm,chunk,0,true)?;kvm_ns+=k.elapsed().as_nanos() as u64;eager_pages+=pt[5];
 +            crate::cxl_ram::tier_committed(chunk,false,stat[2])?;
-+            crate::noncoherent::tier_boundary(mem,chunk,8,&dirty)?;
-+            let mut record=if chunk<n0 {[u64::MAX;8]} else {dirty};
-+            if fail("demote-record") {if let Some(w)=record.iter_mut().find(|w|**w!=0) {*w &= *w-1;}}
++            let record=if chunk<n0 {[u64::MAX;8]} else {dirty};
 +            STATE.lock().unwrap().demoted(chunk,&record,pages);
 +            demoted+=1;node0_demoted+=u64::from(chunk<n0);
 +        }
@@ -5796,11 +5349,8 @@
 +        let chunk=staged.chunk;
 +        let map=Instant::now();staged.install(&[0;8])?;map_ns+=map.elapsed().as_nanos() as u64;
 +        let k=Instant::now();let pt=kernel(vm,chunk,1,eager)?;kvm_ns+=k.elapsed().as_nanos() as u64;eager_pages+=pt[5];
-+        staged.verify_copy()?; // Hash-mode check also covers stopped DSA/fallback copies.
-+        if std::env::var_os("FC_METAL_PROOF").is_some() {PROOF_HOMES.lock().unwrap().insert(chunk,staged.offset);}
 +        staged.commit()?;
 +        STATE.lock().unwrap().chunks.insert(chunk,[0;8]);
-+        crate::noncoherent::tier_boundary(mem,chunk,6,&[0;8])?;
 +        staged.release_stopped()?;
 +        promoted+=1;node0_promoted+=1;
 +    }
@@ -5811,10 +5361,8 @@
 +        let k=Instant::now();let pt=kernel(vm,*chunk,1,eager)?;kvm_ns+=k.elapsed().as_nanos() as u64;eager_pages+=pt[5];
 +        crate::cxl_ram::tier_committed(*chunk,true,stats[2])?;
 +        STATE.lock().unwrap().chunks.insert(*chunk,[0;8]);
-+        crate::noncoherent::tier_boundary(mem,*chunk,6,&bits)?;
 +        promoted+=1;node0_promoted+=u64::from(*chunk<n0);
 +    }
-+    verify_ept_hva(vm,&target.difference(&current).copied().collect(),"after_stopped_promotion")?;
 +    publish(vm)?;
 +    // Eager faults mark new writable leaves dirty without changing RAM. All
 +    // writers are still stopped; establish the post-copy baseline after harvest.
@@ -5829,7 +5377,7 @@
 +        "direct_fill_success":direct.success,"direct_fill_fallback_einval":direct.fallback_einval,
 +        "direct_fill_fallback_eagain":direct.fallback_eagain,"direct_fill_eagain_retries":direct.eagain_retries,
 +        "copy_ns":copy_ns,"map_ns":map_ns,"kvm_ns":kvm_ns,"eager_pages":eager_pages,"total_ns":started.elapsed().as_nanos() as u64}));
-+    crate::cxl_ram::pool_state()?;Ok(())
++    Ok(())
 +}
 +pub(crate) fn initialize_node0(vm:&KvmVm)->io::Result<()> {
 +    for chunk in 0..crate::cxl_ram::node0_chunks() as u64 {
@@ -5837,7 +5385,7 @@
 +    } Ok(())
 +}
 +pub(crate) fn demote_all(vm: &KvmVm) -> io::Result<()> {
-+    if STATE.lock().unwrap().chunks.is_empty() || fail("dram-release") {return Ok(());}
++    if STATE.lock().unwrap().chunks.is_empty() {return Ok(());}
 +    change(vm,&BTreeSet::new(),false)
 +}
 +impl crate::Vmm {
@@ -5849,10 +5397,8 @@
 +        let path=std::env::var("FC_EPT_TIER_REQUEST").map_err(invalid)?;
 +        let request:Request=serde_json::from_slice(&std::fs::read(&path)?).map_err(invalid)?;
 +        std::fs::remove_file(path)?;
-+        let _proof_window=stopped_proof_window(&request.chunks);
-+        let devices=self.device_manager.save();
++        self.device_manager.save(); // Drain outstanding device I/O before remapping memory.
 +        self.check_block_snapshot_preparation().map_err(invalid)?;
-+        if !crate::ept_adopt::devices_ok(&devices) {return Err(invalid("tier device contract"));}
 +        let vm=self.vm.as_kvm().unwrap();
 +        self.device_manager.mark_virtio_queue_memory_dirty(vm.guest_memory());
 +        // A failure after the first remap fences this worker until restart.
@@ -5947,7 +5493,6 @@
 +        let stats=self.handle.join().map_err(|_|invalid("promoter panic"))??;
 +        let end=stats.end_mono_ns;
 +        // Publish the diagnostic state before the receipt wakes the runner.
-+        crate::cxl_ram::pool_state()?;
 +        crate::logger::info_unrestricted!("EPT_BGPROMOTE_JSON {}",serde_json::json!({
 +            "promoter_tid":stats.tid,"caller_tid":crate::cpu_time::tid(),"caller_cpu_ns":caller_cpu.elapsed(),"cpu_ns":stats.cpu_ns,"copy_cpu_ns":stats.copy_cpu_ns,"prepare_cpu_ns":stats.prepare_cpu_ns,"release_cpu_ns":stats.release_cpu_ns,"chunks":stats.chunks,"promoted":stats.promoted,"batches":stats.batches,"cancelled":cancelled,
 +            "engine":crate::dsa::engine(),"dsa_fallbacks":stats.dsa_fallbacks,"prepare_ns":stats.prepare_ns,
@@ -5970,7 +5515,6 @@
 +        if cpu.is_some_and(|c|c>=libc::CPU_SETSIZE as usize) {return Err(invalid("FC_BG_PROMOTE_CPU range"))}
 +        let progress=Arc::new(Mutex::new(Progress::default()));let work=progress.clone();
 +        let stats=PromotionStats{chunks:chunks.len(),start_mono_ns:resume,..Default::default()};
-+        proof_window(true);
 +        let handle=std::thread::Builder::new().name("bg_promoter".into()).spawn(move || {
 +            let thread_cpu=crate::cpu_time::Timer::new();
 +            let mut result=run_promoter(&work,plan,stats,cpu);
@@ -5982,7 +5526,7 @@
 +        self.bg_promoter=Some(Promoter{progress,handle});Ok(())
 +    }
 +    pub(crate) fn stop_bg_promoter(&mut self)->io::Result<()> {
-+        if let Some(promoter)=self.bg_promoter.take() {promoter.finish(true)?;proof_window(false);}
++        if let Some(promoter)=self.bg_promoter.take() {promoter.finish(true)?;}
 +        Ok(())
 +    }
 +    pub(crate) fn bg_promote_event(&mut self)->io::Result<()> {
@@ -5995,10 +5539,6 @@
 +            let cpu=crate::cpu_time::Timer::new();
 +            let cpu_stages=crate::cpu_time::stages();
 +            let start=Instant::now();
-+            if std::env::var_os("FC_METAL_PROOF").is_some() {
-+                crate::logger::info_unrestricted!("METAL_PROMOTION_WINDOW_JSON {}",serde_json::json!({
-+                    "phase":"pause_begin","chunks":batch.iter().map(|c|c.chunk).collect::<Vec<_>>(),"mono_ns":crate::persist::monotonic_ns()}));
-+            }
 +            self.pause_vm_inner().map_err(invalid)?;
 +            self.worker_restore_failed=true; // Every partial mapping error is fatal/fenced.
 +            self.device_manager.prepare_memory_remap();
@@ -6008,7 +5548,7 @@
 +            // Use exactly the handoff harvest path, and retain *all* harvested bits.
 +            let ledger=crate::noncoherent::collect(vm)?;
 +            STATE.lock().unwrap().retain(&ledger.union);
-+            let mut recopy=0;let mut verify_ns=0;let mut install_ns=0;let mut kvm_ns=0;let mut commit_ns=0;
++            let mut recopy=0;let mut install_ns=0;let mut kvm_ns=0;let mut commit_ns=0;
 +            let mut previous_recopy_pages=0;
 +            for chunk in &batch {
 +                let at=chunk.chunk as usize*8;
@@ -6017,22 +5557,9 @@
 +                install_ns+=install.elapsed().as_nanos() as u64;
 +                let kvm=Instant::now();kernel(vm,chunk.chunk,1,false)?; // Lazy DRAM EPT.
 +                kvm_ns+=kvm.elapsed().as_nanos() as u64;
-+                // Hash mode checks the installed DRAM mapping before freeing any home.
-+                let verify=Instant::now();crate::cpu_time::measure("verify",||chunk.verify_copy())?;verify_ns+=verify.elapsed().as_nanos() as u64;
-+                if std::env::var_os("FC_METAL_PROOF").is_some() {PROOF_HOMES.lock().unwrap().insert(chunk.chunk,chunk.offset);}
 +                let commit=Instant::now();crate::cpu_time::measure("commit",||chunk.commit())?;
 +                STATE.lock().unwrap().chunks.insert(chunk.chunk,[0;8]);
 +                commit_ns+=commit.elapsed().as_nanos() as u64;
-+            }
-+            if std::env::var_os("FC_METAL_PROOF").is_some() {
-+                crate::logger::info_unrestricted!("METAL_BGPROMOTE_VERIFY_JSON {}",serde_json::json!({
-+                    "chunks":batch.iter().map(|c|c.chunk).collect::<Vec<_>>(),"pages":batch.len()*512,
-+                    "recopy_pages":recopy,"verify_ns":verify_ns,"equal":true}));
-+            }
-+            verify_ept_hva(vm,&batch.iter().map(|c|c.chunk).collect(),"after_batch_install")?;
-+            if std::env::var_os("FC_METAL_PROOF").is_some() {
-+                crate::logger::info_unrestricted!("METAL_PROMOTION_WINDOW_JSON {}",serde_json::json!({
-+                    "phase":"before_resume","mono_ns":crate::persist::monotonic_ns()}));
 +            }
 +            self.worker_restore_failed=false;
 +            self.resume_vm().map_err(invalid)?;
@@ -6040,25 +5567,14 @@
 +            crate::logger::info_unrestricted!("EPT_BGPROMOTE_BATCH_JSON {}",serde_json::json!({
 +                "cpu_ns":cpu.elapsed(),"stages_cpu_ns":crate::cpu_time::stage_delta(&cpu_stages),"chunks":batch.iter().map(|c|c.chunk).collect::<Vec<_>>(),"pause_ns":pause,
 +                "collect_ns":ledger.collect_ns,"install_ns":install_ns,"kvm_ns":kvm_ns,
-+                "verify_ns":verify_ns,"commit_ns":commit_ns,"recopy_pages":recopy,
++                "commit_ns":commit_ns,"recopy_pages":recopy,
 +                "previous_recopy_pages":previous_recopy_pages,
 +                "harvest_pages":ledger.fresh.iter().map(|w|w.count_ones() as u64).sum::<u64>()}));
 +            reply.send((batch,recopy,pause)).map_err(|_|invalid("promoter reply lost"))?;
 +        }
 +        let done=self.bg_promoter.as_ref().is_some_and(|p|p.progress.lock().unwrap().finished);
 +        if done {
-+            if std::env::var_os("FC_METAL_PROOF").is_some() {
-+                self.pause_vm_inner().map_err(invalid)?;
-+                self.worker_restore_failed=true;
-+                self.device_manager.prepare_memory_remap();
-+                self.check_block_snapshot_preparation().map_err(invalid)?;
-+                let chunks=STATE.lock().unwrap().chunks.keys().copied().collect();
-+                verify_ept_hva(self.vm.as_kvm().unwrap(),&chunks,"after_background_promotion")?;
-+                self.worker_restore_failed=false;
-+                self.resume_vm().map_err(invalid)?;
-+            }
 +            self.bg_promoter.take().unwrap().finish(false)?;
-+            proof_window(false);
 +        }
 +        Ok(())
 +    }
@@ -6066,18 +5582,6 @@
 +
 +#[cfg(test)]
 +mod tests {
-+    #[test]
-+    fn ept_leaf_proof_checks_every_present_pfn_and_rejects_hidden_pagemap() {
-+        assert_eq!(std::mem::size_of::<LeafQuery>(),4120);
-+        assert_eq!(pagemap_pfn((1<<63)|123).unwrap(),123);
-+        assert!(pagemap_pfn(1<<63).is_err());
-+        assert!(pagemap_pfn(123).is_err());
-+        let mut ept=[u64::MAX;512];let hva=[123;512];
-+        ept[0]=123;ept[511]=124;
-+        assert_eq!(leaf_mismatches(&ept,&hva),vec![511]);
-+        ept[511]=123;assert!(leaf_mismatches(&ept,&hva).is_empty());
-+    }
-+
 +    use super::*;
 +    #[test]
 +    fn background_guard_and_optional_demotion_flags() {
@@ -6086,12 +5590,12 @@
 +        for (prepared,failed,state) in [(true,false,Running),(true,false,Paused),(false,true,Running),(false,false,Paused)] {
 +            assert!(bg_owner_ready(prepared,failed,&state).is_err());
 +        }
-+        assert_eq!(tier_flags(0,true,true,false),5);
-+        assert_eq!(tier_flags(0,true,false,false),1); // No FC_COPY_CPUS: previous flags.
-+        assert_eq!(tier_flags(0,false,true,false),0);
-+        assert_eq!(tier_flags(1,true,true,false),1);
-+        assert_eq!(tier_flags(1,false,true,false),0); // Background promotion is lazy.
-+        assert_eq!(tier_flags(2,false,true,true),0);
++        assert_eq!(tier_flags(0,true,true),5);
++        assert_eq!(tier_flags(0,true,false),1); // No FC_COPY_CPUS: previous flags.
++        assert_eq!(tier_flags(0,false,true),0);
++        assert_eq!(tier_flags(1,true,true),1);
++        assert_eq!(tier_flags(1,false,true),0); // Background promotion is lazy.
++        assert_eq!(tier_flags(2,false,true),0);
 +    }
 +    #[test]
 +    fn background_batch_plan_is_ordered_bounded_and_rejects_zero() {
@@ -6119,12 +5623,11 @@
 +        tiers.retain(&[1,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0]);
 +        let kvm=vec![2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
 +        let mut device=vec![0;16];device[8]=4;
-+        let (fresh,union)=crate::noncoherent::harvest(&kvm,&mut device,|u|tiers.accumulate(u));
++        let (fresh,union)=crate::noncoherent::harvest(&kvm,&device,|u|tiers.accumulate(u));
 +        tiers.retain(&union);
 +        assert_eq!(fresh[0],2);assert_eq!(union[0],3);
 +        assert_eq!(fresh[8],4);assert_eq!(union[8],12);
-+        assert_eq!(device[0],1);assert_eq!(device[8],12);
-+        let (next,history)=crate::noncoherent::harvest(&[0;16],&mut [0;16],|u|tiers.accumulate(u));
++        let (next,history)=crate::noncoherent::harvest(&[0;16],&[0;16],|u|tiers.accumulate(u));
 +        assert_eq!(next,vec![0;16]);assert_eq!(history,union);
 +    }
 +    #[test]
@@ -6237,7 +5740,7 @@
          let mut params = io_uring_params {
              // Create the ring as disabled, so that we may register restrictions.
              flags: generated::IORING_SETUP_R_DISABLED,
-@@ -229,7 +255,29 @@
+@@ -229,7 +255,22 @@
 
      /// Submit all operations and wait for their completion.
      pub fn submit_and_wait_all(&mut self) -> Result<u32, IoUringError> {
@@ -6246,18 +5749,11 @@
 +        // Linux can hide an interrupted completion wait behind that result.
 +        // Check kernel-published CQEs as well as the remaining SQ before remap.
 +        let mut submitted = 0;
-+        let mut waits = 0;
 +        loop {
 +            let ready = self.cqueue.ready().map_err(IoUringError::CQueue)?;
 +            if drain_complete(self.num_ops, self.pending_sqes()?, ready) {
 +                return Ok(submitted);
 +            }
-+            if waits>0 && std::env::var_os("FC_METAL_PROOF").is_some() {
-+                crate::logger::warn_unrestricted!("METAL_BLOCK_DRAIN_RETRY_JSON {}",serde_json::json!({
-+                    "mono_ns":crate::persist::monotonic_ns(),"ops":self.num_ops,"ready":ready,
-+                    "pending_sqes":self.pending_sqes()?,"submitted":submitted,"wait_returns":waits}));
-+            }
-+            waits+=1;
 +            match self.do_submit(self.num_ops) {
 +                Ok(n) => submitted += n,
 +                Err(IoUringError::SQueue(SQueueError::Submit(ref e)))
@@ -6268,7 +5764,7 @@
      }
 
      /// Return the number of operations currently on the submission queue.
-@@ -395,6 +443,88 @@
+@@ -395,6 +436,88 @@
      use super::*;
      use crate::vstate::memory::{Bytes, MmapRegion};
 
@@ -6512,7 +6008,7 @@
          let kvm_vm = self
              .vm
              .as_kvm()
-@@ -468,11 +576,90 @@
+@@ -468,11 +576,71 @@
          self.device_manager.kick_virtio_devices();
          kvm_vm.resume_vcpus()?;
          self.instance_info.state = VmState::Running;
@@ -6537,25 +6033,6 @@
 +        crate::logger::info_unrestricted!("VCPU_DIAGNOSTICS_JSON {}",serde_json::json!({
 +            "uart":uart,"phase":"requested","state":format!("{:?}",self.instance_info.state),
 +            "prepared":self.worker_prepared.is_some(),"failed":self.worker_restore_failed}));
-+        // Two live samples distinguish a serial/controller stall from a stopped guest.
-+        // This action holds the Vmm mutex, so MAP_FIXED cannot race these addresses.
-+        if let (Some(vm),Ok(gpa))=(self.vm.as_kvm(),std::env::var("FC_BENCH_EPOCH_GPA")) {
-+            if let Ok(gpa)=gpa.parse::<u64>() {
-+                let mem=vm.guest_memory();let addr=vm_memory::GuestAddress(gpa);
-+                if gpa%8==0 && mem.check_range(addr,18*8) {
-+                    use std::sync::atomic::{AtomicU64,Ordering};
-+                    if let Ok(ptr)=mem.get_host_address(addr) {
-+                        let sample=|| (0..18).map(|i|unsafe {
-+                            (&*ptr.cast::<AtomicU64>().add(i)).load(Ordering::Acquire)
-+                        }).collect::<Vec<_>>();
-+                        let first=sample();std::thread::sleep(Duration::from_millis(10));let second=sample();
-+                        crate::logger::info_unrestricted!("VCPU_DIAGNOSTICS_JSON {}",serde_json::json!({
-+                            "phase":"heartbeat","gpa":gpa,"first":first,"second":second,
-+                            "sequence_progress":first[1]!=second[1]}));
-+                    }
-+                }
-+            }
-+        }
 +        if let Err(error)=self.pause_vm() {
 +            crate::logger::error_unrestricted!("VCPU_DIAGNOSTICS_JSON {}",serde_json::json!({
 +                "phase":"pause_failed","error":error.to_string()}));
@@ -6603,7 +6080,7 @@
          let kvm_vm = self
              .vm
              .as_kvm()
-@@ -764,6 +951,7 @@
+@@ -764,6 +932,7 @@
 
  impl Drop for Vmm {
      fn drop(&mut self) {
@@ -6611,7 +6088,7 @@
          if let Some(kvm_vm) = self.vm.as_kvm() {
              info!("Killing vCPU threads");
              kvm_vm.shutdown_vcpus();
-@@ -791,6 +979,10 @@
+@@ -791,6 +960,10 @@
      fn process(&mut self, event: Events, _: &mut EventOps) {
          let source = event.fd();
          let event_set = event.event_set();
@@ -6622,7 +6099,7 @@
 
          match &self.vm {
              Vm::Kvm(kvm_vm) => {
-@@ -828,6 +1020,9 @@
+@@ -828,6 +1001,9 @@
      }
 
      fn init(&mut self, ops: &mut EventOps) {
@@ -6632,7 +6109,7 @@
          match &self.vm {
              Vm::Kvm(kvm_vm) => {
                  if let Err(err) = ops.add(Events::new(kvm_vm.vcpus_exit_evt(), EventSet::IN)) {
-@@ -837,3 +1032,5 @@
+@@ -837,3 +1013,5 @@
          }
      }
  }
@@ -6640,18 +6117,13 @@
 +mod metal;
 --- /dev/null
 +++ b/src/vmm/src/metal.rs
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,48 @@
 +// SPDX-License-Identifier: Apache-2.0
-+//! Optional bare-metal device geometry and stopped-boundary proof. No lab gates.
++//! Bare-metal DAX pool geometry and mappings.
 +use std::io;
 +use std::fs::OpenOptions;
 +use std::os::fd::AsRawFd;
-+use std::sync::Mutex;
-+use serde::{Serialize,Deserialize};
-+use vm_memory::{GuestMemoryBackend,GuestMemoryRegion};
-+use crate::vstate::memory::GuestMemoryMmap;
 +fn invalid(s: impl ToString)->io::Error {io::Error::other(s.to_string())}
-+pub(crate) fn synthetic()->bool {matches!(std::env::var("FC_METAL_WORKLOAD").as_deref(),Ok("dirty"|"race"))}
 +pub(crate) fn devices()->Option<Vec<String>> {std::env::var("FC_METAL_DAX_DEVICES").ok().map(|s|s.split(',').map(str::to_owned).collect())}
 +pub(crate) fn pool_geometry(path:&str)->io::Result<Option<(u64,u64)>> {
 +    let Some(ds)=devices() else {return Ok(None)};
@@ -6694,92 +6166,16 @@
 +    if result.is_err() {unsafe {libc::munmap(ptr,size as usize);}}
 +    result
 +}
-+static CHANGED:Mutex<Vec<u64>>=Mutex::new(Vec::new());
-+fn proof_path()->Option<String> {std::env::var("FC_METAL_PROOF").ok()}
-+pub(crate) fn remember(words:&[u64]) {
-+    if proof_path().is_none() {return}
-+    let mut bits=CHANGED.lock().unwrap();bits.resize(words.len(),0);
-+    for (a,b) in bits.iter_mut().zip(words) {*a|=*b;}
-+}
-+#[derive(Serialize,Deserialize)]
-+struct Proof {pages:Vec<usize>, ram:Vec<u8>, ept:Vec<u8>, bump:u64}
-+fn hashes(data:&[u8])->io::Result<Vec<u8>> {
-+    let path=proof_path().ok_or_else(||invalid("proof path"))?;
-+    let input=format!("{path}.snapshot");let output=format!("{path}.hashes");
-+    std::fs::write(&input,data)?;
-+    if std::path::Path::new(&output).exists() {std::fs::remove_file(&output)?;}
-+    let status=std::process::Command::new(std::env::var("FC_METAL_PAGE_HASH").map_err(invalid)?)
-+        .args([&input,&output]).status()?;
-+    let result=if status.success() {std::fs::read(&output)} else {Err(invalid("page_hash failed"))};
-+    std::fs::remove_file(input)?;if std::path::Path::new(&output).exists() {std::fs::remove_file(output)?;}
-+    result
-+}
-+fn ram_hash(mem:&GuestMemoryMmap,pages:&[usize])->io::Result<Vec<u8>> {
-+    let region=mem.iter().next().ok_or_else(||invalid("RAM absent"))?;
-+    let home=crate::cxl_ram::home_view()?;
-+    let manifest=crate::cxl_ram::manifest_for_profile().ok_or_else(||invalid("hash RAM absent"))?;
-+    let id=manifest.noncoherent_identity()?;
-+    let mut data=Vec::with_capacity(pages.len()*4096);
-+    for &page in pages {
-+        if page as u64>=region.len()/4096 {return Err(invalid("proof page outside RAM"));}
-+        let offset=crate::cxl_ram::page_offset(id.ram_offset,&id.homes,page).ok_or_else(||invalid("proof page still in DRAM"))?;
-+        let p=unsafe {home.ptr.cast::<u8>().add(offset as usize)};
-+        data.extend_from_slice(unsafe {std::slice::from_raw_parts(p,4096)});
-+    }
-+    if data.is_empty() {Ok(Vec::new())} else {hashes(&data)}
-+}
-+fn ept_hash(bump:u64)->io::Result<Vec<u8>> {
-+    if bump==0 {return Ok(Vec::new())}
-+    let view=crate::ept_adopt::cache_view()?;
-+    hashes(unsafe {std::slice::from_raw_parts(view.ptr.cast::<u8>(),bump as usize)})
-+}
-+pub(crate) fn export(mem:&GuestMemoryMmap,bump:u64)->io::Result<()> {
-+    let Some(path)=proof_path() else {return Ok(())};
-+    let mut changed=CHANGED.lock().unwrap();
-+    let pages=changed.iter().enumerate().flat_map(|(w,b)|(0..64).filter_map(move |i|if b&(1<<i)!=0 {Some(w*64+i)}else{None})).collect::<Vec<_>>();
-+    let proof=Proof{ram:ram_hash(mem,&pages)?,ept:ept_hash(bump)?,pages,bump};
-+    std::fs::write(path,serde_json::to_vec(&proof).map_err(invalid)?)?;
-+    changed.fill(0);Ok(())
-+}
-+fn proof_matches(proof:&Proof,ram:&[u8],ept:&[u8],bump:u64,adopted:bool)->bool {
-+    proof.bump==bump && proof.ept==ept && (adopted || proof.ram==ram)
-+}
-+pub(crate) fn verify(mem:&GuestMemoryMmap,bump:u64,adopted:bool)->io::Result<()> {
-+    let Some(path)=proof_path() else {return Ok(())};
-+    let proof:Proof=serde_json::from_slice(&std::fs::read(path)?).map_err(invalid)?;
-+    let ept=ept_hash(bump)?;let ram=if adopted {Vec::new()} else {ram_hash(mem,&proof.pages)?};
-+    if !proof_matches(&proof,&ram,&ept,bump,adopted) {
-+        crate::logger::error_unrestricted!("METAL_HASH_REJECT guest_stopped=true");
-+        return Err(invalid("metal RAM/EPT page hash mismatch; keep guest stopped"));
-+    }
-+    crate::logger::info_unrestricted!("METAL_HASH_JSON {}",serde_json::json!({"adopted":adopted,"pages":proof.pages.len(),"bump":bump,"equal":true}));
-+    Ok(())
-+}
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+    #[test]
-+    fn stopped_hashes_detect_ram_ept_and_bump_changes() {
-+        let p=Proof{pages:vec![1],ram:vec![1;8],ept:vec![2;8],bump:4096};
-+        assert!(proof_matches(&p,&[1;8],&[2;8],4096,false));
-+        assert!(!proof_matches(&p,&[9;8],&[2;8],4096,false));
-+        assert!(!proof_matches(&p,&[1;8],&[9;8],4096,false));
-+        assert!(!proof_matches(&p,&[1;8],&[2;8],8192,false));
-+        assert!(proof_matches(&p,&[],&[2;8],4096,true));
-+        assert!(!proof_matches(&p,&[],&[9;8],4096,true));
-+    }
-+}
 --- /dev/null
 +++ b/src/vmm/src/noncoherent.rs
-@@ -0,0 +1,860 @@
+@@ -0,0 +1,713 @@
 +// SPDX-License-Identifier: Apache-2.0
-+//! Opt-in dirty ledger and a stopped-boundary lab oracle. Never enabled by default.
++//! Dirty page logging and cache maintenance for noncoherent handoff.
 +use std::fs::{File, OpenOptions};
-+use std::io::{self, Write};
++use std::io;
 +use std::os::fd::AsRawFd;
 +use std::sync::{Mutex, OnceLock};
-+use std::time::{Duration, Instant};
++use std::time::Instant;
 +use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
 +use crate::vstate::memory::GuestMemoryMmap;
 +use crate::vstate::vm::KvmVm;
@@ -6794,7 +6190,7 @@
 +}
 +
 +fn invalid(s: impl ToString) -> io::Error { io::Error::other(s.to_string()) }
-+pub(crate) struct Ledger { pub kvm: Vec<u64>, pub device: Vec<u64>, pub union: Vec<u64>, pub fresh: Vec<u64>, pub collect_ns: u64, pub collect_cpu_ns:u64 }
++pub(crate) struct Ledger { pub union: Vec<u64>, pub fresh: Vec<u64>, pub collect_ns: u64, pub collect_cpu_ns:u64 }
 +
 +
 +// Region order is dense file order. Query KVM by the actual slot ID.
@@ -6821,27 +6217,19 @@
 +    if std::env::var("FC_CPU_ACCOUNTING").as_deref()!=Ok("0") {return collect_saving(vm)}
 +    let start = Instant::now();
 +    let (kvm, device) = dirty_slots(vm)?;
-+    let mut device=device;
-+    let (fresh,union)=harvest(&kvm,&mut device,crate::ept_tier::accumulate);
++    let (fresh,union)=harvest(&kvm,&device,crate::ept_tier::accumulate);
 +    let collect_ns=start.elapsed().as_nanos() as u64;
 +
-+    Ok(Ledger { kvm, device, union, fresh, collect_ns,collect_cpu_ns:0 })
++    Ok(Ledger { union, fresh, collect_ns,collect_cpu_ns:0 })
 +}
 +
 +/// Preserve the raw KVM/device harvest separately from accumulated handoff history.
-+pub(crate) fn harvest(kvm:&[u64],device:&mut [u64],accumulate:impl FnOnce(&mut [u64]))->(Vec<u64>,Vec<u64>) {
++pub(crate) fn harvest(kvm:&[u64],device:&[u64],accumulate:impl FnOnce(&mut [u64]))->(Vec<u64>,Vec<u64>) {
 +    let fresh:Vec<u64>=kvm.iter().zip(device.iter()).map(|(k,d)|k|d).collect();
 +    let mut union=fresh.clone();accumulate(&mut union);
-+    // Tier copies are VMM writes outside the vm-memory bitmap.
-+    for ((d,u),k) in device.iter_mut().zip(&union).zip(kvm) {*d|=*u & !*k;}
 +    (fresh,union)
 +}
 +
-+// A lab-only gate in control metadata. Header words 0..7 belong to the
-+// stopped owner. Words 8..15 belong to L0. The final cache line holds owner receipts.
-+// The hashing executable opens backing RO.
-+// The hardware path never enables this legacy nested-lab gate.
-+const GATE_BYTES: usize = 1024 * 1024;
 +const MIB: usize = 1024 * 1024;
 +const LOG: usize = 32 * MIB;
 +const MAILBOX: usize = 48 * MIB;
@@ -6854,12 +6242,10 @@
 +    pub cookie: [u64; 2], pub metadata: u64, pub phys_base: u64, pub device_bytes: u64, pub pages: usize, pub ram_offset: u64, pub node0_bytes:u64, pub homes:Vec<u64>,
 +}
 +struct Shared {
-+    address: usize, _file: File, home: std::sync::Arc<crate::cxl_ram::View>, id: Identity, consumed: u64, control_seen: bool,
-+    epoch: u64, inv_from: u64, inv_to: u64,
-+    wb: Vec<u64>, inv_requested: Vec<u64>, inv: Vec<u64>,
++    address: usize, _file: File, home: std::sync::Arc<crate::cxl_ram::View>, id: Identity, consumed: u64,
++    epoch: u64, inv_from: u64,
 +    ram_wb_lines: std::cell::Cell<u64>, ram_inv_lines: std::cell::Cell<u64>,
-+    init_control_inv_lines: std::cell::Cell<u64>,
-+    wb_ns: u64, log_ns: u64, read_ns: u64, inv_ns: u64, control_ns: u64, log_lines: u64, read_lines: u64, control_lines: u64, kernel: [u64; 8],
++    wb_ns: u64, log_ns: u64, read_ns: u64, inv_ns: u64, control_ns: u64, log_lines: u64, read_lines: u64, control_lines: u64, kernel: [u64; 6],
 +}
 +unsafe impl Send for Shared {} // Mapping accessed only under the process-local mutex.
 +impl Drop for Shared {
@@ -6890,15 +6276,14 @@
 +}
 +
 +fn replay_records(pages: usize, consumed: u64, last: u64,
-+    mut load: impl FnMut(u64)->io::Result<(u64,u64,Vec<u64>)>) -> io::Result<Vec<u64>> {
++    mut load: impl FnMut(u64)->io::Result<(u64,Vec<u64>)>) -> io::Result<Vec<u64>> {
 +    if consumed>last { return Err(invalid("future consumed epoch")); }
 +    if last-consumed>K { return Ok(full(pages)); }
 +    let mut result=vec![0u64;pages.div_ceil(64)];
 +    let allowed=full(pages);
 +    for epoch in consumed+1..=last {
-+        let (actual,count,words)=load(epoch)?;
++        let (actual,words)=load(epoch)?;
 +        if actual!=epoch || words.len()!=result.len()
-+            || count!=words.iter().map(|b|b.count_ones() as u64).sum::<u64>()
 +            || words.iter().zip(&allowed).any(|(b,a)|b & !a !=0) {
 +            return Err(invalid("missing/corrupt log record"));
 +        }
@@ -6920,14 +6305,11 @@
 +            libc::MAP_SHARED,file.as_raw_fd(),crate::metal::metadata_offset(id.metadata)? as libc::off_t) };
 +        if p == libc::MAP_FAILED { return Err(io::Error::last_os_error()); }
 +        let home=crate::cxl_ram::home_view()?;
-+        let result = Self { address:p as usize,_file:file,home,id:id.clone(),consumed:0,control_seen:false,
-+            epoch:0,inv_from:0,inv_to:0,wb:vec![],inv_requested:vec![],inv:vec![],
++        let result = Self { address:p as usize,_file:file,home,id:id.clone(),consumed:0,
++            epoch:0,inv_from:0,
 +            ram_wb_lines: std::cell::Cell::new(0),ram_inv_lines: std::cell::Cell::new(0),
-+            init_control_inv_lines: std::cell::Cell::new(0),
-+            wb_ns:0,log_ns:0,read_ns:0,inv_ns:0,control_ns:0,log_lines:0,read_lines:0,control_lines:0,kernel:[0;8] };
-+        result.maintain(&vec![0;id.pages.div_ceil(64)],true)?;
++            wb_ns:0,log_ns:0,read_ns:0,inv_ns:0,control_ns:0,log_lines:0,read_lines:0,control_lines:0,kernel:[0;6] };
 +        let initial=result.cache_metadata(0,4096,true); fence(true);
-+        result.init_control_inv_lines.set(initial);
 +        crate::logger::info_unrestricted!("NONCOHERENT_INIT_JSON {}",serde_json::json!({"control_invalidate_lines":initial}));
 +        Ok(result)
 +    }
@@ -6958,7 +6340,7 @@
 +        let next=epoch.checked_add(1).ok_or_else(||invalid("log epoch overflow"))?;
 +        let slot=self.slot(epoch);
 +        self.write(slot,epoch);
-+        self.write(slot+8,bitmap.iter().map(|b|b.count_ones() as u64).sum());
++        self.write(slot+8,0);
 +        unsafe { std::ptr::copy_nonoverlapping(bitmap.as_ptr(),(self.address+slot+16) as *mut u64,bitmap.len()); }
 +        self.log_lines=self.cache_metadata(slot,self.stride(),false); fence(false);
 +        self.write(LOG+40,next);
@@ -6970,7 +6352,6 @@
 +    fn control(&mut self, invalidate: bool) -> u64 {
 +        let bytes=4096;
 +        let n=self.cache_metadata(0,bytes,invalidate); fence(invalidate);
-+        self.control_seen=true;
 +        n
 +    }
 +    fn mailbox_write(&self, bytes: &[u8], epoch: u64) -> io::Result<u64> {
@@ -6991,8 +6372,6 @@
 +            return Err(invalid("stale/foreign handoff mailbox"));
 +        }
 +        let emitted=emitted+self.cache_metadata(MAILBOX+64,bytes.len(),true); fence(true);
-+        let stored=unsafe { std::slice::from_raw_parts((self.address+MAILBOX+64) as *const u8,bytes.len()) };
-+        if stored!=bytes { return Err(invalid("handoff mailbox/token mismatch")); }
 +        Ok(emitted)
 +    }
 +    fn replay(&mut self, last: u64) -> io::Result<Vec<u64>> {
@@ -7014,22 +6393,14 @@
 +            let slot=self.slot(epoch);
 +            self.read_lines+=self.cache_metadata(slot,self.stride(),true); fence(true);
 +            let words=unsafe { std::slice::from_raw_parts((self.address+slot+16) as *const u64,self.id.pages.div_ceil(64)) }.to_vec();
-+            Ok((self.read(slot),self.read(slot+8),words))
++            Ok((self.read(slot),words))
 +        })
 +    }
-+    fn maintain(&self, bitmap: &[u64], invalidate: bool) -> io::Result<Vec<u64>> {
++    fn maintain(&self, bitmap: &[u64], invalidate: bool) -> io::Result<()> {
 +        if bitmap.len()!=self.id.pages.div_ceil(64) { return Err(invalid("invalidate bitmap geometry")); }
-+        let mut covered=vec![0u64;bitmap.len()];
-+        if crate::ept_adopt::enabled()
-+            && std::env::var("FC_EPT_FAIL").as_deref()==Ok(if invalidate {"ram-invalidate"} else {"ram-writeback"})
-+            && bitmap.iter().any(|word|*word!=0) {
-+            if invalidate {self.ram_inv_lines.set(0);} else {self.ram_wb_lines.set(0);}
-+            return Ok(covered);
-+        }
 +        let count=parallel_maintain(self.home.ptr as usize,&self.id,bitmap,invalidate)?;
-+        covered.copy_from_slice(bitmap);
 +        if invalidate {self.ram_inv_lines.set(count);} else {self.ram_wb_lines.set(count);}
-+        Ok(covered)
++        Ok(())
 +    }
 +
 +}
@@ -7043,17 +6414,16 @@
 +    f(guard.as_mut().unwrap())
 +}
 +fn identity() -> io::Result<Identity> {
-+    crate::cxl_ram::manifest_for_profile().ok_or_else(||invalid("shared RAM absent"))?.noncoherent_identity()
++    crate::cxl_ram::manifest_for_profile().map(|m|m.noncoherent_identity()).ok_or_else(||invalid("shared RAM absent"))
 +}
 +
 +pub(crate) fn send(_mem: &GuestMemoryMmap, ledger: &Ledger) -> io::Result<u64> {
 +    if std::env::var("FC_CPU_ACCOUNTING").as_deref()!=Ok("0") {return send_saving(_mem,ledger)}
 +
-+    crate::metal::remember(&ledger.union);
 +    if !active() { return Ok(0); }
 +    with_shared(identity()?,|s| {
 +        let start=Instant::now();
-+        s.wb=s.maintain(&ledger.union,false)?;
++        s.maintain(&ledger.union,false)?;
 +        s.wb_ns=start.elapsed().as_nanos() as u64;
 +
 +        let start=Instant::now(); let epoch=s.publish(&ledger.union,false)?;
@@ -7064,10 +6434,11 @@
 +}
 +static BULK_RESET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 +pub(crate) fn take_bulk_reset() -> bool { BULK_RESET.swap(false,std::sync::atomic::Ordering::AcqRel) }
-+fn bulk(_mem: &GuestMemoryMmap) -> io::Result<()> {
++pub(crate) fn initialize() -> io::Result<()> {
++    if !enabled() || !active() { return Ok(()); }
 +    with_shared(identity()?,|s| {
 +        let bitmap=full(s.id.pages);
-+        let start=Instant::now(); s.wb=s.maintain(&bitmap,false)?;
++        let start=Instant::now(); s.maintain(&bitmap,false)?;
 +        s.wb_ns=start.elapsed().as_nanos() as u64;
 +        let start=Instant::now(); s.publish(&bitmap,true)?;
 +        s.log_ns=start.elapsed().as_nanos() as u64;
@@ -7079,7 +6450,7 @@
 +}
 +pub(crate) fn prepare(manifest: &crate::cxl_ram::Manifest, bytes: &[u8], epoch: u64) -> io::Result<()> {
 +    if !active() { return Ok(()); }
-+    with_shared(manifest.noncoherent_identity()?,|s| {
++    with_shared(manifest.noncoherent_identity(),|s| {
 +        let start=Instant::now(); s.control_lines=s.mailbox_read(bytes,epoch)?; s.control_lines+=s.control(true);
 +        s.control_ns=start.elapsed().as_nanos() as u64; Ok(())
 +    })
@@ -7090,14 +6461,14 @@
 +    if !active() { return Ok(()); }
 +    let stats=crate::ept_adopt::receipt();
 +    let release_clean=take_release_clean()? && manifest.homes.is_empty();
-+    with_shared(manifest.noncoherent_identity()?,|s| {
++    with_shared(manifest.noncoherent_identity(),|s| {
 +        s.kernel=stats;
-+        s.inv_from=s.consumed; s.inv_to=epoch; s.epoch=epoch;
-+        let start=Instant::now(); s.inv_requested=s.replay(epoch)?;
++        s.inv_from=s.consumed; s.epoch=epoch;
++        let start=Instant::now(); let requested=s.replay(epoch)?;
 +        s.read_ns=start.elapsed().as_nanos() as u64;
 +        let start=Instant::now();
-+        if release_clean {s.inv=s.inv_requested.clone();s.ram_inv_lines.set(0);}
-+        else {s.inv=s.maintain(&s.inv_requested,true)?;}
++        if release_clean {s.ram_inv_lines.set(0);}
++        else {s.maintain(&requested,true)?;}
 +        s.inv_ns=start.elapsed().as_nanos() as u64;
 +        let consumed_started=Instant::now(); s.consume(epoch)?;
 +        s.read_ns+=consumed_started.elapsed().as_nanos() as u64;
@@ -7108,11 +6479,8 @@
 +    })?;
 +    Ok(())
 +}
-+pub(crate) fn adopted(mem: &GuestMemoryMmap, arena: u64) -> io::Result<()> {
-+    boundary(mem,3,arena,None)
-+}
-+pub(crate) fn cleaned(mem: &GuestMemoryMmap, ledger: &Ledger) -> io::Result<()> {
-+    if std::env::var("FC_CPU_ACCOUNTING").as_deref()!=Ok("0") {return cleaned_saving(mem,ledger)}
++pub(crate) fn cleaned(ledger: &Ledger) -> io::Result<()> {
++    if std::env::var("FC_CPU_ACCOUNTING").as_deref()!=Ok("0") {return cleaned_saving(ledger)}
 +
 +    with_shared(identity()?,|s| {
 +        crate::logger::info_unrestricted!("NONCOHERENT_JSON {}",serde_json::json!({
@@ -7120,40 +6488,38 @@
 +            "collect_ns":ledger.collect_ns,"writeback_ns":s.wb_ns,"publish_ns":s.log_ns,
 +            "ram_lines":s.ram_wb_lines.get(),"publish_lines":s.log_lines}));
 +        Ok(())
-+    })?;
-+    boundary(mem,4,0,Some(ledger))
++    })
 +}
-+fn preinvalidate_identity(id: Identity, hva: u64, premapped:usize) -> io::Result<()> {
-+    if std::env::var("FC_CPU_ACCOUNTING").as_deref()!=Ok("0") {return preinvalidate_identity_saving(id,hva,premapped)}
++fn preinvalidate_identity(id: Identity, premapped:usize) -> io::Result<()> {
++    if std::env::var("FC_CPU_ACCOUNTING").as_deref()!=Ok("0") {return preinvalidate_identity_saving(id,premapped)}
 +
 +    let release_clean=release_clean_ready()? && id.homes.is_empty();
-+    with_shared(id.clone(),|s| {
++    with_shared(id,|s| {
 +        let header_lines=s.cache_metadata(LOG,64,true); fence(true);
 +        let epoch=s.header()?-1;
-+        s.inv_from=s.consumed; s.inv_to=epoch; s.epoch=epoch;
-+        let start=Instant::now(); s.inv_requested=s.replay(epoch)?;
++        s.inv_from=s.consumed; s.epoch=epoch;
++        let start=Instant::now(); let requested=s.replay(epoch)?;
 +        s.read_ns=start.elapsed().as_nanos() as u64;
 +        let start=Instant::now();
-+        if release_clean {s.inv=s.inv_requested.clone();s.ram_inv_lines.set(0);}
-+        else {s.inv=s.maintain(&s.inv_requested,true)?;}
++        if release_clean {s.ram_inv_lines.set(0);}
++        else {s.maintain(&requested,true)?;}
 +        s.inv_ns=start.elapsed().as_nanos() as u64;
 +        s.read_lines+=header_lines;
 +        s.consume(epoch)?;
 +        crate::logger::info_unrestricted!("NONCOHERENT_JSON {}",serde_json::json!({
 +            "event":"preinvalidate","premapped":premapped,"epoch":epoch,"from":s.inv_from,"release_clean":release_clean,"lines":s.ram_inv_lines.get(),"log_read_ns":s.read_ns,"invalidate_ns":s.inv_ns,
-+            "pages":s.inv.iter().map(|b|b.count_ones() as u64).sum::<u64>()}));
++            "pages":requested.iter().map(|b|b.count_ones() as u64).sum::<u64>()}));
 +        Ok(())
-+    })?;
-+    let pages=id.pages;boundary_identity(id,pages,hva,5,0,None)
++    })
 +}
 +
 +pub(crate) fn preinvalidate_cold(mem:&GuestMemoryMmap,manifest: &crate::cxl_ram::Manifest) -> io::Result<()> {
 +    wait_release()?;
 +    let (premapped,_)=crate::cxl_ram::premap(mem,manifest)?;
-+    preinvalidate_identity(manifest.noncoherent_identity()?,0,premapped)
++    preinvalidate_identity(manifest.noncoherent_identity(),premapped)
 +}
-+pub(crate) fn complete(mem: &GuestMemoryMmap, bytes: &[u8], epoch: u64, arena: u64, ledger: &Ledger) -> io::Result<()> {
-+    if std::env::var("FC_CPU_ACCOUNTING").as_deref()!=Ok("0") {return complete_saving(mem,bytes,epoch,arena,ledger)}
++pub(crate) fn complete(bytes: &[u8], epoch: u64, ledger: &Ledger) -> io::Result<()> {
++    if std::env::var("FC_CPU_ACCOUNTING").as_deref()!=Ok("0") {return complete_saving(bytes,epoch,ledger)}
 +
 +    if active() {
 +        let stats=crate::ept_adopt::receipt();
@@ -7167,97 +6533,6 @@
 +            Ok(())
 +        })?;
 +    }
-+    boundary(mem,2,arena,Some(ledger))
-+}
-+
-+struct OracleState { receipts:[u64;8],words:[u64;16], wb:Vec<u64>, requested:Vec<u64>, inv:Vec<u64> }
-+fn oracle_state(id: Identity, words: usize) -> io::Result<OracleState> {
-+    with_shared(id,|s| {
-+        let mut wb=s.wb.clone(); wb.resize(words,0);
-+        let mut requested=s.inv_requested.clone(); requested.resize(words,0);
-+        let mut inv=s.inv.clone(); inv.resize(words,0);
-+        Ok(OracleState { receipts:[s.ram_wb_lines.get(),s.ram_inv_lines.get(),s.log_lines,s.read_lines,s.control_lines,2,s.init_control_inv_lines.replace(0),0],words:[s.epoch,s.inv_from,s.inv_to,s.wb_ns,s.log_ns,s.read_ns,s.inv_ns,
-+            s.kernel[0],s.kernel[1],s.kernel[2],s.kernel[3],s.kernel[4],s.kernel[5],s.kernel[6],s.kernel[7],s.control_ns],
-+            wb,requested,inv })
-+    })
-+}
-+struct Gate { address: usize, _file: File }
-+unsafe impl Send for Gate {} // Serialized by the mutex; no reference escapes.
-+impl Gate {
-+    fn new() -> io::Result<Self> {
-+        let base: u64 = std::env::var("FC_POOL_MEMORY_METADATA_OFFSET").map_err(invalid)?.parse().map_err(invalid)?;
-+        let file = OpenOptions::new().read(true).write(true).open(std::env::var("FC_METADATA_DEVICE").unwrap_or_else(|_|"/dev/dax0.0".into()))?;
-+        // SAFETY: this opt-in experiment reserves +40MiB..+41MiB in a 64MiB metadata extent.
-+        let p = unsafe { libc::mmap(std::ptr::null_mut(), GATE_BYTES, libc::PROT_READ | libc::PROT_WRITE,
-+            libc::MAP_SHARED, file.as_raw_fd(), (base + 40 * 1024 * 1024) as libc::off_t) };
-+        if p == libc::MAP_FAILED { return Err(io::Error::last_os_error()); }
-+        Ok(Self { address: p as usize, _file: file })
-+    }
-+    fn read(&self, word: usize) -> u64 { unsafe { (self.address as *const u64).add(word).read_volatile() } }
-+    fn write(&self, word: usize, v: u64) { unsafe { (self.address as *mut u64).add(word).write_volatile(v); } }
-+}
-+pub(crate) fn boundary(mem: &GuestMemoryMmap, phase: u64, arena: u64, ledger: Option<&Ledger>) -> io::Result<()> {
-+    if !enabled() { return Ok(()); }
-+    if phase==1 && active() { bulk(mem)?; }
-+    if std::env::var("FC_DIRTY_ORACLE").as_deref() != Ok("1") { return Ok(()); }
-+    let region = mem.iter().next().ok_or_else(|| invalid("oracle RAM absent"))?;
-+    boundary_identity(identity()?,region.len() as usize/4096,region.as_ptr() as u64,phase,arena,ledger)
-+}
-+static GATE: OnceLock<Mutex<Option<Gate>>> = OnceLock::new();
-+fn boundary_identity(id: Identity, pages: usize, hva: u64, phase: u64, arena: u64, ledger: Option<&Ledger>) -> io::Result<()> {
-+    if std::env::var("FC_DIRTY_ORACLE").as_deref() != Ok("1") {return Ok(());}
-+    let oracle_started=Instant::now();
-+    let mut guard = GATE.get_or_init(|| Mutex::new(None)).lock().unwrap();
-+    if guard.is_none() { *guard = Some(Gate::new()?); }
-+    let gate = guard.as_ref().unwrap();
-+    let words = pages.div_ceil(64);
-+    if 256 + words * 8 * 6 > GATE_BYTES-64 { return Err(invalid("oracle bitmap too large")); }
-+    let sequence = gate.read(0).checked_add(1).ok_or_else(|| invalid("oracle sequence overflow"))?;
-+    let full = full(pages);
-+    let empty = vec![0u64; words];
-+    let nc=if active() { Some(oracle_state(id,words)?) } else { None };
-+    let imported=nc.as_ref().filter(|_|phase==3 || phase==5).map(|s|&s.requested).unwrap_or(&full);
-+    let (union, kernel, device) = ledger.map(|l| (&l.union, &l.kvm, &l.device)).unwrap_or((imported, &empty, imported));
-+    for (index, bitmap) in [union, kernel, device].iter().enumerate() {
-+        // SAFETY: each bitmap is exactly words u64 and the checked gate is exclusively owned.
-+        unsafe { std::ptr::copy_nonoverlapping(bitmap.as_ptr(),
-+            (gate.address as *mut u8).add((if active() {256} else {128}) + index * words * 8).cast::<u64>(), words); }
-+    }
-+    if let Some(nc)=&nc {
-+        for (i,value) in nc.receipts.iter().enumerate() { gate.write((GATE_BYTES-64)/8+i,*value); }
-+        for (i,value) in nc.words.iter().enumerate() { gate.write(16+i,*value); }
-+        for (index,bitmap) in [&nc.wb,&nc.requested,&nc.inv].iter().enumerate() {
-+            unsafe { std::ptr::copy_nonoverlapping(bitmap.as_ptr(),
-+                (gate.address as *mut u8).add(256+(index+3)*words*8).cast::<u64>(),words); }
-+        }
-+    }
-+    gate.write(6,u64::from(active()));
-+    gate.write(7,std::env::var("FC_NONCOHERENT_NODE").ok().and_then(|s|s.parse::<u64>().ok()).unwrap_or(0));
-+    gate.write(1, phase); gate.write(2, pages as u64); gate.write(3, hva);
-+    gate.write(4, arena); gate.write(5, ledger.map_or(0, |l|l.collect_ns));
-+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-+    gate.write(0, sequence);
-+    if active() { lines(gate.address,256+6*words*8,false); lines(gate.address+GATE_BYTES-64,64,false); fence(false); }
-+    let start = Instant::now();
-+    while gate.read(8) != sequence {
-+        if start.elapsed() > Duration::from_secs(120) { return Err(invalid("oracle timeout; remain stopped")); }
-+        std::thread::sleep(Duration::from_millis(1));
-+    }
-+    if gate.read(9) != 1 { return Err(invalid("oracle found missing pages; remain stopped")); }
-+    if let Some(l) = ledger {
-+        let count = |b: &Vec<u64>| b.iter().map(|w|w.count_ones() as u64).sum::<u64>();
-+        crate::logger::info_unrestricted!("DIRTY_LEDGER_JSON {}", serde_json::json!({
-+            "sequence":sequence,"pages":count(&l.union),"kvm_pages":count(&l.kvm),
-+            "device_pages":count(&l.device),"collect_ns":l.collect_ns,"arena_bytes":arena}));
-+        if let Ok(path) = std::env::var("FC_DIRTY_OUTPUT") {
-+            let mut file = File::create(format!("{path}-{sequence}.bitmap"))?;
-+            for bitmap in [&l.union, &l.kvm, &l.device] { for word in bitmap { file.write_all(&word.to_le_bytes())?; } }
-+        }
-+    }
-+    if let Some(nc)=&nc {
-+        crate::logger::info_unrestricted!("NONCOHERENT_ORACLE_JSON {}",serde_json::json!({
-+            "phase":phase,"epoch":nc.words[0],"ns":oracle_started.elapsed().as_nanos() as u64}));
-+    }
 +    Ok(())
 +}
 +
@@ -7267,7 +6542,7 @@
 +
 +    #[test]
 +    fn exactly_k_records_survive_wrap() {
-+        let bits=replay_records(128,4,12,|e|Ok((e,1,vec![1<<e,0]))).unwrap();
++        let bits=replay_records(128,4,12,|e|Ok((e,vec![1<<e,0]))).unwrap();
 +        assert_eq!(bits,vec![0x1fe0,0]);
 +        assert_eq!(replay_records(128,12,12,|_|panic!("already consumed")).unwrap(),vec![0,0]);
 +    }
@@ -7278,14 +6553,13 @@
 +    #[test]
 +    fn stale_future_and_corrupt_records_fail_closed() {
 +        assert!(replay_records(128,13,12,|_|panic!()).is_err());
-+        assert!(replay_records(128,0,1,|e|Ok((e+1,1,vec![1,0]))).is_err());
-+        assert!(replay_records(128,0,1,|e|Ok((e,0,vec![1,0]))).is_err());
-+        assert!(replay_records(128,0,1,|e|Ok((e,1,vec![1]))).is_err());
++        assert!(replay_records(128,0,1,|e|Ok((e+1,vec![1,0]))).is_err());
++        assert!(replay_records(128,0,1,|e|Ok((e,vec![1]))).is_err());
 +    }
 +    #[test]
 +    fn bitmap_tail_must_not_escape_guest_ram() {
-+        assert!(replay_records(65,0,1,|e|Ok((e,1,vec![0,2]))).is_err());
-+        assert_eq!(replay_records(65,0,1,|e|Ok((e,1,vec![0,1]))).unwrap(),vec![0,1]);
++        assert!(replay_records(65,0,1,|e|Ok((e,vec![0,2]))).is_err());
++        assert_eq!(replay_records(65,0,1,|e|Ok((e,vec![0,1]))).unwrap(),vec![0,1]);
 +    }
 +}
 +
@@ -7300,31 +6574,6 @@
 +        }
 +        std::arch::x86_64::_mm_sfence();
 +    }
-+}
-+
-+/// Lab gate: L0 reads the actual source DRAM frames from its QEMU RAM file.
-+pub(crate) fn tier_boundary(mem: &GuestMemoryMmap, chunk: u64, phase: u64, dirty: &[u64;8]) -> io::Result<()> {
-+    if std::env::var("FC_DIRTY_ORACLE").as_deref()!=Ok("1") {return Ok(());}
-+    let mut guard=GATE.get_or_init(||Mutex::new(None)).lock().unwrap();
-+    if guard.is_none() {*guard=Some(Gate::new()?);}
-+    let gate=guard.as_ref().unwrap();
-+    let mut pfns=[0u64;512];
-+    if phase!=8 {crate::cxl_ram::tier_pfns(chunk,&mut pfns)?;}
-+    unsafe {
-+        std::ptr::copy_nonoverlapping(pfns.as_ptr(),(gate.address+256) as *mut u64,512);
-+        std::ptr::copy_nonoverlapping(dirty.as_ptr(),(gate.address+4352) as *mut u64,8);
-+    }
-+    let seq=gate.read(0)+1;
-+    gate.write(1,phase);gate.write(2,mem.iter().next().unwrap().len()/4096);gate.write(3,chunk);
-+    gate.write(7,std::env::var("FC_NONCOHERENT_NODE").map_err(invalid)?.parse().map_err(invalid)?);
-+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);gate.write(0,seq);
-+    let start=Instant::now();
-+    while gate.read(8)!=seq {
-+        if start.elapsed()>Duration::from_secs(120) {return Err(invalid("tier oracle timeout"));}
-+        std::thread::sleep(Duration::from_millis(1));
-+    }
-+    if gate.read(9)!=1 {return Err(invalid("tier oracle rejected transition"));}
-+    Ok(())
 +}
 +
 +fn cpu_list(spec:&str)->io::Result<Vec<usize>> {
@@ -7342,6 +6591,13 @@
 +    }
 +    Ok(cpus)
 +}
++#[cfg(test)]
++pub(crate) fn test_cpus() -> Vec<usize> {
++    let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
++    assert_eq!(unsafe { libc::sched_getaffinity(0, std::mem::size_of_val(&mask), &mut mask) }, 0);
++    (0..libc::CPU_SETSIZE as usize).filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &mask) }).collect()
++}
++
 +pub(crate) fn pin_cpu(cpu:usize)->io::Result<()> {
 +    let mut set:libc::cpu_set_t=unsafe {std::mem::zeroed()};
 +    unsafe {libc::CPU_SET(cpu,&mut set);}
@@ -7411,9 +6667,8 @@
 +    if state.worker.is_some() || state.clean {return Err(invalid("release clean receipt already present"))}
 +    state.worker=Some(std::thread::Builder::new().name("release_flush".into()).spawn(move || {
 +        let started=crate::persist::monotonic_ns();
-+        let skipped=std::env::var("FC_EPT_FAIL").as_deref()==Ok("release-invalidate");
-+        let count=if skipped {0} else {parallel_maintain(home.ptr as usize,&id,&full(id.pages),true)?};
-+        crate::logger::info_unrestricted!("RELEASE_INVALIDATE_JSON {}",serde_json::json!({"start_ns":started,"end_ns":crate::persist::monotonic_ns(),"lines":count,"injected_skip":skipped}));
++        let count=parallel_maintain(home.ptr as usize,&id,&full(id.pages),true)?;
++        crate::logger::info_unrestricted!("RELEASE_INVALIDATE_JSON {}",serde_json::json!({"start_ns":started,"end_ns":crate::persist::monotonic_ns(),"lines":count}));
 +        Ok(())
 +    })?);
 +    Ok(())
@@ -7461,16 +6716,16 @@
 +    }
 +    #[test]
 +    fn actual_parallel_cache_workers_match_single_thread() {
-+        let cpus=cpu_list("24-31").unwrap();
++        let cpus=test_cpus();
 +        let data=aligned_ram();let base=data.ptr as usize;
 +        for invalidate in [false,true] {
-+            for n in [1,2,8] {assert_eq!(maintain_on_cpus(base,130,&[1,1,2],invalidate,&cpus[..n],0,&[]).unwrap(),192);}
++            for n in [1,2,8].map(|n| n.min(cpus.len())) {assert_eq!(maintain_on_cpus(base,130,&[1,1,2],invalidate,&cpus[..n],0,&[]).unwrap(),192);}
 +        }
 +    }
 +    #[test]
 +    fn clean_receipt_waits_and_is_consumed_once() {
 +        let mut state=RELEASE_CLEAN.lock().unwrap();
-+        state.clean=false;state.worker=Some(std::thread::spawn(||{std::thread::sleep(Duration::from_millis(5));Ok(())}));drop(state);
++        state.clean=false;state.worker=Some(std::thread::spawn(||{std::thread::sleep(std::time::Duration::from_millis(5));Ok(())}));drop(state);
 +        assert!(release_clean_ready().unwrap());assert!(release_clean_ready().unwrap());
 +        assert!(take_release_clean().unwrap());assert!(!release_clean_ready().unwrap());assert!(!take_release_clean().unwrap());
 +        RELEASE_CLEAN.lock().unwrap().worker=Some(std::thread::spawn(||Err(invalid("injected flush failure"))));
@@ -7480,11 +6735,10 @@
 +
 +pub(crate) fn send_saving(_mem: &GuestMemoryMmap, ledger: &Ledger) -> io::Result<u64> {
 +    let cpu=crate::cpu_time::Timer::new();
-+    crate::metal::remember(&ledger.union);
 +    if !active() { return Ok(0); }
 +    let result=with_shared(identity()?,|s| {
 +        let start=Instant::now();
-+        s.wb=s.maintain(&ledger.union,false)?;
++        s.maintain(&ledger.union,false)?;
 +        s.wb_ns=start.elapsed().as_nanos() as u64;
 +
 +        let start=Instant::now(); let epoch=s.publish(&ledger.union,false)?;
@@ -7500,14 +6754,14 @@
 +    if !active() { return Ok(()); }
 +    let stats=crate::ept_adopt::receipt();
 +    let release_clean=take_release_clean()? && manifest.homes.is_empty();
-+    with_shared(manifest.noncoherent_identity()?,|s| {
++    with_shared(manifest.noncoherent_identity(),|s| {
 +        s.kernel=stats;
-+        s.inv_from=s.consumed; s.inv_to=epoch; s.epoch=epoch;
-+        let start=Instant::now(); s.inv_requested=s.replay(epoch)?;
++        s.inv_from=s.consumed; s.epoch=epoch;
++        let start=Instant::now(); let requested=s.replay(epoch)?;
 +        s.read_ns=start.elapsed().as_nanos() as u64;
 +        let start=Instant::now();
-+        if release_clean {s.inv=s.inv_requested.clone();s.ram_inv_lines.set(0);}
-+        else {s.inv=s.maintain(&s.inv_requested,true)?;}
++        if release_clean {s.ram_inv_lines.set(0);}
++        else {s.maintain(&requested,true)?;}
 +        s.inv_ns=start.elapsed().as_nanos() as u64;
 +        let consumed_started=Instant::now(); s.consume(epoch)?;
 +        s.read_ns+=consumed_started.elapsed().as_nanos() as u64;
@@ -7519,7 +6773,7 @@
 +    Ok(())
 +}
 +
-+pub(crate) fn cleaned_saving(mem: &GuestMemoryMmap, ledger: &Ledger) -> io::Result<()> {
++pub(crate) fn cleaned_saving(ledger: &Ledger) -> io::Result<()> {
 +    let cpu=crate::cpu_time::Timer::new();
 +    with_shared(identity()?,|s| {
 +        crate::logger::info_unrestricted!("NONCOHERENT_JSON {}",serde_json::json!({
@@ -7527,34 +6781,32 @@
 +            "collect_ns":ledger.collect_ns,"writeback_ns":s.wb_ns,"publish_ns":s.log_ns,
 +            "ram_lines":s.ram_wb_lines.get(),"publish_lines":s.log_lines}));
 +        Ok(())
-+    })?;
-+    boundary(mem,4,0,Some(ledger))
++    })
 +}
 +
-+fn preinvalidate_identity_saving(id: Identity, hva: u64, premapped:usize) -> io::Result<()> {
++fn preinvalidate_identity_saving(id: Identity, premapped:usize) -> io::Result<()> {
 +    let cpu=crate::cpu_time::Timer::new();
 +    let release_clean=release_clean_ready()? && id.homes.is_empty();
-+    with_shared(id.clone(),|s| {
++    with_shared(id,|s| {
 +        let header_lines=s.cache_metadata(LOG,64,true); fence(true);
 +        let epoch=s.header()?-1;
-+        s.inv_from=s.consumed; s.inv_to=epoch; s.epoch=epoch;
-+        let start=Instant::now(); s.inv_requested=s.replay(epoch)?;
++        s.inv_from=s.consumed; s.epoch=epoch;
++        let start=Instant::now(); let requested=s.replay(epoch)?;
 +        s.read_ns=start.elapsed().as_nanos() as u64;
 +        let start=Instant::now();
-+        if release_clean {s.inv=s.inv_requested.clone();s.ram_inv_lines.set(0);}
-+        else {s.inv=maintain_preinvalidate_saving(s,&s.inv_requested.clone())?;}
++        if release_clean {s.ram_inv_lines.set(0);}
++        else {maintain_preinvalidate_saving(s,&requested)?;}
 +        s.inv_ns=start.elapsed().as_nanos() as u64;
 +        s.read_lines+=header_lines;
 +        s.consume(epoch)?;
 +        crate::logger::info_unrestricted!("NONCOHERENT_JSON {}",serde_json::json!({
 +            "event":"preinvalidate","total_ns":crate::cpu_time::call_wall(),"cpu_ns":crate::cpu_time::call_elapsed().unwrap_or_else(||cpu.elapsed()),"premapped":premapped,"epoch":epoch,"from":s.inv_from,"release_clean":release_clean,"lines":s.ram_inv_lines.get(),"log_read_ns":s.read_ns,"invalidate_ns":s.inv_ns,
-+            "pages":s.inv.iter().map(|b|b.count_ones() as u64).sum::<u64>()}));
++            "pages":requested.iter().map(|b|b.count_ones() as u64).sum::<u64>()}));
 +        Ok(())
-+    })?;
-+    let pages=id.pages;boundary_identity(id,pages,hva,5,0,None)
++    })
 +}
 +
-+pub(crate) fn complete_saving(mem: &GuestMemoryMmap, bytes: &[u8], epoch: u64, arena: u64, ledger: &Ledger) -> io::Result<()> {
++pub(crate) fn complete_saving(bytes: &[u8], epoch: u64, ledger: &Ledger) -> io::Result<()> {
 +    let cpu=crate::cpu_time::Timer::new();
 +    if active() {
 +        let stats=crate::ept_adopt::receipt();
@@ -7568,7 +6820,7 @@
 +            Ok(())
 +        })?;
 +    }
-+    boundary(mem,2,arena,Some(ledger))
++    Ok(())
 +}
 +
 +fn maintain_on_cpus_saving(base:usize,pages:usize,bitmap:&[u64],invalidate:bool,cpus:&[usize],ram_offset:u64,homes:&[u64])->io::Result<u64> {
@@ -7585,10 +6837,9 @@
 +}
 +
 +thread_local! {static SEND_CPU:std::cell::Cell<u64>=const {std::cell::Cell::new(0)};}
-+fn maintain_preinvalidate_saving(s:&Shared,bitmap:&[u64])->io::Result<Vec<u64>> {
++fn maintain_preinvalidate_saving(s:&Shared,bitmap:&[u64])->io::Result<()> {
 +    if std::env::var("FC_FLUSH_ENGINE").as_deref()!=Ok("dsa") {return s.maintain(bitmap,true)}
 +    if bitmap.len()!=s.id.pages.div_ceil(64) {return Err(invalid("invalidate bitmap geometry"))}
-+    if std::env::var("FC_EPT_FAIL").as_deref()==Ok("ram-invalidate") {return s.maintain(bitmap,true)}
 +    let mut ranges:Vec<(usize,usize)>=Vec::new();
 +    for (word,&bits) in bitmap.iter().enumerate() {
 +        let mut bits=bits;
@@ -7603,7 +6854,7 @@
 +        }
 +    }
 +    unsafe {crate::dsa::flush_saving(&ranges,"preinvalidate");}
-+    s.ram_inv_lines.set(ranges.iter().map(|(_,n)|(*n/64) as u64).sum());Ok(bitmap.to_vec())
++    s.ram_inv_lines.set(ranges.iter().map(|(_,n)|(*n/64) as u64).sum());Ok(())
 +}
 +
 +pub(crate) fn collect_saving(vm: &KvmVm) -> io::Result<Ledger> {
@@ -7611,11 +6862,10 @@
 +    let _phase=crate::cpu_time::Phase::new("collect");
 +    let start = Instant::now();
 +    let (kvm, device) = dirty_slots(vm)?;
-+    let mut device=device;
-+    let (fresh,union)=harvest(&kvm,&mut device,crate::ept_tier::accumulate);
++    let (fresh,union)=harvest(&kvm,&device,crate::ept_tier::accumulate);
 +    let collect_ns=start.elapsed().as_nanos() as u64;
 +
-+    Ok(Ledger { kvm, device, union, fresh, collect_ns,collect_cpu_ns:cpu.elapsed() })
++    Ok(Ledger { union, fresh, collect_ns,collect_cpu_ns:cpu.elapsed() })
 +}
 +
 +pub(crate) fn release_invalidate_saving()->io::Result<()> {
@@ -7626,9 +6876,8 @@
 +    state.worker=Some(std::thread::Builder::new().name("release_flush".into()).spawn(move || {
 +        let cpu=crate::cpu_time::Timer::new();
 +        let started=crate::persist::monotonic_ns();
-+        let skipped=std::env::var("FC_EPT_FAIL").as_deref()==Ok("release-invalidate");
-+        let count=if skipped {0} else {parallel_maintain(home.ptr as usize,&id,&full(id.pages),true)?};
-+        crate::logger::info_unrestricted!("RELEASE_INVALIDATE_JSON {}",serde_json::json!({"tid":crate::cpu_time::tid(),"cpu_ns":cpu.elapsed(),"start_ns":started,"end_ns":crate::persist::monotonic_ns(),"lines":count,"injected_skip":skipped}));
++        let count=parallel_maintain(home.ptr as usize,&id,&full(id.pages),true)?;
++        crate::logger::info_unrestricted!("RELEASE_INVALIDATE_JSON {}",serde_json::json!({"tid":crate::cpu_time::tid(),"cpu_ns":cpu.elapsed(),"start_ns":started,"end_ns":crate::persist::monotonic_ns(),"lines":count}));
 +        Ok(())
 +    })?);
 +    Ok(())
@@ -7926,6 +7175,329 @@
      fn default_preboot<'a>(
          vm_resources: &'a mut VmResources,
          event_manager: &'a mut EventManager,
+--- a/src/vmm/src/snapshot/crc.rs
++++ /dev/null
+@@ -1,92 +0,0 @@
+-// Copyright 2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+-// SPDX-License-Identifier: Apache-2.0
+-
+-//! Implements readers and writers that compute the CRC64 checksum of the bytes
+-//! read/written.
+-
+-use std::io::Write;
+-
+-use crc64::crc64;
+-
+-/// Computes the CRC64 checksum of the written bytes.
+-///
+-/// ```
+-/// use std::io::Write;
+-///
+-/// use vmm::snapshot::crc::CRC64Writer;
+-///
+-/// let mut buf = vec![0; 16];
+-/// let write_buf = vec![123; 16];
+-/// let mut slice = buf.as_mut_slice();
+-///
+-/// // Create a new writer from slice.
+-/// let mut crc_writer = CRC64Writer::new(&mut slice);
+-///
+-/// crc_writer.write_all(&write_buf.as_slice()).unwrap();
+-/// assert_eq!(crc_writer.checksum(), 0x29D5_3572_1632_6566);
+-/// assert_eq!(write_buf, buf);
+-/// ```
+-#[derive(Debug)]
+-pub struct CRC64Writer<T> {
+-    /// The underlying raw writer. Using this directly will bypass CRC computation!
+-    pub writer: T,
+-    crc64: u64,
+-}
+-
+-impl<T> CRC64Writer<T>
+-where
+-    T: Write,
+-{
+-    /// Create a new writer.
+-    pub fn new(writer: T) -> Self {
+-        CRC64Writer { crc64: 0, writer }
+-    }
+-
+-    /// Returns the current checksum value.
+-    pub fn checksum(&self) -> u64 {
+-        self.crc64
+-    }
+-}
+-
+-impl<T> Write for CRC64Writer<T>
+-where
+-    T: Write,
+-{
+-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+-        let bytes_written = self.writer.write(buf)?;
+-        self.crc64 = crc64(self.crc64, &buf[..bytes_written]);
+-        Ok(bytes_written)
+-    }
+-
+-    fn flush(&mut self) -> std::io::Result<()> {
+-        self.writer.flush()
+-    }
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::{CRC64Writer, Write};
+-
+-    #[test]
+-    fn test_crc_new() {
+-        let mut buf = vec![0; 5];
+-        let mut slice = buf.as_mut_slice();
+-        let crc_writer = CRC64Writer::new(&mut slice);
+-        assert_eq!(crc_writer.crc64, 0);
+-        assert_eq!(crc_writer.writer, &[0; 5]);
+-        assert_eq!(crc_writer.checksum(), 0);
+-    }
+-
+-    #[test]
+-    fn test_crc_write() {
+-        let mut buf = vec![0; 16];
+-        let write_buf = vec![123; 16];
+-
+-        let mut slice = buf.as_mut_slice();
+-        let mut crc_writer = CRC64Writer::new(&mut slice);
+-        crc_writer.write_all(write_buf.as_slice()).unwrap();
+-        crc_writer.flush().unwrap();
+-        assert_eq!(crc_writer.checksum(), 0x29D5_3572_1632_6566);
+-        assert_eq!(crc_writer.checksum(), crc_writer.crc64);
+-    }
+-}
+--- a/src/vmm/src/snapshot/mod.rs
++++ b/src/vmm/src/snapshot/mod.rs
+@@ -17,24 +17,21 @@
+ //!  |-----------------------------|
+ //!  |            State            |
+ //!  |-----------------------------|
+-//!  |        optional CRC64       |
++//!  |    reserved 64 bit trailer  |
+ //!  |-----------------------------|
+ //!
+ //!
+ //! The snapshot format uses a version value in the form of `MAJOR.MINOR.PATCH`. The version is
+ //! provided by the library clients (it is not tied to this crate).
+-pub mod crc;
+ mod persist;
+ use std::fmt::Debug;
+ use std::io::{Read, Write};
+
+-use crc64::crc64;
+ use semver::Version;
+ use serde::de::DeserializeOwned;
+ use serde::{Deserialize, Serialize};
+
+ use crate::persist::SNAPSHOT_VERSION;
+-use crate::snapshot::crc::CRC64Writer;
+ pub use crate::snapshot::persist::Persist;
+
+ #[cfg(target_arch = "x86_64")]
+@@ -51,8 +48,6 @@
+ /// Error definitions for the Snapshot API.
+ #[derive(Debug, thiserror::Error, displaydoc::Display)]
+ pub enum SnapshotError {
+-    /// CRC64 validation failed
+-    Crc64,
+     /// Invalid data version: {0}
+     InvalidFormatVersion(Version),
+     /// Magic value does not match arch: {0}
+@@ -94,15 +89,15 @@
+         ));
+     }
+
+-    // The last 8 bytes are the CRC, so we need to separate them for deserialization
++    // The last 8 bytes are reserved for compatibility with existing snapshots.
+     if buf.len() < 8 {
+         return Err(SnapshotError::Io(std::io::Error::new(
+             std::io::ErrorKind::UnexpectedEof,
+-            "File too short to contain CRC",
++            "File too short to contain the trailer",
+         )));
+     }
+
+-    let (data_buf, _crc_buf) = buf.split_at(buf.len() - 8);
++    let (data_buf, _trailer) = buf.split_at(buf.len() - 8);
+
+     // Since bitcode requires exact type matching, we need to try deserializing
+     // as the specific snapshot type we know about. In practice, all snapshots
+@@ -151,7 +146,7 @@
+ }
+
+ impl<Data: DeserializeOwned> Snapshot<Data> {
+-    pub(crate) fn load_without_crc_check(buf: &[u8]) -> Result<Self, SnapshotError> {
++    pub(crate) fn deserialize(buf: &[u8]) -> Result<Self, SnapshotError> {
+         // Check size limit to prevent DOS attacks
+         if buf.len() > SNAPSHOT_DESERIALIZATION_BYTES_LIMIT {
+             return Err(SnapshotError::SizeLimitExceeded(
+@@ -177,8 +172,7 @@
+         Ok(snapshot)
+     }
+
+-    /// Loads a snapshot from the given [`Read`] instance, performing all validations
+-    /// (CRC, snapshot magic value, snapshot version).
++    /// Loads a snapshot from the given [`Read`] instance.
+     pub fn load<R: Read>(reader: &mut R) -> Result<Self, SnapshotError> {
+         // Check size limit before reading the full file to prevent DOS attacks
+         let mut buf = Vec::new();
+@@ -192,39 +186,23 @@
+             ));
+         }
+
+-        // The last 8 bytes are the CRC, so we need to separate them
++        // The last 8 bytes are reserved for compatibility with existing snapshots.
+         if buf.len() < 8 {
+             return Err(SnapshotError::Io(std::io::Error::new(
+                 std::io::ErrorKind::UnexpectedEof,
+-                "File too short to contain CRC",
++                "File too short to contain the trailer",
+             )));
+         }
+
+-        let (data_buf, _crc_buf) = buf.split_at(buf.len() - 8);
+-        let snapshot = Self::load_without_crc_check(data_buf)?;
+-
+-        let computed_checksum = crc64(0, buf.as_slice());
+-        // When we read the entire file, we also read the checksum into the buffer. The CRC has the
+-        // property that crc(0, buf.as_slice()) == 0 iff the last 8 bytes of buf are the checksum
+-        // of all the preceding bytes, and this is the property we are using here.
+-        if computed_checksum != 0 {
+-            return Err(SnapshotError::Crc64);
+-        }
+-        Ok(snapshot)
++        Self::deserialize(&buf[..buf.len() - 8])
+     }
+ }
+
+ impl<Data: Serialize> Snapshot<Data> {
+-    /// Saves `self` to the given [`Write`] instance, computing the CRC of the written data,
+-    /// and then writing the CRC into the `Write` instance, too.
++    /// Saves the state followed by the reserved trailer.
+     pub fn save<W: Write>(&self, writer: &mut W) -> Result<(), SnapshotError> {
+-        let mut crc_writer = CRC64Writer::new(writer);
+-        serialize(self, &mut crc_writer)?;
+-        // Write the CRC as raw bytes, not bitcode-serialized
+-        crc_writer
+-            .writer
+-            .write_all(&crc_writer.checksum().to_le_bytes())
+-            .map_err(SnapshotError::Io)
++        serialize(self, writer)?;
++        writer.write_all(&[0; 8]).map_err(SnapshotError::Io)
+     }
+ }
+
+@@ -281,34 +259,23 @@
+         let mut bad_snapshot = Snapshot::new(());
+         bad_snapshot.header.magic = 0xDEADBEEF;
+
+-        // Serialize the bad snapshot (without CRC for load_without_crc_check)
++        // Serialize the bad snapshot (without the trailer for deserialize)
+         let corrupted_data = bitcode::serialize(&bad_snapshot).unwrap();
+
+         assert!(matches!(
+-            Snapshot::<()>::load_without_crc_check(&corrupted_data),
++            Snapshot::<()>::deserialize(&corrupted_data),
+             Err(SnapshotError::InvalidMagic(_))
+         ));
+     }
+
+     #[test]
+-    fn test_bad_crc() {
+-        let snapshot = Snapshot::new(());
+-
+-        // Use a Vec<u8> that can grow as needed
+-        let mut valid_data = Vec::new();
+-        snapshot.save(&mut valid_data).unwrap();
+-
+-        // Corrupt the CRC by changing the last 8 bytes (where CRC is stored)
+-        if valid_data.len() >= 8 {
+-            for i in (valid_data.len() - 8)..valid_data.len() {
+-                valid_data[i] ^= 0xFF; // Corrupt the CRC by flipping bits
+-            }
+-        }
+-
+-        assert!(matches!(
+-            Snapshot::<()>::load(&mut std::io::Cursor::new(&valid_data)),
+-            Err(SnapshotError::Crc64)
+-        ));
++    fn test_reserved_trailer() {
++        let mut data = Vec::new();
++        Snapshot::new(()).save(&mut data).unwrap();
++        let end = data.len();
++        assert_eq!(&data[end - 8..], &[0; 8]);
++        data[end - 8..].fill(0xff);
++        Snapshot::<()>::load(&mut data.as_slice()).unwrap();
+     }
+
+     #[test]
+@@ -319,7 +286,7 @@
+         let data = bitcode::serialize(&bad_snapshot).unwrap();
+
+         assert!(matches!(
+-            Snapshot::<()>::load_without_crc_check(&data),
++            Snapshot::<()>::deserialize(&data),
+             Err(SnapshotError::InvalidFormatVersion(v)) if v.major == SNAPSHOT_VERSION.major + 1
+         ));
+
+@@ -328,7 +295,7 @@
+         bad_snapshot.header.version.minor = SNAPSHOT_VERSION.minor + 1;
+         let data = bitcode::serialize(&bad_snapshot).unwrap();
+         assert!(matches!(
+-            Snapshot::<()>::load_without_crc_check(&data),
++            Snapshot::<()>::deserialize(&data),
+             Err(SnapshotError::InvalidFormatVersion(v)) if v.minor == SNAPSHOT_VERSION.minor + 1
+         ));
+
+@@ -336,28 +303,28 @@
+         // all patch versions within our supported major.minor version.
+         let snapshot = Snapshot::new(());
+         let data = bitcode::serialize(&snapshot).unwrap();
+-        Snapshot::<()>::load_without_crc_check(&data).unwrap();
++        Snapshot::<()>::deserialize(&data).unwrap();
+
+         if SNAPSHOT_VERSION.minor != 0 {
+             let mut snapshot = Snapshot::new(());
+             snapshot.header.version.minor = SNAPSHOT_VERSION.minor - 1;
+             let data = bitcode::serialize(&snapshot).unwrap();
+-            Snapshot::<()>::load_without_crc_check(&data).unwrap();
++            Snapshot::<()>::deserialize(&data).unwrap();
+         }
+
+         let mut snapshot = Snapshot::new(());
+         snapshot.header.version.patch = 0;
+         let data = bitcode::serialize(&snapshot).unwrap();
+-        Snapshot::<()>::load_without_crc_check(&data).unwrap();
++        Snapshot::<()>::deserialize(&data).unwrap();
+
+         let mut snapshot = Snapshot::new(());
+         snapshot.header.version.patch = SNAPSHOT_VERSION.patch + 1;
+         let data = bitcode::serialize(&snapshot).unwrap();
+-        Snapshot::<()>::load_without_crc_check(&data).unwrap();
++        Snapshot::<()>::deserialize(&data).unwrap();
+
+         let mut snapshot = Snapshot::new(());
+         snapshot.header.version.patch = 1024;
+         let data = bitcode::serialize(&snapshot).unwrap();
+-        Snapshot::<()>::load_without_crc_check(&data).unwrap();
++        Snapshot::<()>::deserialize(&data).unwrap();
+     }
+ }
+--- a/src/vmm/src/vmm_config/boot_source.rs
++++ b/src/vmm/src/vmm_config/boot_source.rs
+@@ -154,7 +154,7 @@
+
+         // Also test with Snapshot wrapper
+         let snapshot_data = bitcode::serialize(&Snapshot::new(boot_src_cfg.clone())).unwrap();
+-        let restored_snapshot = Snapshot::load_without_crc_check(&snapshot_data).unwrap();
++        let restored_snapshot = Snapshot::deserialize(&snapshot_data).unwrap();
+         assert_eq!(boot_src_cfg, restored_snapshot.data);
+     }
+ }
 --- a/src/vmm/src/vstate/memory.rs
 +++ b/src/vmm/src/vstate/memory.rs
 @@ -46,6 +46,8 @@
@@ -8159,6 +7731,15 @@
      #[test]
      fn test_anonymous() {
          for dirty_page_tracking in [true, false] {
+@@ -1428,7 +1596,7 @@
+
+         // Test with Snapshot wrapper
+         let snapshot_data = bitcode::serialize(&Snapshot::new(original_state.clone())).unwrap();
+-        let restored_snapshot = Snapshot::load_without_crc_check(&snapshot_data).unwrap();
++        let restored_snapshot = Snapshot::deserialize(&snapshot_data).unwrap();
+         assert_eq!(original_state, restored_snapshot.data);
+     }
+
 @@ -2308,6 +2476,44 @@
          ));
      }
@@ -8206,26 +7787,7 @@
          let cases = [
 --- a/src/vmm/src/vstate/vcpu.rs
 +++ b/src/vmm/src/vstate/vcpu.rs
-@@ -71,6 +71,8 @@
- /// Error type for [`Vcpu::start_threaded`].
- #[derive(Debug, thiserror::Error, displaydoc::Display)]
- pub enum StartThreadedError {
-+    /// Failed to capture the immutable CPU contract of the experimental pool: {0}
-+    WorkerContract(String),
-     /// Failed to spawn vCPU thread: {0}
-     Spawn(std::io::Error),
-     /// Failed to clone kvm Vcpu fd: {0}
-@@ -190,23 +192,37 @@
-         let vcpu_fd = self
-             .copy_kvm_vcpu_fd(vm)
-             .map_err(StartThreadedError::CopyFd)?;
-+        #[cfg(target_arch = "x86_64")]
-+        let worker_msr_indices = self.kvm_vcpu.snapshot_msr_indices();
-+        #[cfg(target_arch = "x86_64")]
-+        let worker_cpu_contract = if std::env::var("FC_EPT_ADOPT").as_deref() == Ok("1") {
-+            Some(crate::worker::CpuContract::capture(&self.kvm_vcpu)
-+                .map_err(StartThreadedError::WorkerContract)?)
-+        } else { None };
+@@ -193,11 +193,12 @@
          let vcpu_thread = thread::Builder::new()
              .name(format!("fc_vcpu {}", self.kvm_vcpu.index))
              .spawn(move || {
@@ -8240,24 +7802,7 @@
              })
              .map_err(StartThreadedError::Spawn)?;
 
--        Ok(VcpuHandle::new(
-+        let mut handle = VcpuHandle::new(
-             event_sender,
-             response_receiver,
-             vcpu_fd,
-             vcpu_thread,
--        ))
-+        );
-+        #[cfg(target_arch = "x86_64")]
-+        {
-+            handle.worker_msr_indices = worker_msr_indices;
-+            handle.worker_cpu_contract = worker_cpu_contract;
-+        }
-+        Ok(handle)
-     }
-
-     /// Main loop of the vCPU thread.
-@@ -215,6 +231,16 @@
+@@ -215,6 +216,16 @@
      /// Note that the state of the VCPU and associated VM must be setup first for this to do
      /// anything useful.
      pub fn run(&mut self, seccomp_filter: BpfProgramRef) {
@@ -8274,7 +7819,7 @@
          // Load seccomp filters for this vCPU thread.
          // Execution panics if filters cannot be loaded, use --no-seccomp if skipping filters
          // altogether is the desired behaviour.
-@@ -226,6 +252,12 @@
+@@ -226,6 +237,12 @@
          }
 
          // Start running the machine state in the `Paused` state.
@@ -8287,7 +7832,7 @@
          let mut state = VcpuRunState::Paused;
          loop {
              state = match state {
-@@ -269,14 +301,39 @@
+@@ -269,14 +286,39 @@
          match self.event_receiver.try_recv() {
              // Running ---- Pause ----> Paused
              Ok(VcpuEvent::Pause) => {
@@ -8331,7 +7876,7 @@
                  // Move to 'paused' state.
                  state = VcpuRunState::Paused;
              }
-@@ -293,6 +350,11 @@
+@@ -293,6 +335,11 @@
                      )))
                      .expect("vcpu channel unexpectedly closed");
              }
@@ -8343,7 +7888,7 @@
              // DumpCpuConfig cannot be performed on a running Vcpu.
              Ok(VcpuEvent::DumpCpuConfig) => {
                  self.response_sender
-@@ -355,6 +417,52 @@
+@@ -355,6 +402,52 @@
 
                  VcpuRunState::Paused
              }
@@ -8396,7 +7941,7 @@
              Ok(VcpuEvent::DumpCpuConfig) => {
                  self.kvm_vcpu
                      .dump_cpu_config()
-@@ -380,6 +488,27 @@
+@@ -380,6 +473,27 @@
          }
      }
 
@@ -8424,7 +7969,7 @@
      // Transition to the exited state and finish on command.
      // Note that this function isn't called when the guest asks for a CPU
      // reset via the i8042 controller on x86.
-@@ -530,7 +659,7 @@
+@@ -530,7 +644,7 @@
  }
 
  /// List of events that the Vcpu can receive.
@@ -8433,7 +7978,7 @@
  pub enum VcpuEvent {
      /// The vCPU thread will end when receiving this message.
      Finish,
-@@ -540,6 +669,12 @@
+@@ -540,6 +654,12 @@
      Resume,
      /// Event to save the state of a paused Vcpu.
      SaveState,
@@ -8446,7 +7991,7 @@
      /// Event to dump CPU configuration of a paused Vcpu.
      DumpCpuConfig,
  }
-@@ -558,6 +693,10 @@
+@@ -558,6 +678,10 @@
      Resumed,
      /// Vcpu state is saved.
      SavedState(Box<VcpuState>),
@@ -8457,7 +8002,7 @@
      /// Vcpu is in the state where CPU config is dumped.
      DumpedCpuConfig(Box<CpuConfiguration>),
  }
-@@ -570,6 +709,8 @@
+@@ -570,6 +694,8 @@
              Resumed => write!(f, "VcpuResponse::Resumed"),
              Exited(code) => write!(f, "VcpuResponse::Exited({:?})", code),
              SavedState(_) => write!(f, "VcpuResponse::SavedState"),
@@ -8466,29 +8011,7 @@
              Error(err) => write!(f, "VcpuResponse::Error({:?})", err),
              NotAllowed(reason) => write!(f, "VcpuResponse::NotAllowed({})", reason),
              DumpedCpuConfig(_) => write!(f, "VcpuResponse::DumpedCpuConfig"),
-@@ -580,6 +721,10 @@
- /// Wrapper over Vcpu that hides the underlying interactions with the Vcpu thread.
- #[derive(Debug)]
- pub struct VcpuHandle {
-+    #[cfg(target_arch = "x86_64")]
-+    pub(crate) worker_msr_indices: Vec<u32>,
-+    #[cfg(target_arch = "x86_64")]
-+    pub(crate) worker_cpu_contract: Option<crate::worker::CpuContract>,
-     event_sender: Sender<VcpuEvent>,
-     response_receiver: Receiver<VcpuResponse>,
-     /// VcpuFd
-@@ -608,6 +753,10 @@
-         vcpu_thread: thread::JoinHandle<()>,
-     ) -> Self {
-         Self {
-+            #[cfg(target_arch = "x86_64")]
-+            worker_msr_indices: Vec::new(),
-+            #[cfg(target_arch = "x86_64")]
-+            worker_cpu_contract: None,
-             event_sender,
-             response_receiver,
-             vcpu_fd,
-@@ -636,6 +785,25 @@
+@@ -636,6 +762,25 @@
          Ok(())
      }
 
@@ -8514,7 +8037,7 @@
      /// Returns a reference to the [`Received`] from which the vcpu's responses can be read.
      pub fn response_receiver(&self) -> &Receiver<VcpuResponse> {
          &self.response_receiver
-@@ -841,11 +1009,12 @@
+@@ -841,11 +986,12 @@
              use crate::VcpuResponse::*;
              // Guard match with no wildcard to make sure we catch new enum variants.
              match self {
@@ -8559,27 +8082,20 @@
                  .map_err(MicrovmStateError::SignalVcpu)?;
 --- /dev/null
 +++ b/src/vmm/src/worker.rs
-@@ -0,0 +1,609 @@
+@@ -0,0 +1,226 @@
 +// Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +
 +//! Opt-in, deliberately narrow semantic restore into an already-used KVM worker.
 +//! RAM stays at the same DAX offset; this does not import kernel pointers or VMCS bytes.
 +
-+use std::os::fd::AsRawFd;
 +use std::sync::atomic::{AtomicU64, Ordering};
-+
-+use kvm_bindings::{CpuId, KVM_MAX_CPUID_ENTRIES};
 +
 +use crate::device_manager::VirtioDevicesState;
 +use crate::devices::legacy::EventFdTrigger;
-+use crate::persist::{
-+    MicrovmState, RestoreTiming, VmInfo,
-+};
-+use crate::snapshot::Persist;
++use crate::persist::{MicrovmState, RestoreTiming};
 +use crate::vmm_config::instance_info::VmState;
 +use crate::vmm_config::machine_config::HugePageConfig;
-+use crate::vstate::memory::{GuestMemoryExtension, GuestRegionType};
 +use crate::{VcpuResponse, Vmm};
 +
 +static WORKER_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -8592,134 +8108,8 @@
 +    pub(crate) generation: u64,
 +}
 +
-+/// Captured before first KVM_RUN. KVM forbids changing this CPU model after use;
-+/// caching avoids loading the VMCS on the VMM thread just to read invariants.
-+#[derive(Debug)]
-+pub(crate) struct CpuContract {
-+    cpuid: CpuId,
-+    immutable_msrs: Vec<(u32, u64)>,
-+    tsc_khz: Option<u32>,
-+}
-+
-+fn immutable_msr(index: u32) -> bool {
-+    matches!(index, 0x10a | 0x345 | 0xc0011029 | 0x480..=0x491)
-+}
-+
-+impl CpuContract {
-+    pub(crate) fn capture(vcpu: &crate::arch::KvmVcpu) -> Result<Self, String> {
-+        let cpuid = vcpu
-+            .fd
-+            .get_cpuid2(KVM_MAX_CPUID_ENTRIES)
-+            .map_err(|e| e.to_string())?;
-+        ensure(
-+            cpuid.as_slice().iter().all(|leaf| match leaf.function {
-+                1 => leaf.ecx & (1 << 5) == 0,
-+                0x80000001 => leaf.ecx & (1 << 2) == 0,
-+                _ => true,
-+            }),
-+            "EPT worker CPU exposes nested virtualization",
-+        )?;
-+        let mut indices: Vec<_> = vcpu
-+            .snapshot_msr_indices()
-+            .into_iter()
-+            .filter(|i| immutable_msr(*i))
-+            .collect();
-+        indices.dedup();
-+        let immutable_msrs = if indices.is_empty() {
-+            Vec::new()
-+        } else {
-+            vcpu.get_msr_chunk(indices.iter().copied(), indices.len())
-+                .map_err(|e| e.to_string())?
-+                .as_slice()
-+                .iter()
-+                .map(|entry| (entry.index, entry.data))
-+                .collect()
-+        };
-+        let contract = Self {
-+            cpuid: cpuid_contract(cpuid),
-+            immutable_msrs,
-+            tsc_khz: vcpu.fd.get_tsc_khz().ok(),
-+        };
-+        if crate::e2::enabled() {
-+            let mut msrs = vcpu.snapshot_msr_indices();
-+            msrs.sort_unstable();
-+            let leaves: Vec<_> = contract.cpuid.as_slice().iter().map(|e| {
-+                [e.function, e.index, e.flags, e.eax, e.ebx, e.ecx, e.edx]
-+            }).collect();
-+            crate::logger::info_unrestricted!("E2_CPU_JSON {}", serde_json::json!({
-+                "vcpu":vcpu.index, "cpuid":leaves, "msr_indices":msrs,
-+                "immutable":contract.immutable_msrs, "tsc_khz":contract.tsc_khz
-+            }));
-+        }
-+        Ok(contract)
-+    }
-+
-+    pub(crate) fn validate(&self, state: &crate::vstate::vcpu::VcpuState) -> Result<(), String> {
-+        ensure(
-+            self.cpuid == cpuid_contract(state.cpuid.clone()),
-+            "worker CPUID model mismatch",
-+        )?;
-+        ensure(
-+            state
-+                .saved_msrs
-+                .iter()
-+                .flat_map(|m| m.as_slice())
-+                .filter(|m| immutable_msr(m.index))
-+                .all(|msr| self.immutable_msrs.contains(&(msr.index, msr.data))),
-+            "worker immutable feature MSR mismatch",
-+        )?;
-+        ensure(
-+            state.tsc_khz.is_none() || state.tsc_khz == self.tsc_khz,
-+            "worker TSC frequency mismatch",
-+        )
-+    }
-+}
-+
 +fn ensure(ok: bool, reason: &str) -> Result<(), String> {
 +    ok.then_some(()).ok_or_else(|| reason.to_owned())
-+}
-+
-+
-+
-+// These bits/lengths are rewritten by this kernel's __kvm_update_cpuid_runtime.
-+// Comparing the remaining fields rejects CPU model changes before SET ioctls.
-+fn cpuid_contract(mut cpuid: CpuId) -> CpuId {
-+    cpuid.retain(|leaf| {
-+        !(leaf.function == 0 && leaf.index == 0 && leaf.flags == 0 && leaf.eax == 0)
-+    });
-+    for leaf in cpuid.as_mut_slice() {
-+        match (leaf.function, leaf.index) {
-+            (1, _) => {
-+                leaf.ecx &= !((1 << 27) | (1 << 3));
-+                leaf.edx &= !(1 << 9);
-+            }
-+            (7, 0) => leaf.ecx &= !(1 << 4),
-+            (0xd, 0 | 1) => leaf.ebx = 0,
-+            _ => (),
-+        }
-+    }
-+    cpuid
-+}
-+
-+pub(crate) fn controlled_cpu(state: &crate::vstate::vcpu::VcpuState) -> bool {
-+    state.sregs.cr4 & (1 << 13) == 0
-+        && state.sregs.efer & (1 << 12) == 0
-+        && state.sregs.efer & (1 << 10) != 0
-+        && controlled_cpuid(&state.cpuid)
-+}
-+
-+fn controlled_cpuid(cpuid: &CpuId) -> bool {
-+    cpuid
-+        .as_slice()
-+        .iter()
-+        .any(|leaf| leaf.function == 0x80000001 && leaf.edx & (1 << 20) != 0)
-+        && cpuid.as_slice().iter().all(|leaf| match leaf.function {
-+            1 => leaf.ecx & ((1 << 5) | (1 << 24)) == 0,
-+            0x80000001 => leaf.ecx & (1 << 2) == 0,
-+            0xa => leaf.eax == 0 && leaf.ebx == 0 && leaf.ecx == 0 && leaf.edx == 0,
-+            0x40000001 => leaf.eax & !((1 << 0) | (1 << 1) | (1 << 3) | (1 << 24)) == 0,
-+            _ => true,
-+        })
 +}
 +
 +impl Vmm {
@@ -8802,33 +8192,7 @@
 +            "worker preparation requires the dirty-logged local worker without nested guests",
 +        )?;
 +        let vm = self.vm.as_kvm().ok_or("worker requires KVM")?;
-+        // Check the current PIT before clearing it; otherwise preparation could hide an
-+        // unsupported active timer from the later snapshot compatibility check.
-+        ensure(
-+            crate::vstate::vm::KvmVm::worker_pit_disabled(
-+                &vm.save_state().map_err(|e| e.to_string())?,
-+            ),
-+            "worker receiver previously used an active PIT",
-+        )?;
-+        let devices = self.device_manager.save();
-+        ensure(
-+            crate::ept_adopt::devices_ok(&devices),
-+            "worker supports read-only block MMIO workers only",
-+        )?;
-+
-+
-+        {
-+            let handles = vm.vcpus_handles();
-+            ensure(
-+                !handles.is_empty()
-+                    && handles.len() <= 8
-+                    && handles.iter().all(|h| h.worker_cpu_contract.as_ref()
-+                        .is_some_and(|contract| controlled_cpuid(&contract.cpuid))),
-+                "worker preparation requires clock-only PV/no-PMU/no-nested CPU profile",
-+            )?;
-+        }
 +        let irqfds = self.worker_irqfds()?;
-+        timing.mark("validation");
 +        self.worker_restore_failed = true;
 +        vm.quiesce_worker_pit().map_err(|e| e.to_string())?;
 +        timing.mark("quiesce_old_timers");
@@ -8869,137 +8233,23 @@
 +        Ok(())
 +    }
 +
-+    fn validate_worker(
-+        &self,
-+        state: &MicrovmState,
-+    ) -> Result<(), String> {
-+        ensure(
-+            state.vcpu_states.len() == self.machine_config.vcpu_count as usize
-+                && (1..=8).contains(&state.vcpu_states.len()),
-+            "worker requires matching vCPU counts",
-+        )?;
-+        crate::persist::snapshot_state_sanity_check(state).map_err(|e| e.to_string())?;
-+        ensure(
-+            crate::ept_adopt::enabled(),
-+            "worker not enabled",
-+        )?;
-+        ensure(
-+            crate::ept_adopt::enabled(),
-+            "worker requires a pool booted without nested VMX/SVM",
-+        )?;
-+        ensure(
-+            self.instance_info.state == VmState::Paused && !self.worker_restore_failed,
-+            "worker requires a healthy paused worker",
-+        )?;
-+        let actual = VmInfo::from(self);
-+        ensure(
-+            actual.mem_size_mib == state.vm_info.mem_size_mib
-+                && actual.smt == state.vm_info.smt
-+                && actual.cpu_template == state.vm_info.cpu_template
-+                && actual.huge_pages == state.vm_info.huge_pages
-+                && actual.huge_pages == HugePageConfig::None
-+,
-+            "worker VM hardware configuration mismatch",
-+        )?;
-+        let vm = self.vm.as_kvm().ok_or("worker requires KVM")?;
-+        ensure(
-+            vm.guest_memory().describe() == state.vm_state.memory
-+                && state
-+                    .vm_state
-+                    .memory
-+                    .regions
-+                    .iter()
-+                    .all(|r| r.region_type == GuestRegionType::Dram),
-+            "worker memory layout mismatch",
-+        )?;
-+        ensure(
-+            vm.kvm().save_state().kvm_cap_modifiers == state.kvm_state.kvm_cap_modifiers,
-+            "worker KVM capability mismatch",
-+        )?;
-+        ensure(
-+            crate::vstate::vm::KvmVm::worker_pit_disabled(&state.vm_state),
-+            "worker currently requires a disabled PIT",
-+        )?;
-+        ensure(
-+            state.vcpu_states.iter().all(controlled_cpu),
-+            "worker requires clock-only PV/no-PMU/no-nested CPU profile",
-+        )?;
-+        if crate::e2::enabled() {
-+            crate::ept_adopt::sparse::owner().map_err(|e|e.to_string())?;
-+        } else {
-+            ensure(crate::cxl_ram::active(), "EPT worker has no imported RAM")?;
-+        }
-+        crate::cxl_ram::check_execution_owner().map_err(|e|e.to_string())?;
-+        let devices = self.device_manager.save();
-+        ensure(
-+            crate::ept_adopt::devices_ok(&devices) && crate::ept_adopt::devices_ok(&state.device_states),
-+            "worker supports read-only block MMIO workers only",
-+        )?;
-+        let old_acpi = &devices.acpi_state;
-+        let new_acpi = &state.device_states.acpi_state;
-+        ensure(
-+            old_acpi.vmgenid.addr == new_acpi.vmgenid.addr
-+                && old_acpi.vmgenid.gsi == new_acpi.vmgenid.gsi
-+                && old_acpi.vmclock.guest_address == new_acpi.vmclock.guest_address
-+                && old_acpi.vmclock.gsi == new_acpi.vmclock.gsi,
-+            "worker ACPI layout mismatch",
-+        )?;
-+        ensure(
-+            state
-+                    .device_states
-+                    .serial_state
-+                    .as_ref()
-+                    .is_some_and(|s| s.in_buffer.len() <= 64),
-+            "worker requires output-only UART with valid FIFO",
-+        )?;
-+        ensure(
-+            bitcode::serialize(&vm.resource_allocator().save()).map_err(|e| e.to_string())?
-+                == bitcode::serialize(&state.vm_state.resource_allocator)
-+                    .map_err(|e| e.to_string())?,
-+            "worker resource allocation mismatch",
-+        )?;
-+        let handles = vm.vcpus_handles();
-+        ensure(handles.len() == state.vcpu_states.len(), "EPT worker vCPU handle mismatch")?;
-+        for (handle, incoming) in handles.iter().zip(&state.vcpu_states) {
-+        let mut incoming_indices: Vec<_> = incoming
-+            .saved_msrs
-+            .iter()
-+            .flat_map(|chunk| chunk.as_slice().iter().map(|msr| msr.index))
-+            .collect();
-+        incoming_indices.sort_unstable();
-+        ensure(
-+            incoming_indices == handle.worker_msr_indices,
-+            "worker snapshot MSR index schema mismatch",
-+        )?;
-+        handle
-+            .worker_cpu_contract
-+            .as_ref()
-+            .ok_or("EPT worker has no immutable CPU contract")?
-+            .validate(&incoming)?;
-+        }
-+        ensure(
-+            crate::vstate::vm::KvmVm::worker_pit_disabled(
-+                &vm.save_state().map_err(|e| e.to_string())?,
-+            ),
-+            "worker receiver previously used an active PIT",
-+        )?;
-+        Ok(())
-+    }
-+
-+
-+
 +    pub(crate) fn restore_worker_state(&mut self,
 +        mut state: MicrovmState) -> Result<(), String> {
 +        let mut timing = RestoreTiming::new("worker");
-+        self.validate_worker(&state)?;
++        ensure(self.instance_info.state == VmState::Paused && !self.worker_restore_failed,
++            "worker restore requires a healthy paused worker")?;
++        if crate::e2::enabled() {
++            crate::ept_adopt::sparse::owner().map_err(|e| e.to_string())?;
++        } else {
++            ensure(crate::cxl_ram::active(), "EPT worker has no imported RAM")?;
++            crate::cxl_ram::check_execution_owner().map_err(|e| e.to_string())?;
++        }
 +        let prepared=self.worker_prepared.take().ok_or("EPT receiver is not prepared")?;
-+        let (irqfds,sequence)=(prepared.irqfds,prepared.generation);
++        let irqfds=prepared.irqfds;
 +        let legacy = self.device_manager.legacy_devices.as_ref().unwrap();
-+        timing.mark("validation");
 +        // Any subsequent failure leaves the worker paused and permanently blocks Resume.
 +        self.worker_restore_failed = true;
 +        let vm = self.vm.as_kvm().unwrap();
-+        let before_fd = vm.fd().as_raw_fd();
 +
 +        timing.mark("quiesce_old_timers");
 +        // KVM_IRQFD deassignment synchronizes its waitqueue and flushes injection work.
@@ -9011,6 +8261,7 @@
 +        timing.mark("drain_old_events");
 +        {
 +            let mut handles = vm.vcpus_handles();
++            ensure(handles.len() == state.vcpu_states.len(), "invalid worker vCPU count")?;
 +            for (handle, incoming) in handles.iter_mut().zip(state.vcpu_states.drain(..)) {
 +                handle.restore_without_kick(incoming);
 +                match handle.response_receiver().recv_timeout(crate::RECV_TIMEOUT_SEC) {
@@ -9039,7 +8290,7 @@
 +            .stdio_serial
 +            .lock()
 +            .unwrap()
-+            .restore_worker(&state.device_states.serial_state.as_ref().unwrap().into())
++            .restore_worker(&state.device_states.serial_state.as_ref().ok_or("missing worker UART state")?.into())
 +            .map_err(|e| e.to_string())?;
 +        legacy.i8042.lock().unwrap().reset_worker();
 +
@@ -9048,125 +8299,14 @@
 +                &state.device_states.acpi_state, vm.guest_memory()).map_err(|e| e.to_string())?;
 +            let (crate::device_manager::VirtioDevices::Mmio(mmio),
 +                VirtioDevicesState::Mmio(saved)) = (&mut self.device_manager.virtio_devices,
-+                    &state.device_states.virtio_state) else { unreachable!() };
++                    &state.device_states.virtio_state) else { return Err("worker needs MMIO device state".into()); };
 +            mmio.restore_worker(vm.guest_memory(), saved)?;
 +
 +        self.boot_source_config = state.vm_info.boot_source;
 +        timing.mark("devices_restore");
-+        let handles = vm.vcpus_handles();
-+        crate::logger::info_unrestricted!(
-+            "EPT_WORKER_IDENTITY {}",
-+            serde_json::json!({
-+                "sequence":sequence,"vm_fd":before_fd,"vm_ptr":format!("{:p}",vm.as_ref()),
-+                "vcpu_fd":handles[0].vcpu_fd.as_raw_fd(),"ram_mapping_preserved":true,
-+                "strict_irqfd":true,
-+                "receiver_prepared":true,
-+                "prepare_generation":Some(sequence),
-+                "tlb_invalidation":if crate::ept_adopt::retained() {"retained_ept_invept"} else {"efer_nx_toggle"},
-+                "vm_creates":0,"vcpu_creates":0,"thread_creates":0,
-+            })
-+        );
-+        drop(handles);
 +        self.worker_restore_failed = false;
 +        timing.finish();
 +        Ok(())
-+    }
-+}
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+    use kvm_bindings::kvm_cpuid_entry2;
-+
-+    #[test]
-+    fn cpuid_contract_ignores_only_kernel_runtime_fields() {
-+        let entries = [
-+            kvm_cpuid_entry2 {
-+                function: 1,
-+                ecx: 1 << 26,
-+                ..Default::default()
-+            },
-+            kvm_cpuid_entry2 {
-+                function: 0xd,
-+                index: 0,
-+                eax: 7,
-+                ebx: 512,
-+                ..Default::default()
-+            },
-+        ];
-+        let original = CpuId::from_entries(&entries).unwrap();
-+        let mut runtime = original.clone();
-+        runtime.as_mut_slice()[0].ecx |= 1 << 27;
-+        runtime.as_mut_slice()[0].edx |= 1 << 9;
-+        runtime.as_mut_slice()[1].ebx = 832;
-+        assert_eq!(
-+            cpuid_contract(original.clone()),
-+            cpuid_contract(runtime.clone())
-+        );
-+        runtime.as_mut_slice()[0].ecx ^= 1 << 26;
-+        assert_ne!(cpuid_contract(original), cpuid_contract(runtime));
-+    }
-+
-+    #[test]
-+    fn worker_rejects_nested_and_host_bound_features() {
-+        let mut state = crate::vstate::vcpu::VcpuState::default();
-+        state.sregs.efer = 1 << 10;
-+        state.cpuid = CpuId::from_entries(&[
-+            kvm_cpuid_entry2 {
-+                function: 1,
-+                ..Default::default()
-+            },
-+            kvm_cpuid_entry2 {
-+                function: 0x40000001,
-+                eax: 1 << 3,
-+                ..Default::default()
-+            },
-+            kvm_cpuid_entry2 {
-+                function: 0x80000001,
-+                edx: 1 << 20,
-+                ..Default::default()
-+            },
-+        ])
-+        .unwrap();
-+        assert!(controlled_cpu(&state));
-+        state.cpuid.as_mut_slice()[0].ecx |= 1 << 5;
-+        assert!(!controlled_cpu(&state));
-+        state.cpuid.as_mut_slice()[0].ecx = 0;
-+        state.cpuid.as_mut_slice()[1].eax |= 1 << 5; // APF
-+        assert!(!controlled_cpu(&state));
-+        state.cpuid.as_mut_slice()[1].eax = 1 << 3;
-+        state.sregs.cr4 |= 1 << 13;
-+        assert!(!controlled_cpu(&state));
-+        state.sregs.cr4 = 0;
-+        state.cpuid.as_mut_slice()[2].edx = 0;
-+        assert!(!controlled_cpu(&state));
-+    }
-+
-+
-+
-+    #[test]
-+    fn cached_contract_rejects_immutable_values_and_frequency_changes() {
-+        let mut state = crate::vstate::vcpu::VcpuState::default();
-+        state.saved_msrs = vec![
-+            kvm_bindings::Msrs::from_entries(&[kvm_bindings::kvm_msr_entry {
-+                index: 0x10a,
-+                data: 7,
-+                ..Default::default()
-+            }])
-+            .unwrap(),
-+        ];
-+        state.tsc_khz = Some(3_000_000);
-+        let contract = CpuContract {
-+            cpuid: cpuid_contract(state.cpuid.clone()),
-+            immutable_msrs: vec![(0x10a, 7)],
-+            tsc_khz: state.tsc_khz,
-+        };
-+        assert!(contract.validate(&state).is_ok());
-+        state.saved_msrs[0].as_mut_slice()[0].data = 8;
-+        assert!(contract.validate(&state).is_err());
-+        state.saved_msrs[0].as_mut_slice()[0].data = 7;
-+        state.tsc_khz = Some(2_000_000);
-+        assert!(contract.validate(&state).is_err());
 +    }
 +}
 --- a/src/vmm/tests/devices.rs

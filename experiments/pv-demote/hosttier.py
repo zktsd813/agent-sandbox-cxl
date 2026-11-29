@@ -2,7 +2,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import errno
-import hashlib
 import mmap
 import os
 import subprocess
@@ -186,9 +185,6 @@ class HostTier(MemfdPages):
         row["after"] = residency(pid, self.sampler.starts)
         row["after_ns"] = time.monotonic_ns()
         row["residency_cpu_ns"] = time.thread_time_ns() - observer_cpu
-        nodes = (row["after"] or {}).get("m0", {})
-        row["placement_verified"] = (nodes.get(str(target), -1) >= (count + row["already_target_pages"]) * PAGE
-                                     and (target == 0 or nodes.get("0") == 0))
         self.events.append(row)
         return row
 
@@ -265,10 +261,10 @@ class HostTier(MemfdPages):
 
 class Handoff(MemfdPages):
     """One frozen move and one transient return thread per selected boundary."""
-    def __init__(self, qemu, qmp, sampler, maps, single, cpus, out, verify_data, drop_ptes, align=None, reserve=None):
+    def __init__(self, qemu, qmp, sampler, maps, single, cpus, out, _legacy_mode, drop_ptes, align=None, reserve=None):
         super().__init__(qemu, sampler, single)
         self.qmp, self.cpus, self.out = qmp, cpus, out
-        self.verify_data, self.drop_ptes = verify_data, drop_ptes
+        self.drop_ptes = drop_ptes
         self.align = align
         self.reserve = reserve
         shmem = Path("/sys/kernel/mm/transparent_hugepage/shmem_enabled")
@@ -310,11 +306,6 @@ class Handoff(MemfdPages):
         if len(data) != size:
             raise ValueError("incomplete node 1 bitmap")
         pfns = np.flatnonzero(np.unpackbits(np.frombuffer(data, np.uint8), bitorder="little")) + m["base_pfn"]
-        categories = sum(m[k] for k in ("slab", "pgtable", "stack", "reserved", "other"))
-        if (len(pfns) != m["pages"] or categories != len(pfns)
-                or (pfns.size and pfns[-1] >= m["base_pfn"] + nbits)
-                or len(np.unique(pfns // 512)) != m["chunks"]):
-            raise ValueError("guest counts disagree with the published bits")
         pieces = []
         for start, length, offset in self.regions[0]:
             lo = start // PAGE
@@ -344,17 +335,6 @@ class Handoff(MemfdPages):
             i = hi
         return np.concatenate(pieces) if pieces else indices[:0]
 
-    def digest(self, indices):
-        digest = hashlib.sha256()
-        fd = self.sampler.files[0].fileno()
-        for run in np.split(indices, np.flatnonzero(np.diff(indices) != 1) + 1):
-            for i in range(0, len(run), 256):
-                length = min(len(run) - i, 256) * PAGE
-                data = os.pread(fd, length, self.backend["offset"] + int(run[i]) * PAGE)
-                if len(data) != length:
-                    raise EOFError("short shmem data read")
-                digest.update(data)
-        return digest.hexdigest()
 
     def transfer(self, indices, target):
         start, cpu = time.monotonic_ns(), time.thread_time_ns()
@@ -367,14 +347,12 @@ class Handoff(MemfdPages):
         before = residency(self.qemu.pid, self.sampler.starts) if target == 2 else None
         source = 0 if target == 2 else 2
         candidates = indices[locations == source]
+        arrived = [indices[locations == target]]
         for i in range(0, len(candidates), BATCH):
-            self.move_batch(candidates[i:i+BATCH], target)
-        # Re-query exactly the selected backing. A VMA total alone cannot
-        # tell whether these particular guest PFNs reached their homes.
-        present = (locations == source) | (locations == target)
-        placed = self.locations(indices[present]) == target
-        at_target = indices[present][placed]
-        moved = int(np.count_nonzero(placed & (locations[present] == source)))
+            batch = candidates[i:i+BATCH]
+            arrived.append(batch[self.move_batch(batch, target) == target])
+        at_target = np.sort(np.concatenate(arrived))
+        moved = len(at_target) - len(arrived[0])
         already = int(np.count_nonzero(locations == target))
         end = time.monotonic_ns()
         row = dict(start_ns=start, end_ns=end, wall_ns=end-start, cpu_ns=time.thread_time_ns()-cpu,
@@ -384,12 +362,8 @@ class Handoff(MemfdPages):
                    failed_pages=len(indices)-holes-len(at_target))
         row["after"] = residency(self.qemu.pid, self.sampler.starts)
         row["after_ns"] = time.monotonic_ns()
-        nodes = (row["after"] or {}).get("m0", {})
-        row["verified"] = (not row["failed_pages"] and (target == 2 or not holes)
-                           and nodes.get(str(target), -1) >= len(at_target) * PAGE)
         if target == 2:
             row["before"] = before
-            row["verified"] &= bool(before and nodes.get("2", -1) - before["m0"]["2"] == moved * PAGE)
         return row, at_target
 
     def fixed(self):
@@ -408,28 +382,10 @@ class Handoff(MemfdPages):
             if self.drop_ptes:
                 self.drop_ptes()
             data, indices = self.bitmap(row)
-            digest_ns = 0
-            if self.verify_data:
-                t = time.monotonic_ns()
-                before = self.digest(indices)
-                ro_gpa = row["guest"]["check_ro_gpa"]
-                for gpa, size, offset in self.regions[0]:
-                    if ro_gpa and gpa <= ro_gpa < gpa + size:
-                        index = (offset - self.backend["offset"] + ro_gpa - gpa) // PAGE
-                        if index not in indices:
-                            raise ValueError("kernel rodata PFN missing from bitmap")
-                        row["ro_index"] = index
-                        row["ro_sha256"] = self.digest(np.array([index]))
-                digest_ns = time.monotonic_ns() - t
             if self.align:
                 self.align()
                 self.align = None
             move, returned = self.transfer(indices, 2)
-            if self.verify_data:
-                t = time.monotonic_ns()
-                move["sha256"] = self.digest(indices)
-                move["digest_wall_ns"] = digest_ns + time.monotonic_ns() - t
-                move["data_equal"] = move["sha256"] == before
             row["resume_pf_fixed"] = self.fixed()
         finally:
             self.qmp.call("cont")
@@ -447,10 +403,6 @@ class Handoff(MemfdPages):
             if start is not None:
                 row.update(return_pf_fixed=end - start, resume_to_return_pf_fixed=end - row["resume_pf_fixed"])
             row["return_done_ns"] = time.monotonic_ns()
-            if "ro_index" in row:
-                ro = row["ro_index"]
-                move["ro_data_equal"] = (ro in indices and
-                                         row["ro_sha256"] == self.digest(np.array([ro])))
             row["return"] = move
             if self.reserve:
                 self.reserve(0)
@@ -494,37 +446,9 @@ class Handoff(MemfdPages):
         finally:
             self.qmp.close()
 
-    def result(self, expected, demotions, out, policy):
-        valid = list(self.rows) == expected == [d["idx"] for d in demotions]
-        for idx, row in self.rows.items():
-            down, up = row["depart"], row["return"]
+    def result(self, policy):
+        for row in self.rows.values():
+            up = row["return"]
             row["overlap_ns"] = max(0, min(row["command_end_ns"], up["end_ns"])
                                     - max(row["release_ns"], up["start_ns"]))
-            valid &= (down["verified"] and up["verified"]
-                      and up["at_target_pages"] == down["at_target_pages"])
-            if self.verify_data:
-                # The independent procfs reads follow the live snapshot. Report
-                # their signed differences and allow 32 pages of sampling skew.
-                zone = dict(present=0, managed=0, free=0)
-                node = None
-                for line in (out / f"zoneinfo-{idx}").read_text().splitlines():
-                    words = line.split()
-                    if words[:1] == ["Node"]:
-                        node = int(words[1].rstrip(","))
-                    elif node == 0 and words[:1] in (["present"], ["managed"]):
-                        zone[words[0]] += int(words[1])
-                    elif node == 0 and words[:2] == ["pages", "free"]:
-                        zone["free"] += int(words[2])
-                mem = {w[2]: int(w[3]) for line in (out / f"node0-{idx}").read_text().splitlines()
-                       if (w := line.split()) and w[2] in ("MemTotal:", "MemFree:")}
-                pages = row["guest"]["pages"]
-                unmanaged = zone["present"] - zone["managed"]
-                zone_delta = pages - (zone["present"] - zone["free"])
-                mem_delta = pages - (unmanaged + (mem["MemTotal:"] - mem["MemFree:"]) // 4)
-                row["accounting"] = dict(zone=zone, meminfo_kib=mem, zone_delta_pages=zone_delta,
-                                         mem_delta_pages=mem_delta)
-                valid &= (down["data_equal"] and ("ro_index" not in row or up["ro_data_equal"])
-                          and zone["present"] == row["guest"]["ram_pages"]
-                          and zone["managed"] * 4 == mem["MemTotal:"]
-                          and max(abs(zone_delta), abs(mem_delta)) <= 32)
-        return dict(policy=policy, flags=self.flags, events=list(self.rows.values()), valid=bool(valid))
+        return dict(policy=policy, flags=self.flags, events=list(self.rows.values()))

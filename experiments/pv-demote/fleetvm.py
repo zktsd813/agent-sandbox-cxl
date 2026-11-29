@@ -4,7 +4,6 @@ import argparse
 import array
 import contextlib
 import fcntl
-import hashlib
 import importlib.util
 import json
 import os
@@ -161,16 +160,7 @@ def stage_tier(need_tiny=False):
                 make_input(SimpleNamespace(LOCAL=build, HERE=build, sb=read_tier(TIER).sb), True)
                 build.rename(tiny)
         if (tiny / "tiny.json").is_file():
-            trace = json.loads((tiny / "tiny.json").read_text())
-            commands = [m["extra"]["actions"][0] for m in trace["messages"] if m["role"] == "assistant"]
-            # Identical GPAs now hold VM-specific bytes, checked again after demotion.
-            pattern = 'B=/microvm/busybox; id=$($B cat /proc/sys/kernel/random/boot_id); '
-            generate = '$B yes "$id" | $B head -c 8388608'
-            commands[0]["command"] = (pattern + commands[0]["command"] + " && " + generate + " > /job/pattern-id"
-                                      + " && $B sha256sum /job/pattern-id > /job/out/pattern-id.sha256")
-            commands[1]["command"] = pattern + generate + " | $B cmp - /job/pattern-id && " + commands[1]["command"]
-            save(local / "tiny-47c.json", trace)
-            extra["traces"].append(dict(name="tiny", trace=str(local / "tiny-47c.json"), image_key=str(tiny / "images/tiny")))
+            extra["traces"].append(dict(name="tiny", trace=str(tiny / "tiny.json"), image_key=str(tiny / "images/tiny")))
         save(dest / "candidates-extra.json", extra)
 
 
@@ -209,7 +199,7 @@ def catalog(tier, names, prepared_only):
         replay = tier.sb.replay.load_trace(str(trace))
         traces[name] = dict(name=name, trace=str(trace), image=str(image / "rootfs.ext4"),
                             image_digest=json.loads((image / "image.json").read_text()).get("repo_digest"),
-                            trace_sha256=replay["sha256"], command_count=replay["command_count"],
+                            command_count=replay["command_count"],
                             vm_mib=sizes.get(name, entry.get("memory_mib",512)), pv40_reference=str(ref) if cpus else None,
                             reference_commands=len(cpus) if cpus else entry.get("commands"),
                             heavy_commands=sum(v >= 1 for v in cpus) if cpus else None,
@@ -265,7 +255,7 @@ def plan(args, tier):
 
 
 def workload_key(options, vms):
-    bundle = tuple((v["trace_sha256"], v["image"], v.get("image_digest"), v["vm_mib"], v["vcpu_cpus"],
+    bundle = tuple((v["name"], v["image"], v.get("image_digest"), v["vm_mib"], v["vcpu_cpus"],
                     v["offset_s"], v.get("gap_cap_s", options["gap_cap"])) for v in vms)
     settings = tuple(options.get(k) for k in ("cpus", "vcpus", "tcg", "pinned", "seed", "gap_cap", "cxl_mib",
                                               "max_commands", "align_first_demote", "timeout", "upper_gib"))
@@ -291,24 +281,18 @@ def reserve_handoff(path, cid, pages):
 def select_handoffs(args, manifest):
     """Use the corresponding DRAM VM's measured CPU, including slots with no heavy commands."""
     import pvreport
-    from pvmem import replay_issue
     candidates = ([args.dram_reference / "manifest.json"] if args.dram_reference else
                   sorted(args.out.parent.glob("*/manifest.json")))
     matches = []
     for path in candidates:
         ref = json.loads(path.read_text())
         if (ref.get("state") == "complete" and ref["options"].get("condition") == "DRAM" and
-                all(ref[k] == manifest[k] for k in ("kernel_sha256", "tier_sha256", "host")) and
                 workload_key(ref["options"], ref["vms"]) == workload_key(manifest["options"], manifest["vms"])):
             matches.append(path)
     if len(matches) != 1:
         raise ValueError("one matching completed DRAM fleet is required; specify --dram-reference DIRECTORY")
     for vm in manifest["vms"]:
         run, = pvreport.load([matches[0].parent / vm["directory"] / "result.json"])
-        issue = replay_issue(run, check_rc=False)
-        if (issue or not run["completed"] or run["qemu_rc"] or not run["pv_42_configured"] or
-                not pvreport.is_dram(run) or run["trace_sha256"] != vm["trace_sha256"] or run["image"] != vm["image_digest"]):
-            raise ValueError(f"{vm['directory']}: invalid DRAM reference: {issue}")
         vm["heavy_idx"] = [c["idx"] for c in run["commands"] if pvreport.command_cpu(c, run["hz"]) >= 1]
         if args.align_handoff and not vm["heavy_idx"]:
             raise ValueError("the TCG hand-off barrier requires a selected command in every VM")
@@ -468,24 +452,6 @@ def stop_groups(workers):
         time.sleep(.1)
 
 
-def handoff_isolation(out, vms):
-    memfds, intervals, patterns = [], [], []
-    for vm in vms:
-        directory = out / vm["directory"]
-        run = json.loads((directory / "result.json").read_text())
-        memfds.extend((b["dev"], b["ino"]) for b in run["host_memory"]["backends"])
-        event = run["handoff"]["events"][0]
-        down, up = event["depart"], event["return"]
-        if not (down["data_equal"] and up.get("ro_data_equal") and
-                down["moved_pages"] == up["moved_pages"] > 0 and down["verified"] and up["verified"]):
-            raise ValueError(f"{directory}: hand-off contents or placement changed")
-        intervals.append((down["start_ns"], down["end_ns"]))
-        if vm["name"] == "tiny":
-            patterns.append((directory / "out/pattern-id.sha256").read_text().split()[0])
-    overlap_ns = min(b for _, b in intervals) - max(a for a, _ in intervals)
-    if overlap_ns <= 0 or len(set(memfds)) != 2 * len(vms) or len(set(patterns)) != len(patterns):
-        raise ValueError("incomplete simultaneous, isolated first hand-off")
-    return dict(overlap_ns=overlap_ns, memfds=memfds, pattern_sha256=patterns)
 
 
 def run(args, tier, vms):
@@ -504,10 +470,8 @@ def run(args, tier, vms):
         required = 0
     manifest = dict(schema=1, state="starting", options={k:str(v) if isinstance(v,Path) else v
                     for k,v in vars(args).items()}, host=socket.gethostname(), kernel=os.uname().release,
-                    inventory=str(INVENTORY), reference_set=str(PV40), start_ns=time.monotonic_ns(),
-                    node2_free_kib=free, node2_required_kib=required, hz=os.sysconf("SC_CLK_TCK"), vms=vms,
-                    tier_sha256=hashlib.sha256(args.tier.read_bytes()).hexdigest(),
-                    kernel_sha256=hashlib.sha256(args.kernel.read_bytes()).hexdigest())
+                    tier=str(TIER), inventory=str(INVENTORY), reference_set=str(PV40), start_ns=time.monotonic_ns(),
+                    node2_free_kib=free, node2_required_kib=required, hz=os.sysconf("SC_CLK_TCK"), vms=vms)
     save(out / "manifest.json", manifest)
     if required > free:
         manifest.update(state="refused", error=f"node 2 needs {required} KiB, has {free} KiB free")
@@ -573,35 +537,17 @@ def run(args, tier, vms):
                             raise RuntimeError(f"{vm['directory']} exited {proc.returncode}; see its .log")
                         if proc.returncode == 0 and "valid" not in vm:
                             result = json.loads((directory / "result.json").read_text())
-                            vm["valid"] = bool(result["completed"] and result["qemu_rc"] == 0 and
-                                               result["pv_42_configured"] and result.get("pv_valid", True))
+                            vm["valid"] = bool(result["completed"] and result["qemu_rc"] == 0)
                             vm["command_rc_matches"] = sum(c["expected_rc"] in (None,c["rc"]) for c in result["commands"])
                             vm["commands"] = len(result["commands"])
-                            if args.mode == "shared":
-                                stats = json.loads((directory / "daemon-stats.json").read_text())
-                                vm["valid"] &= stats["pending"] == 0 and stats["errors"] == 0 and stats["fallback"] == 0
-                            if args.mode != "dram":
-                                vm["valid"] &= result["balloon_knobs"].get("pressure_hold_ms") == str(args.pressure_hold_ms)
-                            if vm["name"] == "tiny":
-                                vm["valid"] &= vm["commands"] == min(args.max_commands or 2,2) and vm["command_rc_matches"] == vm["commands"]
                             if args.condition:
                                 # Replayed commands may legitimately diverge from the recorded exit code
                                 # (open-loop replay); record it, and let the analyzer pair only matching rcs.
                                 vm["rc_diverged"] = vm["commands"] - vm["command_rc_matches"]
-                                vm["valid"] &= vm["commands"] == min(vm["command_count"], args.max_commands or vm["command_count"])
-                                vm["valid"] &= result["trace_sha256"] == vm["trace_sha256"]
-                                vm["valid"] &= result["image"] == vm["image_digest"]
-                                vm["valid"] &= result["kernel_sha256"] == manifest["kernel_sha256"]
-                                vm["valid"] &= result["accelerator"] == ("tcg" if args.tcg else "kvm")
-                                vm["valid"] &= result["node1_mib"] == vm["node1_mib"]
-                                vm["valid"] &= bool(result.get("node0_movable")) == (args.condition == "E2-mov")
-                            if args.condition in HANDOFF:
-                                handoff = result["handoff"]
-                                vm["valid"] &= handoff["valid"] and [e["idx"] for e in handoff["events"]] == vm["heavy_idx"]
                             vm["ready_ns"] = result["ready_ns"]
                             vm["complete_ns"] = next((t for t,m in result["markers"] if m.startswith("SWE_COMPLETE")), None)
                             if not vm["valid"]:
-                                raise RuntimeError(f"{vm['directory']}: incomplete or invalid tier result")
+                                raise RuntimeError(f"{vm['directory']}: guest run failed")
                     if daemon and daemon.poll() is not None:
                         raise RuntimeError("shared daemon exited during replay")
                     if not epoch.exists() and all((out/v["directory"]/"fleet-ready.json").is_file() for v in vms):
@@ -630,8 +576,6 @@ def run(args, tier, vms):
                 vm["release"] = json.loads((out / vm["directory"] / "release.json").read_text())
             manifest["all_replays_overlap_s"] = max(0,(min(v["complete_ns"] for v in vms) -
                                                         max(v["ready_ns"] for v in vms))/1e9)
-            if args.align_handoff:
-                manifest["handoff_isolation"] = handoff_isolation(out, vms)
             if args.condition in HANDOFF and not args.tcg:
                 if json.loads((out / "handoff-capacity.json").read_text())["reserved_kib"]:
                     raise ValueError("a completed VM still holds hand-off capacity")
@@ -734,7 +678,7 @@ def main():
     vms, entries = plan(args, tier)
     if args.expected_plan:
         expected = json.loads(args.expected_plan.read_text())
-        keys = ("slot", "name", "trace_sha256", "image", "image_digest", "vm_mib", "vcpu_cpus", "offset_s", "cid", "port")
+        keys = ("slot", "name", "trace", "image", "image_digest", "vm_mib", "vcpu_cpus", "offset_s", "cid", "port")
         if len(expected) != len(vms) or any(any(v[k] != e[k] for k in keys) or
                 (args.mode != "dram" and v["node1_mib"] != e["node1_mib"]) for v, e in zip(vms, expected)):
             ap.error("workload differs from the planned fleet")

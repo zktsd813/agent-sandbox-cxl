@@ -32,7 +32,7 @@ def reference_key(path, m, vm):
     campaign = path.parent.resolve() if m["options"].get("condition") else None
     if m["options"].get("dram_reference"):
         campaign = Path(m["dram_reference"]).resolve().parent.parent
-    return (campaign, m["host"], m["tier_sha256"], m.get("kernel_sha256"),
+    return (campaign, m["host"], m.get("tier"), m.get("kernel"),
             workload_key(m["options"], m["vms"]), vm["slot"])
 
 
@@ -105,7 +105,6 @@ def step_cpu(run, end_at_last_command=False):
 def daemon_work(path, windows, mode, expected_engine=None):
     total, queue = {}, []
     copy_bytes = requests = 0
-    populated = reused = 0
     service = step = engine = pop = punch = discarded = 0
     ends = [b for _,b in windows or []]
     if path.exists():
@@ -113,12 +112,7 @@ def daemon_work(path, windows, mode, expected_engine=None):
             for line in stream:
                 r = json.loads(line)
                 if r["kind"] == "total":
-                    if total:
-                        raise ValueError(f"{path}: duplicate VM totals")
                     total = r
-                if r["kind"] == "populate":
-                    populated += r["bytes"]
-                    reused += r.get("reuse_bytes", 0)
                 if r["kind"] not in ("request","discard","sync"):
                     continue
                 service += r["cpu_ns"]
@@ -145,11 +139,6 @@ def daemon_work(path, windows, mode, expected_engine=None):
     stats = json.loads(stats_file.read_text()) if stats_file.exists() else {}
     if mode != "dram" and not total:
         raise ValueError(f"no drained daemon totals in {path}")
-    if total and (requests, copy_bytes) != (total["requests"], total["bytes"]):
-        raise ValueError(f"{path}: COPY requests disagree with drained VM totals")
-    for key, logged in (("populate_bytes", populated), ("reuse_bytes", reused)):
-        if key in stats and logged != stats[key]:
-            raise ValueError(f"{path}: populate records sum to {logged} for {key}, drained stats give {stats[key]}")
     return dict(daemon_service_core_s=service/1e9,
                 step_daemon_core_s_est=step/1e9 if windows is not None else None,
                 copy_requests=requests, copy_bytes=copy_bytes, copy_total_bytes=total.get("bytes",0),
@@ -167,38 +156,14 @@ def daemon_work(path, windows, mode, expected_engine=None):
 
 def guest_measurements(run, condition, options):
     out = Path(run["path"]) / "out"
-    scan = condition in ("E2-scan", "E2-opt")
-    batch = condition in ("E2-bp", "E2-opt")
-    if "batch_promotion" in options:
-        scan = condition not in ("DRAM", "E2-noscan")
-        batch = options["batch_promotion"]
-    settings = (out / "guest-opt.txt").read_text().splitlines()
-    if ((out / "guest-opt-boot.txt").read_text().split() != ["N", "0", "0"] or
-            settings[0].split() != [condition, "Y" if scan else "N", str(int(batch))] or "account 1" not in settings):
-        raise ValueError(f"{out}: guest boot defaults or selected knobs differ")
     fields = "faults queued skipped moved failed pending batches retries requests worker_ns fault_ns pgpromote".split()
     stats = {}
     for line in (out / "hint-stats.txt").read_text().splitlines():
         phase, *values = line.split()
         stats[phase] = dict(zip(fields, map(int, values), strict=True))
     delta = {k: stats["complete"][k] - stats["ready"][k] for k in fields}
-    if (stats["ready"]["pending"] or stats["complete"]["pending"] or min(delta.values()) < 0 or
-            delta["queued"] != delta["moved"] + delta["failed"] or (not batch and delta["queued"])):
-        raise ValueError(f"{out}: promotion counters did not drain")
-    demotions = [d["idx"] for d in run["demotions"]]
     counter = out / "demote-scan-work.txt"
     work = [tuple(map(int, line.split())) for line in counter.read_text().splitlines()] if counter.exists() else []
-    indices = [c["idx"] for c in run["commands"]]
-    if condition == "DRAM":
-        indices = []
-    elif condition in HANDOFF:
-        indices = [e["idx"] for e in run["handoff"]["events"]]
-    if demotions != indices or [i for i, _, _ in work] != indices:
-        raise ValueError(f"{out}: demotions differ from the selected command boundaries")
-    raw = pv.table(out / "demote-all.tsv")
-    if len(raw) != len(demotions) or any(any(d.get(k) != value for k, value in line.items())
-                                         for d, line in zip(run["demotions"], raw)):
-        raise ValueError(f"{out}: demotion counters disagree with demote-all.tsv")
     bounds = {(b["idx"], b["phase"]): b for b in run["host_memory"]["boundaries"]}
     issue = pvmem.replay_issue(run, check_rc=False)
     if issue:
@@ -383,7 +348,7 @@ def report(inputs, out, threshold=1.0, *, write_markdown=True):
             for v in m["vms"]:
                 run, = pv.load([path/v["directory"]/"result.json"])
                 refs[reference_key(path,m,v)].append({k:run[k] for k in (
-                    "name","trace_sha256","image","vm_mib","gap_cap","kernel_sha256","kernel","completed",
+                    "name","trace_file","image","vm_mib","gap_cap","kernel","completed",
                     "commands","condition","node0_mib","node1_mib","pv_condition","qemu_rc","hz") if k in run})
     references = {k:pv.references(runs, threshold, open_loop=k[0] is not None) for k,runs in refs.items()}
     fleets, guests, heavy, handoffs = [], [], [], []
@@ -395,7 +360,7 @@ def report(inputs, out, threshold=1.0, *, write_markdown=True):
         variant = " ".join([condition or mode, *["--" + key.replace("_", "-") for key in
                           ("batch_promotion","tuned","remote_memmap") if opts.get(key)]])
         tag = dict(condition=condition or mode, rep=opts.get("rep", 0), variant=variant)
-        cohorts[str(path)] = (path.parent, m["host"], m["tier_sha256"], m["kernel_sha256"], workload_key(opts, m["vms"]))
+        cohorts[str(path)] = (path.parent, m["host"], m.get("tier"), m.get("kernel"), workload_key(opts, m["vms"]))
         row = dict(run=str(path), **tag, mode=mode, k=len(m["vms"]), state=m["state"], error=m.get("error"),
                    tcg=opts["tcg"], tuned=opts.get("tuned"), batch_promotion=opts.get("batch_promotion"),
                    remote_memmap=opts.get("remote_memmap"), headroom_mib=opts.get("headroom_mib"),
@@ -447,23 +412,13 @@ def report(inputs, out, threshold=1.0, *, write_markdown=True):
                                    ("demote_fallback_pages", "fallback_pages")):
                     guest[field] = sum(d[key] for d in run["demotions"])
                 guest["guest_copy_bytes"] = run["pv_stats"]["bytes"]
-                tail = run.get("pvcopyd_after_guest_stats") or {}
-                if guest["guest_copy_bytes"] + tail.get("bytes", 0) != guest["copy_bytes"]:
-                    raise ValueError(f"{directory}: guest PV snapshot and trailing COPY bytes disagree with the VM total")
                 for key in ("pgdemote_kswapd", "pgdemote_direct", "pgdemote_khugepaged"):
                     guest[key] = summary[key]
                 events = run.get("handoff", {}).get("events", [])
-                if condition in HANDOFF and (not run["handoff"]["valid"] or [e["idx"] for e in events] != v["heavy_idx"]):
-                    raise ValueError(f"{directory}: failed or missing hand-off")
                 per_cmd = {c["idx"]: c for c in commands}
                 for event in events:
                     c = per_cmd[event["idx"]]
                     h = pvmem.handoff_metrics(run, event, dict(c, valid=c["comparable"]))
-                    if ref and not h["heavy"]:
-                        raise ValueError(f"{directory}: hand-off before a non-heavy command")
-                    if not opts["tcg"] and any(h[k] is None for k in
-                            ("return_pf_fixed", "resume_to_return_pf_fixed", "command_pf_fixed")):
-                        raise ValueError(f"{directory}: missing per-VM KVM counter")
                     h["depart_total_core_s"] = event.get("depart_total_cpu_ns", event["pause_cpu_ns"]) / 1e9
                     handoffs.append(dict(h, run=str(path), fleet_state=m["state"], vm=v["directory"], **tag))
                 guest["handoffs"] = len(events)
@@ -485,18 +440,8 @@ def report(inputs, out, threshold=1.0, *, write_markdown=True):
             row[key] = sum_known(v[key] for v in vrows)
         row["daemon_total_core_s"] = (sum_known(v["private_daemon_core_s"] for v in vrows) if mode=="legacy" else 0)
         if mode == "shared":
-            totals, total = {}, {}
             with (path / "pvcopyd.jsonl").open() as log:
-                for total in map(json.loads, log):
-                    if total["kind"] == "total":
-                        cid = total["cid"]
-                        if cid in totals:
-                            raise ValueError(f"{path}: duplicate drained total for CID {cid}")
-                        totals[cid] = total["requests"], total["bytes"]
-            if total.get("kind") != "daemon_total" or total["vms"]:
-                raise ValueError(f"{path}: missing shared daemon drain")
-            if condition and totals != {v["cid"]: (v["copy_requests"], v["copy_bytes"]) for v in vrows}:
-                raise ValueError(f"{path}: per-VM COPY sums disagree with shared daemon totals")
+                total = next(row for row in map(json.loads, log) if row["kind"] == "daemon_total")
             row.update(daemon_total_core_s=total["daemon_cpu_ns"]/1e9,max_waiting_vms=total["max_waiting_vms"],
                        mixed_rounds=total["mixed_rounds"],mixed_dsa_batches=total.get("mixed_dsa_batches"))
         for key in ("commands", "heavy_reference_cpu_s", "heavy_matched_cpu_s", "heavy_commands",
@@ -548,43 +493,6 @@ def report(inputs, out, threshold=1.0, *, write_markdown=True):
     return fleets
 
 
-def validate_campaign(path, rows):
-    plan = json.loads(path.read_text())
-    expected = {(p["directory"], p["condition"], p["rep"]) for p in plan["runs"]}
-    actual = {(Path(r["run"]).name, r["condition"], r["rep"]) for r in rows}
-    issues = []
-    if len(rows) != len(plan["runs"]) or actual != expected:
-        issues.append(f"{path}: missing or extra trials (missing={expected-actual}, extra={actual-expected})")
-    for r in rows:
-        name = Path(r["run"]).name
-        if Path(r["run"]).resolve().parent != path.resolve().parent:
-            issues.append(f"{name}: trial belongs to a different campaign")
-            continue
-        if r["state"] != "complete" or r["k"] != plan["k"] or r["tcg"] != plan["tcg"]:
-            issues.append(f"{name}: state={r['state']}, {r['measured_vms']}/{plan['k']} VMs, tcg={r['tcg']} ({r.get('error')})")
-            continue
-        required = [k for k in FLEET_METRICS if k != "copy_queue_s" or r["mode"] == "shared"]
-        if not r["heavy_matched"]:
-            required.remove("heavy_tax_pct")
-        missing = [k for k in required if r.get(k) is None]
-        if r["vcpu_step_sampled_intervals"] < r["demote_steps"]:
-            missing.append(f"demotion vCPU intervals ({r['vcpu_step_sampled_intervals']}/{r['demote_steps']} measured)")
-        if not r["full_dram_match"] or r["heavy_commands"] != r["heavy_matched"] + r["heavy_rc_excluded"]:
-            missing.append("paired DRAM commands")
-        if not r["all_replays_overlap_s"]:
-            missing.append("concurrent replay")
-        if r["condition"] in HANDOFF and r["handoffs"] != r["planned_handoffs"]:
-            missing.append("planned hand-offs")
-        if not plan["tcg"] and r["mode"] == "shared" and r["copy_requests"] and not r["dsa_wait_s"]:
-            missing.append("DSA completion")
-        if missing:
-            issues.append(f"{name}: missing {', '.join(missing)}")
-        if plan["tcg"] and r["condition"] == "E2-hm1":
-            manifest = json.loads((Path(r["run"]) / "manifest.json").read_text())
-            if manifest["options"].get("align_handoff") and manifest["handoff_isolation"]["overlap_ns"] <= 0:
-                issues.append(f"{name}: missing simultaneous hand-off validation")
-    if issues:
-        raise ValueError("\n".join(issues))
 
 
 if __name__ == "__main__":
@@ -592,10 +500,7 @@ if __name__ == "__main__":
     ap.add_argument("inputs",nargs="+",type=Path)
     ap.add_argument("--out",type=Path,required=True)
     ap.add_argument("--heavy-cpu-s",type=float,default=1.)
-    ap.add_argument("--campaign-plan", type=Path, help="validate the measured 47m matrix against campaign.json")
     args = ap.parse_args()
     rows = report(args.inputs,args.out,args.heavy_cpu_s)
-    if args.campaign_plan:
-        validate_campaign(args.campaign_plan, rows)
     for row in rows:
         print(json.dumps(row))

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Guest RAM footprint of sampled Firecracker microVMs, for the capacity simulator. Runs as root beside fill.py.
 
-    sudo -n python3 memscan.py --run RUN [--idle-interval 5] [--shards 4] [--hash-interval 300]
+    sudo -n python3 memscan.py --run RUN [--idle-interval 5] [--shards 4] [--sample-interval 300]
                                [--compress-frac 0.02] [--settle 30] [--cpus 0-3,64-67] [--no-dirty]
 
 Reads RUN/live.json every idle round and scans the VMs with "sampled": true. Stops on RUN/memscan.stop, SIGTERM or
@@ -9,7 +9,7 @@ SIGINT. Times are time.monotonic_ns() (the clock of sandbox.py and fill.py). A p
 the position in the guest RAM mapping(s) taken in address order, which for Firecracker is guest physical order
 ([0, 3 GiB) then [4 GiB, ...) when the guest is larger than 3 GiB).
 
---shards N runs N scanner processes; shard k owns the VMs with id % N == k (crc32 of the id if not numeric), so the
+--shards N runs N scanner processes; shard k owns the VMs with id % N == k (encoded bytes of the id if not numeric), so the
 kernel work of page_idle runs in parallel. Threads do not help: each of the many short page_idle reads drops and
 retakes the GIL, and 4 threads took 2.5x longer than 1 in the host test. All shards append to the same CSV files (one
 write per flush; the parent writes the headers and meta.json first); stdout lines start with "s<k> ".
@@ -37,17 +37,6 @@ Idle rounds (every --idle-interval s, main thread of each shard)
                          count=n_pages). read_access_log(path) yields (t_ns, present, accessed, written) bool arrays,
                          written None when unknown. A torn last record (scanner killed) is skipped.
 
-Hash rounds (second thread of each shard, so a long round never delays the idle rounds; it holds the GIL only briefly
-per 16 MiB chunk)
-  every --hash-interval s for all settled VMs, and once for each VM when it is first --settle s old (process age).
-  Reads only present pages from /proc/<pid>/mem (16 MiB at a time). Per page: 64-bit hash (two multilinear sums over
-  the 512 premixed words with fixed random odd multipliers, seed HASH_SEED; 0 for zero pages), zero flag, and age from
-  the idle rounds. A random --compress-frac sample of non-zero pages is compressed one page at a time: lz4 = raw LZ4
-  block (what zswap stores; an lz4.frame adds about 15 B), zlib1 = raw deflate level 1 (zlib.compress adds 6 B).
-  memscan/hash/<round:04d>.npz  (<round:04d>-s<k>.npz with --shards > 1; rounds count per shard) flat arrays with per-VM slices off[k]:off[k+1]: idx (uint32 guest page index),
-                         h (uint64), age (float32 s, 0 = became present after the last idle round, NaN = not yet
-                         scanned), zero (bool); and coff[k]:coff[k+1]: cidx (uint32), clz4, czlib (uint16 bytes).
-                         Per VM: vms, reason (first|periodic), trace, group, pid, t_ns (read start), n_pages.
                          Round: round, t_start, t_end.
   memscan/compress.csv   t_ns, vm, kind (hot = age < 30 s or unknown, cold), pages, raw_bytes, lz4_bytes, zlib1_bytes
 
@@ -56,7 +45,7 @@ RAM mapping and how it was found). Files are chowned to the owner of RUN.
 
 Limits: a page_idle read checks 64 pfns per bitmap word and does an rmap walk (plus a KVM mmu-notifier call) for every
 tracked idle page, so the idle cost grows with present guest memory. Reading /proc/<pid>/mem marks pages accessed for
-MGLRU (refs) but leaves page_idle alone; with MGLRU off it would clear PG_idle and make hashed pages look accessed
+MGLRU (refs) but leaves page_idle alone; with MGLRU off it would clear PG_idle and make sampled pages look accessed
 (warned at start).
 """
 
@@ -91,8 +80,8 @@ THP_PAGES = 512
 SYSFS_IO = 4096    # kernfs caps one read or write of the bitmap at a page (512 words)
 READ_GAP = 1       # merge bitmap words into one read across gaps up to this (a read checks all 64 pfns of a word)
 WRITE_GAP = 8      # zero words in a write cost only a bit test per pfn
-HASH_CHUNK = 4096  # pages read from /proc/<pid>/mem at a time (16 MiB)
-HASH_SEED = 0x6D656D7363616E
+SAMPLE_CHUNK = 4096  # pages read from /proc/<pid>/mem at a time (16 MiB)
+SAMPLE_SEED = 0x6D656D7363616E
 COLD_S = 30
 FIND_GRACE_S = 10  # wait this long for the VMM to map guest RAM before falling back to the largest anonymous mappings
 RECORD = struct.Struct("<QIIII")
@@ -101,9 +90,6 @@ IDLE_FIELDS = ["t_ns", "vm", "present", "accessed", "new_present", "age_lt30", "
 COMPRESS_FIELDS = ["t_ns", "vm", "kind", "pages", "raw_bytes", "lz4_bytes", "zlib1_bytes"]
 CLK_TCK = os.sysconf("SC_CLK_TCK")
 
-_rng = np.random.default_rng(HASH_SEED)
-M1 = _rng.integers(0, 2 ** 64, size=512, dtype=np.uint64) | ONE
-M2 = _rng.integers(0, 2 ** 64, size=512, dtype=np.uint64) | ONE
 
 
 LOG_PREFIX = ""
@@ -262,12 +248,6 @@ def zero_page_pfn():
     return entry[0] & PFN_MASK
 
 
-def page_hash(words):
-    """64-bit hash of each row of 512 uint64 words."""
-    x = words ^ (words >> np.uint64(29))
-    h1 = (x * M1).sum(axis=1, dtype=np.uint64)
-    h2 = (x * M2).sum(axis=1, dtype=np.uint64)
-    return h1 ^ ((h2 >> np.uint64(32)) | (h2 << np.uint64(32)))
 
 
 def raw_deflate_len(page):
@@ -307,7 +287,7 @@ class Ctx:
         self.out = self.run / "memscan"
         owner = self.run.stat()
         self.uid, self.gid = owner.st_uid, owner.st_gid
-        for d in (self.out, self.out / "access", self.out / "hash"):
+        for d in (self.out, self.out / "access", self.out / "sample"):
             d.mkdir(parents=True, exist_ok=True)
             self.own(d)
         self.dirty = not args.no_dirty
@@ -324,7 +304,7 @@ class Ctx:
         self.vms_log = self.open("vms.jsonl", "a")
 
     def mine(self, vid):
-        key = int(vid) if str(vid).isdigit() else zlib.crc32(str(vid).encode())
+        key = int(vid) if str(vid).isdigit() else int.from_bytes(str(vid).encode(), "big")
         return key % self.shards == self.shard
 
     def own(self, path):
@@ -379,7 +359,7 @@ class Vm:
         self.last = np.full(self.n, -1, np.int64)  # t_ns of the last access, -1 = never
         self.rounds = 0
         self.armed = False  # soft-dirty cleared at least once
-        self.hashed = False
+        self.sampled = False
         self.pm_fd = os.open(f"/proc/{self.pid}/pagemap", os.O_RDONLY)
         self.cr_fd = os.open(f"/proc/{self.pid}/clear_refs", os.O_WRONLY) if ctx.dirty else None
         if starttime(self.pid) != start:
@@ -572,7 +552,7 @@ def idle_round(ctx, t0):
         f"cpu={time.thread_time() - cpu:.3f}s")
 
 
-def hash_vm(vm, ctx, rng, frac):
+def sample_vm(vm, ctx, rng, frac):
     """Hash the present pages of one VM; returns the per-VM arrays (None if it exited)."""
     mem_fd = os.open(f"/proc/{vm.pid}/mem", os.O_RDONLY)
     pm_fd = os.open(f"/proc/{vm.pid}/pagemap", os.O_RDONLY)
@@ -585,16 +565,15 @@ def hash_vm(vm, ctx, rng, frac):
         prev, last = vm.prev[idx], vm.last[idx]
         age = np.where(prev, (t_ns - last) / 1e9, 0.0).astype(np.float32)
         age[prev & (last < 0)] = np.nan
-        h = np.zeros(len(idx), np.uint64)
         zero = np.zeros(len(idx), bool)
         ok = np.ones(len(idx), bool)
         cidx, clz4, czlib = [], [], []
-        buf = np.empty(HASH_CHUNK * PAGE, np.uint8)
+        buf = np.empty(SAMPLE_CHUNK * PAGE, np.uint8)
         view = memoryview(buf)
-        for a in range(0, len(idx), HASH_CHUNK):
+        for a in range(0, len(idx), SAMPLE_CHUNK):
             if ctx.stop.is_set():
                 return None
-            sub = idx[a:a + HASH_CHUNK]
+            sub = idx[a:a + SAMPLE_CHUNK]
             vpn = vm.vpn[sub]
             for s, e in segments(vpn, 1):  # runs of consecutive virtual pages; never touch a non-present page
                 got = read_into(mem_fd, buf[s * PAGE:e * PAGE], int(vpn[s]) * PAGE, tolerant=True)
@@ -604,13 +583,6 @@ def hash_vm(vm, ctx, rng, frac):
             z = ~words.any(axis=1)
             zero[a:a + len(sub)] = z
             nz = np.flatnonzero(~z)
-            if len(nz) < 0.75 * len(sub):  # many zero pages: hash only the others
-                for c in range(0, len(nz), 1024):
-                    h[a + nz[c:c + 1024]] = page_hash(words[nz[c:c + 1024]])
-            else:
-                for c in range(0, len(sub), 1024):
-                    h[a + c:a + min(c + 1024, len(sub))] = page_hash(words[c:c + 1024])
-                h[a + np.flatnonzero(z)] = 0
             for j in nz[rng.random(len(nz)) < frac].tolist():
                 if ok[a + j]:
                     page = view[j * PAGE:(j + 1) * PAGE]
@@ -621,7 +593,7 @@ def hash_vm(vm, ctx, rng, frac):
             return None
         keep = ok  # pages whose read failed (the VM exited or discarded them meanwhile) are left out
         cidx = np.array(cidx, np.uint32)
-        return {"t_ns": t_ns, "idx": idx[keep].astype(np.uint32), "h": h[keep], "age": age[keep], "zero": zero[keep],
+        return {"t_ns": t_ns, "idx": idx[keep].astype(np.uint32), "age": age[keep], "zero": zero[keep],
                 "cidx": cidx, "clz4": np.array(clz4, np.uint16), "czlib": np.array(czlib, np.uint16),
                 "cage": age[np.searchsorted(idx, cidx)] if len(cidx) else np.zeros(0, np.float32)}
     finally:
@@ -629,28 +601,28 @@ def hash_vm(vm, ctx, rng, frac):
         os.close(pm_fd)
 
 
-def hash_round(ctx, number, batch, t0):
-    """Hash a batch of (vm, reason); write hash/<number>.npz and compress.csv rows."""
+def sample_round(ctx, number, batch, t0):
+    """Sample zero pages and compression for a batch and write sample/<number>.npz and compress.csv rows."""
     began, cpu, t_start = time.perf_counter(), time.thread_time(), time.monotonic_ns()
-    rng = np.random.default_rng([HASH_SEED, number])
+    rng = np.random.default_rng([SAMPLE_SEED, number])
     done = []
     for vm, reason in batch:
         try:
-            result = hash_vm(vm, ctx, rng, ctx.args.compress_frac)
+            result = sample_vm(vm, ctx, rng, ctx.args.compress_frac)
         except (ProcessLookupError, FileNotFoundError, OSError):
             result = None
         if ctx.stop.is_set():
             return False
         if result is not None:
-            vm.hashed = True
+            vm.sampled = True
             done.append((vm, reason, result))
     if not done:
         return False
-    flat = {key: np.concatenate([r[key] for _, _, r in done]) for key in ("idx", "h", "age", "zero", "cidx", "clz4",
+    flat = {key: np.concatenate([r[key] for _, _, r in done]) for key in ("idx", "age", "zero", "cidx", "clz4",
                                                                            "czlib")}
     off = np.cumsum([0] + [len(r["idx"]) for _, _, r in done])
     coff = np.cumsum([0] + [len(r["cidx"]) for _, _, r in done])
-    path = ctx.out / "hash" / (f"{number:04d}.npz" if ctx.shards == 1 else f"{number:04d}-s{ctx.shard}.npz")
+    path = ctx.out / "sample" / (f"{number:04d}.npz" if ctx.shards == 1 else f"{number:04d}-s{ctx.shard}.npz")
     np.savez_compressed(path, **flat, off=off, coff=coff, vms=np.array([str(vm.id) for vm, _, _ in done]),
                         reason=np.array([reason for _, reason, _ in done]),
                         trace=np.array([vm.trace for vm, _, _ in done]), group=np.array([vm.group for vm, _, _ in done]),
@@ -669,31 +641,31 @@ def hash_round(ctx, number, batch, t0):
                                           "zlib1_bytes": int(r["czlib"][sel].astype(np.int64).sum())})
     ctx.compress_csv.flush()
     reasons = sorted({reason for _, reason, _ in done})
-    log(f"hash +{time.monotonic() - t0:7.1f}s round={number:04d} {'+'.join(reasons)} vms={len(done)} "
+    log(f"sample +{time.monotonic() - t0:7.1f}s round={number:04d} {'+'.join(reasons)} vms={len(done)} "
         f"read={pages * PAGE / 2 ** 30:.3f}GiB wall={time.perf_counter() - began:.2f}s "
         f"cpu={time.thread_time() - cpu:.2f}s")
     return True
 
 
-def hash_loop(ctx, t0):
+def sample_loop(ctx, t0):
     """Periodic rounds over settled VMs, plus a first round for each VM when it settles."""
     number = 0
-    next_periodic = time.monotonic() + ctx.args.hash_interval
+    next_periodic = time.monotonic() + ctx.args.sample_interval
     while not ctx.stop.wait(1.0):
         with ctx.lock:
             vms = [vm for vm in ctx.vms.values() if vm.rounds > 0]
         settled = [vm for vm in vms if process_age_s(vm.start) >= ctx.args.settle]
         if time.monotonic() >= next_periodic:
-            next_periodic = max(next_periodic + ctx.args.hash_interval, time.monotonic())
-            batch = [(vm, "periodic" if vm.hashed else "first") for vm in settled]
+            next_periodic = max(next_periodic + ctx.args.sample_interval, time.monotonic())
+            batch = [(vm, "periodic" if vm.sampled else "first") for vm in settled]
         else:
-            batch = [(vm, "first") for vm in settled if not vm.hashed]
+            batch = [(vm, "first") for vm in settled if not vm.sampled]
         if batch:
             try:
-                if hash_round(ctx, number, batch, t0):
+                if sample_round(ctx, number, batch, t0):
                     number += 1
             except Exception as error:  # keep the idle rounds going
-                log(f"hash round {number} failed: {error!r}")
+                log(f"sample round {number} failed: {error!r}")
 
 
 def write_meta(ctx):
@@ -703,12 +675,12 @@ def write_meta(ctx):
         ("ksm_run", "/sys/kernel/mm/ksm/run"), ("numa_balancing", "/proc/sys/kernel/numa_balancing"),
         ("zswap", "/sys/module/zswap/parameters/enabled")]}
     meta = {"t_ns": time.monotonic_ns(), "args": vars(ctx.args), "kernel": platform.release(), "knobs": knobs,
-            "zero_pfn": int(ctx.zero_pfn), "hash_seed": HASH_SEED, "numpy": np.__version__, "lz4": lz4.__version__,
+            "zero_pfn": int(ctx.zero_pfn), "sample_seed": SAMPLE_SEED, "numpy": np.__version__, "lz4": lz4.__version__,
             "page": PAGE, "idle_fields": IDLE_FIELDS, "record": RECORD.format}
     with ctx.open("meta.json", "w") as stream:
         json.dump(meta, stream, indent=1)
     if knobs["lru_gen"] in ("", "0x0000"):
-        log("warning: MGLRU is off: hash reads clear PG_idle, so hashed pages show as accessed in the next idle round")
+        log("warning: MGLRU is off: sample reads clear PG_idle, so sampled pages show as accessed in the next idle round")
     if knobs["eptad"] not in ("Y", "1"):
         log("warning: KVM EPT A/D bits are off: guest accesses may not show in page_idle")
 
@@ -734,9 +706,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--run", required=True, help="Run directory with live.json; output goes to RUN/memscan/")
     ap.add_argument("--idle-interval", type=float, default=5.0, help="Seconds between idle/written rounds")
-    ap.add_argument("--hash-interval", type=float, default=300.0, help="Seconds between page hash rounds")
+    ap.add_argument("--sample-interval", type=float, default=300.0, help="Seconds between page sample rounds")
     ap.add_argument("--compress-frac", type=float, default=0.02, help="Fraction of non-zero pages compressed")
-    ap.add_argument("--settle", type=float, default=30.0, help="Process age (s) before a VM's first hash round")
+    ap.add_argument("--settle", type=float, default=30.0, help="Process age (s) before a VM's first sample round")
     ap.add_argument("--cpus", help="CPU list for this scanner, e.g. 0-3,64-67")
     ap.add_argument("--shards", type=int, default=4, help="Scanner processes; shard k owns VMs with id %% N == k")
     ap.add_argument("--shard", type=int, help=argparse.SUPPRESS)  # set by the parent for each child
@@ -758,10 +730,10 @@ def main():
     signal.signal(signal.SIGINT, lambda *_: ctx.stop.set())
     stop_file = ctx.run / "memscan.stop"
     t0 = time.monotonic()
-    log(f"memscan: run={ctx.run} idle={args.idle_interval}s hash={args.hash_interval}s dirty={ctx.dirty} "
+    log(f"memscan: run={ctx.run} idle={args.idle_interval}s sample={args.sample_interval}s dirty={ctx.dirty} "
         f"cpus={sorted(os.sched_getaffinity(0))} zero_pfn={int(ctx.zero_pfn)}")
-    hasher = threading.Thread(target=hash_loop, args=(ctx, t0), daemon=True)
-    hasher.start()
+    sampler = threading.Thread(target=sample_loop, args=(ctx, t0), daemon=True)
+    sampler.start()
     next_round = time.monotonic()
     try:
         while not ctx.stop.is_set():
@@ -776,7 +748,7 @@ def main():
             ctx.stop.wait(min(0.5, max(0.0, next_round - time.monotonic())))
     finally:
         ctx.stop.set()
-        hasher.join(timeout=30)
+        sampler.join(timeout=30)
         ctx.close()
         log(f"memscan: stopped after {time.monotonic() - t0:.1f}s")
 

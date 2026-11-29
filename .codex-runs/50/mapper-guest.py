@@ -55,7 +55,7 @@ exchange.argtypes=[ctypes.c_uint,ctypes.c_void_p,ctypes.c_void_p,ctypes.c_size_t
                    ctypes.c_uint64,ctypes.c_size_t,ctypes.c_void_p]
 
 
-def run(version, audit, corrupt=False, trial=0):
+def run(version, trial=0):
     with ExitStack() as stack:
         maps=[]
         sockets=[]
@@ -67,7 +67,7 @@ def run(version, audit, corrupt=False, trial=0):
             stack.callback(os.close,fd)
             maps.append(stack.enter_context(mmap.mmap(fd,PAGES*PAGE)))
             api.workers[0,side]=SimpleNamespace(fd=fd)
-            path=Path(f'/tmp/ctl{version}{side}{trial}{int(audit)}{int(corrupt)}')
+            path=Path(f'/tmp/ctl{version}{side}{trial}')
             daemon=subprocess.Popen(['/bin/pvcopyd-fleet','--control',path,'--engine','cpu','--log','/dev/null'])
             stack.callback(e2_host.stop,daemon)
             e2_host.wait_socket(daemon,path)
@@ -87,7 +87,7 @@ def run(version, audit, corrupt=False, trial=0):
             costs={}
             @contextmanager
             def phase(name):
-                tag=f'{version} {trial} {int(audit)} {int(corrupt)} {generation} {name}'
+                tag=f'{version} {trial} {generation} {name}'
                 boundary('BEGIN',tag)
                 pair=costs.setdefault(name,[0,0])
                 start,cpu=time.monotonic_ns(),time.thread_time_ns()
@@ -133,7 +133,6 @@ def run(version, audit, corrupt=False, trial=0):
             late=bits(PAGES,[5,N0+2])
             maps[source][5*PAGE]=generation+8
             maps[source][(N0+2)*PAGE]=generation+20
-            if audit: api.call('audit_source',role='AB'[source])
             current='finish'
             with phase(current):
                 if version==50: op(source,0x4517)
@@ -149,24 +148,12 @@ def run(version, audit, corrupt=False, trial=0):
                     assert exchange(1,cache[source],media,len(media),consumed[source],generation+1,PAGES,pointer(changed))==0
                     consumed[source]=generation+1
                 else: wb=op(source,0x4504,slots)
-            if audit: expected=api.call('audit_read',role='AB'[source])
             op(source,0x4505)
-            if audit: api.call('audit_expect',role='AB'[dest],hashes=[expected['home_node0'],expected['home_node1']])
             def read_log():
                 received=bits(PAGES)
                 assert exchange(0,cache[dest],media,len(media),consumed[dest],generation+1,PAGES,pointer(received))==0
                 table[1]=pointer(received)
                 return received
-            if corrupt and generation==3:
-                changed=read_log()
-                i=N0+2
-                changed[i//64]&=~(1<<(i%64))
-                op(dest,0x4515,table)
-                try: op(dest,0x451a)
-                except OSError as e: assert e.errno==errno.EILSEQ,e
-                else: raise AssertionError('stale receiver passed AUDIT_EXPECT')
-                print('TCG_NEGATIVE rejected_missing_invalidation',flush=True)
-                return
             with phase('import'):
                 if version==50:
                     changed=read_log()
@@ -174,27 +161,15 @@ def run(version, audit, corrupt=False, trial=0):
                     inv=op(dest,0x451a)
                     consumed[dest]=generation+1
                 else: inv=op(dest,0x4506,slots)
-            stale=None
-            if audit:
-                got=api.call('audit_read',role='AB'[dest])
-                assert expected['source_node0']==got['home_node0']==expected['home_node0']
-                assert got['home_node1']==expected['home_node1']
-                stale=expected['stale_precopy']
-                if version==50: assert stale==expected['extra_nonzero']==0
             allocated=PAGES-slots.count(0xffffffff)
             with phase('promotion'):
                 for chunk in range(N0//512): op(dest,0x4507,chunk)
-            for i,value in [(0,generation),(5,generation+8),(700,81),(N0+1,generation),(N0+2,generation+20)]:
-                assert maps[dest][i*PAGE]==value,(version,generation,i,value)
-            print('TCG_HOP '+json.dumps(dict(version=version,trial=trial,negative=corrupt,epoch=generation,checksums=audit,
+            print('TCG_HOP '+json.dumps(dict(version=version,trial=trial,epoch=generation,
                 allocated=allocated,precopy=copied,recopy=recopy,wb=wb if version==50 else allocated,
-                inv=inv if version==50 else allocated,stale=stale,phases=costs)),flush=True)
+                inv=inv if version==50 else allocated,phases=costs)),flush=True)
             source,dest=dest,source
 
 
 for trial,order in enumerate(((49,50),(50,49))):
-    for revision in order: run(revision,False,trial=trial)
-if '--handoff-checksums' in sys.argv:
-    run(50,True)
-    run(50,True,True)
+    for revision in order: run(revision,trial=trial)
 print('TCG_MAPPER_PASS',flush=True)

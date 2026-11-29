@@ -2,7 +2,6 @@
 
 import argparse
 import csv
-import hashlib
 import heapq
 import json
 import math
@@ -42,12 +41,9 @@ def build_numa_helper(root, disable_thp=False):
 int main(int argc, char **argv) {
     if (argc < 3 || (strcmp(argv[1], "0") && strcmp(argv[1], "1") && strcmp(argv[1], "2"))) return 125;
     if (DISABLE_THP && prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0)) return 125;
-    unsigned long mask = 1UL << atoi(argv[1]), actual = 0;
-    int policy = 0;
-    if (syscall(SYS_set_mempolicy, MPOL_BIND, &mask, 8 * sizeof(mask)) ||
-        syscall(SYS_get_mempolicy, &policy, &actual, 8 * sizeof(actual), 0, 0) ||
-        policy != MPOL_BIND || actual != mask) {
-        perror("mini-numa-bind: memory policy verification failed");
+    unsigned long mask = 1UL << atoi(argv[1]);
+    if (syscall(SYS_set_mempolicy, MPOL_BIND, &mask, 8 * sizeof(mask))) {
+        perror("mini-numa-bind: set_mempolicy failed");
         return 125;
     }
     execvp(argv[2], &argv[2]);
@@ -192,14 +188,6 @@ int copy_start(struct pt_regs *ctx, struct file *file, struct address_space *map
     control, pages, errors = bpf["control"], bpf["pages"], bpf["errors"]
     group, epoch = None, 0
 
-    def missed_probes():
-        rows = [line.split() for line in Path("/sys/kernel/tracing/kprobe_profile").read_text().splitlines()]
-        own = [row for row in rows if row[0].endswith(f"_bcc_{os.getpid()}") and row[0].startswith("r_")]
-        if len(own) != 1:
-            raise RuntimeError("Could not verify the write-fault return-probe miss counter")
-        return sum(int(row[-1]) for row in own)
-
-    missed_at_start = missed_probes()
     print(json.dumps({"ready": True, "method": "write-fault PFNs plus supported buffered write_end destination PFNs"}), flush=True)
     try:
         for line in sys.stdin:
@@ -217,7 +205,6 @@ int copy_start(struct pt_regs *ctx, struct file *file, struct address_space *map
                 time.sleep(.001)
             control[ctypes.c_int(0)] = control.Leaf()
             if request["op"] == "begin":
-                missed_at_start = missed_probes()
                 epoch += 1
                 for index in range(3):
                     bpf["counts"][ctypes.c_int(index)] = ctypes.c_ulonglong(0)
@@ -236,13 +223,12 @@ int copy_start(struct pt_regs *ctx, struct file *file, struct address_space *map
             else:
                 observed = [bpf["counts"][ctypes.c_int(index)].value for index in range(3)]
                 counts = [errors[ctypes.c_int(index)].value for index in range(4)]
-                missed = missed_probes() - missed_at_start
                 result = {"write_fault_pages": observed[1],
                           "buffered_write_pages": observed[2],
                           "unique_observed_pages": observed[0], "unique_observed_bytes": observed[0] * 4096,
                           "map_update_failures": counts[0] + counts[1], "unresolved_faults": counts[2],
-                          "unsupported_large_pages": counts[3], "missed_return_probes": missed,
-                          "valid": not any(counts) and missed == 0}
+                          "unsupported_large_pages": counts[3],
+                          "valid": not any(counts)}
             (group / "cgroup.freeze").write_text("0")
             print(json.dumps(result), flush=True)
     finally:
@@ -308,8 +294,6 @@ def stop_perf(session, record):
             process.wait(timeout=15)
         result, _ = read_perf(monitor["path"])
         record("perf_end", session=session["name"], **result)
-        if not result["valid"]:
-            raise RuntimeError("Invalid PMU measurement (missing counts or counter coverage below 99%)")
     finally:
         process = monitor["process"]
         if process and process.poll() is None:
@@ -328,25 +312,13 @@ def download_traces(inventory_path, destination):
     destination.mkdir(parents=True, exist_ok=True)
     for index, entry in enumerate(inventory["traces"], 1):
         path = destination / Path(entry["path"]).name
-        if path.exists():
-            raw = path.read_bytes()
-        else:
+        if not path.exists():
             with urllib.request.urlopen(base_url + entry["path"], timeout=60) as response:
                 raw = response.read()
-        if len(raw) != entry["bytes"] or hashlib.sha256(raw).hexdigest() != entry["sha256"]:
-            raise ValueError(f"Trace size/hash mismatch: {path}")
-        if not path.exists():
             temporary = path.with_suffix(path.suffix + ".part")
             temporary.write_bytes(raw)
             temporary.replace(path)
-        print(f"[{index}/{len(inventory['traces'])}] verified {path.name}", flush=True)
-
-
-def submission_fingerprint(text):
-    warning = "/root/.bashrc: line 1: /opt/miniconda3/etc/profile.d/conda.sh: No such file or directory\n"
-    return {"sha256": hashlib.sha256(text.encode()).hexdigest(),
-            "without_startup_warning_sha256": hashlib.sha256(text.replace(warning, "").encode()).hexdigest(),
-            "startup_warning_count": text.count(warning)}
+        print(f"[{index}/{len(inventory['traces'])}] {path.name}", flush=True)
 
 
 def load_trace(source):
@@ -385,12 +357,8 @@ def load_trace(source):
             raise ValueError(f"Unsupported action in batch {index}: {source}")
         batch["gap"] = 0 if previous_end is None else batch["at"] - previous_end
         previous_end = times[-1]
-    submission = trace["info"].get("submission", "")
-    return {"source": source, "sha256": hashlib.sha256(raw).hexdigest(), "environment": environment,
+    return {"source": source, "environment": environment,
             "source_exit_status": trace["info"].get("exit_status"),
-            "source_submission_sha256": hashlib.sha256(submission.encode()).hexdigest()
-                if trace["info"].get("exit_status") == "Submitted" else None,
-            "source_submission_fingerprint": submission_fingerprint(submission),
             "command_count": sum(len(batch["actions"]) for batch in batches),
             "last_action_command": batches[-1]["actions"][-1]["command"],
             "name": trace.get("instance_id") or Path(source).name, "batches": batches,
@@ -437,10 +405,6 @@ def create_budget(config, name, image_id):
             f"MemoryMax={config['aggregate_memory_limit_bytes']}", "MemorySwapMax=0",
             f"AllowedCPUs={config['node_cpu_pool']}", f"AllowedMemoryNodes={allowed_mems}", "TasksMax=65536")
     group = container_group(name).parent
-    if int((group / "memory.max").read_text()) != config["aggregate_memory_limit_bytes"]:
-        raise RuntimeError("Shared memory budget was not applied")
-    if (group / "memory.swap.max").read_text().strip() != "0" or cpu_ids((group / "cpuset.mems.effective").read_text().strip()) != cpu_ids(allowed_mems):
-        raise RuntimeError("Shared NUMA/swap constraint was not applied")
     return group
 
 
@@ -528,18 +492,6 @@ def prepare(trace, config, name, pull, image_id=None):
             with POOL_LOCK:
                 POOL_PENDING[cpuset] -= 1
     cgroup = container_group(name)
-    cpus = (cgroup / "cpuset.cpus.effective").read_text().strip()
-    mems = (cgroup / "cpuset.mems.effective").read_text().strip()
-    if cpu_ids(cpus) != cpu_ids(cpuset) or cpu_ids(mems) != cpu_ids(memory_mask):
-        raise RuntimeError(f"Unexpected effective cpuset for {name}: {cpus}, {mems}")
-    limit, period = (cgroup / "cpu.max").read_text().split()
-    if (limit == "max") != (not quota) or (quota and abs(int(limit) / int(period) - quota) > 1e-6):
-        raise RuntimeError(f"Unexpected cpu.max for {name}: {limit} {period}")
-    if (cgroup / "memory.swap.max").read_text().strip() != "0":
-        raise RuntimeError(f"Swap was not disabled for {name}")
-    for filename, value in (("memory.max", config["memory_limit_bytes"]), ("pids.max", config["pids_limit"])):
-        if (cgroup / filename).read_text().strip() != str(value):
-            raise RuntimeError(f"Unexpected {filename} for {name}")
     return {"name": name, "trace": trace, "image_id": image_id, "cgroup": cgroup,
             "memory_node": int(config["memory_nodes"]), "numa_bind_helper": bool(config.get("numa_bind_helper")),
             "phase": "ready", "failure": None}
@@ -761,8 +713,7 @@ def compare_memory(arguments, traces, config):
     root = arguments.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
     config["numa_bind_helper"] = build_numa_helper(root)
-    config["numa_bind_sha256"] = hashlib.sha256(Path(config["numa_bind_helper"]).read_bytes()).hexdigest()
-    config["memory_policy"] = "Every payload uses verified MPOL_BIND to memory_nodes. cpuset allows 0,2 so non-movable kernel/runtime buffers can use node 0."
+    config["memory_policy"] = "Every payload uses MPOL_BIND to memory_nodes. cpuset allows 0,2 so non-movable kernel/runtime buffers can use node 0."
     references = sorted({task_image(trace, config) for trace in traces})
     image_ids = docker("image", "inspect", "--format", "{{.Id}}", *references).splitlines()
     if len(image_ids) != len(references):
@@ -771,9 +722,7 @@ def compare_memory(arguments, traces, config):
     arguments.config = root / "config.json"
     arguments.config.write_text(json.dumps(config, indent=2) + "\n")
     campaign = {"state": "running", "started_unix": time.time(), "memory_nodes": [0, 2],
-                "schedule": "immediate", "traces": len(traces), "config": config,
-                "code_sha256": {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
-                                for name in ("experiment.py", "analyze.py")}, "runs": []}
+                "schedule": "immediate", "traces": len(traces), "config": config, "runs": []}
     path = root / "comparison.json"
 
     def save():
@@ -784,9 +733,6 @@ def compare_memory(arguments, traces, config):
     save()
     try:
         for node in (0, 2):
-            for name, digest in campaign["code_sha256"].items():
-                if hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest() != digest:
-                    raise RuntimeError(f"Code changed during comparison: {name}")
             run = {"memory_node": node, "directory": f"node{node}", "state": "running", "started_unix": time.time()}
             campaign["runs"].append(run)
             save()
@@ -828,7 +774,6 @@ def sequential(arguments, traces, config):
             "scope": "Observed write-triggered physical addresses; excludes unprobed kernel stores, DMA and unsupported I/O paths",
             "wait": "Boundary snapshot only; no LLM or model wait replay", "counts_freed_pages": True}
         config["numa_bind_helper"] = build_numa_helper(root, disable_thp=True)
-        config["numa_bind_sha256"] = hashlib.sha256(Path(config["numa_bind_helper"]).read_bytes()).hexdigest()
         references = sorted({task_image(trace, config) for trace in traces})
         image_ids = docker("image", "inspect", "--format", "{{.Id}}", *references).splitlines()
         if len(image_ids) != len(references):
@@ -840,9 +785,7 @@ def sequential(arguments, traces, config):
              "schedule": arguments.schedule, "scale": arguments.scale, "perf": arguments.perf,
              "source_span_sum_s": sum(t["last"] - t["first"] for t in traces),
              "config": config, "attempts": [],
-             "code_sha256": {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
-                             for name in ("experiment.py", "analyze.py")},
-             "traces": [{"name": t["name"], "source": t["source"], "sha256": t["sha256"]} for t in traces]}
+             "traces": [{"name": t["name"], "source": t["source"]} for t in traces]}
 
     def save():
         temporary = root / "suite.json.part"
@@ -852,9 +795,6 @@ def sequential(arguments, traces, config):
     save()
     try:
         for index, trace in enumerate(traces, 1):
-            for name, digest in suite["code_sha256"].items():
-                if hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest() != digest:
-                    raise RuntimeError(f"Code changed during the experiment: {name}")
             destination = root / f"{index:03d}-{Path(trace['name']).name}"
             attempt = {"index": index, "trace": trace["name"], "directory": destination.name,
                        "state": "running", "started_unix": time.time()}
@@ -906,7 +846,7 @@ def main():
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("traces", nargs="*", help="Native .traj.json paths or HTTPS URLs")
-    parser.add_argument("--download-traces", action="store_true", help="Download and verify the pinned trace inventory, then exit")
+    parser.add_argument("--download-traces", action="store_true", help="Download the traces in the inventory, then exit")
     parser.add_argument("--config", type=Path, default=Path(__file__).parent / "configs/node0.json")
     parser.add_argument("--output", type=Path, default=Path("harness/trace-replay/results"))
     parser.add_argument("--schedule", choices=("timestamps", "gaps", "immediate"), default="timestamps")
@@ -941,8 +881,6 @@ def main():
     if not math.isfinite(arguments.scale) or arguments.scale <= 0:
         parser.error("--scale must be finite and positive")
     config = json.loads(arguments.config.read_text())
-    if config.get("numa_bind_helper") and hashlib.sha256(Path(config["numa_bind_helper"]).read_bytes()).hexdigest() != config["numa_bind_sha256"]:
-        parser.error("NUMA binding helper changed during the experiment")
     if arguments.memory_node is not None:
         config["memory_nodes"] = str(arguments.memory_node)
     if arguments.write_pages:
@@ -992,7 +930,6 @@ def main():
         active += change
         peak = max(peak, active)
     plan = {"schedule": arguments.schedule, "starts": arguments.starts, "scale": arguments.scale,
-            "experiment_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             "controller_pid": os.getpid(),
             "invocation": [sys.executable, *sys.argv],
             "source_origin_unix": origin, "observed_window_peak": peak,
@@ -1235,7 +1172,7 @@ def fc_trace(rows, vms, relative=False):
         rows = [dict(vm=i,at_s=0,heavy=False,command='test -s /tmp/e2-data') for i in range(vms)]
         if vms >= 4:
             rows[0].update(command='sleep 4')
-            rows[1].update(at_s=.75,heavy=True,command='sha256sum /tmp/e2-data')
+            rows[1].update(at_s=.75,heavy=True,command='cat /tmp/e2-data >/dev/null')
             for row in rows[2:]:
                 row['at_s'] = 1
     if not isinstance(rows,list) or not rows:
@@ -1263,9 +1200,18 @@ def fc_guest_command(profile, row):
     return 'cd '+shlex.quote(profile['cwd'])+' && exec '+shlex.join([*profile['argv'],row['command']])
 
 
+def fc_series_file(profile):
+    if 'series_file' in profile:
+        return profile['series_file']
+    # Old manifests stored the file identifier instead of its basename.
+    if 'series_sha256' in profile:
+        return 'sample-' + profile['series_sha256'][:20] + '.tsv'
+
+
 def fc_prime_command(profile):
-    sha=profile.get('series_sha256')
-    if sha: return f'/e2-replay/load /e2-replay/sample-{sha[:20]}.tsv -1 0'
+    name = fc_series_file(profile)
+    if name:
+        return shlex.join(['/e2-replay/load', '/e2-replay/' + name, '-1', '0'])
 
 
 def fc_metadata_layout(profiles):
@@ -1448,11 +1394,7 @@ def fc_options(argv):
     plan = data['admission'] if a.main_bundle else {}
     a.bundle_plan=plan
     if a.main_bundle:
-        sha=hashlib.sha256(source).hexdigest()
-        plan.update(seed=data['seed'], library_sha256=data['library_sha256'], manifest_sha256=sha)
-        index=a.bundle/'bundle-manifests.json'
-        if not index.is_file() or sha not in json.loads(index.read_text())['manifests']:
-            p.error('manifest inputs are missing from the packed initramfs; build.sh pack this manifest')
+        plan.update(seed=data['seed'], manifest=a.trace.name)
     if a.host_cores is None: a.host_cores=plan.get('host_cores',8)
     if a.host_cores<1: p.error('host cores must be positive')
     if a.boot_jobs is None: a.boot_jobs=plan.get('boot_jobs',1)

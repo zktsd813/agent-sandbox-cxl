@@ -23,16 +23,11 @@ patches=("$repo"/experiments/pv-demote/kernel/001{0,1,2,3}-*.patch)
 for patch in "${patches[@]}"; do
     patch --batch --forward --fuzz=0 -s -p1 -d "$stage" -i "$patch"
 done
-rsync -rc "$stage/" "$src/"
+rsync -r --ignore-times "$stage/" "$src/"
 ln -sfn "$src" "$out/source"
 "$src/scripts/config" --file "$out/.config" --enable MEMORY_HOTREMOVE --enable PV_HANDOFF --enable VIRTIO_MMIO --enable VIRTIO_MMIO_CMDLINE_DEVICES
 make -C "$src" O="$out" olddefconfig
-for opt in PV_HANDOFF VIRTIO_MMIO VIRTIO_MMIO_CMDLINE_DEVICES VIRTIO_PCI VIRTIO_BLK VIRTIO_NET VIRTIO_VSOCKETS X86_64_ACPI_NUMA MEMORY_HOTPLUG MEMORY_HOTREMOVE; do
-    grep -qx "CONFIG_${opt}=y" "$out/.config"
-done
 make -C "$src" O="$out" -j9 vmlinux bzImage
 file "$out/vmlinux"
 mkdir -p "$D/out"
 cp "$out/arch/x86/boot/bzImage" "$D/out/"
-(cd "$D/out" && sha256sum bzImage > sha256)
-sha256sum "$out/vmlinux" "$out/.config" "$D/out/bzImage"

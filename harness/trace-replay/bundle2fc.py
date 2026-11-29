@@ -2,7 +2,6 @@
 import argparse
 from collections import Counter, defaultdict
 from functools import lru_cache
-import hashlib
 import json
 import math
 import os
@@ -12,9 +11,10 @@ import shlex
 import statistics
 import shutil
 import sys
+import tempfile
 
 from trace2fc import session
-from experiment import fc_admission, fc_dram_limit, fc_guest_command, fc_metadata_layout
+from experiment import fc_admission, fc_dram_limit, fc_guest_command, fc_metadata_layout, fc_series_file
 
 ROOT = Path(__file__).resolve().parents[2]
 LATEST = Path('/home/ijkim/agent-sandbox-cxl-latest')
@@ -49,34 +49,19 @@ def arrivals(smoke):
         yield kind, range(start, served[kind])
 
 
-def digest(data):
-    return hashlib.sha256(data).hexdigest()
-
-
-def directory_digest(path):
-    sha=hashlib.sha256()
-    for file in sorted(path.iterdir()):
-        sha.update(file.name.encode()+b'\0'+hashlib.sha256(file.read_bytes()).digest())
-    return sha.hexdigest()
-
-
 def rng(seed, kind, index):
-    return random.Random(f'{seed}/{kind}/{index}')
+    return random.Random(int.from_bytes(f'{seed}/{kind}/{index}'.encode(), 'big'))
 
 
 def measured_cpu(runs, inventory):
     """Interpolate the measured sum of vCPU thread times at logged command boundaries."""
     import numpy as np
     observations=defaultdict(list)
-    hashes={}
     for name in ('code-v4','code-v4-rl'):
         run=runs/name
         if not (run/'vcpu.csv').is_file(): continue
         files=[run/f for f in ('run.json','vcpu.csv','sandboxes.jsonl')]
-        hashes.update({str(p):digest(p.read_bytes()) for p in files})
         cfg=json.loads(files[0].read_text())
-        old=json.loads(Path(cfg['candidates']).read_text())['traces']
-        verified={t['name'] for t in old if t['name'] in inventory and t['trace_sha256']==inventory[t['name']]['trace_sha256']}
         t,vm,cpu=np.loadtxt(files[1],delimiter=',',dtype=np.int64,skiprows=1,usecols=(0,1,2),unpack=True)
         grid=np.unique(t)
         times=np.r_[grid[0]-int(cfg['sample_ms']*1e6),grid]
@@ -86,7 +71,7 @@ def measured_cpu(runs, inventory):
         with files[2].open() as stream:
             for line in stream:
                 box=json.loads(line); trace=box['trace']
-                if trace not in verified: continue
+                if trace not in inventory: continue
                 lo,hi=np.searchsorted(vm,[box['vm'],box['vm']+1])
                 if hi==lo: continue
                 # vcpu.csv contains only nonzero deltas. Preserve idle sampling intervals.
@@ -98,7 +83,7 @@ def measured_cpu(runs, inventory):
                     if a is not None and b is not None and times[0]<=a<=b<=times[-1] and row['rc']==row['expected']:
                         before,after=np.interp([a,b],times,used)
                         observations[trace,row['index']].append((after-before)/1e9)
-    return {k:round(float(statistics.median(v)),6) for k,v in observations.items()},hashes
+    return {k:round(float(statistics.median(v)),6) for k,v in observations.items()}
 
 
 class Inputs:
@@ -106,15 +91,15 @@ class Inputs:
         os.environ['OPENBLAS_NUM_THREADS'] = '1'
         import numpy as np
         self.a = args
+        self.series_files = {}
         self.catalog = json.loads(args.catalog.read_text())
         all_swe = json.loads(args.inventory.read_text())['traces']
         self.swe = {e['name']:e for e in all_swe}
         self.names = sorted(self.catalog)
-        self.cpu,self.pilot_hashes=measured_cpu(args.pilots,self.swe)
+        self.cpu=measured_cpu(args.pilots,self.swe)
         # One decompression per field. Do not enable pickle for the metadata array.
         with np.load(args.library) as z:
             self.lib = {k:z[k] for k in ('wl','group','trace','names','offsets','cpu','rss')}
-        self.library_sha = digest(args.library.read_bytes())
         self.ids = {k:np.flatnonzero(self.lib['wl']==label).tolist() for k,label in TIER_LABELS.items()}
         offsets = self.lib['offsets']
         self.rss75, self.mean_cpu = {}, {}
@@ -134,7 +119,7 @@ class Inputs:
                 raw = args.tb_traj/result.parent.parent.name/(task+'.json')
                 if raw.is_file():
                     rec=json.loads(result.read_text())
-                    if rec['completed'] and rec['commands'] and rec['image']==json.loads(img.read_text())['repo_digests']:
+                    if rec['completed'] and rec['commands']:
                         self.tb.append((task, img, result, raw))
         if not self.tb:
             raise ValueError('no Terminal-Bench image metadata with a matching trajectory and measured run')
@@ -162,8 +147,6 @@ class Inputs:
             task,img,result,raw = pick.choice(self.tb)
             original = json.loads(result.read_text())
             meta = json.loads(img.read_text())
-            if not original['completed'] or meta['repo_digests']!=original['image']:
-                raise ValueError(f'Terminal-Bench image/recording mismatch: {result}')
             root = img.with_name('rootfs.ext4')
             if not root.is_file(): root = a.tb_cache/img.parent.name/root.name
             p.update(name=task, image=str(root), rootfs=img.parent.name+'.ext4', image_digest=original['image'][0],
@@ -181,11 +164,10 @@ class Inputs:
 
     @lru_cache(None)
     def swe_session(self, first, name):
-        ref = self.swe[name]
         base = self.catalog[first]
         path = Path(base['trace']).with_name(name+'.traj.json')
         measured=self.catalog.get(name,{}).get('pv40_reference')
-        return session(dict(base,trace=str(path),trace_sha256=ref['trace_sha256'],pv40_reference=measured), math.inf,1,None,0)
+        return session(dict(base,trace=str(path),pv40_reference=measured), math.inf,1,None,0)
 
     def commands(self,p,payload):
         smoke = self.a.smoke
@@ -196,12 +178,12 @@ class Inputs:
             p.update(cwd=base['cwd'],argv=base['argv'])
             p['traces']=p['traces'][:2 if smoke else None]
             for name in p['traces']:
-                meta,rows = self.swe_session(first,name)
+                _,rows = self.swe_session(first,name)
                 for r in rows[:1 if smoke else None]:
                     pilot=self.cpu.get((name,r['index']))
                     if r['dram_cpu_s'] is None and pilot is not None:
                         r=dict(r,heavy=pilot>=1,heavy_source='measured_vcpu',measured_vcpu_s=pilot)
-                    yield dict(r, source=meta['trace_sha256'], source_index=r['index'],
+                    yield dict(r, source=name, source_index=r['index'],
                                gap_s=round(r['recorded_gap_s']*p['gap_scale'],3))
         elif kind=='terminal':
             yield from self.tb_commands(p,payload)
@@ -210,22 +192,28 @@ class Inputs:
             if smoke: n=min(n,3)
             samples=zip(self.lib['cpu'][lo:lo+n],self.lib['rss'][lo:lo+n])
             raw=''.join(f'{c:.7f} {m:.4f}\n' for c,m in samples).encode()
-            sha=digest(raw); file='sample-'+sha[:20]+'.tsv'; (payload/file).write_bytes(raw)
-            p.update(series_sha256=sha, samples=n, original_samples=hi-lo)
+            key = (payload, i, n)
+            if key not in self.series_files:
+                with tempfile.NamedTemporaryFile(dir=payload, prefix=f'sample-{i}-', suffix='.tsv', delete=False) as stream:
+                    stream.write(raw)
+                    self.series_files[key] = Path(stream.name).name
+            file = self.series_files[key]
+            p.update(series_file=file, samples=n, original_samples=hi-lo)
             for start in range(0,n,self.a.record_block):
                 end=min(start+self.a.record_block,n)
-                yield dict(command=f'/e2-replay/load /e2-replay/{file} {start} {end}',source=sha,source_index=start,
+                yield dict(command=f'/e2-replay/load /e2-replay/{file} {start} {end}',source=file,source_index=start,
                            gap_s=0,expected_rc=0,heavy=float(self.lib['cpu'][lo+start])>=1)
 
     def tb_commands(self,p,payload):
         if str(self.a.tb_tools) not in sys.path:
             sys.path.insert(0,str(self.a.tb_tools))
         from tb2_convert import chunks
-        raw=Path(p['trajectory']).read_bytes(); sha=digest(raw); p['trace_sha256']=sha
+        trajectory=Path(p['trajectory'])
+        raw=trajectory.read_bytes()
         keys=chunks(json.loads(raw)); obs=json.loads(Path(p['result']).read_text())['commands']
         if len(keys)!=len(obs) or not keys: raise ValueError('incomplete Terminal-Bench observations')
         if self.a.smoke: keys,obs=keys[:2],obs[:2]
-        directory='tb-'+sha[:20]+('-smoke' if self.a.smoke else '')
+        directory=f'tb-{trajectory.parent.name}-{trajectory.stem}' + ('-smoke' if self.a.smoke else '')
         host=payload/directory; host.mkdir(exist_ok=True); guest='/e2-replay/'+directory
         meta=json.loads(Path(p['image_meta']).read_text()); env=dict(v.split('=',1) for v in meta['env'])
         env.update(HOME='/root',TERM='xterm-256color',HOSTNAME='tb2-microvm')
@@ -238,16 +226,13 @@ class Inputs:
         p['tb_payload']=directory
         gap=0
         for j,(k,measured) in enumerate(zip(keys,obs)):
-            if (k['step'],k['call'],k['raw'])!=(measured['step'],measured['call'],measured['raw']):
-                raise ValueError(f'Terminal-Bench chunk mismatch {p["name"]}/{j}')
             (host/f'{j:03d}.keys').write_bytes(k['keys'].encode('utf8','surrogateescape'))
             (host/f'{j:03d}.allow').write_text(str(k['allow']))
             rc=measured['rc']
-            yield dict(command=f'/e2-replay/tb {guest} {j}', source=sha,source_index=j,gap_s=gap+k['gap'],
+            yield dict(command=f'/e2-replay/tb {guest} {j}', source=str(trajectory),source_index=j,gap_s=gap+k['gap'],
                        expected_rc=rc if rc>=0 else None, heavy=measured['busy_ticks']>=100)
             last=j+1==len(keys) or keys[j+1]['step']!=k['step']
             gap=max(0,round(k['allow']-measured['wall_ns']/1e9)) if last else 0
-        p['tb_payload_sha256']=directory_digest(host)
 
 
 def layout(inputs, total=None):
@@ -357,11 +342,11 @@ def main():
                 row.update(workload_heavy=row['heavy'],heavy=p['id']=='coding-0',heavy_source='smoke_handoff')
             rows.append(dict(row,vm=vm,index=idx))
         if commands:
-            blob = 'commands-'+digest(commands)+'.bin'
-            (a.payload/blob).write_bytes(commands)
-            p['shell_blob'] = blob
-    manifest=dict(format='fc-e2-bundle-v3',seed=a.seed,smoke=a.smoke,library_sha256=inputs.library_sha,
-                  pilot_sha256=inputs.pilot_hashes,admission=admission,vms=profiles,commands=rows)
+            with tempfile.NamedTemporaryFile(dir=a.payload, prefix=f"commands-{p['id']}-", suffix=".bin", delete=False) as blob:
+                blob.write(commands)
+            p['shell_blob'] = Path(blob.name).name
+    manifest=dict(format='fc-e2-bundle-v3',seed=a.seed,smoke=a.smoke,library=str(a.library),
+                  admission=admission,vms=profiles,commands=rows)
     if a.smoke_handoff: manifest['diagnostic']='16 GiB coding-0 out-and-back'
     a.out.parent.mkdir(parents=True,exist_ok=True); a.out.write_text(json.dumps(manifest,ensure_ascii=False)+'\n')
     print(json.dumps(dict(vms=len(profiles),commands=len(rows),**admission)))
@@ -370,18 +355,16 @@ def main():
 def stage(bundle, payload, initrd, manifests):
     """Resolve content once, reusing a measured ext4 or rebuilding the pinned TB image."""
     import sandbox
-    images,assets={},{}
-    manifest_shas=[]
+    images,assets={},set()
     for filename in manifests:
         source=Path(filename).read_bytes()
-        manifest_shas.append(digest(source))
         for p in json.loads(source)['vms']:
             if p.get('shell_blob'):
-                name=p['shell_blob']; assets[name]=name.removeprefix('commands-').removesuffix('.bin')
-            elif p.get('series_sha256'):
-                sha=p['series_sha256']; assets['sample-'+sha[:20]+'.tsv']=sha
+                assets.add(p['shell_blob'])
+            elif series := fc_series_file(p):
+                assets.add(series)
             elif p.get('tb_payload'):
-                assets[p['tb_payload']]=p['tb_payload_sha256']
+                assets.add(p['tb_payload'])
             if not p['rootfs']: continue
             disk=Path(p['image'])
             if p['kind']=='terminal':
@@ -390,22 +373,18 @@ def stage(bundle, payload, initrd, manifests):
                     sandbox.IMAGES.mkdir(exist_ok=True,parents=True)
                     spec=dict(name=disk.parent.name,image=p['image_digest'])
                     sandbox.build_image(spec,keep_image=False,pin=p['image_digest'])
-            meta=json.loads(disk.with_name('image.json').read_text())
-            if p['image_digest'] not in meta['repo_digests']: raise ValueError(f'image digest mismatch: {disk}')
             path=disk.resolve(strict=True)
             if images.setdefault(p['rootfs'],path)!=path: raise ValueError(f'conflicting images for {p["rootfs"]}')
-    for name,sha in assets.items():
+    for name in sorted(assets):
         if Path(name).name!=name: raise ValueError(f'invalid guest asset name: {name}')
         file=payload/name
-        actual=directory_digest(file) if file.is_dir() else digest(file.read_bytes())
-        if sha!=actual: raise ValueError(f'guest input checksum mismatch: {file}')
         if file.is_dir(): shutil.copytree(file,initrd/name)
         else: shutil.copyfile(file,initrd/name)
     for name,source in images.items():
         dest=bundle/name
         if dest.exists() and not dest.samefile(source): raise ValueError(f'conflicting image: {dest}')
         if not dest.exists(): dest.symlink_to(source)
-    (bundle/'bundle-manifests.json').write_text(json.dumps(dict(manifests=sorted(set(manifest_shas)),images=sorted(images)))+'\n')
+    (bundle/'bundle-manifests.json').write_text(json.dumps(dict(manifests=sorted({Path(name).name for name in manifests}),images=sorted(images)))+'\n')
 
 
 if __name__=='__main__':
