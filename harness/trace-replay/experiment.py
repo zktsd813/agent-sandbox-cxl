@@ -1680,6 +1680,9 @@ def fc_experiment(argv):
                 data=os.environ.get(prefix+'DATA_DEVICES',os.environ.get('E2_DATA_DEVICES','dax62.0')).split(',')
                 meta=os.environ.get(prefix+'EPT_DEVICES',os.environ.get('E2_EPT_DEVICES','dax63.0')).split(',')
                 argv.extend(['--data','/dev/'+data[0],'--ept',','.join('/dev/'+name for name in meta)])
+            for name in ('FC_E2_FULL_INVALIDATE', 'FC_E2_SYNC_RETIRE'):
+                if name in os.environ:
+                    argv.insert(1, name+'='+os.environ[name])
             argv = list(map(str,argv))
             if role=='B':
                 argv=['runuser','-u','ijkim','--','ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=10','bud04',

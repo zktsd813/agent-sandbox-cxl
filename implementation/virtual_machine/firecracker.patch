@@ -4496,7 +4496,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/e2_handoff.rs
-@@ -0,0 +1,666 @@
+@@ -0,0 +1,677 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! The sparse RAM file owns all guest and daemon aliases. Its slot table travels
 +//! in the VM's private metadata extent. The small semantic packet names the table.
@@ -4867,6 +4867,12 @@
 +    vmm.check_block_snapshot_preparation().map_err(invalid)?;
 +    if !devices_ok(&devices) {return Err(invalid("sparse export device contract"));}
 +    let vm=vmm.vm.as_kvm().unwrap();
++    // Complete every vCPU ioctl while this host still owns its RAM. Kernel
++    // PV writes from state access must precede the final dirty harvest and WB.
++    let state=MicrovmState {vm_info:VmInfo::from(&*vmm),device_states:devices,
++        vcpu_states:vm.save_vcpu_states_without_kick().map_err(invalid)?,
++        kvm_state:vm.kvm().save_state(),vm_state:vm.save_state().map_err(invalid)?};
++    times.mark("save_vcpu_state");
 +    vmm.device_manager.mark_virtio_queue_memory_dirty(vm.guest_memory());
 +    times.mark("device_drain");
 +    memop(REVOKE,0)?;
@@ -4910,10 +4916,6 @@
 +    maintain(&ept,false)?;
 +    times.mark("table_publish_ept_release");
 +    timing.mark("ept_release");
-+    let state=MicrovmState {vm_info:VmInfo::from(&*vmm),device_states:devices,
-+        vcpu_states:vm.save_vcpu_states_without_kick().map_err(invalid)?,
-+        kvm_state:vm.kvm().save_state(),vm_state:vm.save_state().map_err(invalid)?};
-+    times.mark("save_vcpu_state");
 +    let epoch=EPOCH.load(Ordering::Acquire).checked_add(1).ok_or_else(||invalid("epoch overflow"))?;
 +    publish_log(meta()?,epoch,pages,&changed)?;
 +    times.mark("publish_log");
@@ -4929,8 +4931,12 @@
 +    CONSUMED.store(epoch,Ordering::Release);
 +    EPOCH.store(epoch,Ordering::Release);
 +    times.mark("detach_publish");
-+    times.emit(epoch,"source","export");
 +    vmm.ept_retire_epoch=Some(epoch);
++    if std::env::var("FC_E2_SYNC_RETIRE").as_deref()==Ok("1") {
++        vmm.ept_retire(events)?;
++        times.mark("sync_retire");
++    }
++    times.emit(epoch,"source","export");
 +    *PHASE.lock().unwrap()=Phase::Idle;
 +    crate::logger::info_unrestricted!("E2_EXPORT_JSON {}",serde_json::json!({
 +        "epoch":epoch,"pause_request_ns":pause_request,"paused_ns":paused,"ept_root":root,"mapping_pages":mapping_pages,"node0_pages":slots[n].iter().filter(|s|**s!=NONE).count(),
@@ -4944,6 +4950,7 @@
 +    let mut times=Phases::new();
 +    *PREINV.lock().unwrap()=None;
 +    if vmm.worker_prepared.is_none() {return Err(invalid("pre-invalidation needs a standby receiver"));}
++    if std::env::var("FC_E2_FULL_INVALIDATE").as_deref()==Ok("1") {return Ok(());}
 +    let pages=number("FC_EPT_DATA_BYTES")? as usize/4096;
 +    // Any snapshot newer than what this host last saw; a standby that never
 +    // held the VM has epoch 0 and the first export is epoch 2.
@@ -4999,10 +5006,14 @@
 +    let vm=vmm.vm.as_kvm().unwrap();
 +    times.mark("deserialize_table");
 +    let last=CONSUMED.load(Ordering::Acquire);
-+    let mut changed=consume_log(meta()?,last,epoch,pages)?;
++    let full=std::env::var("FC_E2_FULL_INVALIDATE").as_deref()==Ok("1");
++    let mut changed=if full {vec![u64::MAX;pages.div_ceil(64)]}
++        else {consume_log(meta()?,last,epoch,pages)?};
 +    // Pages in the running snapshot were invalidated here before the stop;
 +    // only pages changed after it (or outside it) remain.
-+    if let Some((e,pre))=PREINV.lock().unwrap().take() && e==epoch && epoch==last.max(1)+1
++    if full {
++        *PREINV.lock().unwrap()=None;
++    } else if let Some((e,pre))=PREINV.lock().unwrap().take() && e==epoch && epoch==last.max(1)+1
 +        && let Some((le,late))=read_side(meta()?,epoch,SIDE_LATE,pages)? && le==epoch {
 +        for ((c,p),l) in changed.iter_mut().zip(&pre).zip(&late) { *c=(*c & !*p)|*l; }
 +    }
@@ -8332,7 +8343,7 @@
              // DumpCpuConfig cannot be performed on a running Vcpu.
              Ok(VcpuEvent::DumpCpuConfig) => {
                  self.response_sender
-@@ -355,6 +417,48 @@
+@@ -355,6 +417,52 @@
 
                  VcpuRunState::Paused
              }
@@ -8352,13 +8363,17 @@
 +            Ok(VcpuEvent::RestoreState(state)) => {
 +                let mut timing = crate::persist::RestoreTiming::new("worker_vcpu");
 +                let result = (|| {
-+                    // Finish a pending userspace IO exit without executing a guest instruction.
-+                    // Calling fd.run directly is deliberate: run_emulation skips immediate_exit.
-+                    self.kvm_vcpu.fd.set_kvm_immediate_exit(1);
-+                    match self.kvm_vcpu.fd.run() {
-+                        Err(err) if err.errno() == libc::EINTR => (),
-+                        Err(err) => return Err(VcpuError::FaultyKvmExit(format!("worker drain: {err}"))),
-+                        Ok(exit) => return Err(VcpuError::FaultyKvmExit(format!("worker drain: {exit:?}"))),
++                    // E2 workers drain userspace IO before acknowledging Pause.
++                    // Their incoming RAM is already installed here. Re-entering
++                    // KVM with the previous CPU state would use that RAM for any
++                    // remaining old instruction completion.
++                    if !crate::e2::enabled() || !crate::ept_adopt::retained() {
++                        self.kvm_vcpu.fd.set_kvm_immediate_exit(1);
++                        match self.kvm_vcpu.fd.run() {
++                            Err(err) if err.errno() == libc::EINTR => (),
++                            Err(err) => return Err(VcpuError::FaultyKvmExit(format!("worker drain: {err}"))),
++                            Ok(exit) => return Err(VcpuError::FaultyKvmExit(format!("worker drain: {exit:?}"))),
++                        }
 +                    }
 +                    timing.mark("complete_userspace_io");
 +                    // SAFETY: gettid takes no arguments and cannot invalidate Rust references.
@@ -8381,7 +8396,7 @@
              Ok(VcpuEvent::DumpCpuConfig) => {
                  self.kvm_vcpu
                      .dump_cpu_config()
-@@ -380,6 +484,27 @@
+@@ -380,6 +488,27 @@
          }
      }
 
@@ -8409,7 +8424,7 @@
      // Transition to the exited state and finish on command.
      // Note that this function isn't called when the guest asks for a CPU
      // reset via the i8042 controller on x86.
-@@ -530,7 +655,7 @@
+@@ -530,7 +659,7 @@
  }
 
  /// List of events that the Vcpu can receive.
@@ -8418,7 +8433,7 @@
  pub enum VcpuEvent {
      /// The vCPU thread will end when receiving this message.
      Finish,
-@@ -540,6 +665,12 @@
+@@ -540,6 +669,12 @@
      Resume,
      /// Event to save the state of a paused Vcpu.
      SaveState,
@@ -8431,7 +8446,7 @@
      /// Event to dump CPU configuration of a paused Vcpu.
      DumpCpuConfig,
  }
-@@ -558,6 +689,10 @@
+@@ -558,6 +693,10 @@
      Resumed,
      /// Vcpu state is saved.
      SavedState(Box<VcpuState>),
@@ -8442,7 +8457,7 @@
      /// Vcpu is in the state where CPU config is dumped.
      DumpedCpuConfig(Box<CpuConfiguration>),
  }
-@@ -570,6 +705,8 @@
+@@ -570,6 +709,8 @@
              Resumed => write!(f, "VcpuResponse::Resumed"),
              Exited(code) => write!(f, "VcpuResponse::Exited({:?})", code),
              SavedState(_) => write!(f, "VcpuResponse::SavedState"),
@@ -8451,7 +8466,7 @@
              Error(err) => write!(f, "VcpuResponse::Error({:?})", err),
              NotAllowed(reason) => write!(f, "VcpuResponse::NotAllowed({})", reason),
              DumpedCpuConfig(_) => write!(f, "VcpuResponse::DumpedCpuConfig"),
-@@ -580,6 +717,10 @@
+@@ -580,6 +721,10 @@
  /// Wrapper over Vcpu that hides the underlying interactions with the Vcpu thread.
  #[derive(Debug)]
  pub struct VcpuHandle {
@@ -8462,7 +8477,7 @@
      event_sender: Sender<VcpuEvent>,
      response_receiver: Receiver<VcpuResponse>,
      /// VcpuFd
-@@ -608,6 +749,10 @@
+@@ -608,6 +753,10 @@
          vcpu_thread: thread::JoinHandle<()>,
      ) -> Self {
          Self {
@@ -8473,7 +8488,7 @@
              event_sender,
              response_receiver,
              vcpu_fd,
-@@ -636,6 +781,25 @@
+@@ -636,6 +785,25 @@
          Ok(())
      }
 
@@ -8499,7 +8514,7 @@
      /// Returns a reference to the [`Received`] from which the vcpu's responses can be read.
      pub fn response_receiver(&self) -> &Receiver<VcpuResponse> {
          &self.response_receiver
-@@ -841,11 +1005,12 @@
+@@ -841,11 +1009,12 @@
              use crate::VcpuResponse::*;
              // Guard match with no wildcard to make sure we catch new enum variants.
              match self {
