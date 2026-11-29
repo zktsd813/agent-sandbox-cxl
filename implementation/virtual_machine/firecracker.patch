@@ -4699,7 +4699,7 @@
 +pub(crate) fn verify_running_owner(vm:&KvmVm) -> io::Result<()> {
 +    owner()?;
 +    let pending=PENDING.lock().unwrap();
-+    if !pending.is_empty() {return Err(invalid("sparse promotion still pending"));}
++    if !pending.is_empty() && crate::ept_tier::bg_enabled() {return Err(invalid("sparse promotion still pending"));} // else residual homes stay on CXL
 +    check_local(vm,&pending,"after_guest_work")
 +}
 +pub(crate) fn owner() -> io::Result<()> {
