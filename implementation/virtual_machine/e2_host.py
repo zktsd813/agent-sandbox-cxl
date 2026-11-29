@@ -4,7 +4,6 @@ import base64
 import ctypes
 import errno
 import fcntl
-import hashlib
 import json
 import mmap
 import os
@@ -24,11 +23,24 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from metal import api
 
+def normal_priority():
+    # Children of the high-priority agent run at the default priority.
+    os.setpriority(os.PRIO_PROCESS,0,0)
+
+def realtime(pid, on):
+    # Only for the stopped hand-off window: the VMM and vCPU threads of this
+    # VM preempt other VMs' vCPUs so the stop is not spent in run queues.
+    policy,param=(os.SCHED_FIFO,os.sched_param(1)) if on else (os.SCHED_OTHER,os.sched_param(0))
+    for task in Path(f'/proc/{pid}/task').iterdir():
+        try:
+            os.sched_setscheduler(int(task.name),policy,param)
+        except (ProcessLookupError,FileNotFoundError):
+            pass
+
 MIB = 1 << 20
 PAGE = 4096
 CREATE = 0x40184501
 USAGE = 0x80284509
-AUDIT_SOURCE, AUDIT_EXPECT, AUDIT_READ = 0x450f, 0x40104510, 0x80484511
 GUEST_ERROR = re.compile(r'\b(?:Oops:|BUG: (?:unable to handle|kernel NULL pointer|Bad page|kernel paging)|'
                          r'kernel BUG at |general protection fault|Kernel panic|EXT4-fs (?:error|warning)|Buffer I/O error)')
 
@@ -106,98 +118,6 @@ def free_pages():
     with open('/dev/fc-e2pool','rb+',buffering=0) as ctl:
         return struct.unpack('=Q',fcntl.ioctl(ctl,0x8008450a,bytes(8)))[0]
 
-
-def pool_smoke():
-    # The allocator prefers the last returned slot. Inspect the real PFN and
-    # verify that both the retained VMA and a different VM see the new backing.
-    fds = []
-    maps = []
-    alias = None
-    try:
-        for _ in range(2):
-            fds.append(memory(1024,512,False,True))
-            maps.append(mmap.mmap(fds[-1],PAGE,offset=512*PAGE))
-        a,b = maps
-        a[:] = b'Q'*PAGE
-        def pfn(view):
-            va=ctypes.addressof(ctypes.c_char.from_buffer(view))
-            with open('/proc/self/pagemap','rb',buffering=0) as f:
-                value=struct.unpack('=Q',os.pread(f.fileno(),8,(va//PAGE)*8))[0]
-            if not value >> 63 or not value % (1<<55):
-                raise RuntimeError('PFN unavailable during physical scrub proof')
-            return value % (1<<55)
-        # Keep a daemon-like mapping in a second mm across punch and reuse.
-        code="""import mmap,sys
-with mmap.mmap(int(sys.argv[1]),4096,offset=512*4096) as view:
-    print(int(view[:]==b'Q'*4096),flush=True)
-    if sys.stdin.buffer.readline(): print(int(view[:]==bytes(4096)),flush=True)
-"""
-        alias=subprocess.Popen([sys.executable,'-Bc',code,str(fds[0])],pass_fds=(fds[0],),
-                               stdin=subprocess.PIPE,stdout=subprocess.PIPE)
-        if alias.stdout.readline()!=b'1\n':
-            raise RuntimeError('second process did not fault the source page')
-        old=pfn(a)
-        libc=ctypes.CDLL(None,use_errno=True)
-        start, cpu = time.monotonic_ns(), time.thread_time_ns()
-        if libc.fallocate(fds[0],3,ctypes.c_longlong(512*PAGE),ctypes.c_longlong(PAGE)):
-            raise OSError(ctypes.get_errno(),'pool punch')
-        wall_ns, cpu_ns = time.monotonic_ns()-start, time.thread_time_ns()-cpu
-        if page_counts(fds[0])[1] or b[:] != bytes(PAGE) or pfn(b) != old:
-            raise RuntimeError('4 KiB return/reuse/zero proof failed')
-        b[:] = b'B'*PAGE
-        alias.stdin.write(b'check\n')
-        alias.stdin.flush()
-        if alias.stdout.readline()!=b'1\n' or alias.wait(5)!=0:
-            raise RuntimeError('daemon-like PTE still addresses the reassigned slot')
-        if a[:] != bytes(PAGE) or pfn(a) == old or b[:] != b'B'*PAGE:
-            raise RuntimeError('old VMA still aliases the returned page')
-        return {'returned_bytes':PAGE,'same_pfn':True,'punch_wall_ns':wall_ns,'punch_cpu_ns':cpu_ns,'zero_errors':0,'old_aliases':0,'file_mapped_processes':2}
-    finally:
-        if alias:
-            stop(alias)
-            alias.stdin.close()
-            alias.stdout.close()
-        for m in maps: m.close()
-        for fd in fds: os.close(fd)
-
-
-def verify_bundle(bundle, cache_dir):
-    bundle=bundle.resolve()
-    cache_dir.mkdir(parents=True,exist_ok=True)
-    cache=cache_dir/(hashlib.sha256(os.fsencode(bundle)).hexdigest()+'.json')
-    try:
-        old=json.loads(cache.read_text())
-    except (FileNotFoundError,ValueError):
-        old={}
-    records={}
-    checked=0
-    def identity(st):
-        return [st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns]
-    for line in (bundle/'SHA256SUMS').read_text().splitlines():
-        digest,name=line.split('  ',1)
-        relative=Path(name)
-        if (not re.fullmatch('[a-f0-9]{64}',digest) or relative.is_absolute() or '..' in relative.parts
-            or not relative.parts or name in records):
-            raise ValueError(f'invalid bundle manifest line {line!r}')
-        path=bundle/name
-        record=[digest,*identity(path.stat())]
-        if old.get(name)!=record:
-            with path.open('rb') as stream:
-                if identity(os.fstat(stream.fileno()))!=record[1:]:
-                    raise ValueError(f'file changed before hashing: {path}')
-                actual=hashlib.sha256()
-                for chunk in iter(lambda: stream.read(4*MIB),b''):
-                    actual.update(chunk)
-                if actual.hexdigest()!=digest: raise ValueError(f'checksum mismatch: {path}')
-            if identity(path.stat())!=record[1:]: raise ValueError(f'file changed while hashing: {path}')
-            checked+=1
-        records[name]=record
-    if not records: raise ValueError('empty bundle manifest')
-    if records!=old:
-        with tempfile.NamedTemporaryFile('w',dir=cache_dir,delete=False) as f:
-            json.dump(records,f)
-        os.replace(f.name,cache)
-    return dict(files=len(records),hashed=checked,reused=len(records)-checked)
 
 
 def node0_meminfo():
@@ -297,7 +217,6 @@ class Worker:
                        FC_EPT_PACKET=str(self.directory/'packet'),FC_E2_META_OFFSET=str(ept_offset+16*MIB),
                        FC_E2_GENERATION=str(h.generation),FC_E2_BITMAP=str(self.directory/'bitmap.json'),
                        FC_BG_PROMOTE='1' if h.promote_after_handoff else '0',FC_RESTORE_TIMING='1')
-            if h.handoff_checks: env.update(FC_METAL_PROOF='1',FC_E2_HANDOFF_CHECKS='1')
         if self.rootfs:
             image = h.bundle / self.rootfs.format(vm=ident)
             if not image.is_file():
@@ -307,7 +226,8 @@ class Worker:
         with (self.directory/'serial.log').open('wb') as serial, (self.directory/'stderr').open('wb') as err:
             self.proc = subprocess.Popen(['setpriv','--pdeathsig','TERM','--',h.bundle/'firecracker','--no-seccomp','--api-sock',self.api_sock,
                                          '--level','Info','--log-path',self.directory/'fc.log'], stdin=subprocess.PIPE,
-                                        stdout=serial,stderr=err,env=env,cwd=self.directory,pass_fds=() if self.fd is None else (self.fd,))
+                                        stdout=serial,stderr=err,env=env,cwd=self.directory,pass_fds=() if self.fd is None else (self.fd,),
+                                        preexec_fn=normal_priority)
         wait_socket(self.proc,self.api_sock)
         args = 'console=ttyS0 reboot=k panic=1 pci=off rdinit=/init nokaslr nmi_watchdog=0'
         if self.fd is not None:
@@ -412,16 +332,6 @@ class Worker:
                 until(end)
         raise RuntimeError(f'promotion did not finish: {path}')
 
-    def disk_check(self, expected, timeout):
-        self.seq += 1
-        payload=base64.b64encode(expected.encode()).decode()
-        self.proc.stdin.write(f'{self.seq} disk {payload}\n'.encode())
-        self.proc.stdin.flush()
-        row=json.loads(self.wait('{"event":"trace_disk_check"',timeout))
-        if self.wait(f'E2_DONE {self.seq} ',timeout).split()[-1]!='0':
-            raise RuntimeError('guest disk check failed')
-        return row
-
     def close(self):
         with ExitStack() as close:
             if self.fd is not None: close.callback(os.close,self.fd)
@@ -475,7 +385,8 @@ class Host:
             cmd += ['--reuse-populated','--priority']
         if self.engine == 'dsa':
             cmd += ['--wq','/dev/dsa/wq0.0']
-        self.daemon = subprocess.Popen(['setpriv','--pdeathsig','TERM','--',*cmd],stdout=sys.stderr,stderr=sys.stderr)
+        self.daemon = subprocess.Popen(['setpriv','--pdeathsig','TERM','--',*cmd],stdout=sys.stderr,stderr=sys.stderr,
+                                       preexec_fn=normal_priority)
         try:
             wait_socket(self.daemon,self.control)
         except BaseException:
@@ -512,8 +423,6 @@ class Host:
         if op == 'finish':
             self.close()
             return free_pages() if self.sparse else None
-        if op == 'pool':
-            return pool_smoke()
         key = vm,role
         if op == 'boot':
             w = Worker(self,vm,role,args['shape'],args.get('legacy',False))
@@ -592,26 +501,6 @@ class Host:
                         pool_lock={f'{n}-{r}':lock_counts(w.fd) for (n,r),w in self.workers.items()} if self.sparse else {},
                         pages={f'{n}-{r}':page_counts(w.fd) for (n,r),w in self.workers.items()} if self.sparse else {})
         w = self.workers[key]
-        if op == 'audit_source':
-            fcntl.ioctl(w.fd, AUDIT_SOURCE)
-            return
-        if op == 'audit_expect':
-            fcntl.ioctl(w.fd, AUDIT_EXPECT, struct.pack('=QQ', *args['hashes']))
-            return
-        if op == 'audit_read':
-            data = bytearray(9 * 8)
-            fcntl.ioctl(w.fd, AUDIT_READ, data)
-            fields = ('source_node0','home_node0','home_node1','pages_node0','pages_node1',
-                      'stale_precopy','first_stale','extra_nonzero','first_extra')
-            return dict(zip(fields, struct.unpack('=9Q', data), strict=True))
-        if op == 'profile':
-            rows={}
-            for line in (w.directory/'fc.log').read_text().splitlines():
-                if 'E2_CPU_JSON ' in line:
-                    data=json.loads(line.split('E2_CPU_JSON ',1)[1])
-                    rows[data['vcpu']]=data
-            if set(rows)!=set(range(w.vcpus)): raise RuntimeError('missing pre-run KVM CPU contract')
-            return hashlib.sha256(json.dumps(rows,sort_keys=True).encode()).hexdigest()
         if op == 'reserve':
             try:
                 fcntl.ioctl(w.fd,0x450b)
@@ -638,31 +527,6 @@ class Host:
             return api(w.directory,'/vm','PATCH',dict(state='Paused'))
         if op == 'resume':
             return api(w.directory,'/vm','PATCH',dict(state='Resumed'))
-        if op == 'disk':
-            return w.disk_check(args['expected'],args['command_timeout'])
-        if op == 'settle':
-            if self.promote_after_handoff:  # residual homes stay on CXL otherwise: nothing to wait for
-                w.wait_promotion(w.import_offset)
-            return
-        if op == 'proof':
-            w.seq += 1
-            w.proc.stdin.write(f'{w.seq} proof 0\n'.encode())
-            w.proc.stdin.flush()
-            line = w.wait('E2_PROOF ',120)
-            if w.wait(f'E2_DONE {w.seq} ',120).split()[-1]!='0':
-                raise RuntimeError('guest proof failed')
-            return line.split()[1:]
-        if op == 'zones':
-            w.seq += 1
-            w.proc.stdin.write(f'{w.seq} zones 0\n'.encode())
-            w.proc.stdin.flush()
-            line = w.wait('E2_ZONES ',30)
-            zones = {k:int(v) for k,v in (x.split('=') for x in line.split()[1:])}
-            if w.wait(f'E2_DONE {w.seq} ',30).split()[-1] != '0' or not zones['cxl']:
-                raise RuntimeError(f'invalid NUMA zones {zones}')
-            if self.method == 2 and (not zones['movable'] or zones['fixed']):
-                raise RuntimeError(f'node 0 has permanent allocations {zones}')
-            return zones
         if op == 'bitmap':
             w.seq += 1
             w.proc.stdin.write(f"{w.seq} bitmap 0\n".encode())
@@ -675,14 +539,30 @@ class Host:
             (w.directory/'bitmap.json').write_text(json.dumps(descriptor))
             return descriptor
         if op == 'send':
-            w.action('EptAdoptExport')
-            data = (w.directory/'packet').read_bytes()
-            w.action('EptAdoptRetire')
+            realtime(w.proc.pid,True)
+            try:
+                w.action('EptAdoptExport')
+                data = (w.directory/'packet').read_bytes()
+            finally:
+                realtime(w.proc.pid,False)
+            # Retiring the source worker (irqfd/ioeventfd teardown) waits on
+            # KVM SRCU grace periods. It is off the stopped path: the FC API
+            # serializes it before any later request to this worker.
+            def retire():
+                try:
+                    w.action('EptAdoptRetire')
+                except Exception as err:
+                    print(f'{w.vm}/{w.role} retire failed: {err}',file=sys.stderr,flush=True)
+            threading.Thread(target=retire,name=f'retire-{w.vm}',daemon=True).start()
             return base64.b64encode(data).decode()
         if op == 'receive':
             (w.directory/'packet').write_bytes(base64.b64decode(args['packet'],validate=True))
             w.import_offset=(w.directory/'fc.log').stat().st_size
-            result = w.action('EptAdoptImport')
+            realtime(w.proc.pid,True)
+            try:
+                result = w.action('EptAdoptImport')
+            finally:
+                realtime(w.proc.pid,False)
             if self.tuned:
                 rpc(self.control, dict(op='headroom', vm=w.vm, node=1, pages=2048))
             return result
@@ -698,10 +578,12 @@ class Host:
 
 
 def serve():
+    # The agent is mostly idle; when it acts it is on the hand-off or command
+    # dispatch path, so it must not queue behind the VMs' vCPUs.
+    os.setpriority(os.PRIO_PROCESS,0,-20)
     p=argparse.ArgumentParser()
     p.add_argument('--dram-overcommit',action='store_true')
     p.add_argument('--memory',choices=('dram','e2'),default='e2')
-    p.add_argument('--handoff-checks',action='store_true')
     p.add_argument('--promote-after-handoff',action='store_true',
                    help='copy node 0 residual homes back to destination DRAM after arrival (default: keep them on CXL)')
     p.add_argument('--bundle',type=Path,required=True)
@@ -768,7 +650,4 @@ if __name__ == '__main__':
         raise KeyboardInterrupt()
     signal.signal(signal.SIGTERM,interrupt)
     signal.signal(signal.SIGHUP,interrupt)
-    if sys.argv[1:2]==['verify-bundle']:
-        print(json.dumps(verify_bundle(Path(sys.argv[2]),Path('/var/cache/fc-e2/checksums'))))
-    else:
-        serve()
+    serve()

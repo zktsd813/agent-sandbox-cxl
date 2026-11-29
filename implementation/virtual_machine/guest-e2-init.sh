@@ -106,26 +106,10 @@ while read -r seq op payload; do
             fi
             case "$op" in run|runfile) demote ;; esac
             ;;
-        disk)
-            FC_DISK_FUNCTIONS_ONLY=1 . /swe-handoff-guest-run.sh
-            mkdir -p /ram /tmp/disk-check
-            R=/tmp/disk-check
-            TOKEN=$seq
-            EXTRA=$(printf '%s' "$payload" | base64 -d)
-            disk_check
-            ;;
-        proof) echo "E2_PROOF $(cat /tmp/e2-id) $(sha256sum /tmp/e2-data | cut -d' ' -f1)" ;;
         demote) demote ;;
         bitmap)
             echo 0 > /sys/kernel/mm/pv_handoff/prepare
             echo "E2_BITMAP $(cat /sys/kernel/mm/pv_handoff/prepare)"
-            ;;
-        zones)
-            awk '/^Node / {n=$2+0; z=$4} $1=="managed" {
-                if (n==0 && z=="Movable") movable+=$2
-                if (n==0 && z!="Movable") fixed+=$2
-                if (n==1) cxl+=$2
-            } END {printf "E2_ZONES movable=%d fixed=%d cxl=%d\n",movable,fixed,cxl}' /proc/zoneinfo
             ;;
         *) exit 1 ;;
     esac

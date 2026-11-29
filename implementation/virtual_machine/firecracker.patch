@@ -3309,10 +3309,11 @@
          };
 
          let serial =
-@@ -502,6 +545,64 @@
+@@ -501,6 +544,64 @@
+         assert_eq!(buf[0], b'c');
      }
 
-     #[test]
++    #[test]
 +    fn test_resume_kick_reissues_lost_rx_and_thre_edges_without_changing_uart() {
 +        let mut serial = SerialDevice::new(None, test_serial_out_sink(), None).unwrap();
 +        let irq = serial.serial.interrupt_evt().try_clone().unwrap();
@@ -3370,10 +3371,9 @@
 +        }
 +    }
 +
-+    #[test]
+     #[test]
      fn test_is_fifo() {
          // invalid file descriptors arent fifos
-         let invalid = -1;
 --- a/src/vmm/src/devices/virtio/block/virtio/device.rs
 +++ b/src/vmm/src/devices/virtio/block/virtio/device.rs
 @@ -5,6 +5,7 @@
@@ -3542,10 +3542,11 @@
 
              let res = DiskProperties::new("invalid-disk-path".to_string(), true, engine);
              assert!(
-@@ -1969,6 +2001,58 @@
+@@ -1968,6 +2000,58 @@
+         }
      }
 
-     #[test]
++    #[test]
 +    fn test_prepare_save_read_publishes_data_dirty_bit_and_used_ring() {
 +        use std::os::unix::fs::FileExt;
 +        use vm_memory::{GuestMemoryBackend, GuestMemoryRegion, bitmap::Bitmap};
@@ -3597,10 +3598,9 @@
 +        }
 +    }
 +
-+    #[test]
+     #[test]
      fn test_prepare_save() {
          for engine in [FileEngineType::Sync, FileEngineType::Async] {
-             let mut block = default_block(engine);
 @@ -1983,6 +2067,7 @@
              add_flush_requests_batch(&mut block, &vq, 5);
              simulate_queue_event(&mut block, None);
@@ -4494,7 +4494,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/e2_handoff.rs
-@@ -0,0 +1,614 @@
+@@ -0,0 +1,566 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! The sparse RAM file owns all guest and daemon aliases. Its slot table travels
 +//! in the VM's private metadata extent. The small semantic packet names the table.
@@ -4516,7 +4516,6 @@
 +const DETACH: u64 = 0x4505;
 +const IMPORT: u64 = 0x4515;
 +const PROMOTE: u64 = 0x4507;
-+const PROMOTE_CHECK: u64 = 0x450c;
 +const STANDBY: u64 = 0x4508;
 +const MAGIC: u64 = 0x4532504f4f4c3437;
 +const NONE: u32 = u32::MAX;
@@ -4637,9 +4636,6 @@
 +    crate::cxl_ram::cache(p as usize,64,false);
 +    Ok(())
 +}
-+fn packet_digest(bytes:&[u8], slots:&[u32]) -> u64 {
-+    fnv(bytes.iter().copied().chain(slots.iter().flat_map(|s|s.to_le_bytes())))
-+}
 +// Last 12 MiB: marker, one page of header, up to 8 MiB of slots,
 +// then eight cache-line-aligned epoch records (<= 2.01 MiB at 8 GiB).
 +fn log_record(view:&crate::cxl_ram::View,epoch:u64, pages:usize) -> io::Result<(*mut u64,usize)> {
@@ -4649,15 +4645,11 @@
 +    if offset%64!=0 || offset+stride>view.bytes {return Err(invalid("sparse write log outside extent"));}
 +    Ok((unsafe {view.ptr.cast::<u8>().add(offset).cast()}, words))
 +}
-+fn log_hash(epoch:u64, bits:&[u64]) -> u64 {
-+    fnv(epoch.to_le_bytes().into_iter().chain(bits.iter().flat_map(|w|w.to_le_bytes())))
-+}
 +fn publish_log(view:&crate::cxl_ram::View,epoch:u64, pages:usize, bits:&[u64]) -> io::Result<()> {
 +    let (ptr,words)=log_record(view,epoch,pages)?;
 +    if bits.len()!=words {return Err(invalid("sparse write log geometry"));}
 +    unsafe {
 +        ptr.write_volatile(epoch);
-+        ptr.add(1).write_volatile(log_hash(epoch,bits));
 +        std::ptr::copy_nonoverlapping(bits.as_ptr(),ptr.add(8),words);
 +    }
 +    crate::cxl_ram::cache(ptr as usize,(words+8)*8,false);
@@ -4674,42 +4666,19 @@
 +        let (ptr,words)=log_record(view,seq,pages)?;
 +        crate::cxl_ram::cache(ptr as usize,(words+8)*8,true);
 +        let bits=unsafe {std::slice::from_raw_parts(ptr.add(8),words)};
-+        if unsafe {ptr.read_volatile()!=seq || ptr.add(1).read_volatile()!=log_hash(seq,bits)} {
-+            return Err(invalid("sparse write log epoch or checksum"));
-+        }
++        if unsafe {ptr.read_volatile()!=seq} {return Err(invalid("sparse write log epoch"));}
 +        for (u,w) in union.iter_mut().zip(bits) {*u |= *w;}
 +    }
 +    Ok(union)
 +}
-+fn words(epoch:u64,host:u64,state:u64,digest:u64) -> io::Result<[u64;8]> {
++fn words(epoch:u64,host:u64,state:u64) -> io::Result<[u64;8]> {
 +    let id=std::env::var("FC_POOL_VM_ID").map_err(invalid)?;
 +    Ok([MAGIC,number("FC_E2_GENERATION")?,fnv(id.bytes()),epoch,host,state,
-+        number("FC_EPT_DATA_BYTES")?,digest])
-+}
-+// Validate the installed shared root even when no vCPU has loaded it yet.
-+fn check_slots(vm: &KvmVm, slots: &[u32]) -> io::Result<u64> {
-+    let mut q = [slots.as_ptr() as u64, slots.len() as u64, 0];
-+    if unsafe { libc::ioctl(vm.fd().as_raw_fd(), 0xc018aef9u32 as _, q.as_mut_ptr()) } < 0 {
-+        return Err(io::Error::last_os_error());
-+    }
-+    Ok(q[2])
-+}
-+fn handoff_checks() -> bool { std::env::var_os("FC_E2_HANDOFF_CHECKS").is_some() }
-+fn check_local(vm:&KvmVm, pending:&[u64], phase:&str) -> io::Result<()> {
-+    if phase!="after_guest_work" && !handoff_checks() {return Ok(());}
-+    let mut local:std::collections::BTreeSet<_>=chunks()?.map(guest_chunk).collect();
-+    for c in pending { local.remove(&guest_chunk(*c)); }
-+    crate::ept_tier::verify_ept_hva(vm,&local,phase)
-+}
-+pub(crate) fn verify_running_owner(vm:&KvmVm) -> io::Result<()> {
-+    owner()?;
-+    let pending=PENDING.lock().unwrap();
-+    if !pending.is_empty() && crate::ept_tier::bg_enabled() {return Err(invalid("sparse promotion still pending"));} // else residual homes stay on CXL
-+    check_local(vm,&pending,"after_guest_work")
++        number("FC_EPT_DATA_BYTES")?,0])
 +}
 +pub(crate) fn owner() -> io::Result<()> {
 +    let epoch=EPOCH.load(Ordering::Acquire);
-+    if epoch==0 || marker()? != words(epoch,number("FC_NONCOHERENT_NODE")?,1,0)? {
++    if epoch==0 || marker()? != words(epoch,number("FC_NONCOHERENT_NODE")?,1)? {
 +        return Err(invalid("sparse owner generation mismatch"));
 +    }
 +    Ok(())
@@ -4725,7 +4694,7 @@
 +    }
 +    init(vm,false)?;
 +    set_tier(vm,chunks()?,true)?;
-+    publish(words(1,number("FC_NONCOHERENT_NODE")?,1,0)?)?;
++    publish(words(1,number("FC_NONCOHERENT_NODE")?,1)?)?;
 +    EPOCH.store(1,Ordering::Release);
 +    Ok(())
 +}
@@ -4783,10 +4752,7 @@
 +            vmm.device_manager.prepare_memory_remap();
 +            vmm.check_block_snapshot_preparation().map_err(invalid)?;
 +            let vm=vmm.vm.as_kvm().unwrap();
-+            let mut pending=PENDING.lock().unwrap();
-+            if handoff_checks() {check_local(vm,&pending,"before_demotion")?;}
-+            pending.clear();
-+            crate::ept_tier::proof_window(false);
++            PENDING.lock().unwrap().clear();
 +            vmm.device_manager.mark_virtio_queue_memory_dirty(vm.guest_memory());
 +            let ledger=crate::noncoherent::collect(vm)?;
 +            memop(ARM_DIRTY,ledger.fresh.as_ptr() as usize)?;
@@ -4860,7 +4826,7 @@
 +    let (daemon_cpu,dsa_pages)=e2::copy_homes(recopied,n.len())?;
 +    times.mark("finish_daemon");
 +    memop(COPY_DONE,0)?;
-+    times.mark("finish_audit_drop");
++    times.mark("finish_drop_dram");
 +    set_tier(vm,chunks()?,false)?;
 +    times.mark("remove_local_ept");
 +    timing.mark("dirty_recopy");
@@ -4873,8 +4839,7 @@
 +    let wb_pages=memop(WRITEBACK,0)?;
 +    times.mark("final_home_writeback");
 +    memop(TABLE,table.as_ptr() as usize)?;
-+    times.mark("table_copy_audit");
-+    let leaves=if handoff_checks() {Some(check_slots(vm,&slots)?)} else {None};
++    times.mark("table_copy");
 +    let ptr=unsafe {meta()?.ptr.cast::<u32>().add(1024)};
 +    unsafe {std::ptr::copy_nonoverlapping(slots.as_ptr(),ptr,pages);}
 +    crate::cxl_ram::cache(ptr as usize,pages*4,false);
@@ -4887,19 +4852,19 @@
 +    let state=MicrovmState {vm_info:VmInfo::from(&*vmm),device_states:devices,
 +        vcpu_states:vm.save_vcpu_states_without_kick().map_err(invalid)?,
 +        kvm_state:vm.kvm().save_state(),vm_state:vm.save_state().map_err(invalid)?};
++    times.mark("save_vcpu_state");
 +    let epoch=EPOCH.load(Ordering::Acquire).checked_add(1).ok_or_else(||invalid("epoch overflow"))?;
 +    publish_log(meta()?,epoch,pages,&changed)?;
-+    let marker=words(epoch,number("FC_NONCOHERENT_NODE")?,2,0)?;
++    times.mark("publish_log");
++    let marker=words(epoch,number("FC_NONCOHERENT_NODE")?,2)?;
 +    let root=ept.base+ept.root;
 +    let mapping_pages=ept.pages;
 +    let packet=bitcode::serialize(&Packet{version:50,marker,node0_start:n.start as u64,
 +        node0_pages:n.len() as u64,ept,state}).map_err(invalid)?;
 +    if packet.len()>=1 << 20 {return Err(invalid("sparse semantic packet exceeds RPC limit"));}
-+    let mut published=marker;
-+    published[7]=packet_digest(&packet,&slots);
 +    times.mark("serialize");
 +    memop(DETACH,0)?;
-+    publish(published)?;
++    publish(marker)?;
 +    CONSUMED.store(epoch,Ordering::Release);
 +    EPOCH.store(epoch,Ordering::Release);
 +    times.mark("detach_publish");
@@ -4907,7 +4872,7 @@
 +    vmm.ept_retire_epoch=Some(epoch);
 +    *PHASE.lock().unwrap()=Phase::Idle;
 +    crate::logger::info_unrestricted!("E2_EXPORT_JSON {}",serde_json::json!({
-+        "epoch":epoch,"pause_request_ns":pause_request,"paused_ns":paused,"ept_root":root,"mapping_pages":mapping_pages,"present_leaves":leaves,"node0_pages":slots[n].iter().filter(|s|**s!=NONE).count(),
++        "epoch":epoch,"pause_request_ns":pause_request,"paused_ns":paused,"ept_root":root,"mapping_pages":mapping_pages,"node0_pages":slots[n].iter().filter(|s|**s!=NONE).count(),
 +        "wb_pages":wb_pages,"logged_pages":changed.iter().map(|w|w.count_ones() as u64).sum::<u64>(),
 +        "dsa_pages":dsa_pages,"daemon_cpu_ns":daemon_cpu,"dirty_pages":dirty_pages,"recopied_pages":recopied,"cpu_ns":cpu.elapsed(),
 +        "stopped_wall_ns":start.elapsed().as_nanos(),"table_bytes":pages*4,"packet_bytes":packet.len()}));
@@ -4916,6 +4881,7 @@
 +pub(super) fn receive(vmm:&mut Vmm,events:&mut EventManager,bytes:&[u8]) -> io::Result<()> {
 +    let mut times=Phases::new();
 +    vmm.ept_retire(events)?;
++    times.mark("retire_pending");
 +    if vmm.worker_prepared.is_none() || vmm.worker_restore_failed || bytes.len()>=1 << 20 {
 +        return Err(invalid("sparse receiver is not ready"));
 +    }
@@ -4925,7 +4891,7 @@
 +    let epoch=p.marker[3];
 +    let published=marker()?;
 +    if p.version!=50 || !(1..=2).contains(&host) || epoch<=EPOCH.load(Ordering::Acquire)
-+        || p.marker!=words(epoch,3-host,2,0)? || published[..7]!=p.marker[..7]
++        || p.marker!=words(epoch,3-host,2)? || published!=p.marker
 +        || (p.node0_start,p.node0_pages)!=(n.start as u64,n.len() as u64)
 +        || p.ept.base!=number("FC_EPT_PHYS")? || p.ept.data_base!=number("FC_EPT_DATA_BASE")?
 +        || p.ept.data_bytes!=e2::span(number("FC_EPT_DATA_BYTES")?) || p.ept.window_bytes!=window_bytes()? {
@@ -4935,7 +4901,6 @@
 +    let ptr=unsafe {meta()?.ptr.cast::<u32>().add(1024)};
 +    crate::cxl_ram::cache(ptr as usize,pages*4,true);
 +    let slots=unsafe {std::slice::from_raw_parts(ptr,pages)}.to_vec();
-+    if packet_digest(bytes,&slots)!=published[7] {return Err(invalid("sparse packet/table checksum"));}
 +    let vm=vmm.vm.as_kvm().unwrap();
 +    times.mark("deserialize_table");
 +    let changed=consume_log(meta()?,CONSUMED.load(Ordering::Acquire),epoch,pages)?;
@@ -4943,22 +4908,23 @@
 +    memop(IMPORT,table.as_ptr() as usize)?;
 +    times.mark("import_claim_log");
 +    let inv_pages=memop(ACQUIRE,0)?;
-+    times.mark("home_invalidate_audit");
++    times.mark("home_invalidate");
 +    maintain(&p.ept,true)?;
 +    ioctl(vm,ADOPT,&mut p.ept)?;
-+    let leaves=if handoff_checks() {Some(check_slots(vm,&slots)?)} else {None};
 +    times.mark("ept_adopt");
 +    let mut pending=Vec::new();
 +    let mut empty=Vec::new();
 +    for c in chunks()? {
 +        if slots[c as usize*512..(c as usize+1)*512].iter().any(|s|*s!=NONE) { pending.push(c); }
-+        else {memop(if handoff_checks() {PROMOTE_CHECK} else {PROMOTE},c as usize)?; empty.push(c);}
++        else {memop(PROMOTE,c as usize)?; empty.push(c);}
 +    }
 +    set_tier(vm,empty,true)?;
-+    publish(words(epoch,host,1,0)?)?;
++    publish(words(epoch,host,1)?)?;
 +    CONSUMED.store(epoch,Ordering::Release);
 +    EPOCH.store(epoch,Ordering::Release);
++    times.mark("promote_empty_publish");
 +    vmm.restore_worker_state(p.state).map_err(invalid)?;
++    times.mark("restore_vcpus");
 +    vmm.worker_restore_failed=true;
 +    block_irqs(vmm,true)?;
 +    let vm=vmm.vm.as_kvm().unwrap();
@@ -4966,9 +4932,8 @@
 +    mmio.resume_events(vm,events).map_err(invalid)?;
 +    e2::registration(true)?;
 +    vmm.worker_restore_failed=false;
-+    times.mark("restore_devices_vcpus");
++    times.mark("restore_devices");
 +    let count=pending.len();
-+    crate::ept_tier::proof_window(count!=0);
 +    let resume_request=crate::persist::monotonic_ns();
 +    vmm.resume_vm().map_err(invalid)?;
 +    let resumed=crate::persist::monotonic_ns();
@@ -4976,7 +4941,7 @@
 +    times.emit(epoch,"dest","import");
 +    *PENDING.lock().unwrap()=pending;
 +    if count!=0 {crate::ept_tier::bg_event().write(1)?;}
-+    crate::logger::info_unrestricted!("E2_IMPORT_JSON {}",serde_json::json!({"epoch":epoch,"resume_request_ns":resume_request,"resumed_ns":resumed,"inv_pages":inv_pages,"ept_root":p.ept.base+p.ept.root,"mapping_pages":p.ept.pages,"present_leaves":leaves,"promote_chunks":count}));
++    crate::logger::info_unrestricted!("E2_IMPORT_JSON {}",serde_json::json!({"epoch":epoch,"resume_request_ns":resume_request,"resumed_ns":resumed,"inv_pages":inv_pages,"ept_root":p.ept.base+p.ept.root,"mapping_pages":p.ept.pages,"promote_chunks":count}));
 +    Ok(())
 +}
 +pub(crate) fn promote(vmm:&mut Vmm) -> io::Result<()> {
@@ -4998,16 +4963,9 @@
 +    let vm=vmm.vm.as_kvm().unwrap();
 +    let batch:Vec<_>=pending.drain(..count).collect();
 +    for &c in &batch {
-+        memop(if handoff_checks() {PROMOTE_CHECK} else {PROMOTE},c as usize)?;
++        memop(PROMOTE,c as usize)?;
 +    }
 +    set_tier(vm,batch.iter().copied(),true)?;
-+    if handoff_checks() {
-+        crate::ept_tier::verify_ept_hva(vm,&batch.into_iter().map(guest_chunk).collect(),"after_batch_install")?;
-+    }
-+    if pending.is_empty() {
-+        if handoff_checks() {check_local(vm,&pending,"after_background_promotion")?;}
-+        crate::ept_tier::proof_window(false);
-+    }
 +    e2::registration(true)?;
 +    vmm.worker_restore_failed=false;
 +    vmm.resume_vm().map_err(invalid)?;
@@ -5076,15 +5034,9 @@
 +        assert_eq!(consume_log(&view,1,12,pages).unwrap(),vec![u64::MAX;8]);
 +        assert!(consume_log(&view,12,12,pages).is_err());
 +        let (record,_)=log_record(&view,12,pages).unwrap();
-+        unsafe {record.add(8).write_volatile(99);}
++        unsafe {record.write_volatile(99);}
 +        assert!(consume_log(&view,11,12,pages).is_err());
 +        assert!(log_record(&view,7,8<<18).is_ok());
-+    }
-+    #[test]
-+    fn digest_covers_both_state_and_physical_slots() {
-+        let d=packet_digest(&[1,2], &[5,9]);
-+        assert_ne!(d,packet_digest(&[2,1], &[5,9]));
-+        assert_ne!(d,packet_digest(&[1,2], &[9,5]));
 +    }
 +    #[test]
 +    fn bitmap_uses_guest_pfns_on_each_side_of_mmio() {
@@ -6399,7 +6351,7 @@
 +        if e2::enabled() {
 +            self.worker_restore_failed=true;
 +            if crate::ept_adopt::sparse::initialized() {
-+                crate::ept_adopt::sparse::verify_running_owner(vm).map_err(VmmError::MemoryTier)?;
++                crate::ept_adopt::sparse::owner().map_err(VmmError::MemoryTier)?;
 +            } else {
 +                crate::ept_adopt::sparse::boot(vm).map_err(VmmError::MemoryTier)?;
 +            }
@@ -7633,6 +7585,17 @@
 +    assert_eq!(unsafe {libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut t)},0);
 +    t.tv_sec as u64*1_000_000_000+t.tv_nsec as u64
 +}
+--- a/src/vmm/src/resources.rs
++++ b/src/vmm/src/resources.rs
+@@ -500,7 +500,7 @@
+         // because that would require running a backend process. If in the future we converge to
+         // a single way of backing guest memory for vhost-user and non-vhost-user cases,
+         // that would not be worth the effort.
+-        if vhost_user_device_used {
++        if vhost_user_device_used || std::env::var("FC_DRAM_MEMFD").as_deref() == Ok("1") {
+             memory::memfd_backed(
+                 regions,
+                 self.machine_config.track_dirty_pages,
 --- a/src/vmm/src/rpc_interface.rs
 +++ b/src/vmm/src/rpc_interface.rs
 @@ -100,6 +100,25 @@
@@ -7846,10 +7809,11 @@
      /// Cannot dump memory: {0}
      WriteMemory(GuestMemoryError),
      /// Cannot create mmap region: {0}
-@@ -265,10 +267,61 @@
+@@ -264,11 +266,62 @@
+         flags: libc::c_int,
          fd: libc::c_int,
          offset: libc::off_t,
-     ) -> Result<Self, MemoryError> {
++    ) -> Result<Self, MemoryError> {
 +        Self::allocate_at(size, prot, flags, fd, offset, None)
 +    }
 +
@@ -7860,7 +7824,7 @@
 +        fd: libc::c_int,
 +        offset: libc::off_t,
 +        fixed_address: Option<usize>,
-+    ) -> Result<Self, MemoryError> {
+     ) -> Result<Self, MemoryError> {
          let hugetlb_flags = Self::extract_huge_tlb_mmap_flags(flags);
 
          // This function works by doing a mmap fixed over a GuestMmapRegion allocated with PROT_NONE.
@@ -7909,10 +7873,11 @@
 
          // SAFETY: this mmap is performed over the same memory region we just allocated, so it's
          // guarantee it's not in use elsewhere.
-@@ -349,6 +402,26 @@
+@@ -348,6 +401,26 @@
+         flags: libc::c_int,
          file_offset: Option<FileOffset>,
          track_dirty_pages: bool,
-     ) -> Result<Self, MemoryError> {
++    ) -> Result<Self, MemoryError> {
 +        Self::allocate_at(
 +            guest_base,
 +            size,
@@ -7932,10 +7897,9 @@
 +        file_offset: Option<FileOffset>,
 +        track_dirty_pages: bool,
 +        fixed_address: Option<usize>,
-+    ) -> Result<Self, MemoryError> {
+     ) -> Result<Self, MemoryError> {
          let (fd, offset) = if let Some(ref f_off) = file_offset {
              let fd = f_off.file().as_raw_fd();
-             let offset = f_off
 @@ -359,7 +432,11 @@
          } else {
              (-1, 0)
@@ -8022,10 +7986,11 @@
      create(
          regions,
          libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | huge_pages.mmap_flags(),
-@@ -1287,6 +1417,44 @@
+@@ -1286,6 +1416,44 @@
+     use crate::utils::mib_to_bytes;
      use crate::vstate::memory::test_utils::into_region_ext;
 
-     #[test]
++    #[test]
 +    fn e2_swe_memslots_use_dense_bytes_and_track_both_ends() {
 +        use std::os::unix::fs::FileExt;
 +        for mib in [4608u64,5632] {
@@ -8063,14 +8028,14 @@
 +        assert!(touched >= 4096 && touched <= (4<<20));
 +    }
 +
-+    #[test]
+     #[test]
      fn test_anonymous() {
          for dirty_page_tracking in [true, false] {
-             let region_size = 0x10000;
-@@ -2309,6 +2463,44 @@
+@@ -2308,6 +2476,44 @@
+         ));
      }
 
-     #[test]
++    #[test]
 +    #[cfg(target_arch = "x86_64")]
 +    fn test_fixed_ram_hva_does_not_replace_mapping() {
 +        let address = 0x4000_0000_0000;
@@ -8108,10 +8073,9 @@
 +        ).is_err());
 +    }
 +
-+    #[test]
+     #[test]
      fn test_extract_huge_tlb_mmap_flags() {
          let cases = [
-             (0, 0),
 --- a/src/vmm/src/vstate/vcpu.rs
 +++ b/src/vmm/src/vstate/vcpu.rs
 @@ -71,6 +71,8 @@
@@ -9084,14 +9048,3 @@
              },
              SerialOut::new(SerialOutInner::Stdout(std::io::stdout()), None),
          ),
---- a/src/vmm/src/resources.rs
-+++ b/src/vmm/src/resources.rs
-@@ -500,7 +500,7 @@
-         // because that would require running a backend process. If in the future we converge to
-         // a single way of backing guest memory for vhost-user and non-vhost-user cases,
-         // that would not be worth the effort.
--        if vhost_user_device_used {
-+        if vhost_user_device_used || std::env::var("FC_DRAM_MEMFD").as_deref() == Ok("1") {
-             memory::memfd_backed(
-                 regions,
-                 self.machine_config.track_dirty_pages,

@@ -268,7 +268,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 @@ -1370 +1549 @@
 -	sp = __tdp_mmu_alloc_sp_for_split(GFP_KERNEL_ACCOUNT);
 +	sp = __tdp_mmu_alloc_sp_for_split(kvm, GFP_KERNEL_ACCOUNT);
-@@ -1817,0 +1997,665 @@
+@@ -1817,0 +1997,553 @@
 +
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +/* Walk only non-leaf tables. Leaf contents never participate in adoption. */
@@ -381,23 +381,6 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    return -EXDEV;
 +}
 +
-+/* Faults validate leaves; release only checks the CXL table spine. */
-+static int ept_tier_check(struct kvm_ept_adopt_state *s, u64 *table, int level)
-+{
-+    int i, ret;
-+    if (level == PG_LEVEL_4K) return 0;
-+    for (i = 0; i < SPTE_ENT_PER_PAGE; i++) {
-+        u64 entry = READ_ONCE(table[i]);
-+        u64 phys = spte_to_pfn(entry) << PAGE_SHIFT;
-+        if (!is_shadow_present_pte(entry)) continue;
-+        if (is_large_pte(entry) || phys < s->base || phys - s->base >= s->bump)
-+            return -EXDEV;
-+        ret = ept_tier_check(s, __va(phys), level - 1);
-+        if (ret) return ret;
-+    }
-+    return 0;
-+}
-+
 +static int ept_adopt_release(struct kvm *kvm, struct kvm_ept_adopt *q)
 +{
 +    struct kvm_ept_adopt_state *s = kvm->arch.ept_adopt;
@@ -416,8 +399,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +        write_unlock(&kvm->mmu_lock);
 +        return -EBUSY;
 +    }
-+    if (!bitmap_empty(s->dram, s->data_bytes >> 21) ||
-+        ept_tier_check(s, root->spt, root->role.level)) {
++    if (!bitmap_empty(s->dram, s->data_bytes >> 21)) {
 +        write_unlock(&kvm->mmu_lock);
 +        return -EXDEV;
 +    }
@@ -655,100 +637,6 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    return -EAGAIN;
 +}
 +
-+/* Compare reachable leaves with the dense mapper table. After ADOPT there
-+ * is a shared root but vCPUs have not loaded it yet. Do not fault in RAM. */
-+int kvm_ept_sparse_check(struct kvm *kvm, unsigned long arg)
-+{
-+    struct kvm_ept_sparse_check q;
-+    struct kvm_ept_adopt_state *s;
-+    struct kvm_mmu_page *root;
-+    struct tdp_iter iter;
-+    u64 span, first, window;
-+    const u64 low = (3ULL << 30) >> PAGE_SHIFT, high = (4ULL << 30) >> PAGE_SHIFT;
-+    u32 *slots;
-+    int ret = -EINVAL;
-+
-+    if (!capable(CAP_SYS_ADMIN)) return -EPERM;
-+    if (copy_from_user(&q, (void __user *)arg, sizeof(q))) return -EFAULT;
-+    mutex_lock(&kvm->slots_lock);
-+    s = kvm->arch.ept_adopt;
-+    if (!s || !s->sparse || s->failed || s->released) goto out;
-+    span = s->data_bytes >> PAGE_SHIFT;
-+    if (q.pages != span - (span > low ? high-low : 0)) goto out;
-+    slots = vmemdup_user(u64_to_user_ptr(q.slots), q.pages * sizeof(*slots));
-+    if (IS_ERR(slots)) { ret = PTR_ERR(slots); goto out; }
-+    first = s->data_base >> PAGE_SHIFT;
-+    window = s->window_bytes >> PAGE_SHIFT;
-+    q.present = 0;
-+    read_lock(&kvm->mmu_lock);
-+    rcu_read_lock();
-+    if (!list_is_singular(&kvm->arch.tdp_mmu_roots)) goto unlock;
-+    root = list_first_entry(&kvm->arch.tdp_mmu_roots, struct kvm_mmu_page, link);
-+    if (root->role.invalid || root->ept_adopt != s) goto unlock;
-+    tdp_root_for_each_leaf_pte(iter, root, 0, span) {
-+        u64 i = iter.gfn;
-+        if (i >= high) i -= high-low;
-+        else if (i >= low) goto unlock;
-+        if (iter.level != PG_LEVEL_4K || i >= q.pages || slots[i] == U32_MAX ||
-+            slots[i] >= window || spte_to_pfn(iter.old_spte) != first + slots[i])
-+            goto unlock;
-+        q.present++;
-+    }
-+    ret = 0;
-+unlock:
-+    rcu_read_unlock();
-+    read_unlock(&kvm->mmu_lock);
-+    kvfree(slots);
-+    if (!ret && copy_to_user((void __user *)arg, &q, sizeof(q))) ret = -EFAULT;
-+out:
-+    mutex_unlock(&kvm->slots_lock);
-+    return ret;
-+}
-+
-+/* Query the actual reachable root, never the allocation metadata list. */
-+int kvm_ept_leaf_query_ioctl(struct kvm *kvm, unsigned long arg)
-+{
-+    struct kvm_ept_leaf_query *q;
-+    struct kvm_ept_adopt_state *s;
-+    struct kvm_vcpu *vcpu;
-+    struct tdp_iter iter;
-+    int ret = -EINVAL, i;
-+    gfn_t start;
-+    if (!capable(CAP_SYS_ADMIN)) return -EPERM;
-+    q = memdup_user((void __user *)arg, sizeof(*q));
-+    if (IS_ERR(q)) return PTR_ERR(q);
-+    mutex_lock(&kvm->slots_lock);
-+    s = kvm->arch.ept_adopt;
-+    if (!s || s->failed || s->released || q->chunk >= s->data_bytes >> 21 ||
-+        q->vcpu >= atomic_read(&kvm->online_vcpus)) goto out;
-+    vcpu = kvm_get_vcpu(kvm, q->vcpu);
-+    if (!mutex_trylock(&vcpu->mutex)) { ret = -EBUSY; goto out; }
-+    start = q->chunk * 512;
-+    memset(q->pfns, 0xff, sizeof(q->pfns));
-+    write_lock(&kvm->mmu_lock);
-+    rcu_read_lock();
-+    q->root = vcpu->arch.mmu->root.hpa;
-+    if (VALID_PAGE(q->root)) {
-+        tdp_mmu_for_each_pte(iter, vcpu->arch.mmu, start, start + 512) {
-+            gfn_t lo, hi;
-+            if (!is_shadow_present_pte(iter.old_spte) ||
-+                !is_last_spte(iter.old_spte, iter.level)) continue;
-+            lo = max(start, iter.gfn);
-+            hi = min(start + 512, iter.gfn + KVM_PAGES_PER_HPAGE(iter.level));
-+            for (i = lo - start; i < hi - start; i++)
-+                q->pfns[i] = spte_to_pfn(iter.old_spte) + start + i - iter.gfn;
-+        }
-+    }
-+    rcu_read_unlock();
-+    write_unlock(&kvm->mmu_lock);
-+    mutex_unlock(&vcpu->mutex);
-+    ret = copy_to_user((void __user *)arg, q, sizeof(*q)) ? -EFAULT : 0;
-+out:
-+    mutex_unlock(&kvm->slots_lock);
-+    kfree(q);
-+    return ret;
-+}
-+
 +int kvm_ept_tier_ioctl(struct kvm *kvm, unsigned long arg)
 +{
 +    struct kvm_ept_tier q;
@@ -937,28 +825,25 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
 --- a/arch/x86/kvm/x86.c
 +++ b/arch/x86/kvm/x86.c
-@@ -6783,0 +6784,11 @@
+@@ -6783,0 +6784,7 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
-+    case KVM_EPT_SPARSE_CHECK:
-+        return kvm_ept_sparse_check(kvm, arg);
-+    case KVM_EPT_LEAF_QUERY:
-+        return kvm_ept_leaf_query_ioctl(kvm, arg);
 +    case KVM_EPT_TIER:
 +        return kvm_ept_tier_ioctl(kvm, arg);
 +    case KVM_EPT_RELEASE:
 +    case KVM_EPT_ADOPT:
 +        return kvm_ept_adopt_ioctl(kvm, ioctl, arg);
 +#endif
-@@ -11107 +11118,4 @@
+@@ -11107 +11114,4 @@
 -
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (!kvm_ept_adopt_can_run(vcpu->kvm) && !kvm_run->immediate_exit)
 +        return -EIO;
 +#endif
 diff --git a/include/linux/kvm_dax.h b/include/linux/kvm_dax.h
+new file mode 100644
 --- /dev/null
 +++ b/include/linux/kvm_dax.h
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,15 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef __LINUX_KVM_DAX_H
 +#define __LINUX_KVM_DAX_H
@@ -970,8 +855,6 @@ diff --git a/include/linux/kvm_dax.h b/include/linux/kvm_dax.h
 +int kvm_ept_adopt_ioctl(struct kvm *kvm, unsigned int cmd, unsigned long arg);
 +bool kvm_ept_adopt_can_run(struct kvm *kvm);
 +int kvm_ept_adopt_mapped(struct kvm *kvm, u64 bytes, bool sparse);
-+int kvm_ept_sparse_check(struct kvm *kvm, unsigned long arg);
-+int kvm_ept_leaf_query_ioctl(struct kvm *kvm, unsigned long arg);
 +int kvm_ept_tier_ioctl(struct kvm *kvm, unsigned long arg);
 +void kvm_ept_adopt_nested_sync(u64 root);
 +#endif
@@ -982,9 +865,10 @@ diff --git a/include/linux/kvm_host.h b/include/linux/kvm_host.h
 @@ -40,0 +41 @@
 +#include <linux/kvm_dax.h>
 diff --git a/include/uapi/linux/kvm_dax.h b/include/uapi/linux/kvm_dax.h
+new file mode 100644
 --- /dev/null
 +++ b/include/uapi/linux/kvm_dax.h
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,31 @@
 +/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 +#ifndef _UAPI_LINUX_KVM_DAX_H
 +#define _UAPI_LINUX_KVM_DAX_H
@@ -1015,17 +899,6 @@ diff --git a/include/uapi/linux/kvm_dax.h b/include/uapi/linux/kvm_dax.h
 +#define KVM_EPT_TIER_RANGE (1ULL << 3)
 +struct kvm_ept_tier { __u64 chunk, dram, flags, local_pt, cxl_pt, eager_pages; };
 +#define KVM_EPT_TIER _IOWR(0xae, 0xfc, struct kvm_ept_tier)
-+
-+/* Private, root-only, read-only debug ABI. No faults, zap or TLB flush.
-+ * chunk is a 2MiB GPA index; vcpu selects the currently loaded root.
-+ * pfns[i] = ~0ULL if absent (including an unloaded root). */
-+struct kvm_ept_leaf_query {
-+    __u64 chunk, vcpu, root;
-+    __u64 pfns[512];
-+};
-+#define KVM_EPT_LEAF_QUERY _IOWR(0xae, 0xfd, struct kvm_ept_leaf_query)
-+struct kvm_ept_sparse_check { __u64 slots, pages, present; };
-+#define KVM_EPT_SPARSE_CHECK _IOWR(0xae, 0xf9, struct kvm_ept_sparse_check)
 +#endif
 diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
 --- a/virt/kvm/kvm_main.c

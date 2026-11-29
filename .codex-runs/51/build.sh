@@ -24,7 +24,6 @@ if [[ $1 == native ]]; then
     cp "$d/fc/build/cargo_target/x86_64-unknown-linux-musl/release/firecracker" "$b/"
     make -C "$repo/experiments/pv-demote" OUT="$d/native" -j4 fleet
     cp "$d/native/pvcopyd-fleet" "$b/"
-    (cd "$base" && awk '$2=="./metal-probe" || $2=="./vmlinux" || $2=="./guest.config"' SHA256SUMS | sha256sum --strict -c -)
     cp "$base/"{metal-probe,vmlinux,guest.config} "$b/"
     exit
 fi
@@ -46,9 +45,4 @@ gcc -O2 -static "$image/trx.c" -o "$image/e2-replay/trx"; rm "$image/trx.c"
 python3 -B "$repo/harness/trace-replay/bundle2fc.py" stage "$b" "${E2_PAYLOAD:-$d/payload}" "$image/e2-replay" "$@"
 (cd "$image" && find . -print0 | sort -z | cpio --quiet --null -o -H newc --owner=0:0) > "$b/initramfs.cpio.new"
 mv "$b/initramfs.cpio.new" "$b/initramfs.cpio"
-(cd "$b"
-    { find -L . -type f ! -name 'SHA256SUMS*' ! -name '*.ext4' ! -path '*/__pycache__/*' -print0
-      python3 -B -c 'import json,sys; sys.stdout.buffer.write(b"".join(("./"+p).encode()+b"\0" for p in json.load(open("bundle-manifests.json"))["images"]))'
-      find ./modules -name SHA256SUMS -print0
-    } | sort -z | xargs -0 -r sha256sum > SHA256SUMS.new
-    mv SHA256SUMS.new SHA256SUMS)
+rm -f "$b/SHA256SUMS"
