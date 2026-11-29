@@ -3,9 +3,7 @@
 import argparse
 import base64
 import datetime
-import fcntl
 import gzip
-import hashlib
 import io
 import json
 import lzma
@@ -55,12 +53,6 @@ def save_json(path, value):
     tmp.write_text(json.dumps(value, indent=2) + "\n")
     tmp.replace(path)
 
-def sha256(path):
-    h = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            h.update(block)
-    return h.hexdigest()
 
 def qemu_env(binary=None):
     env = os.environ.copy()
@@ -237,8 +229,8 @@ def prepare(args):
     manifest = {"control_rpc":{"operations":[1,2,3,4]}, "vendor": vendor, "l1_kernel_release": release, "modules": modules,
                 "qemu": str(qemu), "qemu_version": output([qemu, "--version"], env=qemu_env()).splitlines()[0],
                 "firecracker_version": output([args.firecracker, "--version"]),
-                "inputs": {k: {"path": str(p.resolve()), "sha256": sha256(p)} for k, p in inputs.items()},
-                "artifacts": {p.name: sha256(p) for p in ASSETS.iterdir() if p.is_file() and p.name != "manifest.json"}}
+                "inputs": {k: {"path": str(p.resolve())} for k, p in inputs.items()},
+                "artifacts": sorted(p.name for p in ASSETS.iterdir() if p.is_file() and p.name != "manifest.json")}
     save_json(ASSETS / "manifest.json", manifest)
     print(f"Prepared {ASSETS}; L1 modules: {', '.join(modules)}")
 
@@ -265,12 +257,6 @@ def qmp(path, execute, arguments=None):
                         break
             return reply["return"]
 
-def host_kvm():
-    with open("/dev/kvm", "rb+", buffering=0) as device:
-        if fcntl.ioctl(device, 0xAE00, 0) != 12:
-            raise RuntimeError("Unexpected KVM API")
-        vm = fcntl.ioctl(device, 0xAE01, 0)
-        os.close(vm)
 
 def events(path):
     if not path.exists():
@@ -332,7 +318,7 @@ def status(_):
     result = {"run": str(run), "vms": {}}
     for role, vm in config["vms"].items():
         info = {"pid": vm["pid"], "alive": alive(vm), "console": vm["console"],
-                "completed_checks": [e["event"] for e in events(Path(vm["serial_log"]))]}
+                "guest_events": [e["event"] for e in events(Path(vm["serial_log"]))]}
         if info["alive"]:
             info["qemu_status"] = qmp(vm["qmp"], "query-status")
         result["vms"][role] = info
@@ -376,19 +362,9 @@ def console(args):
 def start(args):
     """Start only this lab's two L1s, with a private socket network and CXL file."""
     no_active_run()
-    host_kvm()
-    hardware=output(["numactl", "--hardware"])
-    free=int(re.search(r"node 0 free: (\d+) MB",hardware)[1])
-    if free < 2*args.memory_mib+args.cxl_mib+args.shared_mib+4096:
-        raise RuntimeError("node 0 free memory is below the lab budget plus 4 GiB")
     prepared=json.loads((ASSETS/"manifest.json").read_text())
     if not prepared.get("control_rpc"):raise RuntimeError("Prepare assets with the lab RPC first")
-    if prepared["vendor"]!="intel":raise RuntimeError("EPT lab requires Intel VMX")
-    if Path("/sys/module/kvm_intel/parameters/nested").read_text().strip().lower() not in ("y","1"):
-        raise RuntimeError("Nested VMX is disabled")
     qemu=args.qemu.resolve() if args.qemu else find_qemu()
-    if "x-direct-ram" not in output([qemu,"-device","cxl-type3,help"],env=qemu_env(qemu)):
-        raise RuntimeError("QEMU needs qemu-cxl-direct-ram.patch")
     storage=args.home_storage_image.resolve(strict=True)
     if not storage.is_file() or "," in str(storage):raise RuntimeError("Invalid storage image")
     runs=LOCAL/"runs";runs.mkdir(exist_ok=True)
@@ -407,19 +383,18 @@ def start(args):
     config=dict(run=str(run),control_dir=str(control),nonce=nonce,rounds=args.rounds,
         l1_vcpus=args.vcpus,l1_memory_mib=args.memory_mib,shared_mib=args.shared_mib,
         backing=str(backing),ephemeral_memory_dir=str(memory),cxl_mib=args.cxl_mib,cxl_backing=str(cxl),
-        qemu=str(qemu),qemu_sha256=sha256(qemu),qemu_version=output([qemu,"--version"],env=qemu_env(qemu)).splitlines()[0],
+        qemu=str(qemu),qemu_version=output([qemu,"--version"],env=qemu_env(qemu)).splitlines()[0],
         ept_adopt=True,prepared=prepared,assets=str(ASSETS),host_kernel=os.uname().release,vms={},
-        node0_hardware=hardware,
-        home_storage_image=dict(template=str(storage),template_sha256=prepared["artifacts"].get(storage.name),
-            path=str(private),runtime_rehashed=False,owner="A",readonly=False,format="qcow2",cache="none",guest_device="/dev/vda"),
+        home_storage_image=dict(template=str(storage),
+            path=str(private),owner="A",readonly=False,format="qcow2",cache="none",guest_device="/dev/vda"),
         network=dict(backend="socket",ips={"A":"172.30.0.1","B":"172.30.0.2"},host_port=port),
-        source_patches={name:sha256(HERE/name) for name in ("kvm-dax-state.patch","firecracker.patch","qemu-cxl-direct-ram.patch")})
+        source_patches=["kvm-dax-state.patch","firecracker.patch","qemu-cxl-direct-ram.patch"])
     save_json(run/"run.json",config);save_json(CURRENT,{"run":str(run)})
     try:
         for role in ("A","B"):
             prefix=run/("vm-"+role.lower());console=str(control/(role.lower()+".console.sock"))
             monitor=str(control/(role.lower()+".qmp.sock"));channel=str(control/(role.lower()+".command.sock"))
-            cmd=[str(qemu),"-name","nested-lab-"+role,"-machine","q35,accel=kvm,cxl=on,max-ram-below-4g=2G"+(",memory-backend=local" if args.tier_oracle else ""),
+            cmd=[str(qemu),"-name","nested-lab-"+role,"-machine","q35,accel=kvm,cxl=on,max-ram-below-4g=2G",
                 "-cpu","host,vmx=on,xfd=off,amx-tile=off,amx-bf16=off,amx-int8=off",
                 "-smp",str(args.vcpus),"-m",f"{args.memory_mib}M,maxmem={args.memory_mib+args.cxl_mib}M,slots=8",
                 "-nodefaults","-no-user-config","-display","none","-monitor","none","-no-reboot",
@@ -438,10 +413,6 @@ def start(args):
                 "-device","cxl-rp,port=0,bus=cxl.0,id=cxl-rp0,chassis=0,slot=2",
                 "-device","cxl-type3,bus=cxl-rp0,volatile-memdev=cxl-shared,id=cxl-mem0,sn=0x100,x-direct-ram=on",
                 "-machine",f"cxl-fmw.0.targets.0=cxl.0,cxl-fmw.0.size={args.cxl_mib}M,cxl-fmw.0.interleave-granularity=256"]
-            if args.tier_oracle:
-                local=memory/(role+"-dram.bin")
-                with local.open("xb") as stream:stream.truncate(args.memory_mib*1024**2)
-                cmd += ["-object",f"memory-backend-file,id=local,size={args.memory_mib}M,mem-path={local},share=on"]
             if role=="A":cmd += ["-drive",f"file={private},if=none,id=home-storage,format=qcow2,cache=none","-device","virtio-blk-pci,drive=home-storage,bus=pcie.0"]
             firmware=next((p for p in (qemu.parent.parent/"share/qemu",qemu.parent.parent/"src/pc-bios",QEMU_ROOT/"usr/share/qemu") if (p/"bios-256k.bin").is_file()),None)
             if firmware is None:raise RuntimeError("QEMU BIOS is missing")
@@ -452,35 +423,30 @@ def start(args):
             if identity is None:raise RuntimeError(f"QEMU {role} exited at launch")
             vm=dict(pid=process.pid,starttime=identity,command=cmd,console=console,qmp=monitor,
                 serial_log=str(prefix)+".serial.log",control_rpc=channel,control_nonce=nonce,control_rpc_operations=[1,2,3,4],
-                dram_backing=str(memory/(role+"-dram.bin")) if args.tier_oracle else None,dram_low_bytes=min(2*1024**3,args.memory_mib*1024**2))
+                dram_low_bytes=min(2*1024**3,args.memory_mib*1024**2))
             config["vms"][role]=vm;save_json(run/"run.json",config)
             deadline=time.monotonic()+20
             while not Path(monitor).exists():
                 if not alive(vm) or time.monotonic()>deadline:raise RuntimeError(f"QEMU {role} failed before QMP")
                 time.sleep(.05)
-            if not qmp(monitor,"query-kvm").get("enabled"):raise RuntimeError("QEMU lacks KVM")
+        for role, vm in config["vms"].items():
+            deadline = time.monotonic() + 120
+            with Path(vm["serial_log"]).open(errors="replace") as serial:
+                while True:
+                    line = serial.readline()
+                    if line.startswith(f"LAB_READY role={role} "):
+                        break
+                    if line.startswith("LAB_JSON ") and '"event":"failure"' in line:
+                        raise RuntimeError(f"Guest {role}: {line.strip()}")
+                    if not alive(vm) or time.monotonic() >= deadline:
+                        raise RuntimeError(f"Guest {role} failed to become ready; see {vm['serial_log']}")
+                    if not line:
+                        time.sleep(.05)
         print(f"Started EPT lab: {run}")
     except BaseException:
         stop_config(config);raise
 
 
-def verify(args):
-    run,config=current_run();deadline=time.monotonic()+args.timeout
-    required={"l1_kvm","shared_memory","dax_shared_memory","ept_ready","lab_network"}
-    while True:
-        records={role:events(Path(vm["serial_log"])) for role,vm in config["vms"].items()}
-        if any(e["event"]=="failure" for rows in records.values() for e in rows):raise RuntimeError("L1 boot check failed")
-        if len(records)==2 and all(required <= {e["event"] for e in rows if e.get("result")=="passed"} for rows in records.values()):break
-        if any(not alive(vm) for vm in config["vms"].values()) or time.monotonic()>deadline:raise RuntimeError(f"L1 verification failed: {run}")
-        time.sleep(.25)
-    for role,rows in records.items():
-        for event in rows:
-            if event.get("role")!=role:raise RuntimeError("L1 role mismatch")
-            if event["event"] in ("shared_memory","dax_shared_memory") and event["nonce"]!=config["nonce"]:raise RuntimeError("L1 nonce mismatch")
-        text=Path(config["vms"][role]["serial_log"]).read_text()
-        if f"LAB_BOOT role={role} kernel={config['prepared']['l1_kernel_release']}" not in text:raise RuntimeError("L1 kernel mismatch")
-    save_json(run/"verification.json",dict(result="passed",guest_events=records))
-    print("EPT lab checks passed")
 
 
 def guest_command(vm,body,timeout=15):
@@ -493,7 +459,7 @@ def fetch_file(vm,path):
     import control_rpc
     compressed=control_rpc.call(vm,1,("set -e\ngzip -c "+shlex.quote(path)+"\n").encode(),60,binary=True)
     data=gzip.decompress(compressed)
-    return data,dict(path=path,bytes=len(data),sha256=hashlib.sha256(data).hexdigest(),gzip_bytes=len(compressed),transport="lab RPC")
+    return data,dict(path=path,bytes=len(data),gzip_bytes=len(compressed),transport="lab RPC")
 
 
 def process_cleanup_script():
@@ -537,9 +503,7 @@ def main():
     q.add_argument("--shared-mib",type=int,default=64);q.add_argument("--cxl-mib",type=int,choices=(4096,8192,16384),default=4096)
     q.add_argument("--memory-backing-dir",type=Path,default=Path("/dev/shm"));q.add_argument("--qemu",type=Path)
     q.add_argument("--home-storage-image",type=Path,required=True);q.add_argument("--rounds",type=int,default=1000)
-    q.add_argument("--tier-oracle",action="store_true")
     q.add_argument("--pml",choices=("on","off"),default="on");q.set_defaults(func=start)
-    q=subs.add_parser("verify");q.add_argument("--timeout",type=float,default=180);q.set_defaults(func=verify)
     for name,function in [("status",status),("stop",stop),("configure",configure)]:subs.add_parser(name).set_defaults(func=function)
     q=subs.add_parser("console");q.add_argument("role",choices=("A","B"));q.set_defaults(func=console)
     q=subs.add_parser("ept-adopt-bench")

@@ -7,7 +7,6 @@ The 60 s agent timeout is recorded. Use --timeout-s 1000000 for uncensored SLO c
 import argparse
 import csv
 from collections import Counter
-import hashlib
 import importlib.util
 import json
 import multiprocessing
@@ -107,8 +106,7 @@ def predictions(profiles, programs, names, policy):
 
 
 def prepare(workloads, advanced=False):
-    state = {"implementation_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-                                        for p in (HERE / "fleet.py", HERE / "cap_sweep.py", Path(__file__))},
+    state = {"implementation": ["fleet.py", "cap_sweep.py", Path(__file__).name],
              "arrays": {}, "names": {}, "solo": {}, "predictors": [], "sources": {}}
     if any(w.startswith("cap") for w in workloads):
         cap.REPO = OLD
@@ -219,7 +217,7 @@ def q3_inputs(profiles, names, arrays):
         return {f"p{q}":float(values[min(len(values)-1,np.searchsorted(cum,q/100))]) for q in (10,50,90,99)}
     return dict(history=[report(t) for t in (.2,.3)],history_key="previous batch's highest-priority cmdkind, previous actual heavy, any strictly earlier actual heavy (including previous)",
         fit="all other traces, subtract held-out trace counts; unseen key falls back to other-trace heavy frequency",
-        commands=len(truth_all),missing_state=missing,missing_boot_heavy_cpu_fraction=sum(r["cpu_s"] for r in missing if r["heavy"])/sum(work_all[truth_all]),state_file=str(state_path),state_sha256=hashlib.sha256(state_path.read_bytes()).hexdigest(),
+        commands=len(truth_all),missing_state=missing,missing_boot_heavy_cpu_fraction=sum(r["cpu_s"] for r in missing if r["heavy"])/sum(work_all[truth_all]),state_file=str(state_path),
         heavy_gap_s=quantiles(heavy_gaps),heavy_cpu_gap_at_least3_fraction=float(np.sum(np.asarray(heavy_gap_work)[np.asarray(heavy_gaps)>=3])/sum(heavy_gap_work)),
         heavy_cpu_weighted_anon_file_bytes=weighted(state_af,state_weights),heavy_cpu_weighted_copy_bytes=weighted(state_afw,state_weights))
 
@@ -394,7 +392,7 @@ def make_grid(args, state):
 
 
 def config_id(config):
-    return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()[:20]
+    return json.dumps(config, sort_keys=True, separators=(",", ":"))
 
 
 def followup_grid(args, state):

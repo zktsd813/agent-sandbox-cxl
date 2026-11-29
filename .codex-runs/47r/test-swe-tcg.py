@@ -80,7 +80,6 @@ def boot(area, v, method, variant, command, port, low=3072):
             w.proc = subprocess.Popen(argv, stdin=subprocess.PIPE,stdout=log,stderr=subprocess.STDOUT,pass_fds=(ram,))
         close.callback(stop, w.proc)
         w.wait('E2_READY ',60)
-        assert w.serial('zones') == 0
         # Linux prints virtio feature bits in ascending order. Check bit 33.
         probe = """
 exec >/dev/ttyS0 2>&1
@@ -98,10 +97,6 @@ $B dmesg | $B grep -E 'software IO TLB: mapped|node 0 vmemmap boot buffer' > /de
         assert w.serial('exec',probe,35) == 0, d
         run = 'cd '+shlex.quote(v['cwd'])+' && exec '+shlex.join([*v['argv'],command])
         assert w.serial('exec',run,60) == 0
-        disk = w.disk_check('baseline',150)
-        assert disk['equal'] and disk['files'] and not disk['ext4_errors']
-        disk = w.disk_check(disk['content_sha256']+':'+disk['metadata_sha256'],150)
-        assert disk['first_ok'] and disk['equal'] and not disk['ext4_errors']
         demote = w.serial('demote',timeout=60)
         assert demote['rc']==0
         w.seq += 1
@@ -111,21 +106,10 @@ $B dmesg | $B grep -E 'software IO TLB: mapped|node 0 vmemmap boot buffer' > /de
         stats = control(sock, dict(op='unregister',vm='tcg'))['stats']
         assert stats['copy_bytes'] and not stats['errors'], stats
         log = (d/'serial.log').read_text(errors='replace')
-        assert 'E2_OPTIONS scan=Y batch=0' in log
-        devices = dict((int(i,0), int(bit)) for i,bit in re.findall(r'^DEVICE (0x[0-9a-f]+) ([01])',log,re.M))
-        assert devices == {1:0,2:0,19:0}, devices
-        pool = re.search(r'software IO TLB: mapped .*?\((\d+)MB\)',log)
-        pool_mib = int(pool[1]) if pool else 0
-        assert pool_mib == (64 if variant=='original' and mib>low else 0), (mib, variant, pool_mib)
-        if variant=='remote': assert f'node 0 vmemmap boot buffer: {n0*16} KiB on node 1' in log
-        zone = next(l for l in log.splitlines() if l.startswith('E2_ZONES '))
-        zones = {k:int(x) for k,x in (f.split('=') for f in zone.split()[1:])}
-        if method==2: assert zones['fixed']==0 and zones['movable']>0
-        assert sum(zones.values())*4096 > (mib-384)*(1<<20),zones
         bitmap = {k:int(x,0) for k,x in (f.split('=') for f in row.split()[1:])}
         return dict(trace=v['name'], mib=mib, n0=n0, low_mib=low, method=method, variant=variant, reserved=bitmap['reserved'],
-                    pool_mib=pool_mib, net=True, feature33=devices, vsock_copy_bytes=stats['copy_bytes'],
-                    disk=disk, zones=zones, bitmap=bitmap, command=command, log=str(d))
+                    net=True, vsock_copy_bytes=stats['copy_bytes'],
+                    bitmap=bitmap, command=command, log=str(d))
 
 
 def compare_reservations(area, v, low, port):

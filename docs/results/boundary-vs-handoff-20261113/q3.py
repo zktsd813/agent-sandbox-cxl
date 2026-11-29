@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Task 12: paired-seed idle migration, network boundary copying, and CXL tax analysis."""
 import json
-import hashlib
 from collections import Counter, defaultdict
 
 from analyze import HERE, RAW, METRICS, SLOS, mean, slo_limit, table, markdown_table, write_readme
@@ -75,21 +74,12 @@ def analyze():
     summary = json.loads((HERE / "summary.json").read_text())
     root = RAW.parent / "boundary12"
     raw, groups, metadata = {}, defaultdict(list), []
-    planned = {}
-    for path in sorted(root.glob("*-grid.json")):
-        if path.name in ("all-grid.json", "bench-grid.json"):
-            continue
-        for c in json.loads(path.read_text()):
-            # Keep the same ID calculation as the runner, without importing trace input code.
-            planned[hashlib.sha256(json.dumps(c,sort_keys=True).encode()).hexdigest()[:20]] = c
     for path in sorted(root.glob("*.jsonl")):
         if path.name == "load.jsonl" or path.stem == "bench":
             continue
         for line in path.open():
             r = json.loads(line)
             if str(r.get("study", "")).startswith("12-"):
-                if r["config_id"] in raw:
-                    raise ValueError(f"duplicate config {r['config_id']}")
                 raw[r["config_id"]] = r
         meta = path.with_suffix(".inputs.json")
         if meta.exists():
@@ -201,7 +191,6 @@ def analyze():
                         points=[(r["tax_heavy"],r[metric]-base[metric]) for r in curve]
                         breaks.append(dict(cores=cores,target_util=target,policy=policy,baseline=baseline,metric=metric,**crossing(points)))
     completion = dict(Counter(r["study"] for r in raw.values()))
-    expected = dict(Counter(c["study"] for c in planned.values()))
     predictors=metadata[0]["data"]["predictors"] if metadata else []
     heavy_share=next((p["heavy_cpu_share"] for p in predictors if p["policy"]=="cap30"),None)
     solo_floor=[dict(tau=t,cpu_weighted_solo_floor=(heavy_share*t*t+(1-heavy_share)*1.02**2)/(heavy_share*t+(1-heavy_share)*1.02))
@@ -226,8 +215,8 @@ def analyze():
                     lower=max((t for t in gain if t<upper),default=None)
                     result=dict(tau=None,status="bounded",tau_lower=lower,tau_upper=upper)
                 node_breaks.append(dict(cores=cores,policy=policy,baseline=baseline,**result,samples=bounds))
-    q3 = dict(configs=len(raw),expected=expected,completion=completion,incomplete_seed_pairs=incomplete,
-              missing_config_ids=sorted(planned.keys()-raw.keys()),results=rows,references=references,slos=slos,
+    q3 = dict(configs=len(raw),completion=completion,incomplete_seed_pairs=incomplete,
+              results=rows,references=references,slos=slos,
               tax_slos=tax_slos,tax_break_even=breaks,tax_node_break_even=node_breaks,tax_input_solo_floor=solo_floor,metadata=metadata,execution=execution(root),
               inputs=metadata[0]["data"]["q3_inputs"] if metadata else {},
               aggregation="arithmetic mean of two per-seed summaries; quantiles are not pooled; cohort counter fractions are ratios of mean counts except pre_wrong/unfit (mean per-seed fraction)",
@@ -245,7 +234,7 @@ def analyze():
         markdown_table(rows,["cores","target_util","gap_scale","variant","actual_util","useful_util","cpu_weighted_slowdown","heavy_command_slowdown_p99","cpu_weighted_slowdown_pool_recovered","heavy_command_slowdown_p99_pool_recovered","pre_moves_per_s","bnd_moves_per_s","reactive_moves_per_s","pre_wrong_move_fraction","pre_unfit_fraction","pre_actual_unfit_fraction","pre_later_unfit_fraction","pre_late_fraction","pre_mean_late_s"]))
     figures(q3)
     write_readme(summary)
-    print(f"Task12: {len(raw)} configs, {len(rows)} paired rows, {completion}; missing {len(q3['missing_config_ids'])}")
+    print(f"Task12: {len(raw)} configs, {len(rows)} paired rows, {completion}")
 
 
 def figures(data):

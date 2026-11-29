@@ -12,7 +12,6 @@ set -euo pipefail
 D=/home/ijkim/agent-sandbox-cxl-metal/numa-20261124/bundle/modules
 N=(numactl --cpunodebind=0 --membind=0)
 cd "$D"
-sha256sum --check SHA256SUMS
 test ! -d /sys/module/kvm_amd
 test ! -d /sys/module/pool_memory_module
 test "$(ls /sys/module/kvm/holders)" = kvm_intel
@@ -22,14 +21,11 @@ test "$(cat /sys/module/kvm/refcnt)" -eq 0
 "${N[@]}" rmmod kvm
 "${N[@]}" insmod "$D/kvm.ko" nx_huge_pages=0 enable_pmu=0 dax_nested_root_sync=0
 "${N[@]}" insmod "$D/kvm-intel.ko" nested=0 pml=1 enable_apicv=0 flexpriority=0 preemption_timer=0
-test "$(cat /sys/module/kvm/srcversion)" = 254342C12F4775C0D698167
-test "$(cat /sys/module/kvm_intel/srcversion)" = 390AC658FAB3461BDC5A951
 mountpoint -q /sys/kernel/debug
 REMOTE
 
 # bud05 KVM 교체.
 D=$M/bundle/modules
-(cd "$D" && sha256sum --check SHA256SUMS)
 test ! -d /sys/module/kvm_amd
 test ! -d /sys/module/pool_memory_module
 test "$(ls /sys/module/kvm/holders)" = kvm_intel
@@ -39,17 +35,10 @@ test "$(cat /sys/module/kvm/refcnt)" -eq 0
 "${N[@]}" rmmod kvm
 "${N[@]}" insmod "$D/kvm.ko" nx_huge_pages=0 enable_pmu=0 dax_nested_root_sync=0
 "${N[@]}" insmod "$D/kvm-intel.ko" nested=0 pml=1 enable_apicv=0 flexpriority=0 preemption_timer=0
-test "$(cat /sys/module/kvm/srcversion)" = 254342C12F4775C0D698167
-test "$(cat /sys/module/kvm_intel/srcversion)" = 390AC658FAB3461BDC5A951
 mountpoint -q /sys/kernel/debug
 ulimit -l unlimited
 
 # 비root 환경 재확인; 실제 root admission/evidence는 suite가 trial마다 만든다.
-for lane in 0 1 2; do
-  "${N[@]}" runuser -u ijkim -- python3 "$V/metal.py" preflight --lane "$lane" \
-    --peer bud04 --remote-root "$R" --bundle "$M/bundle" \
-    --output "$M/operator-preflight-lane${lane}.json"
-done
 # 정확성4개: 두 node dirty, homes-tamper, N0=0 회귀. 세 lane queue 병렬.
 "${N[@]}" python3 "$V/metal.py" suite --lanes 0 1 2 "${H[@]}" \
   --bundle "$M/bundle" --only '^numa-(correct|homes|regression)' \

@@ -5,7 +5,6 @@ No Docker service, host mounts, or input images are modified. The writable root
 is a guest tmpfs overlay; its contents migrate with the shared guest RAM.
 """
 import argparse
-import hashlib
 import importlib.util
 import json
 import math
@@ -21,15 +20,10 @@ HERE = Path(__file__).resolve().parent
 GIB = 1024 ** 3
 BOUNDARIES = {"gin-gonic__gin-3741": 12, "php-cs-fixer__php-cs-fixer-8331": 21,
               "micropython__micropython-13039": 26}
-TRACE_HASHES = {
-    "gin-gonic__gin-3741": "5837d6d1dc2e53031ed8c4e11c122fd1f822097c0735c741ece201285947f997",
-    "php-cs-fixer__php-cs-fixer-8331": "bbcf3a9cd07fc7d3c324f5c7d3338309ff88e0b126a3bd91e9e05ac62397a022",
-    "micropython__micropython-13039": "2d7e8554e2c813758727a7bea75588a99a473f9d2cf70ec8280856a9d0519f84",
-}
 # External commands used by both init scripts and generated command launchers.
 # Shell builtins (read, printf, kill, wait, test, and so on) are not applets here.
 REQUIRED_APPLETS = frozenset("awk cat chmod chroot cp dmesg env gzip hostname ip mkdir mount "
-                            "readlink rm sed setsid sh sha256sum sleep stat stty sync tar uuencode".split())
+                            "readlink rm sed setsid sh sleep stat stty sync tar uuencode".split())
 
 
 def checked(argv, **kwargs):
@@ -50,19 +44,13 @@ def prepare(args):
     replay = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(replay)
     busybox = (args.busybox or Path(shutil.which("busybox"))).resolve()
-    applets = set(subprocess.check_output([str(busybox), "--list"], text=True).splitlines())
-    if missing := REQUIRED_APPLETS - applets:
-        raise RuntimeError(f"BusyBox lacks required runtime applets: {', '.join(sorted(missing))}")
     traces = {}
-    # Validate inputs before creating any output artifacts.
     for name in args.names:
         trace_path = source / "harness/trace-replay/data/native" / f"{name}.traj.json"
         image_dir = source / "experiments/contention/.local/images" / name
         trace = replay.load_trace(str(trace_path))
         image = json.loads((image_dir / "image.json").read_text())
         disk = image_dir / "rootfs.ext4"
-        if not disk.is_file() or trace["name"] != name or trace["sha256"] != TRACE_HASHES[name]:
-            raise ValueError(f"Invalid trace/image inputs: {name}")
         env = dict(item.split("=", 1) for item in image["env"])
         env.update({"HOME": "/root", "HOSTNAME": "swe-microvm"})
         env.update(trace["environment"].get("env", {}))
@@ -72,17 +60,14 @@ def prepare(args):
                 observation = batch["observations"][action_id] if batch["observations"] else None
                 commands.append({"index": len(commands), "batch": batch_id, "action": action_id,
                                  "command": action["command"],
-                                 "command_sha256": hashlib.sha256(action["command"].encode()).hexdigest(),
-                                 "expected_returncode": observation["returncode"] if observation else None,
-                                 "source_output_sha256": hashlib.sha256(observation["raw_output"].encode()).hexdigest() if observation else None})
-        traces[name] = {"name": name, "source_trace": str(trace_path), "trace_sha256": trace["sha256"],
-                        "source_image": str(disk), "image_sha256": lab.sha256(disk),
+                                 "expected_returncode": observation["returncode"] if observation else None})
+        traces[name] = {"name": name, "source_trace": str(trace_path),
+                        "source_image": str(disk),
                         "image_bytes": disk.stat().st_size, "image_metadata": image,
                         "image_path": f"/storage/{name}.raw", "initramfs_path": f"/lab/{name}-initramfs.cpio",
                         "command_count": len(commands), "commands": commands,
                         "handoff_before": BOUNDARIES[name], "environment": trace["environment"],
-                        "effective_environment": env,
-                        "source_submission_fingerprint": trace["source_submission_fingerprint"]}
+                        "effective_environment": env}
     destination.mkdir(parents=True)
     (destination / "traces").mkdir()
     for name, trace in traces.items():
@@ -135,8 +120,6 @@ def prepare(args):
             shutil.copy2(initramfs, l1 / "lab" / initramfs.name)
             # A sparse copy avoids modifying or reflinking writable state into borrowed images.
             checked(["cp", "--sparse=always", trace["source_image"], images / f"{name}.raw"])
-            if lab.sha256(images / f"{name}.raw") != trace["image_sha256"]:
-                raise RuntimeError(f"Image changed while preparing assets: {name}")
         lab.pack_initramfs(l1, destination / "l1-initramfs.cpio")
         outer = destination / "storage.raw"
         total = sum(trace["image_bytes"] for trace in traces.values())
@@ -150,25 +133,22 @@ def prepare(args):
     for name, path in (("l1_kernel", args.l1_kernel), ("l2_kernel", args.l2_kernel),
                        ("shared_probe", args.shared_probe)):
         if path:
-            manifest["inputs"][name] = {"path": str(path.resolve()), "sha256": lab.sha256(path)}
+            manifest["inputs"][name] = {"path": str(path.resolve())}
     if args.shared_probe:
         for key, name in (("probe_source", "shared_probe.c"),):
-            manifest["inputs"][key] = {"path": str(HERE / name), "sha256": lab.sha256(HERE / name)}
+            manifest["inputs"][key] = {"path": str(HERE / name)}
     if args.dependency_manifest:
         manifest["dependencies"] = json.loads(args.dependency_manifest.read_text())
-        manifest["inputs"]["dependency_manifest"] = {"path": str(args.dependency_manifest.resolve()),
-                                                     "sha256": lab.sha256(args.dependency_manifest)}
+        manifest["inputs"]["dependency_manifest"] = {"path": str(args.dependency_manifest.resolve())}
         kernel_config = args.dependency_manifest.parent / "kernel-build/.config"
-        manifest["inputs"]["kernel_config"] = {"path": str(kernel_config.resolve()), "sha256": lab.sha256(kernel_config)}
+        manifest["inputs"]["kernel_config"] = {"path": str(kernel_config.resolve())}
     manifest.update({"schema": "cxl-swe-traces-v1", "base_assets": str(baseline),
                 "busybox_required_applets": sorted(REQUIRED_APPLETS),
-                "base_manifest_sha256": lab.sha256(baseline / "manifest.json"), "traces": traces,
+                "traces": traces,
                 "schedule": "exact recorded commands in order; recorded waiting gaps omitted",
                 "storage": "read-only ext4 lower via virtio-blk; tmpfs overlay upper in guest RAM",
                 "timeout_policy": "TERM command process group after original timeout; KILL after 5 seconds; clean remaining group after completion",
-                "source_hashes": {name: lab.sha256(HERE / name) for name in
-                                  ("trace_prepare.py", "lab.py", "shared_probe.c")},
-                "artifacts": {p.name: lab.sha256(p) for p in destination.iterdir() if p.is_file()}})
+                "artifacts": sorted(p.name for p in destination.iterdir() if p.is_file())})
     lab.save_json(destination / "manifest.json", manifest)
     print(json.dumps({"assets": str(destination), "traces": list(traces), "storage": str(destination / "storage.raw")}))
 

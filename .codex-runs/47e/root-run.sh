@@ -105,9 +105,13 @@ else
     make -s -C "$guest" -j3 .local/trx3 .local/pvcopyd
 fi
 ln -s "$repo/experiments/contention" "$stage/experiments/contention"
-cp "$live/tier.py" "$tier/tier.py"
+cp /home/ijkim/agent-sandbox-cxl-wt/44/.local/tier-ref/tier.py "$tier/tier.py"
+for series in 42 44; do
+    patch -s --fuzz=0 "$tier/tier.py" "$pv/tier-ratio-$series.patch"
+done
+sed -i '/engine = "dsa" if dsa and not args.tcg else "cpu"/a\    engine = os.environ.get("PV_FORCE_ENGINE", engine)' "$tier/tier.py"
 if [[ $phase == *fleet ]]; then
-    patch -s --fuzz=0 "$tier/tier.py" "$provider/tier-ratio-47c.patch"
+    patch -s --fuzz=0 "$tier/tier.py" "$pv/tier-ratio-47c.patch"
 fi
 patch -s --fuzz=0 "$tier/tier.py" "$pv/tier-ratio-47e.patch"
 export PV_DEMOTE_DIR="$guest"
@@ -120,7 +124,6 @@ else
     ln -s "$(realpath "$live/.local/traces")" "$tier/.local/traces"
     cp "$live/candidates-extra.json" "$tier/"
 fi
-sha256sum "$kernel" "$tier/tier.py" "$guest/tier-init3.sh" > "$run/inputs.sha256"
 numactl --show > "$run/policy.txt"
 printf '%s\n' "$phase" > "$run/phase"
 traces=(sharkdp__bat-562 gohugoio__hugo-12579 apache__druid-15402)

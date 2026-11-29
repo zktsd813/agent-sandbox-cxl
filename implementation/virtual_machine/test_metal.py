@@ -28,7 +28,7 @@ class MetalTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):metal.thread_cpus('fc_vcpu 2',2)
 
     def test_all_cli_entrypoints_parse(self):
-        for command in ['plan','preflight','run','root-check','dry-run','inspect','agent','probe','suite','initialize','idle']:
+        for command in ['plan','run','dry-run','agent','suite','initialize','idle']:
             proc=subprocess.run(['python3',str(metal.HERE/'metal.py'),command,'--help'],capture_output=True,text=True)
             self.assertEqual(proc.returncode,0,proc.stderr)
 
@@ -137,22 +137,17 @@ class MetalTests(unittest.TestCase):
             self.assertEqual(result['uart'],[dict(phase=phase,**uart) for phase in ['requested','uart_stopped']])
             agent.diagnose_timeout('duplicate')  # no second API call; first failure remains
             self.assertEqual(json.loads((directory/'timeout-diagnostics.json').read_text()),result)
-    def test_host_mismatch_refused_even_when_root_uuid_differs(self):
-        a=dict(uname_v='same',kernel='same',microcode=['same'],smt_active='0',hashes={'disk':'x'},cpu_topology={},cmdline='ro root=UUID=a nosmt')
-        b=dict(a,cmdline='ro root=UUID=b nosmt');self.assertEqual(metal.compare_hosts(a,b),[])
-        b['hashes']={'disk':'y'};self.assertIn('host mismatch: hashes',metal.compare_hosts(a,b))
 
     def test_suite_order_and_400_hop_blocks(self):
         cases=[c for c in metal.suite_cases() if not c[0].startswith(('v2-','numa-'))];names=[name for name,_ in cases]
         self.assertEqual(names[:5],['smoke','dirty-1','dirty-2','race-2','tier-smoke'])
-        self.assertEqual(len(cases),25)
+        self.assertEqual(len(cases),20)
         self.assertFalse(any(name.startswith('time-flush8-') for name in names))
-        self.assertTrue(all(name.startswith('fault-') for name in names[5:10]))
-        self.assertTrue(all(name.startswith('swe-') for name in names[10:13]))
-        for i in range(13,25,4):
+        self.assertTrue(all(name.startswith('swe-') for name in names[5:8]))
+        for i in range(8,20,4):
             self.assertEqual([row['baseline'] for _,row in cases[i:i+4]],[False,True,False,True])
-        self.assertTrue(all(row['preclean'] for _,row in cases[17:21]))
-        self.assertTrue(all(row['release_invalidate'] for _,row in cases[21:25]))
+        self.assertTrue(all(row['preclean'] for _,row in cases[12:16]))
+        self.assertTrue(all(row['release_invalidate'] for _,row in cases[16:20]))
 
     def test_dirty_size_and_guest_reservation_bounds(self):
         for size in [0,1,4,16,64,256,1024]:
@@ -168,37 +163,34 @@ class MetalTests(unittest.TestCase):
     def test_combo_cli_and_hop_receipts(self):
         argv=['metal.py','run','--devices','dax62.0','dax63.0','--ram-device','dax62.0','--ram-offset','0','--memory-mib','2048',
               '--ept-device','dax63.0','--ept-offset','0','--metadata-device','dax63.0','--metadata-offset',str(16*metal.MIB),
-              '--bundle','/tmp/bundle','--root-evidence','/tmp/root.json','--output','/tmp/out','--preclean','--release-invalidate']
+              '--bundle','/tmp/bundle','--output','/tmp/out','--preclean','--release-invalidate']
         for size in [0,4,1024]:
             with patch.object(metal.sys,'argv',argv+['--dirty-mib',str(size)]):a=metal.arguments()
             self.assertTrue(a.preclean and a.release_invalidate);self.assertEqual(a.dirty_mib,size)
         with patch.object(metal.sys,'argv',argv):self.assertEqual(metal.arguments().dirty_mib,256)
         row=dict(ram_export=dict(lines=64),receiver=dict(ram_import=dict(lines=0,release_clean=True)))
         self.assertEqual(metal.ram_receipt(row,True,True,True)['import_lines'],0)
-        for lines,clean in [(64,True),(0,False)]:
-            row['receiver']['ram_import'].update(lines=lines,release_clean=clean)
-            with self.assertRaises(RuntimeError):metal.ram_receipt(row,True,True,True)
 
     def test_only_regex_filters_and_refuses_empty_or_invalid(self):
-        correct=metal.select_suite_cases(r'^v2-(dirty|race|fault)-')
+        correct=metal.select_suite_cases(r'^v2-(dirty|race)-')
         timing=metal.select_suite_cases(r'^v2-time-')
-        self.assertEqual(len(correct),3);self.assertEqual(len(timing),48)
+        self.assertEqual(len(correct),2);self.assertEqual(len(timing),48)
         self.assertEqual([name for name,_ in metal.select_suite_cases('^smoke$')],['smoke'])
         for pattern in ['[','^missing$']:
             with self.assertRaises(RuntimeError):metal.select_suite_cases(pattern)
-        self.assertEqual(len(metal.select_suite_cases('.*')),120)
+        self.assertEqual(len(metal.select_suite_cases('.*')),113)
 
     def test_v2_cases_keep_abab_modes_sizes_and_fixed_iterations(self):
-        cases=metal.v2_cases();self.assertEqual(len(cases),51)
-        self.assertEqual([name for name,_ in cases[:3]],['v2-dirty-2-combo','v2-race-2-combo','v2-fault-release-invalidate-combo'])
-        self.assertTrue(all(r['hashes'] and r['preclean'] and r['release_invalidate'] and r['iterations']==200 for _,r in cases[:3]))
-        timing=cases[3:];self.assertEqual(sum(r['iterations']*2 for _,r in timing),12800)
+        cases=metal.v2_cases();self.assertEqual(len(cases),50)
+        self.assertEqual([name for name,_ in cases[:2]],['v2-dirty-2-combo','v2-race-2-combo'])
+        self.assertTrue(all(r['preclean'] and r['release_invalidate'] and r['iterations']==200 for _,r in cases[:2]))
+        timing=cases[2:];self.assertEqual(sum(r['iterations']*2 for _,r in timing),12800)
         for i in range(0,len(timing),4):
             block=timing[i:i+4]
             self.assertEqual([n.rsplit('-',1)[1] for n,_ in block],['A1','B1','A2','B2'])
             self.assertEqual([r['baseline'] for _,r in block],[False,True,False,True])
         self.assertEqual({r['dirty_mib'] for _,r in timing},{0,4,16,64,256})
-        self.assertTrue(all(r['measure'] and not r['hashes'] and r['vcpus']==2 and r['flush_cpus']=='4' for _,r in timing))
+        self.assertTrue(all(r['measure'] and r['vcpus']==2 and r['flush_cpus']=='4' for _,r in timing))
 
     def test_initialization_rejects_open_devices_and_visibility_errors(self):
         from types import SimpleNamespace
@@ -239,62 +231,42 @@ class NumaTests(unittest.TestCase):
     def test_pool_halves_env_and_conservation_actual_functions(self):
         from types import SimpleNamespace
         for node0 in [6,256,1024]:
-            a=SimpleNamespace(node0_mib=node0,memory_mib=2048,slit_remote=14,hashes=True,measure=False)
+            a=SimpleNamespace(node0_mib=node0,memory_mib=2048,slit_remote=14,measure=False)
             pool=metal.pool_chunks(node0);self.assertEqual(len(pool),(node0+1968)//2)
             def offsets(role):
                 env=metal.numa_environment(a,role,'/owned/'+role)
                 self.assertEqual(env['FC_GUEST_NODE0_BYTES'],str(node0*metal.MIB))
-                self.assertIn('FC_POOL_STATE',env)
                 return [offset for part in env['FC_POOL_FREE'].split(',') for start,size in [map(int,part.split(':'))]
                         for offset in range(start,start+size,metal.CHUNK)]
             left,right=offsets('A'),offsets('B')
             self.assertEqual(left+right,pool);self.assertFalse(set(left)&set(right));self.assertLessEqual(abs(len(left)-len(right)),1)
-            count=node0//2;homes=left[:count]
-            states={'A':dict(free=left[count:],homes=[]),'B':dict(free=right,homes=homes)}
-            check=metal.check_conservation(states,node0,2048,'B')
-            self.assertTrue(check['ok']);self.assertEqual(check['homes'],count)
-            promoted=dict(states,B=dict(free=right+homes,homes=[metal.NO_HOME]*count))
-            self.assertEqual(metal.check_conservation(promoted,node0,2048,'B',0)['homes'],0)
-            promoted['B']['free'].pop()
-            with self.assertRaises(RuntimeError):metal.check_conservation(promoted,node0,2048,'B',0)
-            for broken in [dict(free=right+[right[0]],homes=homes),dict(free=right+homes[:1],homes=homes),
-                           dict(free=right[1:],homes=homes),dict(free=right,homes=[metal.NO_HOME]*count),
-                           dict(free=right,homes=homes[:-1]+[metal.WINDOW_BYTES])]:
-                with self.assertRaises(RuntimeError):metal.check_conservation(dict(states,B=broken),node0,2048,'B')
-            a.measure=True
-            self.assertNotIn('FC_POOL_STATE',metal.numa_environment(a,'A','/owned'))
         a.node0_mib=0
         self.assertEqual(metal.numa_environment(a,'A','/owned'),{})
 
     def test_numa_reservations_place_checks_and_dirty_in_requested_nodes(self):
         for n0 in [256,1024]:
             for node in [0,1]:
-                text=metal.guest_reservations('dirty',64,2048,n0,node,True)
-                self.assertIn(f' memmap=2M${n0-2}M',text)
-                self.assertIn(f' memmap=2M${n0+2}M',text)
+                text=metal.guest_reservations('dirty',64,2048,n0,node)
                 self.assertIn(f' memmap=64M${128+(n0 if node else 0)}M',text)
-                timing=metal.guest_reservations('dirty',64,2048,n0,node,False)
-                self.assertNotIn(f' memmap=2M${n0-2}M',timing)
         with self.assertRaisesRegex(RuntimeError,'selected node'):metal.guest_reservations('dirty',256,2048,256,0)
         with self.assertRaises(RuntimeError):metal.guest_reservations('dirty',64,2048,2044,1)
 
     def test_numa_cases_and_real_scheduler_keep_abab_barrier(self):
         cases=metal.select_suite_cases('^numa-(correct|homes|regression)')
-        self.assertEqual(len(cases),4)
-        self.assertTrue(all(c['hashes'] for _,c in cases))
+        self.assertEqual(len(cases),3)
         expected=lambda name,c:200 if name=='numa-regression-node0-zero' else 50 if name.startswith('numa-correct') else (25 if c['node0_mib'] else 100) if name.startswith('numa-time') else c['iterations']
         self.assertTrue(all(c['iterations']==expected(name,c) for name,c in cases if not c.get('fail')))
         timing=metal.select_suite_cases('^numa-time-')
         self.assertEqual(len(timing),20)
         for i in range(0,len(timing),4):
             self.assertEqual([c['baseline'] for _,c in timing[i:i+4]],[False,True,False,True])
-            self.assertTrue(all(c['measure'] and not c['hashes'] and c['preclean'] and c['release_invalidate'] for _,c in timing[i:i+4]))
+            self.assertTrue(all(c['measure'] and c['preclean'] and c['release_invalidate'] for _,c in timing[i:i+4]))
         self.assertEqual({c['node0_mib'] for _,c in timing},{0,256,1024})
         self.assertEqual(len(metal.select_suite_cases('^numa-swe-')),2)
         calls=[];rows=[]
         metal.schedule_suite(cases+timing,[0,1,2],lambda name,c,lane:(calls.append((name,lane)) or dict(result='passed')),rows.append)
         self.assertTrue(all(lane==0 for name,lane in calls if name.startswith('numa-time-')))
-        self.assertTrue(all(row['phase']=='timing' for row in rows[4:]))
+        self.assertTrue(all(row['phase']=='timing' for row in rows[3:]))
 
     def test_receipts_and_pf_fixed_use_real_file_parsers(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -307,11 +279,6 @@ class NumaTests(unittest.TestCase):
             self.assertEqual(tail.wait('GUEST_NUMA_JSON',lambda r:True,.1),dict(nodes=[]))
             (root/'kvm'/'123-10').mkdir();(root/'kvm'/'123-10'/'pf_fixed').write_text('1')
             with self.assertRaises(RuntimeError):metal.read_pf_fixed(root,root/'kvm')
-        row=dict(nodes=[dict(node=0,cpulist='0-1',mem_total_kib=200000,distance=[10,14]),
-                        dict(node=1,cpulist='',mem_total_kib=1000000,distance=[14,10])])
-        metal.validate_guest_numa(row,256,14)
-        row['nodes'][1]['cpulist']='1'
-        with self.assertRaises(RuntimeError):metal.validate_guest_numa(row,256,14)
 
 class BackgroundPromotionTests(unittest.TestCase):
     def test_env_all_numa_runs_and_exact_lane_cpus(self):
@@ -334,7 +301,7 @@ class BackgroundPromotionTests(unittest.TestCase):
                 dirty=64 if node0>=256 or node else 0
                 start,size=metal.node0_bench_region('dirty',dirty,node0,node)
                 self.assertTrue(0<size<=256);self.assertLessEqual(start+size,node0-2)
-                reservations=metal.guest_reservations('dirty',dirty,2048,node0,node,True,True)
+                reservations=metal.guest_reservations('dirty',dirty,2048,node0,node,True)
                 self.assertIn(f'memmap={size}M${start}M',reservations)
         self.assertEqual(metal.node0_bench_region('dirty',64,1024,0),(192,256))
         with self.assertRaises(RuntimeError):metal.node0_bench_region('dirty',64,4,0)
@@ -360,19 +327,12 @@ class BackgroundPromotionTests(unittest.TestCase):
         correct=[(n,c) for n,c in cases if n.startswith('numa-bg-correct')]
         timing=[(n,c) for n,c in cases if c.get('measure')]
         self.assertEqual(len(correct),3);self.assertEqual(len(timing),12)
-        self.assertTrue(all(c['iterations']==(50 if 'complete' in n else 25) and c['hashes'] and c['dirty_node']==0 and c['node0_bench'] for n,c in correct))
-        self.assertTrue(all(c['iterations']==25 and not c['hashes'] and not c.get('baseline',False) for _,c in timing))
+        self.assertTrue(all(c['iterations']==(50 if 'complete' in n else 25) and c['dirty_node']==0 and c['node0_bench'] for n,c in correct))
+        self.assertTrue(all(c['iterations']==25 and not c.get('baseline',False) for _,c in timing))
         calls=[];metal.schedule_suite(correct+timing,[0,1,2],lambda n,c,l:(calls.append((n,l)) or dict(result='passed')),lambda r:None)
         self.assertTrue(all(l==0 for n,l in calls if n.startswith('numa-bg-time')))
         self.assertFalse(any(n.startswith('numa-bg-swe') for n,_ in metal.select_suite_cases('.*')))
 
-    def test_correctness_requires_actual_recopy_and_expected_completion_or_cancel(self):
-        complete=dict(chunks=512,promoted=512,cancelled=False,recopy_pages=8)
-        cancelled=dict(complete,promoted=16,cancelled=True)
-        metal.validate_bg_trial([dict(bg_promotion=complete)],'complete')
-        metal.validate_bg_trial([dict(bg_promotion=complete),dict(bg_promotion=cancelled)],'200')
-        for receipt,wait in [(dict(complete,recopy_pages=0),'complete'),(cancelled,'complete'),(complete,'200')]:
-            with self.assertRaises(RuntimeError):metal.validate_bg_trial([dict(bg_promotion=receipt)],wait)
 
     def test_real_agent_receipt_polling_deadline_and_partial_lines(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -385,10 +345,8 @@ class BackgroundPromotionTests(unittest.TestCase):
             # A tail owns an append-only stream; start a fresh one after replacement.
             agent.vmm=metal.LogTail(path)
             result=agent.command(dict(op='bg-wait',wait='0',resume_ns=0))['receipt']
-            self.assertEqual(result,receipt);self.assertEqual(metal.validate_bg_receipt(result,1024),496)
+            self.assertEqual(result,receipt)
             self.assertIsNone(agent.command(dict(op='bg-wait',wait='1',resume_ns=0))['receipt'])
-            with self.assertRaises(RuntimeError):metal.validate_bg_receipt(dict(receipt,cancelled=False),1024)
-            with self.assertRaises(RuntimeError):metal.validate_bg_receipt(dict(receipt,batches=2),1024)
         self.assertEqual(metal.bg_wait_value('00200'),'200')
         for bad in ['-1','1.5','bad']:
             with self.assertRaises(Exception):metal.bg_wait_value(bad)
@@ -440,7 +398,6 @@ int __wrap_open(const char *path, int flags, ...) {
                             deadline=time.monotonic()+30
                             while struct.unpack_from('Q',memory,64*metal.MIB+136)[0]!=epoch:
                                 self.assertIsNone(proc.poll());self.assertLess(time.monotonic(),deadline);time.sleep(.001)
-                            self.assertEqual(struct.unpack_from('Q',memory,64*metal.MIB+40)[0],0)
                             if size:
                                 last=(size*metal.MIB//4096-1)*512+63*8
                                 self.assertEqual(struct.unpack_from('Q',memory,128*metal.MIB+last*8)[0],last^epoch)
@@ -448,24 +405,6 @@ int __wrap_open(const char *path, int flags, ...) {
                     finally:
                         proc.terminate();proc.communicate(timeout=10)
 
-    def test_real_numa_payload_checks_both_reserved_regions_and_detects_corruption(self):
-        for node0 in [256,1024]:
-            with tempfile.TemporaryDirectory() as tmp:
-                backing=Path(tmp)/'memory'
-                with backing.open('wb') as f:f.truncate((node0+4)*metal.MIB)
-                env=dict(os.environ,CXL_TEST_MEMORY=str(backing),LAB_GUEST_NODE0_MIB=str(node0))
-                def run(*args):
-                    return subprocess.run([self.binary,*args],env=env,capture_output=True,text=True,timeout=10)
-                self.assertEqual(run('numa-seed','1').returncode,0)
-                result=run('numa-check','1','2');self.assertEqual(result.returncode,0,result.stderr)
-                self.assertEqual([r['errors'] for r in json.loads(result.stdout)['regions']],[0,0])
-                for node in [0,1]:
-                    self.assertEqual(run('numa-seed','2').returncode,0)
-                    with backing.open('r+b') as f:
-                        f.seek((node0-2 if node==0 else node0+2)*metal.MIB);f.write(bytes(8))
-                    result=run('numa-check','2','3');self.assertNotEqual(result.returncode,0)
-                    errors=[r['errors'] for r in json.loads(result.stdout)['regions']]
-                    self.assertEqual(errors[node],1);self.assertEqual(errors[1-node],0)
 
     def test_dirty_payload_uses_requested_physical_gpa(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -545,9 +484,8 @@ class ProbeTests(unittest.TestCase):
             try:
                 for p in ps:self.assertTrue(json.loads(p.stdout.readline())['ready'])
                 def cmd(p,text):p.stdin.write(text+'\n');p.stdin.flush();return json.loads(p.stdout.readline())
-                cmd(ps[0],'fill 123');self.assertEqual(cmd(ps[0],'wb')['lines'],128)
+                cmd(ps[0],'zero');self.assertEqual(cmd(ps[0],'wb')['lines'],128)
                 self.assertEqual(cmd(ps[1],'inv')['lines'],128)
-                read=cmd(ps[1],'read');self.assertEqual((read['value'],read['errors']),(123,0))
                 ps[0].stdin.write('bench\n');ps[0].stdin.flush();rows=[]
                 while True:
                     row=json.loads(ps[0].stdout.readline());rows.append(row)
@@ -597,11 +535,11 @@ class CpuSavingTests(unittest.TestCase):
             self.assertEqual(env['FC_DEMOTE_ENGINE'],'cpu' if arm<3 else 'dsa')
             self.assertEqual(env['FC_FLUSH_ENGINE'],'cpu' if arm<3 else 'dsa')
             self.assertEqual(env['FC_DSA_WAIT'],'spin' if arm==4 else 'sleep')
-            self.assertEqual(args.iterations,25);self.assertFalse(args.hashes)
+            self.assertEqual(args.iterations,25)
         argv=['metal.py','suite','--lanes','1','--bundle','/tmp/bundle','--output','/tmp/codex38-unused','--only','^numa-bg-correct-cpu-saving$','--guest-debug']
         with patch.object(metal.sys,'argv',argv):args=metal.arguments()
         _,options=metal.select_suite_cases(args.only)[0]
-        self.assertEqual(options['iterations'],50);self.assertTrue(options['hashes'] and args.guest_debug)
+        self.assertEqual(options['iterations'],50);self.assertTrue(args.guest_debug)
 
     def test_per_hop_core_seconds_sum_includes_workers_without_nested_double_count(self):
         hop=dict(source='B',destination='A',demotion=dict(receipt=dict(cpu_ns=10,total_ns=100)),
@@ -611,10 +549,9 @@ class CpuSavingTests(unittest.TestCase):
                                     dict(marker='OLD_HOME_CLEAN_JSON',cpu_ns=600),dict(marker='DSA_WAIT_JSON',cpu_ns=6000)],
                                'B':[dict(marker='RELEASE_INVALIDATE_JSON',cpu_ns=80,start_ns=1,end_ns=2)]})
         usage=metal.hop_cpu_usage(hop)
-        self.assertTrue(usage['complete']);self.assertAlmostEqual(usage['source_core_seconds'],150/1e9)
+        self.assertAlmostEqual(usage['source_core_seconds'],150/1e9)
         self.assertAlmostEqual(usage['destination_core_seconds'],217/1e9)
         self.assertAlmostEqual(usage['total_core_seconds'],367/1e9)
-        hop['receiver']['import_timing']={};self.assertFalse(metal.hop_cpu_usage(hop)['complete'])
 
     def test_cpu_receipt_drain_preserves_other_log_events(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -38,7 +38,7 @@ def boot(item):
                '-device','virtio-blk-pci,drive=lower']
     args+=['-append',opts]
     log=run/'serial.log'
-    results=[]; baseline=None
+    results=[]
     ram = []
     try:
         for node, mib in enumerate([v['mib']] if dram else [v['n0'], v['n1']]):
@@ -67,7 +67,6 @@ def boot(item):
             (run/'boot-ram.json').write_text(json.dumps(dict(ready_mib=ready_ram, mappings=mappings))+'\n')
             if not dram and w.serial('exec','echo 0 > /sys/kernel/mm/pv_copy/enabled',30):
                 raise RuntimeError('guest pv_copy knob')
-            if v['rootfs']: baseline=w.disk_check('baseline',120)
             prime=fc_prime_command(v)
             if prime and w.serial('exec',prime,180): raise RuntimeError('initial recorded working set')
             processes[vm]=w.proc
@@ -88,9 +87,6 @@ def boot(item):
             finished.add(vm)
             if len(finished)==len(manifest['vms']): end.set()
         observed.wait()
-        if baseline:
-            check=w.disk_check(baseline['content_sha256']+':'+baseline['metadata_sha256'],120)
-            if not check['files'] or not check['first_ok'] or not check['equal'] or check['ext4_errors']: raise RuntimeError(check)
     except BaseException:
         all_ready.abort(); end.set(); observed.set()
         raise

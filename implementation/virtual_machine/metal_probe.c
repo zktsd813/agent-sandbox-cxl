@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-/* Persistent mapping: no cache instruction is issued by read/fill. */
+/* Persistent mapping for pool initialization and bandwidth measurements. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -70,7 +70,7 @@ static int dsa_invalidate(void *target,size_t bytes,const char *path) {
     munmap(portal,4096);close(fd);return rc;
 }
 int main(int argc,char **argv) {
-    if(argc!=4){fprintf(stderr,"usage: metal-probe FILE OFFSET BYTES (stdin: fill N/read/wb/inv/bench/quit)\n");return 2;}
+    if(argc!=4){fprintf(stderr,"usage: metal-probe FILE OFFSET BYTES (stdin: zero/wb/inv/bench/quit)\n");return 2;}
     uint64_t off=number(argv[2]),bytes=number(argv[3]);
     if(!bytes||bytes>64*1024*1024||((off|bytes)&4095)||off+bytes<off)return 2;
     unsigned a,b,c,d;if(!__get_cpuid_count(7,0,&a,&b,&c,&d)||(b&(3u<<23))!=(3u<<23))return 2;
@@ -82,14 +82,10 @@ int main(int argc,char **argv) {
     puts("{\"ready\":true}");fflush(stdout);
     char line[128];
     while(fgets(line,sizeof(line),stdin)) {
-        line[strcspn(line,"\n")]=0;uint64_t start=ns(),start_cpu=cpu_ns(),lines=0,value=0;
-        if(!strncmp(line,"fill ",5)){value=number(line+5);for(size_t i=0;i<bytes/8;i++)p[i]=value^i;}
-        else if(!strncmp(line,"dsa-inv ",8)){if(dsa_invalidate((void*)p,bytes,line+8))return 1;lines=bytes/64;}
+        line[strcspn(line,"\n")]=0;uint64_t start=ns(),start_cpu=cpu_ns(),lines=0;
+        if(!strncmp(line,"dsa-inv ",8)){if(dsa_invalidate((void*)p,bytes,line+8))return 1;lines=bytes/64;}
         else if(!strcmp(line,"zero")){memset((void*)p,0,bytes);}
-        else if(!strcmp(line,"read")) {
-            value=p[0];uint64_t errors=0;for(size_t i=0;i<bytes/8;i++)if(p[i]!=(value^i))errors++;
-            printf("{\"op\":\"read\",\"value\":%"PRIu64",\"errors\":%"PRIu64",\"ns\":%"PRIu64"}\n",value,errors,ns()-start);fflush(stdout);continue;
-        } else if(!strcmp(line,"wb")||!strcmp(line,"inv"))lines=clean((void*)p,bytes,!strcmp(line,"inv"));
+        else if(!strcmp(line,"wb")||!strcmp(line,"inv"))lines=clean((void*)p,bytes,!strcmp(line,"inv"));
         else if(!strcmp(line,"bench")) {
             for(size_t n=4096;n<=bytes;n*=2) {
                 for(int inv=0;inv<2;inv++) {
@@ -97,9 +93,9 @@ int main(int argc,char **argv) {
                     start=ns();uint64_t emitted=clean((void*)p,n,inv),elapsed=ns()-start;
                     printf("{\"op\":\"%s\",\"bytes\":%zu,\"lines\":%"PRIu64",\"ns\":%"PRIu64",\"GB_s\":%.6f}\n",inv?"clflushopt+mfence":"clwb+sfence",n,emitted,elapsed,(double)n/(elapsed?elapsed:1));
                 }
-                start=ns();for(size_t i=0;i<n/8;i++)value+=p[i];uint64_t read_ns=ns()-start;
+                start=ns();for(size_t i=0;i<n/8;i++)(void)p[i];uint64_t read_ns=ns()-start;
                 start=ns();for(size_t i=0;i<n/8;i++)p[i]=i;uint64_t write_ns=ns()-start;
-                printf("{\"op\":\"bandwidth\",\"bytes\":%zu,\"read_ns\":%"PRIu64",\"write_ns\":%"PRIu64",\"sum\":%"PRIu64"}\n",n,read_ns,write_ns,value);
+                printf("{\"op\":\"bandwidth\",\"bytes\":%zu,\"read_ns\":%"PRIu64",\"write_ns\":%"PRIu64"}\n",n,read_ns,write_ns);
             }
             /* Serial dependent 64-byte pointer chase, then uncached store+fence. */
             for(size_t i=0;i<bytes/64;i++)p[i*8]=((i+1)%(bytes/64))*8;

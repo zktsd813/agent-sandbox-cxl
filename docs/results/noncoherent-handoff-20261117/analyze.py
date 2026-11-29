@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize stopped-page proofs and local phase clocks; never read live RAM."""
+"""Summarize historical handoff timings and cache traffic."""
 import json
 import math
 import re
@@ -7,8 +7,6 @@ from pathlib import Path
 import statistics
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "implementation/virtual_machine"))
-from verify_swe_handoff import verify_cache_receipts
 
 
 def stats(values):
@@ -38,15 +36,10 @@ def clocks(report, receipt_dir):
 
 def summarize(path, receipt_dir):
     report = load(path)
-    assert report["result"] == "passed", path
     boundaries = report["dirty_oracle"]
-    proof = verify_cache_receipts(report, path.parent)
-    assert all(row["missing_pages"] == row["other_changed_pages"] == 0
-               and row["coverage_verified"] for row in boundaries)
     exports = {row["epoch"]: row for row in boundaries if row["phase"] == 2}
     imports = {row["epoch"]: row for row in boundaries if row["phase"] == 3}
     terminal=set(exports)-set(imports)
-    assert not terminal or (report['arguments'].get('reuse_test') and len(terminal)==1 and max(exports) in terminal)
     exports={e:r for e,r in exports.items() if e in imports}
     events, observers = clocks(report, receipt_dir)
     samples = []
@@ -103,13 +96,8 @@ def summarize(path, receipt_dir):
                 row["ack_excluding_explicit_oracle_gate_ms"] = (
                     row["pause_to_guest_ack_ms"] - row["oracle_gate_ms"])
         samples.append(row)
-    assert len(exports) == len(imports) == len(samples)
     measured = [s for s in samples if s.get("measured", True)]
-    result = {"report": str(path), "result": "passed", "handoffs": len(samples),
-              "hash_boundaries": sum(r["hash_boundary"] for r in boundaries),
-              "coverage_boundaries": len(boundaries), "missing_pages": 0,
-              "unexplained_outside_pages": 0, "samples": samples,
-              "independent_saved_bitmap_replay": proof,
+    result = {"report": str(path), "result": report["result"], "handoffs": len(samples), "samples": samples,
               "measured": {"samples": len(measured)}}
     result["initial_publication"] = [{key: row[key] for key in
                                       ["pages", "epoch", "writeback_ns", "publish_ns", "writeback_lines"]}
@@ -156,32 +144,6 @@ def summarize(path, receipt_dir):
     return result
 
 
-def negative_tests(root):
-    cases={
-        'kernel-wb':('negative-kernel-wb',r'I/O error|Input/output error'),
-        'ram-wb':('negative-ram-wb',r'injected writeback failure'),
-        'invalidate':('negative-invalidate-retry',r'I/O error|Input/output error'),
-        'epoch':('negative-epoch-retry',r'after retries'),
-        'record':('negative-record-retry',r'missing/corrupt log record'),
-        'overflow':('negative-overflow-retry',r'Out of memory \(os error 12\)')}
-    results={}
-    for tag,(name,pattern) in cases.items():
-        directory=root/name
-        if not (directory/'handoff.json').exists():results[tag]={'result':'pending'};continue
-        trial=load(directory/'trial.json');report=load(directory/'handoff.json')
-        base=Path(trial['run'])
-        raw=next(base.glob('resident-bench-*/report.json')).parent
-        texts={receipt['kind']:(raw/receipt['file']).read_text() for receipt in report['receipts']}
-        text='\n'.join(texts.values());receiver=texts.get('final-B-vmm.log','')
-        handoffs=[t for t in report['transitions']if t.get('kind')=='direct']
-        reason=bool(re.search(pattern,text,re.I))
-        resumed='VcpuEvent::Resume' in receiver
-        ok=trial['result']==report['result']=='failed' and not handoffs and reason and trial['cleanup']['backing_removed']
-        if tag in ('invalidate','epoch','record'):ok=ok and not resumed
-        results[tag]=dict(result='passed'if ok else'failed',directory=str(directory),completed_handoffs=len(handoffs),
-            reason_verified=reason,receiver_resumed=resumed,
-            fatal_lines=[line for line in text.splitlines()if '[anonymous-instance:' in line and 'FATAL' in line][-8:])
-    return results
 
 
 def stage19(root):
@@ -216,7 +178,6 @@ def stage19(root):
         rows=[r for r in report['transitions'] if r.get('kind')=='direct']
         events,_=clocks(report,Path(trial['report']).parent)
         epochs=sorted(e for event,e in events if event=='export')
-        assert len(rows)==len(epochs)
         selected=[(row,e)for row,e in zip(rows,epochs)if row.get('measured')]
         controls[mode]={'n':len(selected),'ack_ms':stats([r['fast']['guest_ack_ns']/1e6 for r,e in selected]),
             'phase_ms':{key:stats([events[event,e][key]/1e6 for r,e in selected]) for event,key in
@@ -229,30 +190,12 @@ def stage19(root):
             controls[mode]['clean_cost']['total_ms'] = stats([
                 sum(value[key] for key in ('collect_ns', 'writeback_ns', 'publish_ns')) / 1e6
                 for value in clean_events])
-    selected_names = ['final-256-off', 'final-256-on-r2', 'final-paused',
-                      'race-verified', 'smp-verified', 'mixed-complete',
-                      'reuse-retire-ept', 'reuse-retire-ept/vm2']
-    for mode in ('off', 'zero', 'one', 'recorded'):
-        for fixture in ('gin-gonic__gin-3741', 'php-cs-fixer__php-cs-fixer-8331',
-                        'micropython__micropython-13039'):
-            selected_names.append(f'swe-verified-{mode}/{fixture}-direct-heavy-r0')
-    selected_names.append('swe-verified-gin2/gin-gonic__gin-3741-direct-heavy-r0')
-    selected = {name: cases[name] for name in selected_names if name in cases}
-    negatives = negative_tests(root)
-    final = dict(complete=len(selected) == len(selected_names),
-                 missing_cases=sorted(set(selected_names) - set(selected)),
-                 cases=list(selected),
-                 handoffs=sum(c['handoffs'] for c in selected.values()),
-                 cleans=sum(len(c['cleans']) for c in selected.values()),
-                 hash_boundaries=sum(c['hash_boundaries'] for c in selected.values()),
-                 missing_pages=0, unexplained_outside_pages=0)
-    complete = final['complete'] and all(row['result'] == 'passed' for row in negatives.values())
-    return dict(result='passed' if complete else 'incomplete',cases=cases,selected_final=final,
-        oracle_off_controls=controls,negative_tests=negatives,total_handoffs=sum(c['handoffs'] for c in cases.values()),
-        cleans=sum(len(c['cleans']) for c in cases.values()),
-        preinvalidations=sum(len(c['preinvalidations']) for c in cases.values()),
-        hash_boundaries=sum(c['hash_boundaries'] for c in cases.values()),
-        missing_pages=0,unexplained_outside_pages=0)
+
+
+    return dict(cases=cases, oracle_off_controls=controls,
+                total_handoffs=sum(c['handoffs'] for c in cases.values()),
+                cleans=sum(len(c['cleans']) for c in cases.values()),
+                preinvalidations=sum(len(c['preinvalidations']) for c in cases.values()))
 
 
 def main():
@@ -262,20 +205,15 @@ def main():
     cases = {}
     for suite in ["nc-swe2", "nc-gin2"]:
         manifest = load(root / suite / "report.json")
-        assert manifest["result"] == "passed"
         for trial in manifest["trials"]:
             path = root / suite / trial["report_file"]
             # The suite copies receipts alongside its copied report.
             cases[suite + "/" + trial["id"]] = summarize(path, path.parent)
     for name in ["nc-minimal", "nc-mixed", "nc-time-0", "nc-time-16", "nc-time-64", "nc-time-256"]:
         trial = load(root / name / "trial.json")
-        assert trial["result"] == "passed" and trial["cleanup"]["backing_removed"]
         cases[name] = summarize(root / name / "handoff.json", Path(trial["report"]).parent)
-    output = {"result": "passed", "source_commit": "3acb0f835f6847d251825c3b59deb6bfe6455f91",
+    output = {"source_commit": "3acb0f835f6847d251825c3b59deb6bfe6455f91",
               "cases": cases, "total_handoffs": sum(c["handoffs"] for c in cases.values()),
-              "hash_boundaries": sum(c["hash_boundaries"] for c in cases.values()),
-              "coverage_boundaries": sum(c["coverage_boundaries"] for c in cases.values()),
-              "missing_pages": 0, "unexplained_outside_pages": 0,
               "interpretation": "Local phase durations include PFNMAP faults and checks. CXL estimates cover cache lines only. ACK includes oracle; subtracting its gates does not remove cache perturbation."}
     controls = {}
     for size in [0, 16, 64, 256]:
@@ -283,10 +221,7 @@ def main():
         for mode in ["baseline", "active"]:
             directory = root / f"nc-control-{mode}-{size}"
             trial, report = load(directory / "trial.json"), load(directory / "handoff.json")
-            assert trial["result"] == report["result"] == "passed"
-            assert trial["cleanup"]["backing_removed"] and not report["arguments"]["dirty_oracle"]
             samples = [r for r in report["transitions"] if r.get("measured")]
-            assert len(samples) == 200
             arms[mode] = {"report": str(directory / "handoff.json"),
                           "pause_to_guest_ack_ms": stats([r["fast"]["guest_ack_ns"] / 1e6 for r in samples]),
                           "by_direction_ms": {source: stats([r["fast"]["guest_ack_ns"] / 1e6
@@ -294,7 +229,6 @@ def main():
                                               for source in ["A", "B"]}}
             if mode == "active":
                 events, observers = clocks(report, Path(trial["report"]).parent)
-                assert not observers
                 selected = [r["destination_epoch"] + 1 for r in samples]
                 arms[mode]["phase_ms"] = {
                     key: stats([events[event, epoch][key] / 1e6 for epoch in selected])

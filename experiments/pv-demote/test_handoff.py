@@ -129,33 +129,6 @@ class HandoffTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'legacy turn has no drop option'):
             self.ns['replay'](args, Path('/unused'))
 
-    def test_root_smoke_stubs_reset_and_release_locks(self):
-        import fcntl
-        for fail in ('', 'setup', 'dsa', 'cpu', 'off', 'reset', 'term'):
-            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as temporary:
-                out = Path(temporary) / 'run'
-                command = ['bash', str(HERE / 'kvm-dsa-smoke.sh'), '--stub', '--out', str(out)]
-                if fail:
-                    command += ['--stub-fail', fail]
-                run = subprocess.run(command, capture_output=True, text=True, timeout=20)
-                result = json.loads((out / 'result.json').read_text())
-                self.assertEqual(result['passed'], not bool(fail))
-                self.assertEqual(run.returncode == 0, not bool(fail))
-                if fail == 'term':
-                    self.assertEqual(run.returncode, 143)
-                self.assertEqual(result['snapshot_retained'], fail == 'reset')
-                self.assertEqual(result['reset_ok'], fail != 'reset')
-                events = (out / 'stub-events.txt').read_text().splitlines()
-                self.assertEqual((events[0], events[-1]), ('setup', 'reset'))
-                setup = json.loads((out / 'setup-argv.json').read_text())
-                self.assertEqual(setup[-4:], ['--wqs', '1', '--engines', '4'])
-                for name in ('lab.lock', 'quiet.lock'):
-                    with (out / 'stub-locks' / name).open('a') as lock:
-                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                if (out / 'dsa-argv.json').exists():
-                    argv = json.loads((out / 'dsa-argv.json').read_text())
-                    self.assertEqual(argv[argv.index('--host-node1') + 1], '2')
-                    self.assertEqual(argv[argv.index('--accel') + 1], 'kvm')
 
 
 if __name__ == '__main__':

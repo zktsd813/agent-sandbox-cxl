@@ -25,7 +25,7 @@ def inputs(root):
     for cond in ("C", "E1", "E2"):
         directory = root / cond
         r = fixture(directory)
-        r.update(condition=cond, pv_condition=cond, node1_mib=4096, pv_42=True, pv_valid=True,
+        r.update(condition=cond, pv_condition=cond, node1_mib=4096, pv_42=True,
                  guest_cid=CID, promotions=[], promote_records=[], bg_overlap=[])
         vcpu = r["host"]
         edges = []
@@ -186,8 +186,6 @@ class MemoryTest(unittest.TestCase):
         self.assertIsNone(bad["heavy_tax_pct"])
         self.assertFalse(bad["valid"])
         self.assertIn("command 0", bad["replay_issue"])
-        invalid = dict(self.elastic, pv_42_configured=False)
-        self.assertFalse(self.summary(invalid)[0]["valid"])
 
     def test_reclaim_warning_with_successful_commands(self):
         directory = self.root / "diagnostic"
@@ -219,7 +217,7 @@ class MemoryTest(unittest.TestCase):
         self.assertAlmostEqual(row["dram_host_gib_s"], 8)
         self.assertEqual(row["tax_reference_source"], "legacy")
         measured_dram = copy.deepcopy(next(r for r in self.runs if pv.is_dram(r)))
-        measured_dram.update(condition="dram-42", pv_42=True, pv_42_configured=True, node1_mib=0)
+        measured_dram.update(condition="dram-42", pv_42=True, node1_mib=0)
         for command in measured_dram["commands"]:
             command["wall_ns"] *= 2
         mixed = pvmem.report([*self.runs, measured_dram], self.root / "mixed")

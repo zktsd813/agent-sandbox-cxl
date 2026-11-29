@@ -1,6 +1,6 @@
 --- a/experiments/tier-ratio/tier.py
 +++ b/experiments/tier-ratio/tier.py
-@@ -63,7 +63,8 @@
+@@ -62,7 +62,8 @@
  HMAT = {0: (119, "116G"), 1: (661, "10G")}
  SLIT_01 = 14
  PV_PORT = 9407
@@ -10,7 +10,7 @@
  PV_HOST = ("H-bulk", "H-bulk-bg", "H-none")
  PV_DSA = ("C", "E", "P-sync", "P-bg", *PV_ELASTIC)
  PV_OFFLOAD = (*PV_DSA, "D", *PV_HOST)
-@@ -203,6 +204,8 @@
+@@ -202,6 +203,8 @@
              (job / "promote-back").write_text(f"{timing} 1 0 {promote_max_pages}\n")
          if pv_condition == "E":
              (job / "turnend").write_text("h\n")
@@ -19,7 +19,7 @@
      if pv_condition in PV_HOST:
          (job / "host-tier").touch()
      if pv_42 or pv_condition in (*PV_ELASTIC, *PV_HOST):
-@@ -328,6 +331,8 @@
+@@ -327,6 +330,8 @@
                 "-serial", "stdio", "-monitor", "none", "-cpu", "host", "-smp", str(vcpus), "-m", f"{total}M",
                 "-kernel", str(args.kernel or KERNEL), "-initrd", str(sb.overlay_initrd()),
                 "-append", "console=ttyS0 reboot=k panic=1 transparent_hugepage=madvise"]
@@ -28,7 +28,7 @@
      if args.pv_condition or measure_memory(args):
          command += ["-S", "-qmp", f"unix:{qmp_socket(directory)},server=on,wait=off"]
          # vCPUs stay stopped until shared maps and the listener are ready.
-@@ -495,7 +500,10 @@
+@@ -494,7 +499,10 @@
  
  
  def set_headroom(args, control_path):
@@ -40,7 +40,7 @@
      with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
          client.settimeout(5)
          client.connect(str(control_path))
-@@ -526,6 +534,11 @@
+@@ -525,6 +533,11 @@
              sb.save_json(directory / "pv-maps.json", maps)
              if sampler is not None:
                  sampler.start(qmp, qemu.pid, maps, node_sizes(args))
@@ -52,7 +52,7 @@
              if args.pv_condition in PV_HOST:
                  from hosttier import HostTier
                  sampler.mover = HostTier(qemu, qmp, sampler, maps, args.pv_condition,
-@@ -672,7 +685,10 @@
+@@ -671,7 +684,10 @@
  
  def replay(args, directory):
      measured = measure_memory(args)
@@ -64,7 +64,7 @@
      if (args.host_move_single or args.host_reclaim_dsa or args.host_prealloc == "on") and not host_tier:
          raise ValueError("host migration options require an H condition")
      if args.host_move_single and not args.tcg:
-@@ -711,9 +727,19 @@
+@@ -709,9 +725,19 @@
      entry = find_entry(args.name)
      image = json.loads((image_dir(entry) / "image.json").read_text())
      directory.mkdir(parents=True)
@@ -85,7 +85,7 @@
                                           args.pv_condition, args.drop_clean, args.pv_dir, args.promote_max_pages,
                                           args.pagecache_promotion, args.mapfile_promotion, measured, args.balloon_set)
      upper = directory / "upper.ext4"
-@@ -758,6 +784,8 @@
+@@ -756,6 +782,8 @@
              if sampler is not None:
                  if line.startswith("SWE_"):
                      line = serial_marker(line)
@@ -94,7 +94,7 @@
                  phase = None
                  if line.startswith("SWE_MEM_BOUNDARY "):
                      _, idx, phase = line.split()
-@@ -887,6 +915,8 @@
+@@ -885,6 +913,8 @@
      host["vcpu_events"] = vcpu_events
      post = parse_post_demote(out)
      add_fairness(rows, cache_events, post, directory)
@@ -103,21 +103,20 @@
      result = {"name": args.name, "condition": condition(args), "vm_mib": args.vm_mib, "node0_mib": args.node0_mib,
                "mode": args.mode, "node1_dram": args.node1_dram, "rep": args.rep, "vcpus": len(vcpu_cpus),
                "vcpu_cpus": args.vcpu_cpus, "vmm_cpus": args.vmm_cpus, "gap_cap": args.gap_cap, "timeout": args.timeout,
-@@ -967,7 +997,12 @@
-                                   and result["completed"] and pv_daemon is not None and pv_daemon.returncode == 0)
+@@ -934,7 +964,11 @@
+         result["pvcopyd_after_guest_stats"] = after
      if args.tcg or host_tier or args.host_residency or args.kvm_stats:
          result["accelerator"] = "tcg" if args.tcg else "kvm"
 -    if host_tier:
 +    if args.nokaslr:
 +        result["nokaslr"] = True
 +    if handoff:
-+        selected = [c["index"] for c in commands if c["index"] in heavy]
-+        result["handoff"] = sampler.mover.result(selected, result["demotions"], out, args.handoff_at)
++        result["handoff"] = sampler.mover.result(args.handoff_at)
 +    elif host_tier:
          mover = sampler.mover
          mover.finish(out)
          events = mover.events
-@@ -1107,6 +1142,8 @@
+@@ -1063,6 +1097,8 @@
  
  def condition(args):
      observers = "-numamaps" if args.host_residency and args.pv_condition not in PV_HOST else ""
@@ -126,7 +125,7 @@
      if args.kvm_stats:
          observers += "-kvm-stats"
      if args.tcg:
-@@ -1126,6 +1163,8 @@
+@@ -1082,6 +1118,8 @@
          suffix += f"-hr{args.headroom_mib}m"
          if args.pv_condition == "E1" and args.balloon_set != "auto":
              suffix += f"-{args.balloon_set}"
@@ -135,7 +134,7 @@
      if args.pv_condition in PV_HOST:
          suffix += f"-prealloc-{args.host_prealloc}"
          if args.host_reclaim_dsa:
-@@ -1294,6 +1333,8 @@
+@@ -1250,6 +1288,8 @@
      p.add_argument("--pv-wq", default="/dev/dsa/wq0.0", help="dedicated dsa0 queue configured by root")
      p.add_argument("--pv-wait", choices=("sleep", "spin"), default="sleep")
      p.add_argument("--kernel", type=Path, help="guest bzImage (default: the plain 6.12.119 build)")

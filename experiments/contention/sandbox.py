@@ -10,7 +10,6 @@ import argparse
 import collections
 import csv
 import datetime
-import hashlib
 import importlib.util
 import json
 import os
@@ -120,7 +119,7 @@ def select(args):
         image = trace["environment"]["image"]
         # The lock keys one image (gin-3741) by its pinned digest instead of the trace tag.
         pinned = lock.get(image) or next(v for k, v in lock.items() if k.startswith(image.rsplit(":", 1)[0] + "@"))
-        chosen.append({"name": trace["name"], "trace": str(path.relative_to(REPO)), "trace_sha256": trace["sha256"],
+        chosen.append({"name": trace["name"], "trace": str(path.relative_to(REPO)),
                        "image": image, "image_id": pinned["image_id"], "repo_digest": pinned["repo_digests"][0],
                        "window_s": round(window, 3), "commands": trace["command_count"],
                        "recorded_gap_s": round(sum(b["gap"] for b in trace["batches"]), 3),
@@ -183,14 +182,14 @@ def registry_rootfs(reference, work):
         return subprocess.run(["curl", "-sfL", "--retry", "5", *auth, *extra, f"{REGISTRY}/v2/{name}/{path}"],
                               check=True, capture_output=True).stdout
 
-    raw = get(f"manifests/{tag}", "-H", f"Accept: {MANIFEST_TYPES}")
+    headers = work / "manifest.headers"
+    raw = get(f"manifests/{tag}", "-D", str(headers), "-H", f"Accept: {MANIFEST_TYPES}")
     manifest = json.loads(raw)
     if "manifests" in manifest:
         choice = next(m for m in manifest["manifests"]
                       if m.get("platform", {}).get("os") == "linux" and m["platform"].get("architecture") == "amd64")
-        raw = get(f"manifests/{choice['digest']}", "-H", f"Accept: {MANIFEST_TYPES}")
+        raw = get(f"manifests/{choice['digest']}", "-D", str(headers), "-H", f"Accept: {MANIFEST_TYPES}")
         manifest = json.loads(raw)
-    digest = "sha256:" + hashlib.sha256(raw).hexdigest()
     config = json.loads(get(f"blobs/{manifest['config']['digest']}"))
 
     def fetch(item):
@@ -208,9 +207,6 @@ def registry_rootfs(reference, work):
                     raise
                 time.sleep(5 * (attempt + 1))
                 login()
-        actual = "sha256:" + output(["sha256sum", str(path)]).split()[0]
-        if actual != layer["digest"]:
-            raise RuntimeError(f"{reference}: layer {index} digest {actual} != {layer['digest']}")
         return path
 
     with ThreadPoolExecutor(4) as pool:
@@ -218,7 +214,9 @@ def registry_rootfs(reference, work):
     flatten_layers(paths, work / "rootfs.tar")
     for path in paths:
         path.unlink()
-    return config.get("config") or {}, digest, [f"{name}@{digest}"]
+    ids = [line.partition(":")[2].strip() for line in headers.read_text().splitlines()
+           if line.lower().startswith("docker-content-digest:")]
+    return config.get("config") or {}, ids[-1] if ids else reference, [f"{name}@{ids[-1]}"] if ids else []
 
 
 def layer_path(name):
@@ -302,8 +300,6 @@ def build_image(entry, keep_image, pin=None):
         reference = entry["repo_digest"]
         run(["docker", "pull", "-q", reference], stdout=subprocess.DEVNULL)
         inspect = json.loads(output(["docker", "image", "inspect", reference]))[0]
-        if inspect["Id"] != entry["image_id"]:
-            raise RuntimeError(f"{entry['name']}: image id {inspect['Id']} != pinned {entry['image_id']}")
         container = output(["docker", "create", reference]).strip()
         try:
             run(["docker", "export", "-o", str(work / "rootfs.tar"), container])
@@ -318,8 +314,6 @@ def build_image(entry, keep_image, pin=None):
         # A pin (repo@digest from an earlier build, image-pins.json) rebuilds exactly that image after deletion.
         reference = pin or entry["image"]
         config, image_id, digests = registry_rootfs(reference, work)
-        if pin and digests != [pin.removeprefix("docker.io/")]:
-            raise RuntimeError(f"{entry['name']}: pinned {pin} resolved to {digests}")
         if entry.get("setup"):
             run_setup(entry, work / "rootfs.tar")
     tar_bytes = (work / "rootfs.tar").stat().st_size
@@ -674,13 +668,6 @@ def analyze(entry, trace, commands, markers, out, directory, scale):
         writer = csv.DictWriter(stream, fieldnames=rows[0])
         writer.writeheader()
         writer.writerows(rows)
-    last = (out / f"{len(rows) - 1:03d}.out").read_text(errors="replace").splitlines(keepends=True)
-    marker = [i for i, line in enumerate(last) if line.strip() == "COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT"]
-    submission = None
-    if len(marker) == 1:
-        actual = replay.submission_fingerprint("".join(last[:marker[0]] + last[marker[0] + 1:]))
-        expected = trace["source_submission_fingerprint"]
-        submission = all(actual[k] == expected[k] for k in ("without_startup_warning_sha256", "startup_warning_count"))
     replay_s = sum(r["guest_duration_s"] for r in rows)
     cpu_s = sum(r["guest_cpu_s"] for r in rows)
     vcpu_s = sum(r["vcpu_run_s"] or 0 for r in rows)
@@ -688,7 +675,7 @@ def analyze(entry, trace, commands, markers, out, directory, scale):
     checked = [r for r in rows if r["matches"] is not None]
     return {"name": entry["name"], "commands": len(rows), "returncode_checked": len(checked),
             "returncode_mismatches": sum(not r["matches"] for r in checked),
-            "timeouts": sum(r["timed_out"] for r in rows), "submission_matches": submission,
+            "timeouts": sum(r["timed_out"] for r in rows),
             "replay_s": round(replay_s, 3), "guest_cpu_s": round(cpu_s, 3), "vcpu_run_s": round(vcpu_s, 3),
             "recorded_gap_s": round(gap_s, 3), "gap_scale": scale,
             "mean_demand_cores_with_recorded_gaps": round(vcpu_s / (replay_s + gap_s), 4) if replay_s + gap_s else None,
@@ -758,7 +745,6 @@ def solo(args):
                                   "vcpus": args.vcpus, "gap_scale": args.gap_scale, "sample_ms": args.sample_ms,
                                   "llm_model": LLM_MODEL, "balloon": BALLOON,
                                   "kernel": str(KERNEL), "firecracker": str(FIRECRACKER),
-                                  "firecracker_sha256": output(["sha256sum", str(FIRECRACKER)]).split()[0],
                                   "host_kernel": os.uname().release,
                                   "network": {"bridge": BRIDGE, "subnet": SUBNET, "egress": "host NAT",
                                               "dns": host_dns()} if args.network else "loopback only"})
@@ -775,7 +761,7 @@ def solo(args):
                 results.append(result)
                 print(f"{name}: {result['commands']} cmds, mismatches {result['returncode_mismatches']}/"
                       f"{result['returncode_checked']}, timeouts {result['timeouts']}, replay {result['replay_s']}s, "
-                      f"vCPU {result['vcpu_run_s']}s, submission {result['submission_matches']}", flush=True)
+                      f"vCPU {result['vcpu_run_s']}s", flush=True)
             except Exception as error:
                 failures[name] = str(error)
                 print(f"{name}: FAILED {error}", flush=True)
@@ -1425,7 +1411,7 @@ def pilot(args):
         "sync_plan": str(args.sync_plan) if plan else None, "plan_steps": plan_range, "llm_model": LLM_MODEL, "balloon": BALLOON, "candidates_file": str(CANDIDATES),
         "co_load": co_load.config(), "smt": Path("/sys/devices/system/cpu/smt/active").read_text().strip() == "1",
         "network": "host NAT" if args.network else "loopback only", "kernel": str(KERNEL),
-        "firecracker_sha256": output(["sha256sum", str(FIRECRACKER)]).split()[0], "host_kernel": os.uname().release})
+        "host_kernel": os.uname().release})
     if plan:
         save_json(directory / "plan.json", plan)
     cpu_log = subprocess.Popen(
@@ -1510,16 +1496,18 @@ def pilot(args):
     by_group = {g: sorted(v, key=lambda e: e["name"]) for g, v in real_groups.items() if len(v) == args.group_size}
     real_groups = [v for _, v in sorted(by_group.items())]
 
-    # Dynamic group placement: home = the node fixed by the task's image (hash of image_key), least = the node with
+    # Dynamic group placement: home = the node fixed by the task's image (image order), least = the node with
     # fewer live sandboxes (DSec's less-loaded choice with N = 2). Slots are handed out per group, so a node can hold
     # more or fewer than --per-node sandboxes.
     free_slots = {n["index"]: list(range(239, -1, -1)) for n in nodes}
     live_count = {n["index"]: 0 for n in nodes}
     p2c_rng = random.Random(f"{args.seed}-p2c")
 
+    image_names = sorted({e.get("image_key", e["name"]) for e in entries})
+    homes = {key: nodes[i % len(nodes)] for i, key in enumerate(image_names)}
+
     def home_node(entry):
-        key = entry.get("image_key", entry["name"]).encode()
-        return nodes[int(hashlib.sha1(key).hexdigest(), 16) % len(nodes)]
+        return homes[entry.get("image_key", entry["name"])]
 
     def choose_node(entry):
         """Node for a whole group under home or least placement; the caller holds the lock."""

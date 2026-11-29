@@ -25,14 +25,11 @@ class ArrivalOptions(unittest.TestCase):
             pass
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            worker = object.__new__(e2_host.Worker)
-            worker.host = SimpleNamespace(memory="dram", dram_overcommit=False,
-                                          sparse=False, bundle=directory)
-            worker.fd = None
-            worker.rootfs = None
-            worker.sparse_dram = False
-            worker.directory = directory
-            worker.api_sock = directory / "api.sock"
+            short = directory/'short'
+            short.mkdir()
+            host = SimpleNamespace(memory="dram", dram_overcommit=False, sparse=False,
+                                   out=directory, short=short, bundle=directory)
+            worker = e2_host.Worker(host, 0, 'A', dict(mib=128, n0=128))
             with patch.dict(os.environ, dict(OPTIONS, FC_EPT_PHYS="unrelated")), \
                  patch.object(e2_host.subprocess, "Popen") as launch, \
                  patch.object(e2_host, "wait_socket", side_effect=Launched):

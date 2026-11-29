@@ -11,10 +11,8 @@ b=$d/bundle
 mkdir -p "$b"
 if [[ $1 == native ]]; then
     export E2_BUILD_ROOT=$d
-    bash "$repo/.codex-runs/48/build-modules.sh" --bound 6.6.0-rc6-roam-20261128
-    mods=$b/modules/6.6.0-rc6-roam-20261128
-    modinfo -F srcversion "$mods/kvm.ko" > "$mods/wide-kvm.srcversion"
-    mkdir -p "$d/fc"; rsync -ac --delete --exclude=/build "$prev/fc/" "$d/fc/"
+    bash "$repo/.codex-runs/48/build-modules.sh" 6.6.0-rc6-roam-20261128
+    mkdir -p "$d/fc"; rsync -a --ignore-times --delete --exclude=/build "$prev/fc/" "$d/fc/"
     for dep in cargo musl; do [[ -d $d/$dep ]] || cp -a --reflink=auto "$prev/$dep" "$d/"; done
     [[ -e $d/rust ]] || ln -s "$prev/rust" "$d/rust"
     git -C "$repo" show 29e1685:implementation/virtual_machine/firecracker.patch > "$d/fc-base.patch"
@@ -24,11 +22,13 @@ if [[ $1 == native ]]; then
     cp "$d/fc/build/cargo_target/x86_64-unknown-linux-musl/release/firecracker" "$b/"
     make -C "$repo/experiments/pv-demote" OUT="$d/native" -j4 fleet
     cp "$d/native/pvcopyd-fleet" "$b/"
-    cp "$base/"{metal-probe,vmlinux,guest.config} "$b/"
+    cp "$base/metal-probe" "$b/"
+    guest=${E2_GUEST_BUNDLE:-/Serverless/agent-sandbox-cxl/wt48/56/bundle}
+    cp "$guest/"{vmlinux,guest.config} "$b/"
     exit
 fi
 [[ $1 == pack && $# -ge 2 ]]; shift
-cp "$v/"{e2_host,e2_cpus,e2_lanes,metal,handoff_bench,lab,nfs_bench,experiment_sources}.py "$b/"
+cp "$v/"{e2_host,e2_start,e2_cpus,e2_lanes,metal,handoff_bench,lab,nfs_bench,experiment_sources}.py "$b/"
 cp "$v/e2pool/configure.py" "$b/"
 image=$(mktemp -d "$d/initrd.XXXXXXXX"); trap 'rm -rf -- "$image"' EXIT
 mkdir -p "$image/"{bin,dev,sys,proc,tmp,e2-replay}

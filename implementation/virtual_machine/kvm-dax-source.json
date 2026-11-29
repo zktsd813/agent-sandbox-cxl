@@ -2,58 +2,26 @@
   "base": "Linux 6.6.0-rc6 DCD; kernel-source.json",
   "config": "CONFIG_KVM_EPT_ADOPT",
   "scope": "CXL spine and CXL-chunk PTs; host-local DRAM-chunk PTs and data overlays",
-  "files": {
-    "arch/x86/include/asm/kvm_host.h": {
-      "patched_sha256": "c2d3af1db32edf7ccd53ba2ce21eb80dad10c660a622d3cfd8d1b1236e62ccad",
-      "base_sha256": "26ccfcd86dca8c421a0441dce5c7cd45b8d715012b2d44b8b441d9b1d3edd050"
-    },
-    "arch/x86/kvm/Kconfig": {
-      "patched_sha256": "91ad77472c16b0bc4d7d07b7e388bf2df6c4f18f575bd8c33a30ed0849d1751a",
-      "base_sha256": "848c86e55cc3255ba8e4fe47d5afef1adbfd1a79e2e41d5956e13470ea7a13b3"
-    },
-    "arch/x86/kvm/mmu/mmu.c": {
-      "patched_sha256": "100259d616681af5171244255d948492d17eb01d8b539d213968ff4404fe32d7",
-      "base_sha256": "e687fdf436053dd0d41ffc403e89a82bc70663a519629da38ee4bd5a52d569a8"
-    },
-    "arch/x86/kvm/mmu/mmu_internal.h": {
-      "patched_sha256": "0a91f31a74ea79d5933f46755799db640031b063cbc2bf14a42fa8d89e7ec7ca",
-      "base_sha256": "89ef9181bab9d9fc7acfbb67c4bbfbd967dd33da7d823de2f07bd9c3b8db621b"
-    },
-    "arch/x86/kvm/mmu/tdp_mmu.c": {
-      "patched_sha256": "c01f509405cf85c44489cefac87cf4ff7b5c918ede1f1d8e8f132328a42821c4",
-      "base_sha256": "416eb7932f2e3e12a039293eba4a958e173046ec62d786aa69f8b96217fb293a"
-    },
-    "arch/x86/kvm/x86.c": {
-      "patched_sha256": "806738e3a322bb1f902125b5c388280cd400ba2fb435891cb1d7a0bf2627c218",
-      "base_sha256": "fe9ae905263db74ef5876a2ae49e0ce1d82a6e15866703b64fd6586c39eed2a4"
-    },
-    "include/linux/kvm_dax.h": {
-      "patched_sha256": "b8a7debb51733934edd0770f1e71be75b41dc292cf35925ec1a442bf11248759",
-      "new": true
-    },
-    "include/linux/kvm_host.h": {
-      "patched_sha256": "2c28d490bb837d0796d91977611fede8d8fafe00268dc7d274ca1343b417eda4",
-      "base_sha256": "166219e363e1462216d5b753032bd8179b6a639b9e63ef966f9923cc51aa83f6"
-    },
-    "include/uapi/linux/kvm_dax.h": {
-      "patched_sha256": "8a80123c2fa555001fdf873d46f53ffeb0c569e012ded15743ef6a28afbc7269",
-      "new": true
-    },
-    "virt/kvm/kvm_main.c": {
-      "patched_sha256": "65c09037a87665bbc56eef4ae8b9e0d48a71f872ffc928636fe1e62138d69f0d",
-      "base_sha256": "0f70d265644639479a3fc4c7ecfccd3adb44134b4fe682612f236cae16f3dcf3"
-    }
-  },
+  "files": [
+    "arch/x86/include/asm/kvm_host.h",
+    "arch/x86/kvm/Kconfig",
+    "arch/x86/kvm/mmu/mmu.c",
+    "arch/x86/kvm/mmu/mmu_internal.h",
+    "arch/x86/kvm/mmu/tdp_mmu.c",
+    "arch/x86/kvm/x86.c",
+    "include/linux/kvm_dax.h",
+    "include/linux/kvm_host.h",
+    "include/uapi/linux/kvm_dax.h",
+    "virt/kvm/kvm_main.c"
+  ],
   "ept_adopt": {
     "ioctls": [
       "KVM_EPT_RELEASE",
       "KVM_EPT_ADOPT",
-      "KVM_EPT_TIER",
-      "KVM_EPT_SPARSE_CHECK"
+      "KVM_EPT_TIER"
     ],
     "extent_bytes": 16777216,
     "nested_lab_option": "dax_nested_root_sync (default off)"
   },
-  "debug_abi": "KVM_EPT_LEAF_QUERY _IOWR(0xae,0xfd,4120 bytes) = 0xd018aefd; root-only, read-only, per-vCPU root; absent PFN=UINT64_MAX",
-  "sparse_abi": "INIT|16: fixed HVA=0x400000000000+GPA, one or two RAM slots around x86 MMIO. SPARSE_CHECK _IOWR(0xae,0xf9,24) checks shared-root leaves against the dense u32 physical slot table."
+  "sparse_abi": "INIT|16: fixed HVA=0x400000000000+GPA, one or two RAM slots around x86 MMIO."
 }

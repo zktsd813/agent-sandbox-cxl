@@ -84,7 +84,7 @@ class PoolTest(unittest.TestCase):
             profiles = [dict(id=str(i), kind='coding', tier=t, mib=512,n0=256 if t=='pool' else 512,
                              n1=256 if t=='pool' else 0, owner='A', vcpus=2,
                              node0_mean_mib=64,expected_mib=128) for i,t in enumerate(('pool','dram'))]
-            a = SimpleNamespace(profiles=profiles, memory='e2', mixed=True, policy=policy, vms=2,
+            a = SimpleNamespace(profiles=profiles, memory='e2', mixed=True, tiering='step', policy=policy, vms=2,
                 swe=False, command_timeout=30, allow_diverged=False, heavy_cpu_s=1, src_wait_cores=.1,
                 dst_wait_cores=.25,dst_busy_frac=.8,host_cores=1 if policy=='overload' else 32,
                 move_cooldown_s=0,commands=[dict(vm=i,at_s=i*.02,heavy=True,

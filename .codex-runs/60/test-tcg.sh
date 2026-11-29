@@ -2,7 +2,7 @@
 # Exercise the real modules, agent protocol and source-derived mapper in one CPU-only guest.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
-d=/Serverless/agent-sandbox-cxl/wt48/60
+d=${E2_BUILD_ROOT:-/Serverless/agent-sandbox-cxl/wt48/60}
 out="$d/checks"
 mkdir -p "$out"
 area=$(mktemp -d "$d/tcg-initrd.XXXXXXXX")
@@ -17,8 +17,8 @@ while read -r lib; do
     cp -L --parents "$lib" "$area"
 done < <(ldd /usr/bin/python3.12 /usr/lib/python3.12/lib-dynload/*.so |
          awk '/=> \// {print $3} /^[[:space:]]*\/.* \(/ {print $1}' | sort -u)
-(cd "$repo" && cp --parents implementation/virtual_machine/{e2_host,e2_cpus,experiment_sources,lab,handoff_bench,nfs_bench,metal}.py \
-    harness/trace-replay/{experiment,policy_compare}.py experiments/pv-demote/fleetvm.py \
+(cd "$repo" && cp --parents implementation/virtual_machine/{e2_host,e2_start,e2_cpus,experiment_sources,lab,handoff_bench,nfs_bench,metal}.py \
+    harness/trace-replay/{experiment,fc_start,policy_compare}.py experiments/pv-demote/fleetvm.py \
     .codex-runs/60/test-stop.py "$area/repo")
 install -m755 "$d/native/pvcopyd-fleet" "$area/bin/"
 python3 -B "$repo/.codex-runs/47d/test-pool.py" --binary "$area/bin/mapper-test"

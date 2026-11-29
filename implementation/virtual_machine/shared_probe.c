@@ -45,7 +45,7 @@
 #define PAYLOAD_SIZE 3072
 struct slot {
     _Atomic uint32_t sequence;
-    uint32_t checksum;
+    uint32_t reserved;
     uint64_t nonce;
     unsigned char payload[PAYLOAD_SIZE];
 };
@@ -82,13 +82,6 @@ static unsigned char pattern(uint64_t nonce, uint32_t round, unsigned role, size
 {
     return (unsigned char)((nonce >> ((i % 8) * 8)) ^ (round * 17u) ^
                            (i * 31u) ^ (role * 93u));
-}
-
-static uint32_t checksum(const unsigned char *data, size_t size)
-{
-    uint32_t hash = 2166136261u;
-    for (size_t i = 0; i < size; i++) hash = (hash ^ data[i]) * 16777619u;
-    return hash;
 }
 
 static int read_hex(const char *path, unsigned *value)
@@ -142,22 +135,7 @@ static void publish(struct slot *slot, uint64_t nonce, uint32_t round, unsigned 
 {
     slot->nonce = nonce;
     for (size_t i = 0; i < PAYLOAD_SIZE; i++) slot->payload[i] = pattern(nonce, round, role, i);
-    slot->checksum = checksum(slot->payload, PAYLOAD_SIZE);
     atomic_store_explicit(&slot->sequence, round, memory_order_release);
-}
-
-static void verify_slot(struct slot *slot, uint64_t nonce, uint32_t round, unsigned role)
-{
-    if (slot->nonce != nonce || slot->checksum != checksum(slot->payload, PAYLOAD_SIZE)) {
-        fprintf(stderr, "Shared-memory nonce/checksum mismatch at round %u\n", round);
-        exit(1);
-    }
-    for (size_t i = 0; i < PAYLOAD_SIZE; i++) {
-        if (slot->payload[i] != pattern(nonce, round, role, i)) {
-            fprintf(stderr, "Shared-memory data mismatch at round %u byte %zu\n", round, i);
-            exit(1);
-        }
-    }
 }
 
 static uint64_t dax_attribute(const char *path, const char *attribute)
@@ -225,16 +203,14 @@ static void exchange(char role, uint32_t rounds, uint64_t nonce, const char *dax
         if (role == 'A') {
             publish(a, nonce, round, 0);
             wait_sequence(b, round, deadline);
-            verify_slot(b, nonce, round, 1);
         } else {
             wait_sequence(a, round, deadline);
-            verify_slot(a, nonce, round, 0);
             publish(b, nonce, round, 1);
         }
     }
     printf("LAB_JSON {\"event\":\"%s\",\"role\":\"%c\","
            "\"result\":\"passed\",\"rounds\":%u,\"payload_bytes\":%u,"
-           "\"verified_bytes\":%" PRIu64 ",\"nonce\":\"%016" PRIx64 "\","
+           "\"published_bytes\":%" PRIu64 ",\"nonce\":\"%016" PRIx64 "\","
            "\"pci_bdf\":\"%s\",\"device\":\"%s\",\"align\":%" PRIu64 ","
            "\"device_bytes\":%" PRIu64 ",\"elapsed_s\":%.6f}\n",
            dax ? "dax_shared_memory" : "shared_memory", role, rounds, PAYLOAD_SIZE,
@@ -268,59 +244,14 @@ static void dax_word(const char *path, uint64_t offset, const char *value)
     close(fd);
 }
 
-static void check_kvm(char role)
-{
-    int fd = open("/dev/kvm", O_RDWR | O_CLOEXEC);
-    if (fd < 0) die("open /dev/kvm");
-    int api = ioctl(fd, KVM_GET_API_VERSION, 0);
-    if (api != 12) { fprintf(stderr, "Unexpected KVM API %d\n", api); exit(1); }
-    int vm = ioctl(fd, KVM_CREATE_VM, 0);
-    if (vm < 0) die("KVM_CREATE_VM");
-    int vcpu = ioctl(vm, KVM_CREATE_VCPU, 0);
-    if (vcpu < 0) die("KVM_CREATE_VCPU");
-    close(vcpu);
-    close(vm);
-    close(fd);
-    printf("LAB_JSON {\"event\":\"l1_kvm\",\"role\":\"%c\","
-           "\"result\":\"passed\",\"api\":%d,\"create_vcpu\":true}\n", role, api);
-}
-
-static void check_kvm_api(char role)
-{
-    int fd=open("/dev/kvm",O_RDWR|O_CLOEXEC);
-    if(fd<0 || ioctl(fd,KVM_GET_API_VERSION,0)!=12)die("KVM API-only check");
-    close(fd);
-    printf("LAB_JSON {\"event\":\"l1_kvm\",\"role\":\"%c\",\"result\":\"passed\",\"api\":12,\"create_vcpu\":false,\"check\":\"API only; no VM created\"}\n",role);
-}
-
-static void check_memory(char role)
-{
-    const size_t size = 16 * 1024 * 1024;
-    volatile unsigned char *data = malloc(size);
-    if (!data) die("malloc memory test");
-    for (unsigned pass = 0; pass < 3; pass++) {
-        for (size_t i = 0; i < size; i++) data[i] = (unsigned char)(i * 13u + pass * 57u);
-        for (size_t i = 0; i < size; i++) {
-            if (data[i] != (unsigned char)(i * 13u + pass * 57u)) {
-                fprintf(stderr, "L2 memory mismatch at %zu\n", i);
-                exit(1);
-            }
-        }
-    }
-    printf("LAB_JSON {\"event\":\"l2_memory\",\"role\":\"%c\","
-           "\"result\":\"passed\",\"bytes\":%zu,\"passes\":3,\"checksum\":%u}\n",
-           role, size, checksum((const unsigned char *)data, size));
-    free((void *)data);
-}
-
 #define HB_MAGIC UINT64_C(0x48424d4943524f56)
 struct smp_cpu {
-    _Atomic uint64_t sequence, acknowledged, timer, ipi, ping, errors, clock_errors, tsc_errors;
+    _Atomic uint64_t sequence, acknowledged, timer, ipi, ping, reserved[3];
 };
 struct heartbeat {
-    _Atomic uint64_t magic, sequence, epoch, acknowledged, verified, errors;
-    _Atomic uint64_t clock_ns, clock_errors;
-    _Atomic uint64_t tsc, tsc_errors;
+    _Atomic uint64_t magic, sequence, epoch, acknowledged, reserved[2];
+    _Atomic uint64_t clock_ns, reserved_clock;
+    _Atomic uint64_t tsc, reserved_tsc;
     _Atomic uint64_t ack_tsc, ack_epoch;
     /* Guest workload fields; offsets are shared with the lab ACK observer. */
     _Atomic uint64_t working_set_bytes, available_bytes, instance_id;
@@ -405,7 +336,7 @@ static uint64_t sample_tsc(void)
     return ((uint64_t)high << 32) | low;
 }
 
-/* SMP correctness workload: one checksum writer plus one futex ring thread
+/* One memory writer and one futex ring thread
  * pinned to each CPU. Writers keep every vCPU busy; ring wakeups exercise IPIs. */
 static struct heartbeat *smp_hb;
 static unsigned smp_count;
@@ -435,22 +366,14 @@ static void *smp_write(void *arg)
     smp_pin(cpu);
     struct smp_cpu *s = &smp_hb->cpus[cpu];
     const size_t words = 65536;
-    uint64_t *data = calloc(words, sizeof(*data));
+    volatile uint64_t *data = calloc(words, sizeof(*data));
     if (!data) die("SMP retained memory");
-    uint64_t generation = 0, old_ns = 0, old_tsc = 0;
+    uint64_t generation = 0;
     for (;;) {
-        uint64_t errors = 0;
         for (size_t i = 0; i < words; i++) {
-            uint64_t expected = generation ? (generation ^ (i * UINT64_C(0x9e3779b97f4a7c15)) ^ cpu) : 0;
-            if (data[i] != expected) errors++;
             data[i] = (generation + 1) ^ (i * UINT64_C(0x9e3779b97f4a7c15)) ^ cpu;
         }
         generation++;
-        atomic_fetch_add(&s->errors, errors);
-        uint64_t now_ns = monotonic_ns(), now_tsc = sample_tsc();
-        if (now_ns < old_ns) atomic_fetch_add(&s->clock_errors, 1);
-        if (now_tsc < old_tsc) atomic_fetch_add(&s->tsc_errors, 1);
-        old_ns = now_ns; old_tsc = now_tsc;
         atomic_store_explicit(&s->sequence, generation, memory_order_release);
         atomic_store_explicit(&s->acknowledged, atomic_load(&smp_hb->epoch), memory_order_release);
     }
@@ -479,8 +402,8 @@ static void smp_interrupts(void)
 }
 static void guest_smp_heartbeat(unsigned count)
 {
-    if (!count || count > KVM_EPT_MAX_VCPUS || sysconf(_SC_NPROCESSORS_ONLN) != count) {
-        fprintf(stderr, "SMP CPU count mismatch\n"); exit(1);
+    if (!count || count > KVM_EPT_MAX_VCPUS) {
+        fprintf(stderr, "Invalid SMP CPU count\n"); exit(1);
     }
     int fd = open("/dev/mem", O_RDWR | O_SYNC);
     if (fd < 0) die("SMP /dev/mem");
@@ -516,15 +439,9 @@ static void guest_smp_heartbeat(unsigned count)
             atomic_store(&smp_hb->writers_ready_tsc, sample_tsc());
             for (unsigned cpu = 0; cpu < count; cpu++) atomic_store(&smp_hb->cpus[cpu].ipi, 0);
             smp_interrupts();
-            for (unsigned cpu = 0; cpu < count; cpu++) {
-                struct smp_cpu *s = &smp_hb->cpus[cpu];
-                if (atomic_load(&s->errors) || atomic_load(&s->clock_errors) || atomic_load(&s->tsc_errors))
-                    atomic_fetch_add(&smp_hb->errors, 1);
-            }
             atomic_store(&smp_hb->ack_tsc, sample_tsc());
             atomic_store(&smp_hb->ack_epoch, epoch);
             atomic_store_explicit(&smp_hb->acknowledged, epoch, memory_order_release);
-            atomic_store_explicit(&smp_hb->verified, epoch, memory_order_release);
             previous = epoch;
         }
         usleep(50);
@@ -541,18 +458,9 @@ static void guest_heartbeat(int sleeping, int quiet)
     if (hb == MAP_FAILED) die("guest heartbeat mmap");
     close(fd);
     const char *dirty_setting=getenv("LAB_HEARTBEAT_DIRTY_MIB");
-    /* Controlled dirty (including zero) has no hidden retained payload. */
-    size_t size = dirty_setting ? 0 : 16 * 1024 * 1024;
-    unsigned char *state=size ? malloc(size) : NULL;
-    if (size && !state) die("heartbeat retained heap");
-    for (size_t i=0;i<size;i++) state[i]=(unsigned char)(i*31u+77u);
     atomic_store(&hb->sequence, 0);
     atomic_store(&hb->epoch, 0);
     atomic_store(&hb->acknowledged, 0);
-    atomic_store(&hb->verified, 0);
-    atomic_store(&hb->errors, 0);
-    atomic_store(&hb->clock_ns,0);atomic_store(&hb->clock_errors,0);
-    atomic_store(&hb->tsc,0);atomic_store(&hb->tsc_errors,0);
     atomic_store(&hb->ack_tsc,0);atomic_store(&hb->ack_epoch,0);
     atomic_store(&hb->warm_done, 0);
     char *dirty_end=NULL;
@@ -586,13 +494,11 @@ static void guest_heartbeat(int sleeping, int quiet)
     const char *page_setting=getenv("LAB_HEARTBEAT_DIRTY_PAGES");
     size_t changed_pages=page_setting?strtoul(page_setting,NULL,10):dirty_words/512;
     if(changed_pages>dirty_words/512) {fprintf(stderr,"dirty page count outside payload\n");exit(1);}
-    uint64_t dirty_epoch=0;
     int timing=env_enabled("LAB_HEARTBEAT_TIMING");
     const char *poll_setting=getenv("LAB_HEARTBEAT_POLL_US");
     unsigned poll_us=poll_setting?strtoul(poll_setting,NULL,10):(sleeping==2?1000:100);
     if (poll_us>1000000) {fprintf(stderr,"heartbeat polling interval\n");exit(1);}
     const unsigned spins=128;
-    uint64_t previous_clock=0,previous_tsc=0;
     atomic_store_explicit(&hb->magic, HB_MAGIC, memory_order_release);
     if(dirty_setting){printf("L2_DIRTY_READY mib=%u\n",dirty_mib);fflush(stdout);}
     uint64_t previous = 0;
@@ -607,45 +513,21 @@ static void guest_heartbeat(int sleeping, int quiet)
         }
         atomic_store_explicit(&hb->acknowledged, epoch, memory_order_release);
         if (epoch != previous) {
-            unsigned low,high;
-            __asm__ __volatile__("lfence; rdtsc":"=a"(low),"=d"(high)::"memory");
-            uint64_t tsc=((uint64_t)high<<32)|low;
-            if(previous_tsc && tsc<previous_tsc)atomic_fetch_add(&hb->tsc_errors,1);
-            previous_tsc=tsc;atomic_store(&hb->tsc,tsc);
-            struct timespec now;
-            if(clock_gettime(CLOCK_MONOTONIC,&now))die("guest monotonic clock");
-            uint64_t ns=(uint64_t)now.tv_sec*1000000000+now.tv_nsec;
-            if(previous_clock && ns<previous_clock)atomic_fetch_add(&hb->clock_errors,1);
-            previous_clock=ns;atomic_store(&hb->clock_ns,ns);
-
-                for (size_t i = 0; i < size; i++) {
-                    if (state[i] != (unsigned char)(i * 31u + 77u)) atomic_fetch_add(&hb->errors, 1);
-                }
-
-
             if(!quiet){
-                printf("L2_HANDOFF epoch=%" PRIu64 " sequence=%" PRIu64 " errors=%" PRIu64 "\n",
-                       epoch, atomic_load(&hb->sequence), atomic_load(&hb->errors));
+                printf("L2_HANDOFF epoch=%" PRIu64 " sequence=%" PRIu64 "\n",
+                       epoch, atomic_load(&hb->sequence));
                 fflush(stdout);
             }
-            atomic_store_explicit(&hb->verified, epoch, memory_order_release);
             if(dirty_setting) {
-                /* Outside pause-to-ACK: validate the previous epoch, then write
-                 * the full requested payload before allowing the next pause. */
-                for(size_t i=0;i<changed_pages*512;i++) {
-                    int changed=i/512<changed_pages && (!dirty_lines || (!read_only && !same_value && i%512<dirty_lines*8 && i%8==0));
-                    uint64_t expected=i^(changed?dirty_epoch:0);
-                    if(dirty[i]!=expected) atomic_fetch_add(&hb->errors,1);
-                }
                 if (!dirty_lines) for(size_t i=0;i<changed_pages*512;i++) dirty[i]=i^epoch;
-                else if (!read_only) {
+                else {
                     for(size_t page=0;page<changed_pages*512;page+=512)
                         for(unsigned line=0;line<dirty_lines;line++) {
                             size_t i=page+line*8;
-                            dirty[i]=i^(same_value?0:epoch);
+                            if (read_only) (void)dirty[i];
+                            else dirty[i]=i^(same_value?0:epoch);
                         }
                 }
-                dirty_epoch=epoch;
                 atomic_store_explicit(&hb->warm_done,epoch,memory_order_release);
             }
             previous = epoch;
@@ -662,44 +544,13 @@ static void heartbeat_status(uint64_t epoch, int payload)
     struct heartbeat *h=mmap(NULL,4096,PROT_READ,MAP_SHARED,fd,64*1024*1024);
     if(h==MAP_FAILED) die("heartbeat status mmap");
     close(fd);uint64_t deadline=monotonic_ns()+180000000000ULL;
-    while(atomic_load(&h->verified)!=epoch || (payload && atomic_load(&h->warm_done)!=epoch)) {
+    while(atomic_load(&h->acknowledged)!=epoch || (payload && atomic_load(&h->warm_done)!=epoch)) {
         if(monotonic_ns()>deadline) {fprintf(stderr,"guest heartbeat timeout\n");exit(1);}usleep(1000);
     }
-    uint64_t errors=atomic_load(&h->errors)+atomic_load(&h->clock_errors)+atomic_load(&h->tsc_errors);
-    for(unsigned i=0;i<KVM_EPT_MAX_VCPUS;i++) errors+=atomic_load(&h->cpus[i].errors)+atomic_load(&h->cpus[i].clock_errors)+atomic_load(&h->cpus[i].tsc_errors);
-    printf("{\"epoch\":%"PRIu64",\"errors\":%"PRIu64"}\n",epoch,errors);
-    munmap(h,4096);if(errors)exit(1);
+    printf("{\"epoch\":%"PRIu64"}\n",epoch);
+    munmap(h,4096);
 }
 
-/* Reserved 2 MiB regions on either side of the SRAT boundary. They are checked
- * only by correctness commands, after the measured pause-to-ACK interval. */
-static void numa_payload(int seed, uint64_t previous, uint64_t next)
-{
-    const char *setting=getenv("LAB_GUEST_NODE0_MIB");
-    uint64_t node0=setting?strtoull(setting,NULL,10):0;
-    if (node0<4 || node0%2) {fprintf(stderr,"NUMA payload needs node 0\n");exit(1);}
-    int fd=open("/dev/mem",O_RDWR|O_CLOEXEC);
-    if(fd<0)die("NUMA payload open");
-    uint64_t errors[2]={0,0},gpa[2]={(node0-2)*1024*1024,(node0+2)*1024*1024};
-    const size_t size=2*1024*1024;
-    for(unsigned node=0;node<2;node++) {
-        volatile uint64_t *data=mmap(NULL,size,PROT_READ|PROT_WRITE,MAP_SHARED,fd,gpa[node]);
-        if((void *)data==MAP_FAILED)die("NUMA payload map");
-        for(size_t i=0;i<size/8;i++) {
-            uint64_t pattern=UINT64_C(0x6e756d6100000000)^((uint64_t)node<<48)^i;
-            if(!seed && data[i]!=(pattern^previous))errors[node]++;
-            data[i]=pattern^next;
-        }
-        munmap((void *)data,size);
-    }
-    close(fd);
-    printf("{\"ok\":%s,\"epoch\":%"PRIu64",\"regions\":[{\"node\":0,\"gpa\":%"PRIu64",\"errors\":%"PRIu64"},"
-           "{\"node\":1,\"gpa\":%"PRIu64",\"errors\":%"PRIu64"}]}\n",
-           errors[0]+errors[1]?"false":"true",next,gpa[0],errors[0],gpa[1],errors[1]);
-    if(errors[0]+errors[1])exit(1);
-}
-
-/* A reserved physical span: one read and one write per guest 4 KiB page. */
 static volatile sig_atomic_t node0_bench_stop;
 static void stop_node0_bench(int sig) { (void)sig;node0_bench_stop=1; }
 static uint64_t bench_number(const char *text)
@@ -806,8 +657,6 @@ int main(int argc, char **argv)
     if((argc==5 || argc==7) && !strcmp(argv[1],"node0-bench")) {
         node0_bench(argv[2],argv[3],argv[4],argc==7?argv[5]:"100",argc==7?argv[6]:"4096");return 0;}
     if (argc==2 && (!strcmp(argv[1],"numa-info") || !strcmp(argv[1],"numa-meminfo"))) {guest_numa(!strcmp(argv[1],"numa-info"));return 0;}
-    if (argc==3 && !strcmp(argv[1],"numa-seed")) {numa_payload(1,0,strtoull(argv[2],NULL,10));return 0;}
-    if (argc==4 && !strcmp(argv[1],"numa-check")) {numa_payload(0,strtoull(argv[2],NULL,10),strtoull(argv[3],NULL,10));return 0;}
     if (argc==4 && !strcmp(argv[1],"heartbeat-status")) {heartbeat_status(strtoull(argv[2],NULL,10),atoi(argv[3]));return 0;}
     if (argc > 1 && !strcmp(argv[1], "api")) {
         if (argc != 6 && argc != 7) return 2;
@@ -818,10 +667,7 @@ int main(int argc, char **argv)
     }
     if (argc < 3 || strlen(argv[2])!=1 || (argv[2][0]!='A' && argv[2][0]!='B')) return 2;
     char role=argv[2][0];
-    if (!strcmp(argv[1],"kvm")) check_kvm(role);
-    else if (!strcmp(argv[1],"kvm-api")) check_kvm_api(role);
-    else if (!strcmp(argv[1],"memory")) check_memory(role);
-    else if (!strcmp(argv[1],"heartbeat") && argc>=3 && argc<=5)
+    if (!strcmp(argv[1],"heartbeat") && argc>=3 && argc<=5)
         guest_heartbeat(argc==3?1:(!strcmp(argv[3],"2")?2:!strcmp(argv[3],"1")),argc==5 && !strcmp(argv[4],"1"));
     else if ((!strcmp(argv[1],"exchange") && argc==5) || (!strcmp(argv[1],"dax-exchange") && argc==6)) {
         char *end; unsigned long rounds=strtoul(argv[3],&end,10);

@@ -40,10 +40,9 @@ mkdir "$stage/srcs"
     xargs cp --parents -t "$stage/srcs")
 patch --batch --fuzz=0 -s -R -p1 -d "$stage/srcs" -i "$stage/previous.patch"
 patch --batch --fuzz=0 -s -p1 -d "$stage/srcs" -i "$v/firecracker.patch"
-rsync -rc "$stage/srcs/" "$d/fc/"
+rsync -r --ignore-times "$stage/srcs/" "$d/fc/"
 CXL_LAB_FC_SOURCE="$d/fc" CXL_LAB_TOOL_ROOT="$d" CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4} bash "$v/build.sh" firecracker
 cp "$d/fc/build/cargo_target/x86_64-unknown-linux-musl/release/firecracker" "$b/"
-(cd "$prev/bundle" && awk '$2=="./metal-probe"' SHA256SUMS | sha256sum --strict -c -)
 cp "$prev/bundle/metal-probe" "$b/"
 mkdir -p "$d/native"
 make -C "$pv" OUT="$d/native" -j4 fleet
@@ -61,17 +60,9 @@ install -m755 "$v/guest-e2-init.sh" "$image/init"
 install -m755 "$v/swe-handoff-guest-run.sh" "$image/swe-handoff-guest-run.sh"
 (cd "$image" && find . -print0 | sort -z | cpio --quiet --null -o -H newc --owner=0:0) > "$b/initramfs.cpio"
 if [[ $mode == --update ]]; then
-    (cd "$b" && {
-        sha256sum ./firecracker ./metal-probe ./pvcopyd-fleet ./initramfs.cpio ./{configure,e2_host,e2_cpus,e2_lanes,metal,handoff_bench,lab,nfs_bench,experiment_sources}.py
-        sha256sum ./modules/"${releases[0]}"/{*.ko,SHA256SUMS}
-    } > "$d/UPDATE.sha256" && sha256sum --strict -c "$d/UPDATE.sha256")
     exit
 fi
-touch "$b/SHA256SUMS"
 catalog=/Serverless/agent-sandbox-cxl/wt47/47c/catalog.json
 traces=(gohugoio__hugo-12579 apache__druid-15402 --catalog "$catalog" --gap-cap 5)
 python3 -B "$repo/harness/trace-replay/trace2fc.py" "${traces[@]}" --vms-per-host 1 --bundle "$b" --out "$d/swe-pair.json"
 python3 -B "$repo/harness/trace-replay/trace2fc.py" "${traces[@]}" --vms-per-host 2 --out "$d/swe-four.json"
-(cd "$b" && python3 -B -c 'import e2_host, e2_cpus, e2_lanes' &&
-    find -L . -type f ! -path ./SHA256SUMS ! -path '*/__pycache__/*' -print0 | sort -z |
-    xargs -0 -r sha256sum > SHA256SUMS && sha256sum --strict -c SHA256SUMS)

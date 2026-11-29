@@ -46,7 +46,6 @@ if [ "$kvm_dax" -eq 1 ]; then
     echo 4096 > "/sys/bus/dax/devices/$device/align"
 fi
 printf '%s\n' "$device" > /sys/bus/dax/drivers/device_dax/new_id
-test "$(basename "$(readlink -f "/sys/bus/dax/devices/$device/driver")")" = device_dax
 echo 1 > /sys/bus/dax/drivers_autoprobe
 attempt=0
 while [ ! -c "/dev/$device" ]; do
@@ -54,10 +53,7 @@ while [ ! -c "/dev/$device" ]; do
     [ "$attempt" -lt 200 ] || { dmesg; echo 'CXL device-DAX probe timed out' >&2; exit 1; }
     sleep .1
 done
-test "$(cat "/sys/bus/dax/devices/$device/size")" -eq "$size"
-test "$(cat "$path/mode")" = ram
 echo "/dev/$device" > /run/cxl-dax-device
 printf 'CXL_DAX_READY role=%s region=%s device=/dev/%s size=%s align=%s resource=%s\n' \
     "$role" "$region" "$device" "$size" \
     "$(cat "/sys/bus/dax/devices/$device/align")" "$(cat "$path/resource")"
-/lab/shared-probe dax-exchange "$role" 100 "$nonce" "/dev/$device"

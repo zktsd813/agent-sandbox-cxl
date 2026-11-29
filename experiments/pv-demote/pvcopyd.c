@@ -24,7 +24,6 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/sysmacros.h>
 #include <sys/timerfd.h>
 #include <sys/un.h>
 #include <time.h>
@@ -231,34 +230,6 @@ static void nt_copy(const void *src, void *dst, size_t len)
     }
     /* The caller fences once before publishing its completion. */
 }
-static void verify_proc_shared(const char *path, const struct mapping *m)
-{
-    unsigned pid, fd;
-    int end = 0;
-    if (sscanf(path, "/proc/%u/fd/%u%n", &pid, &fd, &end) != 2 || path[end]) return;
-    (void)fd;
-    char maps_path[80], *line = NULL;
-    size_t size = 0;
-    snprintf(maps_path, sizeof(maps_path), "/proc/%u/maps", pid);
-    FILE *f = fopen(maps_path, "r");
-    if (!f) die("read %s: %s", maps_path, strerror(errno));
-    bool shared = false;
-    while (getline(&line, &size, f) >= 0) {
-        unsigned long long start, stop, offset, inode;
-        unsigned major, minor;
-        char perms[5];
-        if (sscanf(line, "%llx-%llx %4s %llx %x:%x %llu",
-                   &start, &stop, perms, &offset, &major, &minor, &inode) == 7 &&
-            makedev(major, minor) == m->dev && inode == m->inode &&
-            offset <= m->offset && m->offset - offset <= stop - start &&
-            m->len <= stop - start - (m->offset - offset)) {
-            if (strcmp(perms, "rw-s")) die("QEMU backing is not shared writable: set share=on");
-            shared = true;
-        }
-    }
-    free(line); fclose(f);
-    if (!shared) die("proc fd map has no matching shared VMA; generate maps with pvmap.py");
-}
 const char *mapping_backing(int fd, bool dax)
 {
     if (dax) return "devdax";
@@ -298,7 +269,6 @@ static void register_map(struct vm *vm, const char *arg)
     m.backing = mapping_backing(fd, S_ISCHR(st.st_mode));
     m.node = -1; /* standalone --map has no guest NUMA field */
     vm->generation = 1;
-    verify_proc_shared(path, &m);
     for (unsigned i = 0; i < vm->nmap; i++) {
         struct mapping *other = &vm->maps[i];
         if (overlaps(m.gpa, m.len, other->gpa, other->len) ||

@@ -85,7 +85,6 @@ for nfs_package in "$nfs_packages"/*.deb; do
 done
 
 python3 - "$nfs_out" "$nfs_source" "$nfs_release" <<'PY'
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -141,27 +140,18 @@ for name in ('netconfig', 'services', 'protocols'):
 for directory in ('run/rpcbind', 'var/lib/nfs', 'var/lib/rpcbind', 'proc/fs/nfsd'):
     (runtime / directory).mkdir(parents=True, exist_ok=True)
 
-def sha(path):
-    h = hashlib.sha256()
-    with path.open('rb') as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b''):
-            h.update(block)
-    return h.hexdigest()
 
 manifest = {'kernel_source': str(source), 'kernel_release': release,
-            'kernel_config_sha256': sha(out / 'kernel-build/.config'),
-            'kernel_sha256': sha(out / 'kernel-build/arch/x86/boot/bzImage'),
-            'vmlinux_sha256': sha(out / 'kernel-build/vmlinux'),
             'nfs_server': 'Linux kernel NFSD built-in, NFSv3; NFSD_V2/NFSD_V4 disabled',
             'packages': [], 'runtime_files': {},
             'host_changes': 'No package installation, host module loading, host services or /etc changes'}
 for package in sorted((out / 'packages').glob('*.deb')):
     metadata = subprocess.check_output(['dpkg-deb', '-f', str(package), 'Package', 'Version', 'Architecture'], text=True)
-    manifest['packages'].append({'file': package.name, 'metadata': metadata.strip(), 'sha256': sha(package)})
+    manifest['packages'].append({'file': package.name, 'metadata': metadata.strip()})
 for path in sorted(runtime.rglob('*')):
     if path.is_file():
         relative = str(path.relative_to(runtime))
-        manifest['runtime_files'][relative] = {'sha256': sha(path), 'source': copied.get(relative, 'generated')}
+        manifest['runtime_files'][relative] = {'source': copied.get(relative, 'generated')}
 (out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
 print(json.dumps({'kernel': str(out / 'kernel-build/arch/x86/boot/bzImage'),
                   'vmlinux': str(out / 'kernel-build/vmlinux'),

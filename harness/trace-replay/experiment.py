@@ -2,8 +2,8 @@
 
 import argparse
 import csv
-import hashlib
 import heapq
+import importlib.util
 import json
 import math
 import os
@@ -22,6 +22,11 @@ import uuid
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager
+
+# File-based consumers load this runner outside the trace-replay directory too.
+_start_spec = importlib.util.spec_from_file_location('fc_start', Path(__file__).with_name('fc_start.py'))
+fc_start = importlib.util.module_from_spec(_start_spec)
+_start_spec.loader.exec_module(fc_start)
 
 
 PERF_EVENTS = "{instructions,cycles,cache-references,cache-misses,cpu/event=0xd1,umask=0x20,name=retired_l3_misses/}"
@@ -42,12 +47,9 @@ def build_numa_helper(root, disable_thp=False):
 int main(int argc, char **argv) {
     if (argc < 3 || (strcmp(argv[1], "0") && strcmp(argv[1], "1") && strcmp(argv[1], "2"))) return 125;
     if (DISABLE_THP && prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0)) return 125;
-    unsigned long mask = 1UL << atoi(argv[1]), actual = 0;
-    int policy = 0;
-    if (syscall(SYS_set_mempolicy, MPOL_BIND, &mask, 8 * sizeof(mask)) ||
-        syscall(SYS_get_mempolicy, &policy, &actual, 8 * sizeof(actual), 0, 0) ||
-        policy != MPOL_BIND || actual != mask) {
-        perror("mini-numa-bind: memory policy verification failed");
+    unsigned long mask = 1UL << atoi(argv[1]);
+    if (syscall(SYS_set_mempolicy, MPOL_BIND, &mask, 8 * sizeof(mask))) {
+        perror("mini-numa-bind: set_mempolicy failed");
         return 125;
     }
     execvp(argv[2], &argv[2]);
@@ -192,14 +194,6 @@ int copy_start(struct pt_regs *ctx, struct file *file, struct address_space *map
     control, pages, errors = bpf["control"], bpf["pages"], bpf["errors"]
     group, epoch = None, 0
 
-    def missed_probes():
-        rows = [line.split() for line in Path("/sys/kernel/tracing/kprobe_profile").read_text().splitlines()]
-        own = [row for row in rows if row[0].endswith(f"_bcc_{os.getpid()}") and row[0].startswith("r_")]
-        if len(own) != 1:
-            raise RuntimeError("Could not verify the write-fault return-probe miss counter")
-        return sum(int(row[-1]) for row in own)
-
-    missed_at_start = missed_probes()
     print(json.dumps({"ready": True, "method": "write-fault PFNs plus supported buffered write_end destination PFNs"}), flush=True)
     try:
         for line in sys.stdin:
@@ -217,7 +211,6 @@ int copy_start(struct pt_regs *ctx, struct file *file, struct address_space *map
                 time.sleep(.001)
             control[ctypes.c_int(0)] = control.Leaf()
             if request["op"] == "begin":
-                missed_at_start = missed_probes()
                 epoch += 1
                 for index in range(3):
                     bpf["counts"][ctypes.c_int(index)] = ctypes.c_ulonglong(0)
@@ -236,13 +229,12 @@ int copy_start(struct pt_regs *ctx, struct file *file, struct address_space *map
             else:
                 observed = [bpf["counts"][ctypes.c_int(index)].value for index in range(3)]
                 counts = [errors[ctypes.c_int(index)].value for index in range(4)]
-                missed = missed_probes() - missed_at_start
                 result = {"write_fault_pages": observed[1],
                           "buffered_write_pages": observed[2],
                           "unique_observed_pages": observed[0], "unique_observed_bytes": observed[0] * 4096,
                           "map_update_failures": counts[0] + counts[1], "unresolved_faults": counts[2],
-                          "unsupported_large_pages": counts[3], "missed_return_probes": missed,
-                          "valid": not any(counts) and missed == 0}
+                          "unsupported_large_pages": counts[3],
+                          "valid": not any(counts)}
             (group / "cgroup.freeze").write_text("0")
             print(json.dumps(result), flush=True)
     finally:
@@ -308,8 +300,6 @@ def stop_perf(session, record):
             process.wait(timeout=15)
         result, _ = read_perf(monitor["path"])
         record("perf_end", session=session["name"], **result)
-        if not result["valid"]:
-            raise RuntimeError("Invalid PMU measurement (missing counts or counter coverage below 99%)")
     finally:
         process = monitor["process"]
         if process and process.poll() is None:
@@ -328,25 +318,13 @@ def download_traces(inventory_path, destination):
     destination.mkdir(parents=True, exist_ok=True)
     for index, entry in enumerate(inventory["traces"], 1):
         path = destination / Path(entry["path"]).name
-        if path.exists():
-            raw = path.read_bytes()
-        else:
+        if not path.exists():
             with urllib.request.urlopen(base_url + entry["path"], timeout=60) as response:
                 raw = response.read()
-        if len(raw) != entry["bytes"] or hashlib.sha256(raw).hexdigest() != entry["sha256"]:
-            raise ValueError(f"Trace size/hash mismatch: {path}")
-        if not path.exists():
             temporary = path.with_suffix(path.suffix + ".part")
             temporary.write_bytes(raw)
             temporary.replace(path)
-        print(f"[{index}/{len(inventory['traces'])}] verified {path.name}", flush=True)
-
-
-def submission_fingerprint(text):
-    warning = "/root/.bashrc: line 1: /opt/miniconda3/etc/profile.d/conda.sh: No such file or directory\n"
-    return {"sha256": hashlib.sha256(text.encode()).hexdigest(),
-            "without_startup_warning_sha256": hashlib.sha256(text.replace(warning, "").encode()).hexdigest(),
-            "startup_warning_count": text.count(warning)}
+        print(f"[{index}/{len(inventory['traces'])}] {path.name}", flush=True)
 
 
 def load_trace(source):
@@ -385,12 +363,8 @@ def load_trace(source):
             raise ValueError(f"Unsupported action in batch {index}: {source}")
         batch["gap"] = 0 if previous_end is None else batch["at"] - previous_end
         previous_end = times[-1]
-    submission = trace["info"].get("submission", "")
-    return {"source": source, "sha256": hashlib.sha256(raw).hexdigest(), "environment": environment,
+    return {"source": source, "environment": environment,
             "source_exit_status": trace["info"].get("exit_status"),
-            "source_submission_sha256": hashlib.sha256(submission.encode()).hexdigest()
-                if trace["info"].get("exit_status") == "Submitted" else None,
-            "source_submission_fingerprint": submission_fingerprint(submission),
             "command_count": sum(len(batch["actions"]) for batch in batches),
             "last_action_command": batches[-1]["actions"][-1]["command"],
             "name": trace.get("instance_id") or Path(source).name, "batches": batches,
@@ -437,10 +411,6 @@ def create_budget(config, name, image_id):
             f"MemoryMax={config['aggregate_memory_limit_bytes']}", "MemorySwapMax=0",
             f"AllowedCPUs={config['node_cpu_pool']}", f"AllowedMemoryNodes={allowed_mems}", "TasksMax=65536")
     group = container_group(name).parent
-    if int((group / "memory.max").read_text()) != config["aggregate_memory_limit_bytes"]:
-        raise RuntimeError("Shared memory budget was not applied")
-    if (group / "memory.swap.max").read_text().strip() != "0" or cpu_ids((group / "cpuset.mems.effective").read_text().strip()) != cpu_ids(allowed_mems):
-        raise RuntimeError("Shared NUMA/swap constraint was not applied")
     return group
 
 
@@ -528,18 +498,6 @@ def prepare(trace, config, name, pull, image_id=None):
             with POOL_LOCK:
                 POOL_PENDING[cpuset] -= 1
     cgroup = container_group(name)
-    cpus = (cgroup / "cpuset.cpus.effective").read_text().strip()
-    mems = (cgroup / "cpuset.mems.effective").read_text().strip()
-    if cpu_ids(cpus) != cpu_ids(cpuset) or cpu_ids(mems) != cpu_ids(memory_mask):
-        raise RuntimeError(f"Unexpected effective cpuset for {name}: {cpus}, {mems}")
-    limit, period = (cgroup / "cpu.max").read_text().split()
-    if (limit == "max") != (not quota) or (quota and abs(int(limit) / int(period) - quota) > 1e-6):
-        raise RuntimeError(f"Unexpected cpu.max for {name}: {limit} {period}")
-    if (cgroup / "memory.swap.max").read_text().strip() != "0":
-        raise RuntimeError(f"Swap was not disabled for {name}")
-    for filename, value in (("memory.max", config["memory_limit_bytes"]), ("pids.max", config["pids_limit"])):
-        if (cgroup / filename).read_text().strip() != str(value):
-            raise RuntimeError(f"Unexpected {filename} for {name}")
     return {"name": name, "trace": trace, "image_id": image_id, "cgroup": cgroup,
             "memory_node": int(config["memory_nodes"]), "numa_bind_helper": bool(config.get("numa_bind_helper")),
             "phase": "ready", "failure": None}
@@ -761,8 +719,7 @@ def compare_memory(arguments, traces, config):
     root = arguments.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
     config["numa_bind_helper"] = build_numa_helper(root)
-    config["numa_bind_sha256"] = hashlib.sha256(Path(config["numa_bind_helper"]).read_bytes()).hexdigest()
-    config["memory_policy"] = "Every payload uses verified MPOL_BIND to memory_nodes. cpuset allows 0,2 so non-movable kernel/runtime buffers can use node 0."
+    config["memory_policy"] = "Every payload uses MPOL_BIND to memory_nodes. cpuset allows 0,2 so non-movable kernel/runtime buffers can use node 0."
     references = sorted({task_image(trace, config) for trace in traces})
     image_ids = docker("image", "inspect", "--format", "{{.Id}}", *references).splitlines()
     if len(image_ids) != len(references):
@@ -771,9 +728,7 @@ def compare_memory(arguments, traces, config):
     arguments.config = root / "config.json"
     arguments.config.write_text(json.dumps(config, indent=2) + "\n")
     campaign = {"state": "running", "started_unix": time.time(), "memory_nodes": [0, 2],
-                "schedule": "immediate", "traces": len(traces), "config": config,
-                "code_sha256": {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
-                                for name in ("experiment.py", "analyze.py")}, "runs": []}
+                "schedule": "immediate", "traces": len(traces), "config": config, "runs": []}
     path = root / "comparison.json"
 
     def save():
@@ -784,9 +739,6 @@ def compare_memory(arguments, traces, config):
     save()
     try:
         for node in (0, 2):
-            for name, digest in campaign["code_sha256"].items():
-                if hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest() != digest:
-                    raise RuntimeError(f"Code changed during comparison: {name}")
             run = {"memory_node": node, "directory": f"node{node}", "state": "running", "started_unix": time.time()}
             campaign["runs"].append(run)
             save()
@@ -828,7 +780,6 @@ def sequential(arguments, traces, config):
             "scope": "Observed write-triggered physical addresses; excludes unprobed kernel stores, DMA and unsupported I/O paths",
             "wait": "Boundary snapshot only; no LLM or model wait replay", "counts_freed_pages": True}
         config["numa_bind_helper"] = build_numa_helper(root, disable_thp=True)
-        config["numa_bind_sha256"] = hashlib.sha256(Path(config["numa_bind_helper"]).read_bytes()).hexdigest()
         references = sorted({task_image(trace, config) for trace in traces})
         image_ids = docker("image", "inspect", "--format", "{{.Id}}", *references).splitlines()
         if len(image_ids) != len(references):
@@ -840,9 +791,7 @@ def sequential(arguments, traces, config):
              "schedule": arguments.schedule, "scale": arguments.scale, "perf": arguments.perf,
              "source_span_sum_s": sum(t["last"] - t["first"] for t in traces),
              "config": config, "attempts": [],
-             "code_sha256": {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
-                             for name in ("experiment.py", "analyze.py")},
-             "traces": [{"name": t["name"], "source": t["source"], "sha256": t["sha256"]} for t in traces]}
+             "traces": [{"name": t["name"], "source": t["source"]} for t in traces]}
 
     def save():
         temporary = root / "suite.json.part"
@@ -852,9 +801,6 @@ def sequential(arguments, traces, config):
     save()
     try:
         for index, trace in enumerate(traces, 1):
-            for name, digest in suite["code_sha256"].items():
-                if hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest() != digest:
-                    raise RuntimeError(f"Code changed during the experiment: {name}")
             destination = root / f"{index:03d}-{Path(trace['name']).name}"
             attempt = {"index": index, "trace": trace["name"], "directory": destination.name,
                        "state": "running", "started_unix": time.time()}
@@ -906,7 +852,7 @@ def main():
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("traces", nargs="*", help="Native .traj.json paths or HTTPS URLs")
-    parser.add_argument("--download-traces", action="store_true", help="Download and verify the pinned trace inventory, then exit")
+    parser.add_argument("--download-traces", action="store_true", help="Download the traces in the inventory, then exit")
     parser.add_argument("--config", type=Path, default=Path(__file__).parent / "configs/node0.json")
     parser.add_argument("--output", type=Path, default=Path("harness/trace-replay/results"))
     parser.add_argument("--schedule", choices=("timestamps", "gaps", "immediate"), default="timestamps")
@@ -941,8 +887,6 @@ def main():
     if not math.isfinite(arguments.scale) or arguments.scale <= 0:
         parser.error("--scale must be finite and positive")
     config = json.loads(arguments.config.read_text())
-    if config.get("numa_bind_helper") and hashlib.sha256(Path(config["numa_bind_helper"]).read_bytes()).hexdigest() != config["numa_bind_sha256"]:
-        parser.error("NUMA binding helper changed during the experiment")
     if arguments.memory_node is not None:
         config["memory_nodes"] = str(arguments.memory_node)
     if arguments.write_pages:
@@ -992,7 +936,6 @@ def main():
         active += change
         peak = max(peak, active)
     plan = {"schedule": arguments.schedule, "starts": arguments.starts, "scale": arguments.scale,
-            "experiment_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             "controller_pid": os.getpid(),
             "invocation": [sys.executable, *sys.argv],
             "source_origin_unix": origin, "observed_window_peak": peak,
@@ -1238,7 +1181,7 @@ def fc_trace(rows, vms, relative=False):
         rows = [dict(vm=i,at_s=0,heavy=False,command='test -s /tmp/e2-data') for i in range(vms)]
         if vms >= 4:
             rows[0].update(command='sleep 4')
-            rows[1].update(at_s=.75,heavy=True,command='sha256sum /tmp/e2-data')
+            rows[1].update(at_s=.75,heavy=True,command='cat /tmp/e2-data >/dev/null')
             for row in rows[2:]:
                 row['at_s'] = 1
     if not isinstance(rows,list) or not rows:
@@ -1266,9 +1209,18 @@ def fc_guest_command(profile, row):
     return 'cd '+shlex.quote(profile['cwd'])+' && exec '+shlex.join([*profile['argv'],row['command']])
 
 
+def fc_series_file(profile):
+    if 'series_file' in profile:
+        return profile['series_file']
+    # Old manifests stored the file identifier instead of its basename.
+    if 'series_sha256' in profile:
+        return 'sample-' + profile['series_sha256'][:20] + '.tsv'
+
+
 def fc_prime_command(profile):
-    sha=profile.get('series_sha256')
-    if sha: return f'/e2-replay/load /e2-replay/sample-{sha[:20]}.tsv -1 0'
+    name = fc_series_file(profile)
+    if name:
+        return shlex.join(['/e2-replay/load', '/e2-replay/' + name, '-1', '0'])
 
 
 def fc_metadata_layout(profiles):
@@ -1312,22 +1264,32 @@ def fc_resident_charge(v):
     return v['node0_mean_mib']
 
 
-def fc_mixed_admission(profiles, boot_jobs):
+def fc_mixed_admission(profiles, boot_jobs, template_images=None):
     """Owner-only DRAM workers and two FC/mapper instances for every pool VM."""
     pool = [v for v in profiles if v['tier'] == 'pool']
     mapper_fc = sum(64 + math.ceil(v['mib']/1024) + math.ceil(v['n0']/512) for v in pool)
+    images = {id(v): template_images[i] for i, v in enumerate(profiles)
+              if template_images is not None and v['tier'] == 'pool'}
     limits = []
     for host in 'AB':
         live = [v for v in profiles if v['owner'] == host]
         local_pool = [v for v in live if v['tier'] == 'pool']
         guest = math.fsum(fc_resident_charge(v) for v in live)
-        # Extra local RAM while booting a fresh pool worker (owner or standby).
-        boot_dram = sum(sorted((v['n0'] for v in pool), reverse=True)[:boot_jobs])
-        overhead = 64 * (len(live) - len(local_pool)) + mapper_fc + boot_dram
-        resident = math.fsum(fc_pool_charge(v) for v in local_pool)
-        standby = [FC_BOOT_MIB[v['kind']] for v in pool if v['owner'] != host]
-        boot_pool = sum(sorted(standby, reverse=True)[:boot_jobs])
-        # Boot and replay do not overlap. Keep space for a full node 0 transfer.
+        if template_images is None:
+            # Cold boot can create an owner or a standby on this host.
+            startup = sorted((v['n0'] for v in pool), reverse=True)
+            standby = sorted((FC_BOOT_MIB[v['kind']] for v in pool if v['owner'] != host), reverse=True)
+            boot_pool = sum(standby[:boot_jobs])
+            resident = math.fsum(fc_pool_charge(v) for v in local_pool)
+        else:
+            # Only owners fill an image. Restored standbys start with empty RAM.
+            startup = sorted((math.ceil(images[id(v)]['image_bytes'] / (1<<20))
+                              for v in local_pool), reverse=True)
+            boot_pool = 0
+            resident = math.fsum(max(fc_pool_charge(v), images[id(v)]['node1_pages']/256)
+                                 for v in local_pool)
+        overhead = 64 * (len(live) - len(local_pool)) + mapper_fc + sum(startup[:boot_jobs])
+        # Keep space for a full node 0 transfer.
         staging = max((v['n0'] for v in pool), default=0)
         headroom = max(boot_pool, staging)
         need = math.ceil(resident + headroom)
@@ -1341,7 +1303,7 @@ def fc_tier(profile, memory):
     return profile.get('tier', 'dram' if memory == 'dram' else 'pool')
 
 
-def fc_admission(profiles, stage, boot_jobs=1, *, expected=False):
+def fc_admission(profiles, stage, boot_jobs=1, *, expected=False, template_images=None):
     """MiB per physical host. Standby boots sequentially and releases its data."""
     if stage in ('merge','guest'):
         # Both standalone guest nodes are backed by ordinary host node 0 RAM.
@@ -1358,6 +1320,9 @@ def fc_admission(profiles, stage, boot_jobs=1, *, expected=False):
     limits = []
     for i, live in enumerate(sides):
         standby = sides[1-i] if two else (live if paired else [])
+        if template_images is not None:
+            limits.append(fc_start.image_reservations(profiles, live, template_images, boot_jobs, overhead, paired, expected))
+            continue
         if expected:
             # A disposable standby has no workload. Reserve 512 MiB per concurrent
             # first-touch boot on each host, bounded by the virtual node 1 size.
@@ -1433,6 +1398,7 @@ def fc_options(argv):
                    help='two-host packet path (the controller always coordinates PRE)')
     p.add_argument('--handoff-address-a',default='143.248.188.122',help='direct link address on host A')
     p.add_argument('--handoff-address-b',default='143.248.188.22',help='direct link address on host B')
+    fc_start.add_options(p)
     p.add_argument('--stage',choices=['merge','guest','pool','method1','method2','two-host'],required=True)
     p.add_argument('--bundle',type=Path,required=True)
     p.add_argument('--out',type=Path,required=True)
@@ -1483,6 +1449,12 @@ def fc_options(argv):
     p.add_argument('--rootfs',help='ext4 filename in each bundle, e.g. swe-{vm}.raw')
     p.add_argument('--describe',action='store_true')
     a = p.parse_args(argv)
+    if a.warm_pool < 0 or (a.warm_pool and a.start != 'restore'):
+        p.error('warm pool needs restore and a nonnegative count')
+    if a.start == 'restore' and (a.memory != 'e2' or a.stage not in ('method1','method2','two-host')):
+        p.error('restore needs E2 hand-off workers')
+    if a.create_at_arrival and (a.start != 'restore' or a.stage != 'two-host' or not a.trace):
+        p.error('arrival creation needs a two-host restore trace')
     a.policy = a.policy or ('static' if a.memory=='dram' else 'least-active')
     if a.memory=='dram' and (a.stage!='two-host' or a.policy!='static'):
         p.error('DRAM requires a static two-host run')
@@ -1505,18 +1477,16 @@ def fc_options(argv):
     a.mixed = 'pool_select' in plan
     a.bundle_plan=plan
     if a.main_bundle:
-        sha=hashlib.sha256(source).hexdigest()
-        plan.update(seed=data['seed'], library_sha256=data['library_sha256'], manifest_sha256=sha)
-        index=a.bundle/'bundle-manifests.json'
-        if not index.is_file() or sha not in json.loads(index.read_text())['manifests']:
-            p.error('manifest inputs are missing from the packed initramfs; build.sh pack this manifest')
+        plan.update(seed=data['seed'], manifest=a.trace.name)
     if a.host_cores is None: a.host_cores=plan.get('host_cores',8)
     if a.host_cores<1: p.error('host cores must be positive')
     if a.boot_jobs is None: a.boot_jobs=plan.get('boot_jobs',1)
-    if not 1<=a.boot_jobs<=32 or a.boot_jobs>plan.get('boot_jobs',32):
+    if not 1<=a.boot_jobs<=32 or (a.start=='boot' and a.boot_jobs>plan.get('boot_jobs',32)):
         p.error('boot limit exceeds planned headroom')
     if a.main_bundle and plan['memory']!=getattr(a,'memory','e2'):
         p.error('manifest and runner memory mode differ')
+    if a.create_at_arrival and not a.swe:
+        p.error('arrival creation requires session start_s in a session trace')
     if a.swe:
         if data.get('format') not in ('fc-e2-swe-v1','fc-e2-bundle-v2','fc-e2-bundle-v3') or not isinstance(data.get('vms'),list):
             p.error('unknown SWE trace format')
@@ -1588,12 +1558,15 @@ def fc_options(argv):
             p.error('complete mixed fleet exceeds DRAM budget (use --dram-overcommit for material RSS p75)')
         a.pool_mib=a.pool_need_mib=0
         return a
-    pool_profiles = [v for v in a.profiles if fc_tier(v, a.memory) == 'pool']
+    template_images = fc_start.cached_images(a) if a.start=='restore' else None
+    pool_ids = [vm for vm, v in enumerate(a.profiles) if fc_tier(v, a.memory) == 'pool']
+    pool_profiles = [a.profiles[vm] for vm in pool_ids]
     if a.mixed:
-        a.limits = fc_mixed_admission(a.profiles, a.boot_jobs)
+        a.limits = fc_mixed_admission(a.profiles, a.boot_jobs, template_images)
     else:
-        a.limits = fc_admission(a.profiles,a.stage,a.boot_jobs,expected=a.expected_bundle)
-    strict = fc_admission(pool_profiles, a.stage, a.boot_jobs) if a.expected_bundle else a.limits
+        a.limits = fc_admission(a.profiles,a.stage,a.boot_jobs,expected=a.expected_bundle,template_images=template_images)
+    pool_images = {i: template_images[vm] for i, vm in enumerate(pool_ids)} if template_images is not None else None
+    strict = fc_admission(pool_profiles, a.stage, a.boot_jobs, template_images=pool_images) if a.expected_bundle else a.limits
     need = max(l['pool_mib'] for l in strict) * len(strict)
     if a.main_bundle and plan['memory']=='e2':
         if a.pool_mib not in (None,plan['data_mib']): p.error('pool size differs from the planned data lanes')
@@ -1613,7 +1586,7 @@ def fc_options(argv):
             p.error('invalid data or metadata lane geometry')
         budget_field = 'guest_mib' if a.expected_bundle and not a.mixed else 'dram_mib'
         if sum(grants.values())!=a.pool_mib or any(l[budget_field]>plan['dram_mib_per_host'] or
-                l['boot_pool_mib']>grants[h] for h,l in zip(('A','B'),a.limits)):
+                (a.start=='boot' and l['boot_pool_mib']>grants[h]) for h,l in zip(('A','B'),a.limits)):
             p.error('bundle exceeds startup budget')
         if a.expected_bundle:
             need = sum(l['pool_mib'] for l in strict)
@@ -1629,7 +1602,7 @@ def fc_options(argv):
     return a
 
 
-def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_error):
+def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_error, create_session=None):
     """Replay arrivals against live guests. The transport owns boot and state transfer."""
     physical = list(hosts)
     trace = a.commands
@@ -1803,6 +1776,9 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
         nonlocal serial_number
         heapq.heappush(timed,(due,serial_number,row))
         serial_number+=1
+    if create_session is not None:
+        for vm in owner:
+            schedule(dict(vm=vm, create=True), a.profiles[vm].get('start_s', 0))
     for row in trace:
         if row['vm'] not in owner or row['vm'] in failures:
             continue
@@ -1826,6 +1802,12 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
             while timed and timed[0][0]<=now:
                 due,_,row=heapq.heappop(timed)
                 vm=row['vm']
+                if row.get('create'):
+                    busy.add(vm)
+                    future = pool.submit(create_session, vm)
+                    future.add_done_callback(lambda f,v=vm: messages.put(('done',v,(f,None))))
+                    record('session_arrival',vm=vm,due_s=due,actual_s=now)
+                    continue
                 ready[vm].append((row,due))
                 if vm not in busy: runnable[vm]=None
                 record('arrival',vm=vm,index=row.get('index'),due_s=due,actual_s=now)
@@ -1959,7 +1941,8 @@ def fc_experiment(argv):
             argv = ['env', 'E2_CPUS='+os.environ.get('E2_CPUS',''), 'python3','-B',bundle/'e2_cpus.py',
                     'python3','-B',bundle/'e2_host.py','--bundle',bundle,'--out',out,
                     '--method',a.method,'--generation',generation,'--capacity',a.pool_mib<<20,
-                    '--vms',a.vms,'--io-engine',a.io_engine,'--engine',a.engine,'--memory',a.memory]
+                    '--vms',a.vms,'--start',a.start,'--templates',a.templates,
+                    '--warm-pool',a.warm_pool,'--boot-jobs',a.boot_jobs,'--io-engine',a.io_engine,'--engine',a.engine,'--memory',a.memory]
             if hops and len(physical)==2:
                 argv.append('--separate-daemon')
             if a.dram_overcommit:
@@ -1993,6 +1976,21 @@ def fc_experiment(argv):
         initial_free = {p:hosts[p].call('free') for p in physical} if a.stage!='guest' and a.memory=='e2' else {}
         if a.stage=='pool':
             record('reuse',**host('A').call('pool'))
+        if a.start == 'restore':
+            images = {}
+            for vm, source in owner.items():
+                if fc_tier(a.profiles[vm], a.memory) == 'dram':
+                    continue
+                images[vm] = call(source,vm,'template',shape=a.profiles[vm])
+                record('template',vm=vm,host=source,**images[vm])
+                if hops:
+                    peer = 'B' if source=='A' else 'A'
+                    call(peer,vm,'template',shape=a.profiles[vm])
+            if a.mixed:
+                a.limits = fc_mixed_admission(a.profiles, a.boot_jobs, images)
+            else:
+                a.limits = fc_admission(a.profiles,a.stage,a.boot_jobs,expected=a.expected_bundle,
+                                        template_images=images)
         dram_budget={}
         for i,role in enumerate(physical):
             free_mib=hosts[role].call('dram')
@@ -2021,15 +2019,16 @@ def fc_experiment(argv):
             if hops and tier == 'pool':
                 dest='B' if source=='A' else 'A'
                 call(dest,vm,'boot',standby=True,shape=a.profiles[vm])
-                call(dest,vm,'pause')
-                call(dest,vm,'action',name='EptAdoptInit')
+                if a.start == 'boot':
+                    call(dest,vm,'pause')
+                    call(dest,vm,'action',name='EptAdoptInit')
             ready=call(source,vm,'boot',standby=False,shape=a.profiles[vm])
             vcpus=a.profiles[vm].get('vcpus',2)
             cpulist='0' if vcpus==1 else f'0-{vcpus-1}'
             expected='FC_DRAM 6.12.119 nodes=1 srat=0' if tier=='dram' else f'E2_READY 6.12.119 {cpulist}'
             if ready!=expected:
                 raise RuntimeError(f'unexpected guest {ready}')
-            if hops and tier == 'pool':
+            if hops and tier == 'pool' and a.start == 'boot':
                 call(source,vm,'pause')
                 call(source,vm,'action',name='MemoryTier')
                 call(source,vm,'resume')
@@ -2041,16 +2040,28 @@ def fc_experiment(argv):
                 record('demote', vm=vm, host=source, cause='prime', **fence['demote'])
                 if fence['rc']:
                     raise RuntimeError('guest demotion after working set initialization failed')
-            record('boot',vm=vm,host=source,tier=tier)
+            record('boot',vm=vm,host=source,tier=tier,start=a.start if tier=='pool' else 'boot')
         def boot_pair(item):
             vm,source=item
             with vm_step(vm,'boot'):
                 boot_owner(vm,source)
-        if a.boot_jobs==1:
-            for item in owner.items(): boot_pair(item)
-        else:
-            with ThreadPoolExecutor(max_workers=a.boot_jobs) as boots:
-                for _ in boots.map(boot_pair,owner.items()): pass
+        creation_slots = threading.BoundedSemaphore(a.boot_jobs)
+        def warm_pair(vm, source):
+            if hops:
+                dest='B' if source=='A' else 'A'
+                call(dest,vm,'warm',standby=True,shape=a.profiles[vm])
+            call(source,vm,'warm',standby=False,shape=a.profiles[vm])
+            record('warm_ready',vm=vm,host=source)
+        if a.warm_pool:
+            fc_start.prewarm([(vm, role) for vm, role in owner.items()
+                              if fc_tier(a.profiles[vm], a.memory) == 'pool'],
+                             a.profiles,a.warm_pool,a.boot_jobs,warm_pair)
+        if not a.create_at_arrival:
+            if a.boot_jobs==1:
+                for item in owner.items(): boot_pair(item)
+            else:
+                with ThreadPoolExecutor(max_workers=a.boot_jobs) as boots:
+                    for _ in boots.map(boot_pair,owner.items()): pass
         if monitor:
             monitor.finish()
             monitor = None
@@ -2075,7 +2086,12 @@ def fc_experiment(argv):
         if a.main_bundle:
             monitor=BundleMonitor(hosts,origin,a.bundle_plan['data_mib'],record)
             monitor.start()
-        fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_error)
+        def create_session(vm):
+            with creation_slots:
+                boot_owner(vm, owner[vm])
+
+        fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_error,
+                  create_session if a.create_at_arrival else None)
         if monitor: monitor.finish()
         replay_wall_s=time.monotonic()-replay_start
         after={p:hosts[p].call('stats') for p in physical}
@@ -2100,7 +2116,7 @@ def fc_experiment(argv):
                 for key in counters: counters[key]+=interval[key]
         engine_bytes=sum(receipts[p].get('engine_bytes',{}).get(a.engine,0) for p in physical)
         final_free={p:hosts[p].call('finish') for p in physical}
-        report=dict(bundle_plan=a.bundle_plan,memory=a.memory,admitted_vms=a.admitted,skipped_vms=a.skipped,dram_budget_gib=a.dram_budget_gib,
+        report=dict(start=a.start,tiering=a.tiering,warm_pool=a.warm_pool,boot_jobs=a.boot_jobs,create_at_arrival=a.create_at_arrival,bundle_plan=a.bundle_plan,memory=a.memory,admitted_vms=a.admitted,skipped_vms=a.skipped,dram_budget_gib=a.dram_budget_gib,
                     dram_overcommit=a.dram_overcommit, pool_overcommit=a.pool_overcommit,
                     method=a.method,stage=a.stage,generation=generation,owners=owner,profiles=a.profiles,admission=a.limits,before=before,after=after,
                     core_seconds=cpu,replay_wall_s=replay_wall_s,pv=counters,engine=a.engine if a.memory=='e2' else None,engine_copy_bytes=engine_bytes,

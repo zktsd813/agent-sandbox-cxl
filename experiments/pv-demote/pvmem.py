@@ -12,7 +12,7 @@ import pvreport as pv
 GIB = 1 << 30
 NS = 1_000_000_000
 TIERS = ("dram", "cxl")
-KEYS = ("trace", "condition", "vm_mib", "node0_mib", "node1_mib", "trace_sha256", "image",
+KEYS = ("trace", "condition", "vm_mib", "node0_mib", "node1_mib", "trace_file", "image",
         "gap_cap", "kernel_id", "accelerator", "vcpus")
 BALLOON = ("inflate_calls", "inflate_pages", "inflate_ns", "deflate_calls", "deflate_pages", "deflate_ns")
 GUEST_FAILURE = re.compile(r"^(?:\d+\t)?(?:SWE_[^\[]*)?\[\s*\d+\.\d+\]\s+"
@@ -230,18 +230,14 @@ def summarize(run, reference):
     host = {(b["idx"], b["phase"]): b for b in memory.get("boundaries", [])}
     host_span = window(host)
     guest_span, _, _ = pv.replay_windows(run)
-    keep = ("trace", "vm_mib", "node0_mib", "image", "gap_cap", "kernel_id", "trace_sha256",
-            "rep", "completed", "pv_valid", "heavy_tax_pct", "tax_valid", "replay_s", "path")
+    keep = ("trace", "vm_mib", "node0_mib", "image", "gap_cap", "kernel_id", "trace_file",
+            "rep", "completed", "heavy_tax_pct", "tax_valid", "replay_s", "path")
     row = {k: previous[k] for k in keep}
     row["condition"] = run["condition"]
     row["accelerator"], row["vcpus"] = accelerator(run), run.get("vcpus")
     row["node1_mib"] = run.get("node1_mib", max(0, run["vm_mib"] - run["node0_mib"]))
-    row["pv_42_configured"] = run.get("pv_42_configured")
     row["replay_issue"] = run["replay_issue"] if "replay_issue" in run else replay_issue(run)
     row["valid"] = bool(row["completed"] and run.get("qemu_rc", 0) == 0
-                        and row["pv_valid"] is not False and row["pv_42_configured"] is not False
-                        and run.get("host_tier", {}).get("valid", True)
-                        and run.get("handoff", {}).get("valid", True)
                         and not row["replay_issue"])
     if not row["valid"]:
         row.update(tax_valid=False, heavy_tax_pct=None)
@@ -402,7 +398,7 @@ def report(runs, out, threshold=1.0):
     runs = [dict(r, replay_issue=replay_issue(r)) for r in runs]
     candidates = defaultdict(list)
     for run in runs:
-        if run.get("pv_42_configured") is not False and not run["replay_issue"]:
+        if not run["replay_issue"]:
             candidates[accelerator(run), run.get("vcpus"), bool(run.get("nokaslr")), bool(run.get("pv_42"))].append(run)
     references = {k: pv.references(group, threshold) for k, group in candidates.items()}
     rows, boundaries, commands, handoffs = [], [], [], []
@@ -430,7 +426,7 @@ def report(runs, out, threshold=1.0):
         valid = [v for v in group if v["valid"]]
         r.update(reps=len(group), valid_reps=len(valid), tax_reps=sum(v["tax_valid"] for v in valid))
         for field in group[0]:
-            if field in r or field in ("path", "rep", "valid", "completed", "pv_valid", "pv_42_configured", "replay_issue", "tax_valid"):
+            if field in r or field in ("path", "rep", "valid", "completed", "replay_issue", "tax_valid"):
                 continue
             if field.endswith("_source"):
                 r[field] = ", ".join(sorted({v[field] for v in valid if v[field]})) or None

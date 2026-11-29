@@ -23,6 +23,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from metal import api, exact
+from e2_start import Starts, add_options, boot_args, phase
 
 def normal_priority():
     # Children of the high-priority agent run at the default priority.
@@ -206,7 +207,7 @@ class Worker:
         self.seq = 0
         self.pos = 0
 
-    def start(self, ident, standby):
+    def start(self, ident, standby, template=False):
         h = self.host
         fd = str(self.fd)
         env = {k:v for k,v in os.environ.items() if not k.startswith('FC_') or
@@ -216,6 +217,10 @@ class Worker:
                    FC_POOL_VM_ID=self.vm, FC_E2_METHOD=str(h.method), FC_E2_CID=str(self.cid),
                    FC_E2_VSOCK=str(self.vsock), FC_E2_CONTROL=str(h.control),
                    FC_E2_STANDBY=str(int(standby)), FC_DAX_FIXED_HVA='0x400000000000')
+        if template:
+            env['FC_E2_TEMPLATE_OUT'] = str(h.template_out)
+        if getattr(self, 'clone_template', None):
+            env['FC_E2_CLONE_STATE'] = str(self.clone_template/'state.bin')
         if self.sparse_dram:
             env['FC_DRAM_MEMFD'] = '1'
         if h.sparse and self.fd is not None:
@@ -247,43 +252,41 @@ class Worker:
                 raise FileNotFoundError(image)
             (self.directory/'data.raw').symlink_to(image)
         (self.directory/'fc.log').touch()
-        with (self.directory/'serial.log').open('wb') as serial, (self.directory/'stderr').open('wb') as err:
-            self.proc = subprocess.Popen(['setpriv','--pdeathsig','TERM','--',h.bundle/'firecracker','--no-seccomp','--api-sock',self.api_sock,
-                                         '--level','Info','--log-path',self.directory/'fc.log'], stdin=subprocess.PIPE,
-                                        stdout=serial,stderr=err,env=env,cwd=self.directory,pass_fds=() if self.fd is None else (self.fd,),
-                                        preexec_fn=normal_priority)
-        wait_socket(self.proc,self.api_sock)
-        args = 'console=ttyS0 reboot=k panic=1 pci=off rdinit=/init nokaslr nmi_watchdog=0'
-        if self.fd is not None:
-            args += ' swiotlb=noforce'
-            if h.noscan: args += ' e2_noscan=1'
-            if h.batch_promotion: args += ' e2_batch_promotion=1'
-            if h.remote_memmap: args += ' pv_remote_memmap=1'
-        if self.rootfs:
-            args += ' fc_rootfs=1'
-        if self.fd is None:
-            args += ' fc_dram=1 swiotlb=noforce' if self.tier=='dram' else ' fc_legacy=1'
-        elif h.method == 2:
-            args += ' movable_node'
+        with phase(self, 'process_start'):
+            with (self.directory/'serial.log').open('wb') as serial, (self.directory/'stderr').open('wb') as err:
+                self.proc = subprocess.Popen(['setpriv','--pdeathsig','TERM','--',h.bundle/'firecracker','--no-seccomp','--api-sock',self.api_sock,
+                                             '--level','Info','--log-path',self.directory/'fc.log'], stdin=subprocess.PIPE,
+                                            stdout=serial,stderr=err,env=env,cwd=self.directory,pass_fds=() if self.fd is None else (self.fd,),
+                                            preexec_fn=normal_priority)
+            wait_socket(self.proc,self.api_sock)
+        args = boot_args(self, template)
         api(self.directory,'/machine-config','PUT',dict(vcpu_count=self.vcpus,mem_size_mib=self.mib,track_dirty_pages=self.tier!='dram'))
-        api(self.directory,'/boot-source','PUT',dict(kernel_image_path=str(h.bundle/'vmlinux'),
-            initrd_path=str(h.bundle/'initramfs.cpio'),boot_args=args))
-        if self.rootfs:
-            api(self.directory,'/drives/data','PUT',dict(drive_id='data',is_root_device=False,
-                is_read_only=True,path_on_host='data.raw',io_engine=h.io_engine))
-        if self.fd is not None:
-            api(self.directory,'/vsock','PUT',dict(guest_cid=self.cid,uds_path=str(self.vsock)))
-        self.action('InstanceStart')
-        ready = self.wait('FC_DRAM ' if self.tier=='dram' else 'FC_LEGACY ' if self.fd is None else 'E2_READY ',120)
+        if not getattr(self, 'clone_template', None):
+            api(self.directory,'/boot-source','PUT',dict(kernel_image_path=str(h.bundle/'vmlinux'),
+                initrd_path=str(h.bundle/'initramfs.cpio'),boot_args=args))
+            if self.rootfs:
+                api(self.directory,'/drives/data','PUT',dict(drive_id='data',is_root_device=False,
+                    is_read_only=True,path_on_host='data.raw',io_engine=h.io_engine))
+            if self.fd is not None:
+                api(self.directory,'/vsock','PUT',dict(guest_cid=self.cid,uds_path=str(self.vsock)))
+        with phase(self, 'state_load'):
+            self.action('E2CloneStart' if getattr(self, 'clone_template', None) else 'InstanceStart')
+        if getattr(self, 'clone_template', None):
+            ready = 'E2_STANDBY_READY' if standby else 'E2_CLONE_PAUSED'
+        else:
+            with phase(self, 'guest_initialization'):
+                ready = self.wait('E2_TEMPLATE_READY ' if template else 'FC_DRAM ' if self.tier=='dram' else 'FC_LEGACY ' if self.fd is None else 'E2_READY ',120)
         if 'FC_RESIDENT_SOCK' in env:
             path = Path(env['FC_RESIDENT_SOCK'])
             wait_socket(self.proc, path)
             self.resident = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             self.resident.settimeout(180)
             self.resident.connect(str(path))
-        if h.tuned and self.fd is not None and not standby:
+        if h.tuned and self.fd is not None and not standby and not template:
             rpc(h.control, dict(op='headroom', vm=self.vm, node=1, pages=2048))
         self.schedstat = dict.fromkeys(Path(f"/proc/{self.proc.pid}/task").glob("*/schedstat"),0)
+        with phase(self, 'prepared' if standby else 'template_ready' if template else 'guest_start'):
+            pass
         return ready
 
     def wait(self, marker, timeout):
@@ -492,6 +495,7 @@ class Host:
         self.short = Path(short)
         self.control = self.short/'copy.sock'
         self.workers = {}
+        self.starts = Starts(self)
         self.daemon = None
         self.out.mkdir(parents=True,exist_ok=False)
         if self.memory=='dram': return
@@ -516,7 +520,7 @@ class Host:
 
     def call(self, op, vm=0, role='A', **args):
         if op in ('dram','sample'):
-            # Free plus clean inactive page cache (e.g. rootfs images just checksummed); memfd faults reclaim it.
+            # Free plus clean inactive page cache; memfd faults reclaim it.
             info = node0_meminfo()
             free = info['MemFree'] + info['Inactive(file)']
             if op=='dram': return free // 1024
@@ -540,10 +544,13 @@ class Host:
             self.close()
             return free_pages() if self.sparse else None
         key = vm,role
-        if op == 'boot':
-            w = Worker(self,vm,role,args['shape'],args.get('legacy',False))
-            self.workers[key] = w
-            return w.start(vm,args['standby'])
+        if op == 'template':
+            with self.starts.slots:
+                root = self.starts.templates.get(args['shape'], vm, role)
+                return json.loads((root/'image.json').read_text())
+        if op in ('boot', 'warm'):
+            return self.starts.create(vm, role, args['shape'], args.get('standby',False),
+                                      warm=op=='warm', legacy=args.get('legacy',False))
         if op == 'seal':
             for w in self.workers.values():
                 if w.proc is not None:
@@ -574,7 +581,7 @@ class Host:
                 log = w.directory/'fc.log'
                 with log.open(errors='replace') if log.is_file() else nullcontext(()) as lines:
                     for line in lines:
-                        match = re.search(r'(E2_[A-Z]+|METAL_EPT_HVA_CHECK|METAL_BLOCK_IO|METAL_BLOCK_DRAIN_RETRY|METAL_PROMOTION_WINDOW)_JSON (\{.*\})',line)
+                        match = re.search(r'(E2_[A-Z]+|METAL_BLOCK_IO|METAL_BLOCK_DRAIN_RETRY)_JSON (\{.*\})',line)
                         if match:
                             rows.append(dict(event=match[1],data=json.loads(match[2])))
                 rows.extend(w.phases)
@@ -591,7 +598,8 @@ class Host:
             receipts['recorded_samples']=recorded_samples
             return receipts
         if op in ('stats','cpu'):
-            cpu = {'fc_cpu_s':sum(proc_seconds(w.proc) for w in self.workers.values()),
+            workers = list(self.workers.items())
+            cpu = {'fc_cpu_s':sum(proc_seconds(w.proc) for _,w in workers),
                    'daemon_cpu_s':proc_seconds(self.daemon),
                    'host_runner_cpu_s':time.process_time()}
             if op == 'cpu':
@@ -601,7 +609,7 @@ class Host:
                 return cpu
             rss = anon = shmem = hwm = 0
             tier_rss = dict(dram=0, pool=0)
-            for w in self.workers.values():
+            for _,w in workers:
                 if not w.proc or w.proc.poll() is not None: continue
                 fields = dict(line.split(':',1) for line in Path(f'/proc/{w.proc.pid}/status').read_text().splitlines())
                 worker_rss = int(fields['VmRSS'].split()[0])
@@ -614,11 +622,11 @@ class Host:
             memory = dict(fc_rss_mib=rss/1024, fc_rss_by_tier_mib={t:kib/1024 for t,kib in tier_rss.items()},fc_anon_mib=anon/1024,fc_shmem_mib=shmem/1024,fc_sum_high_water_mib=hwm/1024,
                           node0_used_mib=(info['MemTotal']-info['MemFree'])/1024)
             if self.sparse:
-                memory['guest_local_dram_mib']=sum(fcntl.ioctl(w.fd,0x4518) for w in self.workers.values() if w.fd is not None)/256
+                memory['guest_local_dram_mib']=sum(fcntl.ioctl(w.fd,0x4518) for _,w in workers if w.fd is not None)/256
             return dict(cpu, memory=memory, allocated_cpus=len(os.sched_getaffinity(0)), cpu_ids=sorted(os.sched_getaffinity(0)),allocated_core_busy_s=core_seconds(),
                         pvcopy=rpc(self.control,{'op':'stats'}) if self.daemon else {},
-                        pool_lock={f'{n}-{r}':lock_counts(w.fd) for (n,r),w in self.workers.items() if w.fd is not None} if self.sparse else {},
-                        pages={f'{n}-{r}':page_counts(w.fd) for (n,r),w in self.workers.items() if w.fd is not None} if self.sparse else {})
+                        pool_lock={f'{n}-{r}':lock_counts(w.fd) for (n,r),w in workers if w.fd is not None} if self.sparse else {},
+                        pages={f'{n}-{r}':page_counts(w.fd) for (n,r),w in workers if w.fd is not None} if self.sparse else {})
         w = self.workers[key]
         if op == 'reserve':
             try:
@@ -694,6 +702,8 @@ def serve():
     os.setpriority(os.PRIO_PROCESS,0,-20)
     p=argparse.ArgumentParser()
     p.add_argument('--separate-daemon', action='store_true')
+    add_options(p)
+    p.add_argument('--boot-jobs', type=int, default=1)
     p.add_argument('--dram-overcommit',action='store_true')
     p.add_argument('--memory',choices=('dram','e2'),default='e2')
     p.add_argument('--promote-after-handoff',action='store_true',
@@ -712,6 +722,10 @@ def serve():
         p.add_argument('--'+name,action='store_true')
     p.add_argument('--sparse',action='store_true')
     args=p.parse_args()
+    if args.warm_pool and args.start != 'restore': p.error('warm pool requires restore')
+    if args.boot_jobs < 1 or args.warm_pool < 0: p.error('creation counts must be nonnegative and boot jobs positive')
+    if args.start == 'restore' and (args.memory != 'e2' or not args.sparse):
+        p.error('restore requires E2 sparse workers')
     # One host agent keeps a RAM fd and stdin pipe per worker, with temporary
     # serial/inotify/pidfds per active command. The daemon inherits this limit.
     soft,hard=resource.getrlimit(resource.RLIMIT_NOFILE)

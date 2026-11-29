@@ -5,9 +5,7 @@ fleet.py adds wait/run = a(P) * exp(b * util) on top of the fluid share for a po
 for P = 5, 10, 20 and one b to the 1 vCPU pilot runs without moves (validation ladder V1 and V2): for each b on a grid,
 a(P) is bisected so that the model's log error over the runs of that pool size averages zero, and the b with the
 smallest RMS log error wins. The slope of log a over log P is the "slope" extrapolation to larger pools.
-With AUDIT.json from pilot_audit.py, only runs whose diverged vCPU share is under 5% are used, and each run's CPU
-demand is scaled so the model's utilization equals the measured one (the fit then sees wait at matched utilization).
-Usage: kernel_wait_fit.py OUTPUT.json [capacity|latency] [AUDIT.json]  (run on socket 1)
+Usage: kernel_wait_fit.py OUTPUT.json [capacity|latency]  (run on socket 1)
 """
 
 from concurrent.futures import ProcessPoolExecutor
@@ -17,7 +15,6 @@ from pathlib import Path
 import sys
 
 import fleet
-import validate
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -26,7 +23,25 @@ SOLO = {1: HERE / ".local/runs/20261021T070508Z-solo-7vxk272h", 4: HERE / ".loca
 B_GRID = (0.0, 2.0, 4.0, 6.0, 8.0, 9.0, 10.0, 11.0, 12.0, 14.0)
 STEPS = 20
 MODE = sys.argv[2] if len(sys.argv) > 2 else "capacity"
-AUDIT = json.loads(Path(sys.argv[3]).read_text()) if len(sys.argv) > 3 else None
+
+
+MOVE = {"none": "none", "instant": "instant", "hand-off": "hand-off 10ms", "stop-and-copy": "migration stop-and-copy",
+        "pre-copy": "migration pre-copy"}
+
+
+def fleet_config(run, sched="share", carry=False, kernel_wait="none"):
+    config = json.loads((run / "run.json").read_text())
+    nodes = config["nodes"]
+    cores = {len(n["cores"]) for n in nodes}
+    assert len(cores) == 1, "nodes of different sizes"
+    group = config.get("group_size", 0)
+    return config, fleet.DEFAULTS | {
+        "nodes": len(nodes), "cores": cores.pop(), "per_node": config["per_node"], "pool": config["pool"],
+        "seed": str(config["seed"]), "ramp_s": config["ramp_s"], "duration_s": config["duration_s"],
+        "mechanism": MOVE[config.get("move", "none")], "detect_ms": config.get("move_detect_ms", 50),
+        "threshold": config.get("move_threshold", 0.1), "hold_s": config.get("move_hold_s", 1.0),
+        "rl": bool(group), "batch": 1, "group": group or 8, "train_s": 0.0, "jitter_s": config.get("group_jitter_s", 2.0),
+        "gap_scale": config.get("gap_scale", 1.0), "sched": sched, "carry": carry, "kernel_wait": kernel_wait}
 
 
 def runs(vcpus):
@@ -34,21 +49,16 @@ def runs(vcpus):
     out = []
     for name in REPORTS:
         for entry in json.loads((HERE / ".local/report" / name).read_text()):
-            if "checks" not in entry:
+            if "run" not in entry:
                 continue
             run = Path(entry["run"])
             run = run if run.is_absolute() else ROOT / run
-            config, sim = validate.fleet_config(run, carry=True)
+            config, sim = fleet_config(run, carry=True)
             if config["vcpus"] != vcpus or sim["mechanism"] != "none" or sim["rl"] or sim["gap_scale"] != 1.0:
                 continue
             pool = {"none": sim["cores"], "socket": sim["cores"] * sim["nodes"] // 2,
                     "all": sim["cores"] * sim["nodes"]}[sim["pool"]]
             measured = json.loads((run / "contention-1ms.json").read_text())["total_wait_over_run"]
-            if AUDIT is not None:
-                audit = AUDIT.get(str(run))
-                if not audit or audit["diverged_cpu"] >= 0.05:
-                    continue
-                sim = sim | {"cpu_inflation": audit["demand_factor"]}
             candidates = Path(config.get("candidates", HERE / "candidates.json"))
             out.append((run, pool, sim, measured, candidates if candidates.is_absolute() else ROOT / candidates))
     return out

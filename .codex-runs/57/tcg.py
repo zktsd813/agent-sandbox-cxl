@@ -69,10 +69,19 @@ class TCGHost:
         self.guests = {}
         self.incarnations = {}
 
-    def open(self, vm, state=None):
+    def open(self, vm, state=None, template=False):
         v = dict(self.configs[vm], mib=768)
         if v['tier'] == 'pool':
             v.update(n0=256, n1=512)
+        restore = self.opt.start == 'restore' and v['tier'] == 'pool'
+        clone = restore and state is None and not template
+        if clone:
+            seed = self.open(vm, template=True)
+            state = self.opt.out/f'{vm}-template.state'
+            seed.qmp('stop')
+            seed.qmp('migrate', uri='exec:cat > '+shlex.quote(str(state)))
+            seed.transferred()
+            seed.close()
         epoch = self.incarnations.get(vm, 0)+1
         self.incarnations[vm] = epoch
         key = f'{vm}-{self.role}-{epoch}'
@@ -89,6 +98,9 @@ class TCGHost:
                 extra += ['-object', f'memory-backend-ram,id=n{node},size={v[f"n{node}"]}M,prealloc=off']
                 cpus = f',cpus=0-{v["vcpus"]-1}' if node == 0 else ''
                 extra += ['-numa', f'node,nodeid={node},memdev=n{node}{cpus}']
+        if restore:
+            cmdline += ' e2_template=1'
+            extra += ['-device', 'vmgenid,guid=auto']
         if v.get('rootfs'):
             cmdline += ' fc_rootfs=1'
             extra += ['-drive', f'id=lower,if=none,format=raw,readonly=on,file={self.opt.bundle/v["rootfs"]}',
@@ -106,7 +118,13 @@ class TCGHost:
             w.qmp('migrate-incoming', uri='exec:cat '+shlex.quote(str(state)))
             w.transferred()
             w.qmp('cont')
-        else:
+        if template:
+            w.wait('E2_TEMPLATE_READY ', 180)
+            return w
+        if clone:
+            if w.serial('mount', f'vm-{vm}'):
+                raise RuntimeError('template mount failed')
+        if state is None or clone:
             marker = 'FC_DRAM ' if v['tier']=='dram' else 'E2_READY '
             ready = w.wait(marker, 180)
             if v['tier']=='pool' and w.serial('exec', 'echo 0 > /sys/kernel/mm/pv_copy/enabled', 60):
@@ -114,7 +132,7 @@ class TCGHost:
             prime = fc_prime_command(v)
             if prime and w.serial('exec', prime, 180):
                 raise RuntimeError('working set initialization failed')
-            if prime and v['tier']=='pool' and w.serial('demote', timeout=180)['rc']:
+            if prime and v['tier']=='pool' and self.opt.tiering=='step' and w.serial('demote', timeout=180)['rc']:
                 raise RuntimeError('working set demotion failed')
             print(v['id'], self.role, ready, flush=True)
         self.guests[vm] = w
@@ -134,9 +152,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ('manifest', 'out', 'bundle', 'kernel'):
         parser.add_argument('--'+key, type=Path, required=True)
+    parser.add_argument('--start', choices=('boot','restore'), default='boot')
+    parser.add_argument('--tiering', choices=('step','kernel'), default='step')
     opt = parser.parse_args()
     opts = ['--stage', 'two-host', '--bundle', str(opt.bundle), '--peer-bundle', str(opt.bundle),
             '--out', str(opt.out), '--peer-out', str(opt.out), '--trace', str(opt.manifest),
+            '--start', opt.start, '--templates', str(opt.out/'templates'), '--tiering', opt.tiering,
             '--policy', 'alternate', '--pool-overcommit', '--host-cores', '32', '--engine', 'cpu']
     fc_experiment([*opts, '--describe'])
     a = fc_options(opts)
@@ -209,7 +230,8 @@ def main():
                    and (kind!='demote' or e['cause']=='command') for e in events)
     moves = [(e['vm'], e['source'], e['dest']) for e in events if e['event']=='handoff']
     assert moves == [(0, initial[0], 'B' if initial[0]=='A' else 'A'), (0, moves[0][2], initial[0])]
-    assert count('command','pool') == count('demote','pool') and count('demote','dram') == 0
+    assert count('demote','pool') == (count('command','pool') if opt.tiering=='step' else 0)
+    assert count('demote','dram') == 0
     assert count('command','pool')+count('command','dram') == len(a.commands)
     dram_placements = [e for e in events if e['event']=='placement' and e['tier']=='dram' and e['heavy']]
     assert dram_placements and all(e['dest']==e['source'] and not e['free_pages'] for e in dram_placements)

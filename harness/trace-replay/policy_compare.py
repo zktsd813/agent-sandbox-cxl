@@ -29,7 +29,7 @@ def load(run):
 
 
 def phase_table(run):
-    # Sum repeated verification calls / promotion batches for one VM epoch
+    # Sum repeated calls and promotion batches for one VM epoch
     # before taking medians. Host RPC envelopes and VMM details overlap.
     samples = defaultdict(lambda: defaultdict(lambda: [0, 0]))
     edges = defaultdict(dict)
@@ -135,7 +135,7 @@ def phase_table(run):
         print(f'  VM stop bounds ms: median [{st.median(lo):.3f}, {st.median(hi):.3f}], sum [{sum(lo):.3f}, {sum(hi):.3f}]')
     totals=defaultdict(int)
     for (group,side,stage),pairs in samples.items():
-        if group=='transport' or (group=='host RPC' and stage not in ('verification','verification_wait')):
+        if group in ('transport','host RPC'):
             for hop,(_,cpu) in pairs.items(): totals[hop]+=cpu
     if totals:
         print(f'  source + destination foreground core-s per hand-off: median {st.median(totals.values())/1e9:.6f}, sum {sum(totals.values())/1e9:.6f}')
@@ -206,11 +206,11 @@ def tcg_table(log):
     for line in Path(log).read_text(errors='replace').splitlines():
         if line.startswith('TCG_HOST '):
             r=json.loads(line[9:])
-            if not r['checksums'] and r['epoch']>1:
+            if r['epoch']>1:
                 samples[r['version'],r.get('trial',0),r['epoch']][r['phase']]=(r['wall_ns'],r['host_cpu_ns'])
         elif line.startswith('TCG_HOP '):
             r=json.loads(line[8:])
-            if not r['checksums'] and r['epoch']>1: pages[r['version']].append(r)
+            if r['epoch']>1: pages[r['version']].append(r)
     stages=('precopy','finish','table','import','promotion')
     for rev in (49,50):
         hops=[v for (version,_,_),v in samples.items() if version==rev]

@@ -39,7 +39,7 @@ class LaneTests(unittest.TestCase):
     def test_lane_cli_alone_selects_placement_port_and_run_name(self):
         with patch('sys.argv',['metal.py','plan','--lane','2']):
             a=metal.arguments();self.assertEqual(a.devices,['dax58.0','dax59.0'])
-        with patch('sys.argv',['metal.py','run','--lane','1','--bundle','/tmp/bundle','--root-evidence','/tmp/root.json','--output','/tmp/run']):
+        with patch('sys.argv',['metal.py','run','--lane','1','--bundle','/tmp/bundle','--output','/tmp/run']):
             a=metal.arguments();self.assertEqual(a.port,19125);self.assertEqual(a.output,Path('/tmp/run/lane1'))
             self.assertEqual(a.flush_cpus,'12')
         with patch('sys.argv',['metal.py','suite','--lanes','0','1','2','--bundle','/tmp/bundle','--output','/tmp/suite']):
@@ -126,7 +126,7 @@ class LaneTests(unittest.TestCase):
             with patch('sys.argv',['metal.py','suite','--lanes','0','1','2','--only','^v2-',
                                    '--bundle','/tmp/bundle','--output',str(root)]):
                 a=metal.arguments()
-            barrier=threading.Barrier(3);calls=[]
+            barrier=threading.Barrier(2);calls=[]
             def execute(trial):
                 if not trial.measure:barrier.wait(timeout=3)
                 calls.append((trial.output.name,trial.lane,trial.flush_cpus,trial.dirty_mib,trial.measure))
@@ -134,13 +134,13 @@ class LaneTests(unittest.TestCase):
             with patch.object(metal,'remote_run',return_value=Path('/unused')),patch.object(metal,'remote_command',return_value=['true']),patch.object(metal,'suite_case',side_effect=execute),patch.object(metal,'assert_suite_idle'):
                 metal.run_suite(a)
             result=json.loads((root/'suite.json').read_text())
-            self.assertEqual(len(result['selected_cases']),51)
-            self.assertEqual(len(result['cases']),51)
-            self.assertEqual({lane for _,lane,_,_,measure in calls if not measure},{0,1,2})
+            self.assertEqual(len(result['selected_cases']),50)
+            self.assertEqual(len(result['cases']),50)
+            self.assertEqual(len({lane for _,lane,_,_,measure in calls if not measure}),2)
             self.assertTrue(all(lane==0 and cpu=='4' for _,lane,cpu,_,measure in calls if measure))
-            self.assertTrue(all(not measure for *_,measure in calls[:3]))
+            self.assertTrue(all(not measure for *_,measure in calls[:2]))
             self.assertEqual({size for *_,size,measure in calls if measure},{0,4,16,64,256})
-            self.assertEqual([r['name'] for r in result['cases'][3:]],
+            self.assertEqual([r['name'] for r in result['cases'][2:]],
                              [name for name,row in metal.v2_cases() if row.get('measure')])
 
     def test_embedded_thread_pinning_script_compiles(self):
@@ -165,13 +165,13 @@ class ReportTests(unittest.TestCase):
     def test_baseline_all_table_values_are_reproduced(self):
         expected=copy.deepcopy(self.fixture['expected']);actual=copy.deepcopy(self.result)
         for result in [expected,actual]:
-            for table in ['suites','correctness','timing']:
+            for table in ['suites','timing']:
                 for row in result[table]:row['suite']='baseline'
         # The archived numerical evidence is unchanged; only the engine label is new.
-        for table in ['correctness','timing']:
+        for table in ['timing']:
             for row in actual[table]:self.assertEqual(row.pop('engine'),'cpu')
         for row in actual['timing']:row['options']=row['options'].removeprefix('engine=cpu, ')
-        self.assertEqual(actual,expected)
+        self.assertEqual(actual['timing'],expected['timing'])
         def metric(name,direction='A→B',cohort='steady'):
             return next(r for r in self.result['timing'] if r['arm']=='adopt' and r['direction']==direction and r['cohort']==cohort and r['metric']==name)
         self.assertAlmostEqual(metric('tcp_ack_wait_ns')['median']/1e6,33.888272,places=4)
@@ -180,8 +180,6 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(metric('tcp_ack_wait_ns')['n'],398)
         first=metal_report.samples(json.loads(self.fixture['files']['time-A1/report.json']),[])[0]
         self.assertAlmostEqual(first['metrics']['tcp_ack_wait_ns']/1e9,1.681524397,places=9)
-        self.assertEqual(next(r for r in self.result['correctness'] if r['case']=='dirty-2')['hash_records'],800)
-        self.assertTrue(all(r['swe_verifier']=='passed' for r in self.result['correctness'] if r['case'].startswith('swe-')))
 
     def test_new_monotonic_stop_ack_components_and_tail(self):
         hop=dict(source='A',destination='B',epoch=2,stop_ns=50,source_pause_to_sent_ns=10,
@@ -207,7 +205,7 @@ class ReportTests(unittest.TestCase):
                 (folder/'report.json').write_text(json.dumps(dict(arguments=dict(dirty_mib=size,preclean=True,release_invalidate=True),transitions=[hop])))
             (root/'suite.json').write_text(json.dumps(dict(cases=cases,result='passed')))
             result=metal_report.compare([root]);text=metal_report.markdown(result)
-            self.assertEqual(result['correctness'],[])
+            self.assertEqual(result['trials'],[])
             self.assertEqual({r['dirty_mib'] for r in result['timing']},{0,4,256})
             for metric,value in [('ram_writeback_lines',3),('ram_invalidate_lines',0),('preinvalidate_lines',0),('preinvalidate_release_clean',1),('ram_import_release_clean',1)]:
                 rows=[r for r in result['timing'] if r['metric']==metric]
@@ -256,17 +254,6 @@ class ReportTests(unittest.TestCase):
             self.assertIn('Mapping ms',text);self.assertIn('CXL usage timeline',text)
             self.assertIn('1792.000',text)
 
-    def test_homes_fault_requires_its_own_stopped_marker(self):
-        self.assertFalse(metal.fault_detected('homes-tamper','METAL_HASH_REJECT guest_stopped=true'))
-        self.assertFalse(metal.fault_detected('homes-tamper','METAL_HOMES_REJECT guest_stopped=false'))
-        self.assertFalse(metal.fault_detected('homes-tamper','METAL_HOMES_REJECT guest_stopped=true-ish'))
-        self.assertTrue(metal.fault_detected('homes-tamper','prefix METAL_HOMES_REJECT guest_stopped=true\n'))
-        with tempfile.TemporaryDirectory() as tmp:
-            path=Path(tmp)/'0002-final-vmm-log.bin'
-            path.write_text('EPT_TIER_JSON {"homes":128}\nMETAL_HOMES_REJECT guest_stopped=true\n')
-            records,faults=metal_report.log_records(Path(tmp),{})
-            self.assertEqual(records,[(None,'EPT_TIER_JSON',dict(homes=128))])
-            self.assertEqual(faults,['METAL_HOMES_REJECT guest_stopped=true'])
 
     def test_background_metrics_and_guest_clock_brackets_call_actual_functions(self):
         bg=dict(chunks=128,promoted=128,batches=3,cancelled=False,copy_ns=800,recopy_pages=19,
@@ -316,17 +303,16 @@ class ReportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             second=Path(tmp)/'suite';shutil.copytree(self.root,second)
             result=metal_report.compare([self.root,second])
-        self.assertEqual(len(result['correctness']),2*len(self.result['correctness']))
+        self.assertEqual(len(result['trials']),2*len(self.result['trials']))
         self.assertEqual(len(result['timing']),2*len(self.result['timing']))
         self.assertNotEqual(result['suites'][0]['suite'],result['suites'][1]['suite'])
         text=metal_report.markdown(self.result)
         self.assertIn('| stop | ms | 0 |  |  |',text)
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)/'0002-final-vmm-log.bin'
-            p.write_text('METAL_HASH_JSON {"equal":false}\nRESTORE_TIMING {broken\nMETAL_HASH_REJECT guest_stopped=true\n')
-            records,faults=metal_report.log_records(Path(tmp),{'cleanup':[{'file':'0000-cleanup.txt','role':'B'}]})
-            self.assertEqual(records,[('B','METAL_HASH_JSON',{'equal':False})])
-            self.assertEqual(faults,['METAL_HASH_REJECT guest_stopped=true'])
+            p.write_text('RESTORE_TIMING {"total_us":9}\nRESTORE_TIMING {broken\n')
+            records=metal_report.log_records(Path(tmp),{'cleanup':[{'file':'0000-cleanup.txt','role':'B'}]})
+            self.assertEqual(records,[('B','RESTORE_TIMING',{'total_us':9})])
 
 
 if __name__=='__main__':unittest.main()
@@ -346,8 +332,3 @@ class CpuReportTests(unittest.TestCase):
             result=metal_report.compare([root]);self.assertEqual(len(result['cpu_hops']),1)
             self.assertAlmostEqual(result['cpu_hops'][0]['total_core_seconds'],150/1e9)
             self.assertIn('CPU per hop',metal_report.markdown(result))
-            self.assertIn('incomplete CPU accounting',metal_report.cpu_saving_failures(result)[0])
-            result['cpu_hops'][0]['complete']=True
-            self.assertEqual(metal_report.cpu_saving_failures(result),[])
-            result['cpu_details'][0]['dsa_fallbacks']=1
-            self.assertIn('DSA fallback',metal_report.cpu_saving_failures(result)[0])

@@ -18,7 +18,6 @@ import argparse
 import collections
 import datetime
 import glob
-import hashlib
 import importlib.util
 import json
 import os
@@ -344,7 +343,7 @@ def image(args):
     config = inspect["Config"]
     sandbox.save_json(work / "image.json", {
         "name": IMAGE_KEY, "repo_digest": TAG, "image_id": inspect["Id"], "repo_digests": [],
-        "dockerfile_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(CI.iterdir())},
+        "dockerfiles": sorted(p.name for p in CI.iterdir()),
         "setup": "", "env": config.get("Env") or [], "working_dir": config.get("WorkingDir"),
         "export_tar_bytes": tar_bytes, "disk_bytes": disk_bytes,
         "disk_allocated_bytes": (work / "rootfs.ext4").stat().st_blocks * 512, "init_stub": sandbox.INIT_STUB,

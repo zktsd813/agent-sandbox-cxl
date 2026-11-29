@@ -17,7 +17,6 @@ Model (identical to sim.py where they overlap; `test` checks it):
 
 import argparse
 import csv
-import hashlib
 from concurrent.futures import ProcessPoolExecutor
 import json
 import math
@@ -47,7 +46,7 @@ MECHANISMS = {
 
 # Kernel scheduling wait the fluid share leaves out (docs-pre-merge:experiments/contention/RESULTS-fleet.md 7절): wait/run = a(P) * exp(b * util) for a
 # pool of P cores, fitted per mode to the 1 vCPU pilot runs at P = 5, 10, 20 that did not diverge from their solo
-# runs, at matched utilization (pilot_audit.py, kernel_wait_fit.py). Beyond the measured sizes "slope" extends the
+# runs, at matched utilization (kernel_wait_fit.py). Beyond the measured sizes "slope" extends the
 # log-log fit of a over P, "floor" keeps a at its 20-core value.
 KERNEL_WAIT = {"capacity": {"b": 6.0, "a": {5: 5.129e-05, 10: 6.313e-05, 20: 8.215e-05}, "slope": 0.340},
                "latency": {"b": 6.0, "a": {5: 7.827e-05, 10: 8.620e-05, 20: 1.042e-04}, "slope": 0.207}}
@@ -1152,7 +1151,7 @@ def capacity_schedule(config, steps, begin):
     if not 0 < amplitude < 1 or not 0 < duty < 1 or mean_s <= 0:
         raise ValueError("capacity requires 0<a,duty<1 and T>0")
     rate = -math.log1p(-duty) / mean_s
-    seed = int(hashlib.sha256(f"capacity-{config['seed']}".encode()).hexdigest()[:16], 16)
+    seed = [int(config["seed"]), 0]
     rng = np.random.default_rng(seed)
     capacity = np.full((steps, config["nodes"]), float(config["cores"]))
     horizon = steps * DT
@@ -1168,8 +1167,7 @@ def capacity_schedule(config, steps, begin):
             capacity[lo:hi, n] = config["cores"] * (1 - amplitude)
     duty_by_node = (capacity[begin:] < config["cores"]).mean(axis=0)
     return capacity, dict(capacity_rate_per_s=rate, capacity_observed_duty=float(duty_by_node.mean()),
-        capacity_duty_by_node=duty_by_node.tolist(), available_cores_per_node=float(capacity[begin:].mean()),
-        capacity_sha256=hashlib.sha256(capacity.tobytes()).hexdigest())
+        capacity_duty_by_node=duty_by_node.tolist(), available_cores_per_node=float(capacity[begin:].mean()))
 
 
 def simulate(job):
@@ -1224,8 +1222,7 @@ def simulate(job):
             rng = random.Random(f"{config['seed']}-{n}-{slot}")  # same draws as sim.py and the pilot
             first_start[s] = int(math.ceil(rng.uniform(0, config["ramp_s"]) / DT - 1e-9))
             choices[s] = [rng.choice(entries) for _ in range(width)]
-    place_seed = (int(hashlib.sha256(f"place-{config['seed']}".encode()).hexdigest()[:8], 16)
-                  if config.get("stable_placement", False) else abs(hash(("place", config["seed"]))) % 2**32)
+    place_seed = [int(config["seed"]), 1]
     place = np.random.default_rng(place_seed).random((n_slots, width, max(1, config["place_k"])))
     mech = MECHANISMS[config["mechanism"]]
     scale = 37.0 / config.get("nic_gbps", mech.get("nic_gbps", 37.0)) if mech["kind"] == 2 else 1.0
