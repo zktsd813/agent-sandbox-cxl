@@ -160,6 +160,43 @@ with mmap.mmap(int(sys.argv[1]),4096,offset=512*4096) as view:
         for fd in fds: os.close(fd)
 
 
+def verify_bundle(bundle, cache_dir):
+    bundle=bundle.resolve()
+    cache_dir.mkdir(parents=True,exist_ok=True)
+    cache=cache_dir/(hashlib.sha256(os.fsencode(bundle)).hexdigest()+'.json')
+    try:
+        old=json.loads(cache.read_text())
+    except (FileNotFoundError,ValueError):
+        old={}
+    records={}
+    checked=0
+    def identity(st):
+        return [st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns]
+    for line in (bundle/'SHA256SUMS').read_text().splitlines():
+        digest,name=line.split('  ',1)
+        if not re.fullmatch('[a-f0-9]{64}',digest) or not name.startswith('./') or name in records:
+            raise ValueError(f'invalid bundle manifest line {line!r}')
+        path=bundle/name
+        record=[digest,*identity(path.stat())]
+        if old.get(name)!=record:
+            with path.open('rb') as stream:
+                if identity(os.fstat(stream.fileno()))!=record[1:]:
+                    raise ValueError(f'file changed before hashing: {path}')
+                actual=hashlib.sha256()
+                for chunk in iter(lambda: stream.read(4*MIB),b''):
+                    actual.update(chunk)
+                if actual.hexdigest()!=digest: raise ValueError(f'checksum mismatch: {path}')
+            if identity(path.stat())!=record[1:]: raise ValueError(f'file changed while hashing: {path}')
+            checked+=1
+        records[name]=record
+    if not records: raise ValueError('empty bundle manifest')
+    if records!=old:
+        with tempfile.NamedTemporaryFile('w',dir=cache_dir,delete=False) as f:
+            json.dump(records,f)
+        os.replace(f.name,cache)
+    return dict(files=len(records),hashed=checked,reused=len(records)-checked)
+
+
 def core_seconds():
     selected={f'cpu{i}' for i in os.sched_getaffinity(0)}
     ticks=0
@@ -599,4 +636,7 @@ if __name__ == '__main__':
         raise KeyboardInterrupt()
     signal.signal(signal.SIGTERM,interrupt)
     signal.signal(signal.SIGHUP,interrupt)
-    serve()
+    if sys.argv[1:2]==['verify-bundle']:
+        print(json.dumps(verify_bundle(Path(sys.argv[2]),Path('/var/cache/fc-e2/checksums'))))
+    else:
+        serve()

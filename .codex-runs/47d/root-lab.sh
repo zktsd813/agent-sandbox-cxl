@@ -89,7 +89,7 @@ precheck() {
     mods=$(module_dir "$b")
     free_mib=$(awk '/MemFree:|Inactive\(file\):/ {kb+=$4} END {print int(kb/1024)}' /sys/devices/system/node/node0/meminfo)
     ((free_mib>=dram)) || { echo "node0 free ${free_mib} MiB, need $dram MiB" >&2; return 1; }
-    (cd "$b" && sha256sum --strict -c SHA256SUMS >&2)
+    python3 -B "$b/e2_host.py" verify-bundle "$b" >&2
     (cd "$b" && awk '$2 !~ /^.\/modules\// {print}' SHA256SUMS | sort -k2)
     command -v setpriv >/dev/null
     if [[ $4 = B ]]; then

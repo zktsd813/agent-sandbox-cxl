@@ -64,6 +64,33 @@ class FakeHost:
 
 
 class DispatchTest(unittest.TestCase):
+    def test_bundle_cache_rechecks_replaced_file_and_changed_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle=Path(tmp)/'bundle'
+            bundle.mkdir()
+            cache=Path(tmp)/'cache'
+            files=[bundle/'root.ext4',bundle/'firecracker']
+            for f in files: f.write_bytes(f.name.encode())
+            manifest=bundle/'SHA256SUMS'
+            def sign():
+                manifest.write_text(''.join(hashlib.sha256(f.read_bytes()).hexdigest()+'  ./'+f.name+'\n' for f in files))
+            sign()
+            self.assertEqual(e2_host.verify_bundle(bundle,cache)['hashed'],2)
+            self.assertEqual(e2_host.verify_bundle(bundle,cache)['reused'],2)
+            image=files[0]
+            st=image.stat()
+            other=bundle/'replacement'
+            other.write_bytes(b'!'*st.st_size)
+            os.utime(other,ns=(st.st_atime_ns,st.st_mtime_ns))
+            other.replace(image)
+            with self.assertRaisesRegex(ValueError,'checksum mismatch'):
+                e2_host.verify_bundle(bundle,cache)
+            sign()
+            self.assertEqual(e2_host.verify_bundle(bundle,cache),dict(files=2,hashed=1,reused=1))
+            manifest.write_text('0'*64+manifest.read_text()[64:])
+            with self.assertRaisesRegex(ValueError,'checksum mismatch'):
+                e2_host.verify_bundle(bundle,cache)
+
     def test_live_load_and_both_capacity_checks(self):
         args=({'A':2,'B':0},{'A':100,'B':90},{'A':0,'B':0},80)
         self.assertEqual(replay.fc_place('A',True,*args),'B')
