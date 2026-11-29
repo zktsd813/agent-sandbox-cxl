@@ -1250,10 +1250,16 @@ def fc_trace(rows, vms, relative=False):
     return rows if relative else sorted(rows,key=lambda row:row[field])
 
 
+AGENT_TIMEOUT_S = 60  # mini-swe-agent swebench.yaml environment timeout
+
+
 def fc_guest_command(profile, row):
     if 'packed' in row:
         offset,size=row['packed']
-        return shlex.join(['/e2-replay/load','exec','/e2-replay/'+profile['shell_blob'],str(offset),str(size)])
+        argv=['/e2-replay/load','exec','/e2-replay/'+profile['shell_blob'],str(offset),str(size)]
+        # The recorded agent timed this command out (rc -1) at its 60 s tool limit.
+        if row.get('expected_rc')==-1: argv.append(str(AGENT_TIMEOUT_S))
+        return shlex.join(argv)
     return 'cd '+shlex.quote(profile['cwd'])+' && exec '+shlex.join([*profile['argv'],row['command']])
 
 
