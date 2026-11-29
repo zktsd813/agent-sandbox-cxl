@@ -197,6 +197,11 @@ def verify_bundle(bundle, cache_dir):
     return dict(files=len(records),hashed=checked,reused=len(records)-checked)
 
 
+def node0_meminfo():
+    lines=Path('/sys/devices/system/node/node0/meminfo').read_text().splitlines()
+    return {l.split()[2].rstrip(':'):int(l.split()[3]) for l in lines}
+
+
 def core_seconds():
     selected={f'cpu{i}' for i in os.sched_getaffinity(0)}
     ticks=0
@@ -232,7 +237,7 @@ class Worker:
         self.vsock = self.short / 'vsock'
         (self.directory/'api.sock').symlink_to(self.api_sock)
         self.proc = None
-        self.fd = None if legacy else memory(self.mib*256, self.n0*256, host.method == 2, host.sparse)
+        self.fd = None if legacy or host.memory=="dram" else memory(self.mib*256, self.n0*256, host.method == 2, host.sparse)
         self.cid = ident + 30
         self.phases = []
         self.seq = 0
@@ -281,10 +286,10 @@ class Worker:
         if self.rootfs:
             args += ' fc_rootfs=1'
         if self.fd is None:
-            args += ' fc_legacy=1'
+            args += ' fc_dram=1 swiotlb=noforce' if h.memory=='dram' else ' fc_legacy=1'
         elif h.method == 2:
             args += ' movable_node'
-        api(self.directory,'/machine-config','PUT',dict(vcpu_count=2,mem_size_mib=self.mib,track_dirty_pages=True))
+        api(self.directory,'/machine-config','PUT',dict(vcpu_count=2,mem_size_mib=self.mib,track_dirty_pages=h.memory!='dram'))
         api(self.directory,'/boot-source','PUT',dict(kernel_image_path=str(h.bundle/'vmlinux'),
             initrd_path=str(h.bundle/'initramfs.cpio'),boot_args=args))
         if self.rootfs:
@@ -293,7 +298,7 @@ class Worker:
         if self.fd is not None:
             api(self.directory,'/vsock','PUT',dict(guest_cid=self.cid,uds_path=str(self.vsock)))
         self.action('InstanceStart')
-        ready = self.wait('FC_LEGACY ' if self.fd is None else 'E2_READY ',120)
+        ready = self.wait('FC_DRAM ' if h.memory=='dram' else 'FC_LEGACY ' if self.fd is None else 'E2_READY ',120)
         if h.tuned and self.fd is not None and not standby:
             rpc(h.control, dict(op='headroom', vm=self.vm, node=1, pages=2048))
         self.schedstat = list(Path(f"/proc/{self.proc.pid}/task").glob("*/schedstat"))
@@ -393,6 +398,7 @@ class Host:
         self.workers = {}
         self.daemon = None
         self.out.mkdir(parents=True,exist_ok=False)
+        if self.memory=='dram': return
         cmd = [self.bundle/'pvcopyd-fleet','--control',self.control,'--engine',self.engine,
                '--log',self.out/'pv.jsonl']
         if self.tuned:
@@ -414,7 +420,7 @@ class Host:
     def call(self, op, vm=0, role='A', **args):
         if op == 'dram':
             # Free plus clean inactive page cache (e.g. rootfs images just checksummed); memfd faults reclaim it.
-            info = {l.split()[2].rstrip(':'): int(l.split()[3]) for l in Path('/sys/devices/system/node/node0/meminfo').read_text().splitlines()}
+            info = node0_meminfo()
             return (info['MemFree'] + info['Inactive(file)']) // 1024
         if op == 'free':
             return free_pages()
@@ -457,11 +463,12 @@ class Host:
                 rows.extend(w.phases)
                 receipts[f'{ident}-{r}'] = rows
             counts={'cpu':0,'dsa':0}
-            with (self.out/'pv.jsonl').open() as stream:
-                for line in stream:
-                    row=json.loads(line)
-                    if row.get('kind')=='request' and row.get('status')==0:
-                        counts[row['engine']]+=row['bytes']
+            if self.memory=='e2':
+                with (self.out/'pv.jsonl').open() as stream:
+                    for line in stream:
+                        row=json.loads(line)
+                        if row.get('kind')=='request' and row.get('status')==0:
+                            counts[row['engine']]+=row['bytes']
             receipts['engine_bytes']=counts
             receipts['serial_errors']=serial_errors
             return receipts
@@ -474,7 +481,19 @@ class Host:
                     registered=rpc(self.control,{'op':'stats'})['vms']
                     cpu['sync_requests']=sum(v['sync_requests'] for v in registered.values())
                 return cpu
-            return dict(cpu, allocated_core_busy_s=core_seconds(),
+            rss = anon = hwm = 0
+            for w in self.workers.values():
+                if not w.proc or w.proc.poll() is not None: continue
+                fields = dict(line.split(':',1) for line in Path(f'/proc/{w.proc.pid}/status').read_text().splitlines())
+                rss += int(fields['VmRSS'].split()[0])
+                anon += int(fields['RssAnon'].split()[0])
+                hwm += int(fields['VmHWM'].split()[0])
+            info = node0_meminfo()
+            memory = dict(fc_rss_mib=rss/1024,fc_anon_mib=anon/1024,fc_sum_high_water_mib=hwm/1024,
+                          node0_used_mib=(info['MemTotal']-info['MemFree'])/1024)
+            if self.sparse:
+                memory['guest_local_dram_mib']=sum(fcntl.ioctl(w.fd,0x4518) for w in self.workers.values())/256
+            return dict(cpu, memory=memory, allocated_cpus=len(os.sched_getaffinity(0)), allocated_core_busy_s=core_seconds(),
                         pvcopy=rpc(self.control,{'op':'stats'}) if self.daemon else {},
                         pool_lock={f'{n}-{r}':lock_counts(w.fd) for (n,r),w in self.workers.items()} if self.sparse else {},
                         pages={f'{n}-{r}':page_counts(w.fd) for (n,r),w in self.workers.items()} if self.sparse else {})
@@ -509,7 +528,7 @@ class Host:
         if op == 'action':
             return w.action(args['name'])
         if op == 'serial':
-            urgent = self.tuned and args['name'] in ('run','exec','execfile')
+            urgent = self.daemon and self.tuned and args['name'] in ('run','exec','execfile')
             if urgent:
                 rpc(self.control, dict(op='deadline', vm=w.vm, at_ns=time.monotonic_ns()))
             try:
@@ -580,6 +599,7 @@ class Host:
 
 def serve():
     p=argparse.ArgumentParser()
+    p.add_argument('--memory',choices=('dram','e2'),default='e2')
     p.add_argument('--handoff-checks',action='store_true')
     p.add_argument('--bundle',type=Path,required=True)
     p.add_argument('--out',type=Path,required=True)

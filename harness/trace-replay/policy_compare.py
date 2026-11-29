@@ -117,7 +117,13 @@ def summary(name, r):
     phase_table(r)
     cs = r['res'].get('core_seconds')
     if cs:
-        print(f"  core-seconds: {json.dumps(cs)[:400]}")
+        print(f"  core-seconds: {json.dumps(cs)}")
+        elapsed=r['res'].get('replay_wall_s',0)
+        if elapsed:
+            print(f'  command replay elapsed {elapsed:.3f} s')
+            for role,detail in cs.items():
+                cores=r['res']['after'][role].get('allocated_cpus')
+                if cores: print(f"  {role} allocated CPU busy {100*detail['allocated_core_busy_s']/(cores*elapsed):.1f}% across {cores} cores")
 
 
 def main(a, b=None):

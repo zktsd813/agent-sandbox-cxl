@@ -93,6 +93,51 @@ class DispatchTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'checksum mismatch'):
                 e2_host.verify_bundle(bundle,cache)
 
+    def test_dram_budget_preserves_manifest_ids_and_uses_only_static_dram(self):
+        seen=[]
+        class DramHost(FakeHost):
+            def __init__(self,argv,log):
+                super().__init__(argv,log)
+                assert '--sparse' not in argv and '/dev/dax' not in ' '.join(argv)
+            def call(self,op,vm=0,role='A',**args):
+                seen.append((op,vm,role,args.get('name')))
+                if op=='boot':
+                    assert not args['standby']
+                    return 'FC_DRAM 6.12.119 nodes=1 srat=0'
+                if op=='seal': return {}
+                if op=='evidence': return dict(engine_bytes=dict(cpu=0,dsa=0),serial_errors={})
+                if op=='finish': return None
+                assert op in ('dram','stats','cpu','serial','disk','proof'),op
+                assert op!='serial' or args['name']=='exec'
+                return super().call(op,vm,role,**args)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(replay,'FCHost',DramHost):
+            root=Path(tmp)
+            (root/'SHA256SUMS').write_text('ab'*32+'  ./root.ext4\n')
+            (root/'root.ext4').touch()
+            profiles=[dict(mib=m,n0=256,rootfs='root.ext4',argv=['sh','-c'],cwd='/testbed') for m in (2048,4096,1024)*2]
+            cmds=[dict(vm=i,index=0,heavy=True,gap_s=0,command='true',expected_rc=0) for i in range(6)]
+            trace=root/'main.json'
+            trace.write_text(json.dumps(dict(format='fc-e2-swe-v1',vms=profiles,commands=cmds)))
+            args=['--stage','two-host','--bundle',tmp,'--out',tmp,'--peer-bundle',tmp,'--peer-out',tmp,
+                  '--memory','dram','--trace',str(trace),'--idle-seconds','0']
+            self.assertEqual(replay.fc_options(args).admitted,list(range(6)))
+            self.assertEqual(replay.fc_options(args+['--dram-budget-gib','0']).admitted,[])
+            args+=['--dram-budget-gib','3']
+            replay.fc_experiment(args)
+            result=json.loads((root/'results.json').read_text())
+            self.assertEqual((result['memory'],result['policy'],result['admitted_vms']),('dram','static',[0,2,3,5]))
+            self.assertEqual({vm:v['host'] for vm,v in result['skipped_vms'].items()},{'1':'A','4':'B'})
+            self.assertEqual([(vm,host) for op,vm,host,_ in seen if op=='boot'],[(0,'A'),(2,'A'),(3,'B'),(5,'B')])
+            events=[json.loads(l) for l in (root/'events.jsonl').read_text().splitlines()]
+            self.assertEqual({r['vm'] for r in events if r['event']=='command'},{0,2,3,5})
+            self.assertEqual(events[-1]['hops'],0)
+            self.assertEqual([v['guest_mib'] for v in result['admission']],[3072,3072])
+            self.assertEqual(result['coverage']['disk_checked_vms'],[0,2,3,5])
+            self.assertEqual(result['coverage']['engine_copy_bytes'],0)
+            with self.assertRaises(SystemExit): replay.fc_options(args+['--policy','alternate'])
+            with self.assertRaises(SystemExit): replay.fc_options(args+['--handoff-checksums'])
+
     def test_phase_table_keeps_local_clock_domains_and_charges_daemon_once(self):
         path=ROOT/'harness/trace-replay/policy_compare.py'
         spec=importlib.util.spec_from_file_location('phase_report',path)

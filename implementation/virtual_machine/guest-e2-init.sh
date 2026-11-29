@@ -40,34 +40,42 @@ if grep -qw fc_legacy=1 /proc/cmdline; then
     done
     exit 0
 fi
-p=/sys/kernel/mm/pv_copy
-b=/sys/kernel/mm/pv_balloon
-d=/sys/kernel/mm/page_idle/demote_all
-echo 8192 > "$p/bulk_pages"
-echo 8192 > "$p/max_entries"
-echo 1 > "$p/inflight"
-echo 0x100 > "$p/reasons"
-echo 1 > "$p/enabled"
-scan=Y
-if grep -qw e2_noscan=1 /proc/cmdline; then scan=N; fi
-echo "$scan" > /sys/module/page_idle/parameters/demote_lru
-batch=0
-if grep -qw e2_batch_promotion=1 /proc/cmdline; then batch=1; fi
-echo "$batch" > /sys/kernel/mm/pv_promote/enabled
-echo "E2_OPTIONS scan=$(cat /sys/module/page_idle/parameters/demote_lru) batch=$(cat /sys/kernel/mm/pv_promote/enabled)"
-echo 2 > /proc/sys/kernel/numa_balancing
-echo 1 > /sys/kernel/mm/numa/demotion_enabled
-echo guest > "$b/mode_node0"
-# A stable idle target stays in force. Re-enter host mode at command
-# dispatch; demote_all performs the final synchronous headroom update.
-echo guest > "$b/mode_node1"
-echo 0 > "$b/target_node0"
-echo -1 > "$b/node0_after_demote_floor"
-echo 1 > "$b/enabled"
-test "$(cat /sys/devices/system/node/online)" = 0-1
-test -z "$(cat /sys/devices/system/node/node1/cpulist)"
-test "$(cat /sys/devices/system/node/node0/cpulist)" = 0-1
-echo "E2_READY $(uname -r) $(cat /sys/devices/system/node/node0/cpulist)"
+dram=0
+if grep -qw fc_dram=1 /proc/cmdline; then
+    test "$(cat /sys/devices/system/node/online)" = 0
+    test ! -e /sys/firmware/acpi/tables/SRAT
+    dram=1
+    echo "FC_DRAM $(uname -r) nodes=1 srat=0"
+else
+    p=/sys/kernel/mm/pv_copy
+    b=/sys/kernel/mm/pv_balloon
+    d=/sys/kernel/mm/page_idle/demote_all
+    echo 8192 > "$p/bulk_pages"
+    echo 8192 > "$p/max_entries"
+    echo 1 > "$p/inflight"
+    echo 0x100 > "$p/reasons"
+    echo 1 > "$p/enabled"
+    scan=Y
+    if grep -qw e2_noscan=1 /proc/cmdline; then scan=N; fi
+    echo "$scan" > /sys/module/page_idle/parameters/demote_lru
+    batch=0
+    if grep -qw e2_batch_promotion=1 /proc/cmdline; then batch=1; fi
+    echo "$batch" > /sys/kernel/mm/pv_promote/enabled
+    echo "E2_OPTIONS scan=$(cat /sys/module/page_idle/parameters/demote_lru) batch=$(cat /sys/kernel/mm/pv_promote/enabled)"
+    echo 2 > /proc/sys/kernel/numa_balancing
+    echo 1 > /sys/kernel/mm/numa/demotion_enabled
+    echo guest > "$b/mode_node0"
+    # A stable idle target stays in force. Re-enter host mode at command
+    # dispatch; demote_all performs the final synchronous headroom update.
+    echo guest > "$b/mode_node1"
+    echo 0 > "$b/target_node0"
+    echo -1 > "$b/node0_after_demote_floor"
+    echo 1 > "$b/enabled"
+    test "$(cat /sys/devices/system/node/online)" = 0-1
+    test -z "$(cat /sys/devices/system/node/node1/cpulist)"
+    test "$(cat /sys/devices/system/node/node0/cpulist)" = 0-1
+    echo "E2_READY $(uname -r) $(cat /sys/devices/system/node/node0/cpulist)"
+fi
 demote() {
     echo host > "$b/mode_node1"
     echo '0 1 0' > "$d"
@@ -80,7 +88,7 @@ while read -r seq op payload; do
         first) printf '%s' "$payload" > /tmp/e2-cmd.b64 ;;
         part) printf '%s' "$payload" >> /tmp/e2-cmd.b64 ;;
         run|runfile|exec|execfile)
-            echo host > "$b/mode_node1"
+            if [ "$dram" = 0 ]; then echo host > "$b/mode_node1"; fi
             if [ "$op" = runfile ] || [ "$op" = execfile ]; then
                 base64 -d /tmp/e2-cmd.b64 > /tmp/command
             else
