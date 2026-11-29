@@ -266,7 +266,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 @@ -1370 +1547 @@
 -	sp = __tdp_mmu_alloc_sp_for_split(GFP_KERNEL_ACCOUNT);
 +	sp = __tdp_mmu_alloc_sp_for_split(kvm, GFP_KERNEL_ACCOUNT);
-@@ -1817,0 +1995,656 @@
+@@ -1817,0 +1995,664 @@
 +
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +/* Walk only non-leaf tables. Leaf contents never participate in adoption. */
@@ -749,6 +749,7 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +int kvm_ept_tier_ioctl(struct kvm *kvm, unsigned long arg)
 +{
 +    struct kvm_ept_tier q;
++    u64 chunks = 1;
 +    struct kvm_ept_adopt_state *s = kvm->arch.ept_adopt;
 +    struct kvm_mmu_page *sp, *next;
 +    struct kvm_vcpu *vcpus[KVM_EPT_MAX_VCPUS];
@@ -758,8 +759,14 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    mutex_lock(&kvm->slots_lock);
 +    nr = atomic_read(&kvm->online_vcpus);
 +    if (!s || s->failed || s->released || q.chunk >= s->data_bytes >> 21 ||
-+        q.dram > 2 || q.flags & ~7ULL || (s->sparse && q.flags) || ((q.flags & 4) && q.dram) ||
++        q.dram > 2 || q.flags & ~(7ULL | KVM_EPT_TIER_RANGE) ||
++        (s->sparse && (q.flags & 7)) || ((q.flags & 4) && q.dram) ||
 +        nr < 1 || nr > KVM_EPT_MAX_VCPUS) goto out;
++    if (q.flags & KVM_EPT_TIER_RANGE) {
++        chunks = q.eager_pages;
++        if (!s->sparse || q.flags != KVM_EPT_TIER_RANGE || q.dram > 1 ||
++            !chunks || chunks > (s->data_bytes >> 21) - q.chunk) goto out;
++    }
 +    for (i = 0; i < nr; i++) {
 +        vcpus[i] = kvm_get_vcpu(kvm, i);
 +        if (!mutex_trylock(&vcpus[i]->mutex)) { ret = -EBUSY; goto out; }
@@ -782,10 +789,11 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +    write_lock(&kvm->mmu_lock);
 +    rcu_read_lock();
 +    list_for_each_entry_safe(sp, next, &s->pages, ept_adopt_link)
-+        if (sp->role.level == PG_LEVEL_4K && (sp->gfn >> 9) == q.chunk)
++        if (sp->role.level == PG_LEVEL_4K && (sp->gfn >> 9) >= q.chunk &&
++            (sp->gfn >> 9) - q.chunk < chunks)
 +            kvm_tdp_mmu_zap_sp(kvm, sp);
-+    if (q.dram) __set_bit(q.chunk, s->dram);
-+    else __clear_bit(q.chunk, s->dram);
++    if (q.dram) bitmap_set(s->dram, q.chunk, chunks);
++    else bitmap_clear(s->dram, q.chunk, chunks);
 +    rcu_read_unlock();
 +    /* Includes hardware EPT contexts and nested-lab shadow invalidation. */
 +    if (!(q.flags & 2)) kvm_flush_remote_tlbs(kvm);
@@ -973,7 +981,7 @@ diff --git a/include/linux/kvm_host.h b/include/linux/kvm_host.h
 diff --git a/include/uapi/linux/kvm_dax.h b/include/uapi/linux/kvm_dax.h
 --- /dev/null
 +++ b/include/uapi/linux/kvm_dax.h
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,41 @@
 +/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 +#ifndef _UAPI_LINUX_KVM_DAX_H
 +#define _UAPI_LINUX_KVM_DAX_H
@@ -999,6 +1007,8 @@ diff --git a/include/uapi/linux/kvm_dax.h b/include/uapi/linux/kvm_dax.h
 +#define KVM_EPT_RELEASE _IOWR(0xae, 0xfa, struct kvm_ept_adopt)
 +#define KVM_EPT_ADOPT _IOWR(0xae, 0xfb, struct kvm_ept_adopt)
 +/* dram: 0=CXL, 1=DRAM, 2=query PT placement. flags: 1=eager, 2=lab skip final flush. */
++/* Sparse, non-eager range. eager_pages supplies the input chunk count. */
++#define KVM_EPT_TIER_RANGE (1ULL << 3)
 +struct kvm_ept_tier { __u64 chunk, dram, flags, local_pt, cxl_pt, eager_pages; };
 +#define KVM_EPT_TIER _IOWR(0xae, 0xfc, struct kvm_ept_tier)
 +

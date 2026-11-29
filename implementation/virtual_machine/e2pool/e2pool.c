@@ -41,7 +41,8 @@ struct transfer { __u64 slots, changed; }; /* dense slot table + logical-page bi
 #define DETACH  _IO('E', 5)
 #define HOST_DIRTY _IO('E', 18) /* accumulated daemon destinations, dense file order */
 #define ARM_DIRTY _IO('E', 19) /* first harvest before the running precopy */
-#define PRECLEAN _IO('E', 25) /* write back the first harvest while running */
+#define WRITEBACK _IO('E', 25) /* flush the current harvest and retain the peer's union */
+#define ACQUIRE _IO('E', 26) /* invalidate claimed homes before allowing guest faults */
 #define REVOKE _IO('E', 23) /* before the final dirty-log harvest */
 #define COPY_DONE _IO('E', 22) /* all staged writes have completed */
 #define PROMOTE _IO('E', 7) /* node0 chunk, in dense file chunks */
@@ -89,7 +90,7 @@ struct ram {
 	u32 *plan, plan_count, dram_count;
 	bool copying, sealed;
 	bool frozen, copied, stopped;
-	bool auditing, import_failed;
+	bool auditing, claimed, import_failed;
 	struct handoff_audit audit;
 	u64 expected[2];
 	u64 returned, scrub_ns, lock_calls, contended, wait_ns;
@@ -559,22 +560,27 @@ done:
 	bitmap_free(seen);
 	if (!ret) {
 		memcpy(r->slot, slots, r->pages * sizeof(*slots));
-		ret = maintain_homes(r, r->changed, true);
-		bitmap_zero(r->changed, r->pages);
-		bitmap_zero(r->cached, r->pages);
-		bitmap_zero(r->local_dirty, r->n0pages);
-		if (r->auditing) audit_homes(r);
-		if (r->auditing && memcmp(r->audit.home, r->expected, sizeof(r->expected))) {
-			/* We own the slots. Keep faults disabled until file release. */
-			r->import_failed = true;
-			ret = -EILSEQ;
-		} else {
-			bitmap_zero(r->local_chunks,r->n0pages/512);
-			r->frozen = r->stopped = r->copied = r->sealed = false;
-		}
-		r->auditing = false;
+		r->claimed = true;
 	}
 	kvfree(slots);
+	return ret;
+}
+static int acquire_homes(struct ram *r)
+{
+	int ret = maintain_homes(r, r->changed, true);
+	bitmap_zero(r->changed, r->pages);
+	bitmap_zero(r->cached, r->pages);
+	bitmap_zero(r->local_dirty, r->n0pages);
+	if (r->auditing) audit_homes(r);
+	if (r->auditing && memcmp(r->audit.home, r->expected, sizeof(r->expected))) {
+		/* Keep faults disabled and the claimed slots busy until file release. */
+		r->import_failed = true;
+		ret = -EILSEQ;
+	} else {
+		bitmap_zero(r->local_chunks,r->n0pages/512);
+		r->frozen = r->stopped = r->copied = r->sealed = false;
+	}
+	r->auditing = r->claimed = false;
 	return ret;
 }
 static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
@@ -635,8 +641,8 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 		if (r->frozen || r->stopped) { ret = -EBUSY; break; }
 		ret = note_writes(r, arg);
 		break;
-	case PRECLEAN:
-		if (!r->copied || r->copying || r->stopped || r->frozen) { ret = -EBUSY; break; }
+	case WRITEBACK:
+		if (!r->copied || r->copying || (r->stopped && !r->sealed) || r->frozen) { ret = -EBUSY; break; }
 		ret = maintain_homes(r, r->cached, false);
 		bitmap_or(r->changed, r->changed, r->cached, r->pages);
 		bitmap_zero(r->cached, r->pages);
@@ -678,8 +684,8 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 	case TABLE:
 		if (!r->sealed || r->frozen) { ret = -EBUSY; break; }
 		if (copy_from_user(&t, (void __user *)arg, sizeof(t))) { ret = -EFAULT; break; }
-		ret = maintain_homes(r, r->cached, false);
-		bitmap_or(r->changed, r->changed, r->cached, r->pages);
+		/* A successful final WRITEBACK is required before publishing. */
+		if (!bitmap_empty(r->cached, r->pages)) { ret = -EBUSY; break; }
 		if (r->auditing) {
 			audit_homes(r);
 			if (r->audit.home[0] != r->audit.source_node0) { ret = -EILSEQ; break; }
@@ -717,9 +723,13 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 		}
 		break;
 	case IMPORT:
-		if (!r->frozen || r->import_failed) { ret = -EBUSY; break; }
+		if (!r->frozen || r->claimed || r->import_failed) { ret = -EBUSY; break; }
 		if (copy_from_user(&t, (void __user *)arg, sizeof(t))) { ret = -EFAULT; break; }
 		ret = import_table(r, &t);
+		break;
+	case ACQUIRE:
+		if (!r->frozen || !r->claimed || r->import_failed) { ret = -EBUSY; break; }
+		ret = acquire_homes(r);
 		break;
 	case PROMOTE_CHECK:
 	case PROMOTE:

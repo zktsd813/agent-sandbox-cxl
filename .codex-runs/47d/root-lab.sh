@@ -95,7 +95,7 @@ precheck() {
     if [[ $4 = B ]]; then
         [[ $(hostname -s) = bud04 || " $(hostname -I) " = *" 143.248.188.22 "* ]]
     fi
-    test "$(modinfo -F srcversion "$mods/kvm.ko")" = 047DCEE263C776938CA260A  # TLB flush after EPT import (Codex 49)
+    test "$(modinfo -F srcversion "$mods/kvm.ko")" = CAF2F60C68ABB362F48F5B9  # guest TLB flush on import and range tier updates
     test "$(modinfo -F srcversion "$mods/kvm-intel.ko")" = 390AC658FAB3461BDC5A951
     (cd "$mods" && sha256sum --strict -c SHA256SUMS >&2)
     if [[ $stage != scrub ]]; then

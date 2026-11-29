@@ -104,7 +104,7 @@ struct Guest {
     std::vector<Region> regions;
     int listener = -1, drain_client = -1;
     bool draining = false;
-    u64 deadline = 0;
+    u64 deadline = 0, drain_cpu = 0;
     std::deque<Stream *> queue;
     Stats stats;
     std::vector<u64> written;
@@ -372,6 +372,7 @@ class Server {
             auto &g = *current->second;
             if (!g.draining || !g.queue.empty()) continue;
             if (std::any_of(streams.begin(),streams.end(),[&](const auto &p){ return &p.second.g == &g; })) continue;
+            auto before = cpu();
             auto result = g.stats.json_stats();
             u64 generation = g.memory.generation;
             auto total = g.stats.copy_total();
@@ -384,10 +385,11 @@ class Server {
             int ledger_error = 0;
             if (g.have_writes && ioctl(g.memory.maps[0].fd, _IO('E',18), g.written.data()) < 0)
                 ledger_error = errno;
+            auto drain_cpu = g.drain_cpu;
             guests.erase(current); // unmap and close BEFORE making ack writable
             if (fd >= 0) {
                 if (ledger_error) reply_control(fd, {{"ok",false},{"error","host write log"},{"errno",ledger_error}});
-                else reply_control(fd, {{"ok",true},{"generation",generation},{"stats",std::move(result)}});
+                else reply_control(fd, {{"ok",true},{"control_cpu_ns",drain_cpu+cpu()-before},{"generation",generation},{"stats",std::move(result)}});
             }
         }
     }
@@ -444,7 +446,9 @@ class Server {
         Object reply{{"ok",true}};
         if (op == "register") {
             check(!stopping, "daemon stopping", "EBUSY");
+            auto before = cpu();
             register_guest(id,o,c);
+            reply["control_cpu_ns"]=cpu()-before;
             reply["generation"] = last_generation;
         } else {
             auto it = guests.find(id);
@@ -454,8 +458,9 @@ class Server {
             else {
                 check(!g.draining,"VM draining","EBUSY");
                 if (op == "unregister") {
+                    auto before = cpu();
                     watch(fd,EPOLL_CTL_DEL,0); c.deferred = true;
-                    begin_drain(g,fd); return;
+                    begin_drain(g,fd); g.drain_cpu = cpu()-before; return;
                 } else if (op == "get") {
                     json::array nodes;
                     const char *modes[] = {"none","set","headroom"};
