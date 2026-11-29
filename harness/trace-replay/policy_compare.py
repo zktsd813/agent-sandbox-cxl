@@ -157,6 +157,25 @@ def summary(name, r):
     if r['hand']:
         w = [h['wall_ns']/1e6 for h in r['hand']]
         print(f"  hand-off wall ms: median {st.median(w):.1f}, max {max(w):.1f}")
+    if 'receiver' in r['res']:
+        result = r['res']
+        print(f"  receiver {result['receiver']}")
+        for role, end in result['after'].items():
+            first = result['before'][role]
+            if 'fc_processes' in end:
+                timeline = result.get('fc_process_events', {}).get(role, end.get('process_events', []))
+                start = first.get('process_event_index', len(first.get('process_events', [])))
+                stop = end.get('process_event_index', len(timeline))
+                counts = [event['count'] for event in timeline[start:stop]]
+                peak = max([first['fc_processes'], *counts])
+                print(f"  {role} FC processes before/peak/after replay "
+                      f"{first['fc_processes']}/{peak}/{end['fc_processes']}")
+        for field in ('prepare_receiver_wall_ns', 'prepare_receiver_cpu_ns', 'refill_receiver_cpu_ns',
+                      'receiver_total_cpu_ns', 'wait_receiver_ns', 'decision_to_resume_ns'):
+            values = sorted(hop[field]/1e6 for hop in result['handoffs'] if field in hop)
+            if values:
+                print(f"  {field.removesuffix('_ns')} ms ({len(values)} hops) "
+                      f"median {st.median(values):.3f}, p95 {values[(95*len(values)+99)//100-1]:.3f}")
     if r['res']:
         print(f"  memory {r['res'].get('memory','e2')}, admitted {len(r['res'].get('owners',{}))}, "
               f"budget skips {len(r['res'].get('skipped_vms',{}))}, failed VMs {r['res'].get('failed_vms',[])}")

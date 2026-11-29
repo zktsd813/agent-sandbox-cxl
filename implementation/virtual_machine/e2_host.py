@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import resource
 import select
+import shutil
 import secrets
 import signal
 import socket
@@ -190,40 +191,38 @@ class Worker:
         self.meta_slot = shape.get("meta_slot")
         self.host = host
         self.role = role
-        self.vm = f'vm-{ident}'
-        self.directory = host.out / (self.vm + '-' + role)
-        self.directory.mkdir()
-        self.short = host.short / (self.vm + '-' + role)
+        self.vm = f'vm-{ident}' if ident is not None else None
+        if self.vm:
+            self.directory = host.out / (self.vm + '-' + role)
+            self.directory.mkdir()
+        else:
+            self.directory = Path(tempfile.mkdtemp(dir=host.out, prefix='shell-'+role+'-'))
+        self.short = host.short / self.directory.name
         self.short.mkdir()
         self.api_sock = self.short / 'fc.sock'
         self.vsock = self.short / 'vsock'
+        self.identity_short = None
         (self.directory/'api.sock').symlink_to(self.api_sock)
         self.proc = None
         self.fd = None if legacy or self.tier == 'dram' else memory(self.mib*256, self.n0*256, host.method == 2, host.sparse)
-        self.cid = ident + 30
+        self.cid = ident + 30 if ident is not None else None
         self.resident = None
         self.listener = None
         self.phases = []
         self.seq = 0
         self.pos = 0
 
-    def start(self, ident, standby, template=False):
+    def attach_rootfs(self, ident):
+        if self.rootfs:
+            image = self.host.bundle / self.rootfs.format(vm=ident)
+            if not image.is_file():
+                raise FileNotFoundError(image)
+            (self.directory/'data.raw').symlink_to(image)
+
+    def identity(self, ident):
         h = self.host
-        fd = str(self.fd)
-        env = {k:v for k,v in os.environ.items() if not k.startswith('FC_') or
-               k in ('FC_E2_FULL_INVALIDATE', 'FC_E2_SYNC_RETIRE')}
-        if self.fd is not None:
-            env.update(FC_ACK_CPU=str(min(os.sched_getaffinity(0))), FC_E2_RAM_FD=fd, FC_GUEST_NODE0_BYTES=str(self.n0*MIB),
-                   FC_POOL_VM_ID=self.vm, FC_E2_METHOD=str(h.method), FC_E2_CID=str(self.cid),
-                   FC_E2_VSOCK=str(self.vsock), FC_E2_CONTROL=str(h.control),
-                   FC_E2_STANDBY=str(int(standby)), FC_DAX_FIXED_HVA='0x400000000000')
-        if template:
-            env['FC_E2_TEMPLATE_OUT'] = str(h.template_out)
-        if getattr(self, 'clone_template', None):
-            env['FC_E2_CLONE_STATE'] = str(self.clone_template/'state.bin')
-        if self.sparse_dram:
-            env['FC_DRAM_MEMFD'] = '1'
-        if h.sparse and self.fd is not None:
+        env = dict(FC_POOL_VM_ID=self.vm, FC_E2_CID=str(self.cid), FC_E2_VSOCK=str(self.vsock))
+        if h.sparse:
             meta_devices=h.ept.split(',')
             if self.meta_slot is None:
                 lane = ident % len(meta_devices)
@@ -237,20 +236,66 @@ class Worker:
             ept = meta_devices[lane]
             ept_offset = offset_mib * MIB
             data_phys, ept_phys = h.geometry(ept)
+            env.update(FC_NONCOHERENT_NODE='1' if self.role == 'A' else '2',
+                       FC_EPT_DEVICE=ept, FC_EPT_OFFSET=str(ept_offset),
+                       FC_EPT_PHYS=str(ept_phys+ept_offset), FC_EPT_DATA_BASE=str(data_phys),
+                       FC_E2_META_OFFSET=str(ept_offset+16*MIB))
+        previous = getattr(h, 'last_export', {}).get((ident, self.role))
+        if previous is not None:
+            env['FC_E2_PREVIOUS_EXPORT'] = str(previous)
+        return env
+
+    def bind_shell(self, ident, shape):
+        self.vm, self.cid = f'vm-{ident}', ident+30
+        self.rootfs, self.meta_slot = shape.get('rootfs'), shape.get('meta_slot')
+        # The shell keeps its API and resident sockets; clients keep the VM's UDS.
+        assigned = self.host.short / (self.vm+'-'+self.role)
+        assigned.mkdir()
+        self.identity_short = assigned
+        self.vsock = assigned/'vsock'
+        self.attach_rootfs(ident)
+        (self.directory/'receiver.json').write_text(json.dumps(self.identity(ident)))
+        self.action('E2CloneStart')
+        self.connect_resident()
+        self.track_threads()
+
+    def connect_resident(self):
+        if self.host.sparse and self.fd is not None:
+            path = self.short/'resident.sock'
+            wait_socket(self.proc, path)
+            self.resident = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.resident.settimeout(180)
+            self.resident.connect(str(path))
+
+    def track_threads(self):
+        self.schedstat = dict.fromkeys(Path(f"/proc/{self.proc.pid}/task").glob("*/schedstat"), 0)
+
+    def start(self, ident, standby, template=False):
+        h = self.host
+        fd = str(self.fd)
+        env = {k:v for k,v in os.environ.items() if not k.startswith('FC_') or
+               k in ('FC_E2_FULL_INVALIDATE', 'FC_E2_SYNC_RETIRE')}
+        if self.fd is not None:
+            env.update(FC_ACK_CPU=str(min(os.sched_getaffinity(0))), FC_E2_RAM_FD=fd, FC_GUEST_NODE0_BYTES=str(self.n0*MIB),
+                   FC_E2_METHOD=str(h.method), FC_E2_CONTROL=str(h.control),
+                   FC_E2_STANDBY=str(int(standby)), FC_DAX_FIXED_HVA='0x400000000000')
+        if template:
+            env['FC_E2_TEMPLATE_OUT'] = str(h.template_out)
+        if getattr(self, 'clone_template', None):
+            env['FC_E2_CLONE_STATE'] = str(self.clone_template/'state.bin')
+        if self.sparse_dram:
+            env['FC_DRAM_MEMFD'] = '1'
+        if h.sparse and self.fd is not None:
             env.update(FC_RESIDENT_NATIVE='1', FC_RESIDENT_SOCK=str(self.short/'resident.sock'),
                        FC_E2_SEPARATE_DAEMON=str(int(h.separate_daemon)), FC_EPT_ADOPT='1',FC_NONCOHERENT='1',FC_DIRTY_LEDGER='1',
-                       FC_NONCOHERENT_NODE='1' if self.role == 'A' else '2',
-                       FC_EPT_DEVICE=ept,FC_EPT_OFFSET=str(ept_offset),
-                       FC_EPT_PHYS=str(ept_phys+ept_offset),FC_EPT_DATA_BASE=str(data_phys),
                        FC_EPT_DATA_BYTES=str(self.mib*MIB),FC_CXL_WINDOW_BYTES=str(h.capacity),
-                       FC_EPT_PACKET=str(self.directory/'packet'),FC_E2_META_OFFSET=str(ept_offset+16*MIB),
+                       FC_EPT_PACKET=str(self.directory/'packet'),
                        FC_E2_GENERATION=str(h.generation),FC_E2_BITMAP=str(self.directory/'bitmap.json'),
                        FC_BG_PROMOTE='1' if h.promote_after_handoff else '0',FC_RESTORE_TIMING='1')
-        if self.rootfs:
-            image = h.bundle / self.rootfs.format(vm=ident)
-            if not image.is_file():
-                raise FileNotFoundError(image)
-            (self.directory/'data.raw').symlink_to(image)
+        if ident is not None:
+            if self.fd is not None:
+                env.update(self.identity(ident))
+            self.attach_rootfs(ident)
         (self.directory/'fc.log').touch()
         with phase(self, 'process_start'):
             with (self.directory/'serial.log').open('wb') as serial, (self.directory/'stderr').open('wb') as err:
@@ -258,9 +303,15 @@ class Worker:
                                              '--level','Info','--log-path',self.directory/'fc.log'], stdin=subprocess.PIPE,
                                             stdout=serial,stderr=err,env=env,cwd=self.directory,pass_fds=() if self.fd is None else (self.fd,),
                                             preexec_fn=normal_priority)
+            if hasattr(h, 'processes'):
+                h.processes.started(self)
             wait_socket(self.proc,self.api_sock)
         args = boot_args(self, template)
         api(self.directory,'/machine-config','PUT',dict(vcpu_count=self.vcpus,mem_size_mib=self.mib,track_dirty_pages=self.tier!='dram'))
+        if ident is None:
+            self.action('E2PrepareShell')
+            self.track_threads()
+            return
         if not getattr(self, 'clone_template', None):
             api(self.directory,'/boot-source','PUT',dict(kernel_image_path=str(h.bundle/'vmlinux'),
                 initrd_path=str(h.bundle/'initramfs.cpio'),boot_args=args))
@@ -276,15 +327,10 @@ class Worker:
         else:
             with phase(self, 'guest_initialization'):
                 ready = self.wait('E2_TEMPLATE_READY ' if template else 'FC_DRAM ' if self.tier=='dram' else 'FC_LEGACY ' if self.fd is None else 'E2_READY ',120)
-        if 'FC_RESIDENT_SOCK' in env:
-            path = Path(env['FC_RESIDENT_SOCK'])
-            wait_socket(self.proc, path)
-            self.resident = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            self.resident.settimeout(180)
-            self.resident.connect(str(path))
+        self.connect_resident()
         if h.tuned and self.fd is not None and not standby and not template:
             rpc(h.control, dict(op='headroom', vm=self.vm, node=1, pages=2048))
-        self.schedstat = dict.fromkeys(Path(f"/proc/{self.proc.pid}/task").glob("*/schedstat"),0)
+        self.track_threads()
         with phase(self, 'prepared' if standby else 'template_ready' if template else 'guest_start'):
             pass
         return ready
@@ -383,8 +429,11 @@ class Worker:
             try:
                 self.action('EptAdoptRetire')
             except Exception as err:
+                self.retire_error = err
                 print(f'{self.vm}/{self.role} retire failed: {err}',file=sys.stderr,flush=True)
-        threading.Thread(target=retire,name=f'retire-{self.vm}',daemon=True).start()
+        self.retire_error = None
+        self.retirement = threading.Thread(target=retire,name=f'retire-{self.vm}',daemon=True)
+        self.retirement.start()
 
     def listen_for_packet(self, address):
         if self.listener is not None:
@@ -449,14 +498,53 @@ class Worker:
         # Bounds on destination CLOCK_MONOTONIC minus source CLOCK_MONOTONIC.
         return dict(export_begin_ns=export_begin, sending_ns=sending, offset_low_ns=ready-ack, offset_high_ns=arrived-sent)
 
+    def stop_process(self):
+        if getattr(self, 'retirement', None):
+            self.retirement.join()
+        if self.proc and not getattr(self, 'stopped', False):
+            cpu_s = proc_seconds(self.proc)
+            stop(self.proc)
+            self.stopped = True
+            if hasattr(self.host, 'processes'):
+                self.host.processes.stopped(self, cpu_s)
+
     def close(self):
         with ExitStack() as close:
+            if self.identity_short is not None:
+                close.callback(shutil.rmtree, self.identity_short)
+                self.identity_short = None
             if self.listener is not None: close.callback(self.listener.close)
             if self.resident is not None: close.callback(self.resident.close)
-            if self.fd is not None: close.callback(os.close,self.fd)
+            if self.fd is not None:
+                close.callback(os.close, self.fd)
+                self.fd = None
             if self.proc:
                 close.callback(self.proc.stdin.close)
-                close.callback(stop,self.proc)
+                close.callback(self.stop_process)
+
+
+class Processes:
+    """Record FC lifetimes at the two operations that own them."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.live = {}
+        self.exited_cpu_s = 0
+        self.events = []
+
+    def event(self, worker, kind):
+        self.events.append(dict(op=kind, t_ns=time.monotonic_ns(), vm=worker.vm, role=worker.role,
+                                pid=worker.proc.pid, count=len(self.live)))
+
+    def started(self, worker):
+        with self.lock:
+            self.live[worker.proc.pid] = worker
+            self.event(worker, 'start')
+
+    def stopped(self, worker, cpu_s):
+        with self.lock:
+            if self.live.pop(worker.proc.pid, None) is not None:
+                self.exited_cpu_s += cpu_s
+                self.event(worker, 'exit')
 
 
 class Host:
@@ -470,31 +558,39 @@ class Host:
     def load_loop(self):
         prev, t0 = None, time.monotonic()
         while not self.load_stop.wait(self.LOAD_PERIOD_S):
+            current = {}
             run = wait = 0
             for w in list(self.workers.values()):
                 for path in list(getattr(w,'schedstat',{}) or ()):
                     try:
-                        f = path.read_text().split()
-                        run += int(f[0]); wait += int(f[1])
+                        fields = path.read_text().split()
+                        sample = int(fields[0]), int(fields[1])
                     except (FileNotFoundError,ProcessLookupError,IndexError,ValueError):
-                        pass
+                        continue
+                    current[path] = sample
+                    if prev is not None:
+                        earlier = prev.get(path, (0, 0))
+                        run += max(0, sample[0]-earlier[0])
+                        wait += max(0, sample[1]-earlier[1])
             now = time.monotonic()
             if prev is not None and now > t0:
                 dt = (now-t0)*1e9
                 with self.load_lock:
-                    self.load = dict(busy=max(0,run-prev[0])/dt, wait=max(0,wait-prev[1])/dt,
-                                     t=time.monotonic_ns(), period_s=(now-t0))
-            prev, t0 = (run,wait), now
+                    self.load = dict(busy=run/dt, wait=wait/dt, t=time.monotonic_ns(), period_s=now-t0)
+            prev, t0 = current, now
 
     def __init__(self, args, short):
         self.__dict__.update(vars(args))
+        self.processes = Processes()
+        self.retired = []
+        self.last_export = {}
         self.load_lock = threading.Lock()
         self.load = dict(busy=0.0, wait=0.0, t=0, period_s=0.0)
         self.load_stop = threading.Event()
-        threading.Thread(target=self.load_loop, name='host_load', daemon=True).start()
         self.short = Path(short)
         self.control = self.short/'copy.sock'
         self.workers = {}
+        threading.Thread(target=self.load_loop, name='host_load', daemon=True).start()
         self.starts = Starts(self)
         self.daemon = None
         self.out.mkdir(parents=True,exist_ok=False)
@@ -542,8 +638,36 @@ class Host:
             return free_pages()
         if op == 'finish':
             self.close()
-            return free_pages() if self.sparse else None
+            free = free_pages() if self.sparse else None
+            if args.get('timeline'):
+                return dict(free=free, process_events=self.processes.events)
+            return free
         key = vm,role
+        if op == 'stock_shells':
+            self.starts.stock(args['shape'], vm, role)
+            return
+        if op == 'prepare_receiver':
+            return self.starts.prepare(vm, role, args['shape'], args['epoch'])
+        if op in ('release_receiver', 'discard_receiver'):
+            with self.starts.key_lock(key):
+                if op == 'release_receiver' and self.last_export.get(key) == args['epoch']:
+                    return
+                worker = self.workers[key]
+                if op == 'release_receiver':
+                    worker.retirement.join()
+                    if worker.retire_error:
+                        raise worker.retire_error
+                worker.close()
+                # Release the identity's paths for the return trip; keep its receipts.
+                shutil.rmtree(worker.short)
+                path = worker.directory.with_name(worker.directory.name+'-'+op+'-'+str(args['epoch']))
+                worker.directory.rename(path)
+                worker.directory = path
+                self.workers.pop(key)
+                self.retired.append((key, worker))
+                if op == 'release_receiver':
+                    self.last_export[key] = args['epoch']
+            return
         if op == 'template':
             with self.starts.slots:
                 root = self.starts.templates.get(args['shape'], vm, role)
@@ -552,9 +676,9 @@ class Host:
             return self.starts.create(vm, role, args['shape'], args.get('standby',False),
                                       warm=op=='warm', legacy=args.get('legacy',False))
         if op == 'seal':
+            self.starts.close()
             for w in self.workers.values():
-                if w.proc is not None:
-                    stop(w.proc)
+                w.stop_process()
             if not self.daemon: return {}
             active=rpc(self.control,{'op':'stats'})['vms']
             totals={vm:rpc(self.control,{'op':'unregister','vm':vm})['stats'] for vm in active}
@@ -564,7 +688,7 @@ class Host:
             receipts = {}
             serial_errors = {}
             recorded_samples = {}
-            for (ident,r), w in self.workers.items():
+            for (ident,r), w in [*self.retired, *self.workers.items()]:
                 path = w.directory/'serial.log'
                 if path.exists():
                     with path.open(errors='replace') as serial:
@@ -585,7 +709,9 @@ class Host:
                         if match:
                             rows.append(dict(event=match[1],data=json.loads(match[2])))
                 rows.extend(w.phases)
-                receipts[f'{ident}-{r}'] = rows
+                receipts.setdefault(f'{ident}-{r}', []).extend(rows)
+            for (ident, r), rows in self.starts.refills.items():
+                receipts.setdefault(f'{ident}-{r}', []).extend(rows)
             counts={'cpu':0,'dsa':0}
             if self.memory=='e2':
                 with (self.out/'pv.jsonl').open() as stream:
@@ -598,8 +724,14 @@ class Host:
             receipts['recorded_samples']=recorded_samples
             return receipts
         if op in ('stats','cpu'):
+            if op == 'stats' and self.starts.pool:
+                self.starts.pool.ready()
             workers = list(self.workers.items())
-            cpu = {'fc_cpu_s':sum(proc_seconds(w.proc) for _,w in workers),
+            with self.processes.lock:
+                live = list(self.processes.live.values())
+                fc_cpu = self.processes.exited_cpu_s + sum(proc_seconds(w.proc) for w in live)
+                process_event_index = len(self.processes.events)
+            cpu = {'fc_cpu_s':fc_cpu,
                    'daemon_cpu_s':proc_seconds(self.daemon),
                    'host_runner_cpu_s':time.process_time()}
             if op == 'cpu':
@@ -609,7 +741,7 @@ class Host:
                 return cpu
             rss = anon = shmem = hwm = 0
             tier_rss = dict(dram=0, pool=0)
-            for _,w in workers:
+            for w in live:
                 if not w.proc or w.proc.poll() is not None: continue
                 fields = dict(line.split(':',1) for line in Path(f'/proc/{w.proc.pid}/status').read_text().splitlines())
                 worker_rss = int(fields['VmRSS'].split()[0])
@@ -623,7 +755,7 @@ class Host:
                           node0_used_mib=(info['MemTotal']-info['MemFree'])/1024)
             if self.sparse:
                 memory['guest_local_dram_mib']=sum(fcntl.ioctl(w.fd,0x4518) for _,w in workers if w.fd is not None)/256
-            return dict(cpu, memory=memory, allocated_cpus=len(os.sched_getaffinity(0)), cpu_ids=sorted(os.sched_getaffinity(0)),allocated_core_busy_s=core_seconds(),
+            return dict(cpu, memory=memory, fc_processes=len(live), process_event_index=process_event_index, allocated_cpus=len(os.sched_getaffinity(0)), cpu_ids=sorted(os.sched_getaffinity(0)),allocated_core_busy_s=core_seconds(),
                         pvcopy=rpc(self.control,{'op':'stats'}) if self.daemon else {},
                         pool_lock={f'{n}-{r}':lock_counts(w.fd) for (n,r),w in workers if w.fd is not None} if self.sparse else {},
                         pages={f'{n}-{r}':page_counts(w.fd) for (n,r),w in workers if w.fd is not None} if self.sparse else {})
@@ -692,6 +824,7 @@ class Host:
         with ExitStack() as close:
             if self.daemon: close.callback(stop,self.daemon)
             for w in self.workers.values(): close.callback(w.close)
+            close.callback(self.starts.close)
             self.workers.clear()
             self.daemon=None
 
@@ -752,6 +885,8 @@ def serve():
                 if phase:
                     end, used, worker_cpu = sample()
                     epoch, side, name = phase
+                    if name == 'preinvalidate':
+                        value = dict(value or {}, agent_begin_ns=begin, agent_end_ns=end)
                     daemon = value['demote']['host_cpu_ns'] if name == 'demote_all' else 0
                     worker.phases.append(dict(event='E2_HOST_PHASE',data=dict(epoch=epoch,side=side,name=name,
                         start_ns=begin,end_ns=end,wall_ns=end-begin,cpu_ns=used-runner+worker_cpu-fc+daemon,

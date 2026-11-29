@@ -3,24 +3,25 @@ import math
 import importlib.util
 import json
 from pathlib import Path
+from functools import cache
 from concurrent.futures import ThreadPoolExecutor
 
-DEFAULT_TEMPLATES = '/Serverless/agent-sandbox-cxl/wt48/61/templates'
-
-
 def add_options(parser):
-    from pathlib import Path
-    parser.add_argument('--start', choices=('boot', 'restore'), default='boot')
-    parser.add_argument('--templates', type=Path, default=Path(DEFAULT_TEMPLATES))
-    parser.add_argument('--warm-pool', type=int, default=0)
+    start_module().add_options(parser)
     parser.add_argument('--create-at-arrival', action='store_true')
 
 
-def cached_images(args):
+@cache
+def start_module():
     source = Path(__file__).resolve().parents[2]/'implementation/virtual_machine/e2_start.py'
     spec = importlib.util.spec_from_file_location('e2_start_options',source)
     start = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(start)
+    return start
+
+
+def cached_images(args):
+    start = start_module()
     images = {}
     for vm,shape in enumerate(args.profiles):
         if shape.get('tier') == 'dram':

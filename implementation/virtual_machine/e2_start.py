@@ -1,5 +1,7 @@
 """Template creation, sparse image restore and pre-mount warm workers for E2."""
 from array import array
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import base64
 from contextlib import contextmanager
 import fcntl
@@ -15,12 +17,22 @@ import threading
 import time
 from types import SimpleNamespace
 
-DEFAULT_TEMPLATES = Path('/Serverless/agent-sandbox-cxl/wt48/61/templates')
+DEFAULT_TEMPLATES = Path('/Serverless/agent-sandbox-cxl/wt48/62/templates')
 RECORD = 4104
 PAGE = 4096
 
 
+def receiver_mode(value):
+    if value in ('standby', 'lazy'):
+        return value
+    prefix, _, count = value.partition(':')
+    if prefix == 'pool' and count.isascii() and count.isdecimal() and int(count) > 0:
+        return f'pool:{int(count)}'
+    raise ValueError('expected standby, lazy, or pool:K with positive K')
+
+
 def add_options(parser):
+    parser.add_argument('--receiver', default='standby', type=receiver_mode)
     parser.add_argument('--start', choices=('boot', 'restore'), default='boot')
     parser.add_argument('--templates', type=Path, default=DEFAULT_TEMPLATES)
     parser.add_argument('--warm-pool', type=int, default=0)
@@ -178,6 +190,46 @@ class Templates:
         return root
 
 
+class ShellPool:
+    """The K futures per shape include replacements still under construction."""
+    def __init__(self, count, jobs):
+        self.count = count
+        self.builders = ThreadPoolExecutor(max_workers=jobs, thread_name_prefix='shell')
+        self.stock = {}
+        self.lock = threading.Lock()
+
+    def warm(self, key, make):
+        with self.lock:
+            if key not in self.stock:
+                self.stock[key] = deque(self.builders.submit(make) for _ in range(self.count))
+            pending = list(self.stock[key])
+        for future in pending:
+            future.result()
+
+    def take(self, key, make):
+        with self.lock:
+            pending = self.stock[key]
+            selected = pending.popleft()
+            pending.append(self.builders.submit(make))
+        return selected.result()
+
+    def ready(self):
+        with self.lock:
+            pending = [future for row in self.stock.values() for future in row]
+        for future in pending:
+            future.result()
+
+    def close(self):
+        self.builders.shutdown(wait=True)
+        try:
+            for pending in self.stock.values():
+                for future in pending:
+                    if not future.exception():
+                        future.result().close()
+        finally:
+            self.stock.clear()
+
+
 class Starts:
     def __init__(self, host):
         self.host = host
@@ -186,20 +238,98 @@ class Starts:
         self.warm = set()
         self.lock = threading.Lock()
         self.key_locks = {}
+        self.refills = {}
+        receiver = getattr(host, 'receiver', 'standby')
+        self.pool = ShellPool(int(receiver.split(':')[1]), host.boot_jobs) if receiver.startswith('pool:') else None
 
-    def create(self, vm, role, shape, standby=False, warm=False, legacy=False):
+    def close(self):
+        if self.pool:
+            self.pool.close()
+
+    def make_shell(self, shape, role, template, refill=None):
+        from e2_host import Worker
+        start, cpu = time.monotonic_ns(), time.thread_time_ns()
+        worker = Worker(self.host, None, role, dict(mib=shape['mib'], n0=shape['n0'],
+                                                    vcpus=shape.get('vcpus', 2)))
+        try:
+            worker.clone_template = template
+            worker.start(None, True)
+            fc_cpu = worker.scheduled_cpu_ns()
+            runner = time.thread_time_ns()-cpu
+            end = time.monotonic_ns()
+            worker.shell_cpu_ns = runner + fc_cpu
+            worker.shell_wall_ns = end - start
+            if refill is not None:
+                vm, epoch = refill
+                data = dict(epoch=epoch, side='dest', name='refill_receiver', start_ns=start, end_ns=end,
+                            wall_ns=end-start, cpu_ns=runner+fc_cpu, runner_cpu_ns=runner,
+                            fc_cpu_ns=fc_cpu, daemon_cpu_ns=0)
+                with self.lock:
+                    self.refills.setdefault((vm, role), []).append(dict(event='E2_HOST_PHASE', data=data))
+            return worker
+        except BaseException:
+            worker.close()
+            raise
+
+    def stock(self, shape, vm, role):
+        template = self.templates.get(shape, vm, role)
+        self.pool.warm(template, lambda: self.make_shell(shape, role, template))
+
+    def key_lock(self, key):
+        with self.lock:
+            return self.key_locks.setdefault(key, threading.RLock())
+
+    def prepare(self, vm, role, shape, epoch):
+        with self.key_lock((vm, role)):
+            current = self.host.workers.get((vm, role))
+            if current is not None:
+                ready = getattr(current, 'receiver_phase', None)
+                if ready and ready['epoch'] == epoch:
+                    return ready
+                raise RuntimeError(f'worker {vm}/{role} already assigned')
+            return self.prepare_new(vm, role, shape, epoch)
+
+    def prepare_new(self, vm, role, shape, epoch):
+        start, cpu = time.monotonic_ns(), time.thread_time_ns()
+        previous_cpu = 0
+        key = vm, role
+        if self.pool:
+            template = template_path(self.host.templates, shape_key(shape, self.host))
+            worker = self.pool.take(template, lambda: self.make_shell(shape, role, template, (vm, epoch)))
+            try:
+                previous_cpu = worker.scheduled_cpu_ns()
+                worker.role = role
+                worker.bind_shell(vm, shape)
+                worker.ready = 'E2_STANDBY_READY'
+            except BaseException:
+                worker.close()
+                raise
+            self.host.workers[key] = worker
+        else:
+            self.create(vm, role, shape, standby=True, receiver=True)
+            worker = self.host.workers[key]
+        end = time.monotonic_ns()
+        fc_cpu = worker.scheduled_cpu_ns() - previous_cpu
+        runner = time.thread_time_ns() - cpu
+        data = dict(epoch=epoch, side='dest', name='prepare_receiver', start_ns=start, end_ns=end,
+                    wall_ns=end-start, cpu_ns=runner+fc_cpu, runner_cpu_ns=runner, fc_cpu_ns=fc_cpu,
+                    daemon_cpu_ns=0, shell_cpu_ns=getattr(worker, 'shell_cpu_ns', 0),
+                    shell_wall_ns=getattr(worker, 'shell_wall_ns', 0))
+        worker.phases.append(dict(event='E2_HOST_PHASE', data=data))
+        worker.receiver_phase = data
+        return data
+
+    def create(self, vm, role, shape, standby=False, warm=False, legacy=False, receiver=False):
         from e2_host import Worker, rpc
         key = vm, role
-        with self.lock:
-            lock = self.key_locks.setdefault(key, threading.Lock())
-        with lock, self.slots:
+        with self.key_lock(key), self.slots:
             worker = self.host.workers.get(key)
             if worker is not None:
                 if key in self.warm and not warm:
                     self.warm.remove(key)
                     if not standby: worker.ready = self.mount(worker)
                 return worker.ready
-            restore = self.host.start == 'restore' and shape.get('tier', 'pool') == 'pool' and not legacy
+            restore = (receiver or self.host.start == 'restore') and shape.get('tier', 'pool') == 'pool' and not legacy
             template = self.templates.get(shape, vm, role) if restore else None
             try:
                 worker = Worker(self.host, vm, role, shape, legacy)
@@ -228,9 +358,10 @@ class Starts:
                     total.update(getattr(worker, 'image', dict(image_bytes=0,filled_pages=0)))
                 return worker.ready
             except BaseException:
+                registered_owner = not standby and worker.fd is not None
                 worker.close()
                 try:
-                    if not standby and worker.fd is not None:
+                    if registered_owner:
                         rpc(self.host.control, dict(op='unregister', vm=worker.vm))
                 except (OSError, RuntimeError):
                     pass

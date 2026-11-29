@@ -316,13 +316,14 @@
 +}
 --- a/src/firecracker/src/api_server/request/actions.rs
 +++ b/src/firecracker/src/api_server/request/actions.rs
-@@ -16,6 +16,17 @@
+@@ -16,6 +16,18 @@
  #[derive(Debug, Deserialize, Serialize)]
  enum ActionType {
      FlushMetrics,
 +    MemoryTier,
 +    E2TemplateSave,
 +    E2CloneStart,
++    E2PrepareShell,
 +    VcpuDiagnostics,
 +    EptAdoptInit,
 +    EptAdoptExport,
@@ -334,11 +335,12 @@
      InstanceStart,
      SendCtrlAltDel,
  }
-@@ -35,6 +46,17 @@
+@@ -35,6 +47,18 @@
      })?;
  
      match action_body.action_type {
 +        ActionType::VcpuDiagnostics => Ok(ParsedRequest::new_sync(VmmAction::VcpuDiagnostics)),
++        ActionType::E2PrepareShell => Ok(ParsedRequest::new_sync(VmmAction::E2PrepareShell)),
 +        ActionType::E2CloneStart => Ok(ParsedRequest::new_sync(VmmAction::E2CloneStart)),
 +        ActionType::E2TemplateSave => Ok(ParsedRequest::new_sync(VmmAction::E2TemplateSave)),
 +        ActionType::MemoryTier => Ok(ParsedRequest::new_sync(VmmAction::MemoryTier)),
@@ -352,14 +354,17 @@
          ActionType::FlushMetrics => Ok(ParsedRequest::new_sync(VmmAction::FlushMetrics)),
          ActionType::InstanceStart => Ok(ParsedRequest::new_sync(VmmAction::StartMicroVm)),
          ActionType::SendCtrlAltDel => {
-@@ -55,8 +77,18 @@
+@@ -55,8 +79,21 @@
  mod tests {
      use super::*;
  
 +    #[test]
 +    fn test_e2_clone_start_action() {
-+        let parsed = parse_put_actions(&Body::new(r#"{"action_type":"E2CloneStart"}"#)).unwrap();
-+        assert_eq!(parsed, ParsedRequest::new_sync(VmmAction::E2CloneStart));
++        for (name, action) in [("E2PrepareShell", VmmAction::E2PrepareShell),
++                               ("E2CloneStart", VmmAction::E2CloneStart)] {
++            let parsed = parse_put_actions(&Body::new(format!(r#"{{"action_type":"{name}"}}"#))).unwrap();
++            assert_eq!(parsed, ParsedRequest::new_sync(action));
++        }
 +    }
 +
      #[test]
@@ -1814,7 +1819,72 @@
          self.fd()
 --- a/src/vmm/src/builder.rs
 +++ b/src/vmm/src/builder.rs
-@@ -325,6 +325,10 @@
+@@ -135,6 +135,64 @@
+     }
+ }
+ 
++pub(crate) struct SnapshotMachine {
++    vm: KvmVm,
++    vcpus: Vec<crate::Vcpu>,
++}
++
++pub(crate) fn restore_snapshot_machine(
++    state: &MicrovmState,
++    count: u8,
++    guest_memory: Vec<GuestRegionMmap>,
++    clock_realtime: bool,
++) -> Result<SnapshotMachine, BuildMicrovmFromSnapshotError> {
++    debug!("event_start: build microvm from snapshot");
++    let kvm = Kvm::new(state.kvm_state.kvm_cap_modifiers.clone())
++        .map_err(StartMicrovmError::Kvm)?;
++    let mut vm = KvmVm::new(kvm).map_err(StartMicrovmError::KvmVm)?;
++    let mut vcpus = vm.create_vcpus(count).map_err(StartMicrovmError::KvmVm)?;
++    vm.restore_memory_regions(guest_memory, &state.vm_state.memory)
++        .map_err(StartMicrovmError::KvmVm)?;
++
++    #[cfg(target_arch = "x86_64")]
++    {
++        // Scale TSC to match, extract the TSC freq from the state if specified
++        if let Some(state_tsc) = state.vcpu_states[0].tsc_khz {
++            // Scale the TSC frequency for all VCPUs. If a TSC frequency is not specified in the
++            // snapshot, by default it uses the host frequency.
++            if vcpus[0].kvm_vcpu.is_tsc_scaling_required(state_tsc)? {
++                for vcpu in &vcpus {
++                    vcpu.kvm_vcpu.set_tsc_khz(state_tsc)?;
++                }
++            }
++        }
++    }
++
++    // Restore vcpus kvm state.
++    for (vcpu, state) in vcpus.iter_mut().zip(state.vcpu_states.iter()) {
++        vcpu.kvm_vcpu
++            .restore_state(state)
++            .map_err(VcpuError::VcpuResponse)
++            .map_err(BuildMicrovmFromSnapshotError::RestoreVcpus)?;
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    {
++        if clock_realtime {
++            return Err(BuildMicrovmFromSnapshotError::UnsupportedClockRealtime);
++        }
++        let mpidrs = construct_kvm_mpidrs(&state.vcpu_states);
++        // Restore kvm vm state.
++        vm.restore_state(&mpidrs, &state.vm_state)?;
++    }
++
++    // Restore kvm vm state.
++    #[cfg(target_arch = "x86_64")]
++    vm.restore_state(&state.vm_state, clock_realtime)?;
++
++    Ok(SnapshotMachine { vm, vcpus })
++}
++
+ /// Builds and starts a microVM based on the current Firecracker VmResources configuration.
+ ///
+ /// The built microVM and all the created vCPUs start off in the paused state.
+@@ -325,6 +383,10 @@
          machine_config: vm_resources.machine_config.clone(),
          boot_source_config: vm_resources.boot_source.config.clone(),
          shutdown_exit_code: None,
@@ -1825,7 +1895,81 @@
          vm,
          device_manager,
      };
-@@ -515,6 +519,10 @@
+@@ -434,58 +496,22 @@
+     vm_resources: &mut VmResources,
+     clock_realtime: bool,
+ ) -> Result<Arc<Mutex<Vmm>>, BuildMicrovmFromSnapshotError> {
+-    // Build Vmm.
+-    debug!("event_start: build microvm from snapshot");
+-
+-    let kvm = Kvm::new(microvm_state.kvm_state.kvm_cap_modifiers.clone())
+-        .map_err(StartMicrovmError::Kvm)?;
+-    // Set up KVM VM and register memory regions.
+-    // Build custom CPU config if a custom template is provided.
+-    let mut vm = KvmVm::new(kvm).map_err(StartMicrovmError::KvmVm)?;
+-
+-    let mut vcpus = vm
+-        .create_vcpus(vm_resources.machine_config.vcpu_count)
+-        .map_err(StartMicrovmError::KvmVm)?;
+-
+-    vm.restore_memory_regions(guest_memory, &microvm_state.vm_state.memory)
+-        .map_err(StartMicrovmError::KvmVm)?;
+-
+-    #[cfg(target_arch = "x86_64")]
+-    {
+-        // Scale TSC to match, extract the TSC freq from the state if specified
+-        if let Some(state_tsc) = microvm_state.vcpu_states[0].tsc_khz {
+-            // Scale the TSC frequency for all VCPUs. If a TSC frequency is not specified in the
+-            // snapshot, by default it uses the host frequency.
+-            if vcpus[0].kvm_vcpu.is_tsc_scaling_required(state_tsc)? {
+-                for vcpu in &vcpus {
+-                    vcpu.kvm_vcpu.set_tsc_khz(state_tsc)?;
+-                }
+-            }
+-        }
+-    }
+-
+-    // Restore vcpus kvm state.
+-    for (vcpu, state) in vcpus.iter_mut().zip(microvm_state.vcpu_states.iter()) {
+-        vcpu.kvm_vcpu
+-            .restore_state(state)
+-            .map_err(VcpuError::VcpuResponse)
+-            .map_err(BuildMicrovmFromSnapshotError::RestoreVcpus)?;
+-    }
+-
+-    #[cfg(target_arch = "aarch64")]
+-    {
+-        if clock_realtime {
+-            return Err(BuildMicrovmFromSnapshotError::UnsupportedClockRealtime);
+-        }
+-        let mpidrs = construct_kvm_mpidrs(&microvm_state.vcpu_states);
+-        // Restore kvm vm state.
+-        vm.restore_state(&mpidrs, &microvm_state.vm_state)?;
+-    }
+-
+-    // Restore kvm vm state.
+-    #[cfg(target_arch = "x86_64")]
+-    vm.restore_state(&microvm_state.vm_state, clock_realtime)?;
++    let machine = restore_snapshot_machine(
++        &microvm_state, vm_resources.machine_config.vcpu_count, guest_memory, clock_realtime,
++    )?;
++    finish_snapshot_machine(instance_info, event_manager, microvm_state, machine, uffd, seccomp_filters, vm_resources)
++}
+ 
++pub(crate) fn finish_snapshot_machine(
++    instance_info: &InstanceInfo,
++    event_manager: &mut EventManager,
++    microvm_state: MicrovmState,
++    machine: SnapshotMachine,
++    uffd: Option<Uffd>,
++    seccomp_filters: &BpfThreadMap,
++    vm_resources: &mut VmResources,
++) -> Result<Arc<Mutex<Vmm>>, BuildMicrovmFromSnapshotError> {
++    let SnapshotMachine { mut vm, vcpus } = machine;
+     // Restore the boot source config paths.
+     vm_resources.boot_source.config = microvm_state.vm_info.boot_source;
+ 
+@@ -515,6 +541,10 @@
          machine_config: vm_resources.machine_config.clone(),
          boot_source_config: vm_resources.boot_source.config.clone(),
          shutdown_exit_code: None,
@@ -1836,7 +1980,7 @@
          vm,
          device_manager,
      };
-@@ -853,6 +861,10 @@
+@@ -853,6 +883,10 @@
              machine_config: MachineConfig::default(),
              boot_source_config: BootSourceConfig::default(),
              shutdown_exit_code: None,
@@ -1847,7 +1991,7 @@
              vm: Vm::Kvm(Arc::new(vm)),
              device_manager: default_device_manager(),
          }
-@@ -871,6 +883,10 @@
+@@ -871,6 +905,10 @@
              machine_config: MachineConfig::default(),
              boot_source_config: BootSourceConfig::default(),
              shutdown_exit_code: None,
@@ -4060,7 +4204,7 @@
 +    io::Error::other(msg.to_string())
 +}
 +fn env(name: &str) -> io::Result<String> {
-+    std::env::var(name).map_err(invalid)
++    crate::e2_clone::setting(name).map_err(invalid)
 +}
 +pub(crate) fn file() -> io::Result<&'static File> {
 +    static FILE: OnceLock<File> = OnceLock::new();
@@ -4266,7 +4410,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/e2_clone.rs
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,218 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! E2 pre-mount templates. Memory records contain a dense offset and one nonzero page.
 +use std::fs::{self, File};
@@ -4358,36 +4502,82 @@
 +    Ok(())
 +}
 +
++// The paused machine has the template's CPU state and empty private memslots.
++// Restore of the block and vsock devices waits for the selected VM's identity.
++pub(crate) struct Shell {
++    state: MicrovmState,
++    machine: crate::builder::SnapshotMachine,
++}
++
++fn template_state() -> io::Result<MicrovmState> {
++    let path = std::env::var("FC_E2_CLONE_STATE").map_err(invalid)?;
++    bitcode::deserialize(&fs::read(path)?).map_err(invalid)
++}
++
++impl Shell {
++    pub(crate) fn new(resources: &crate::resources::VmResources) -> io::Result<Self> {
++        let state = template_state()?;
++        let memory = resources.allocate_guest_memory().map_err(invalid)?;
++        let machine = crate::builder::restore_snapshot_machine(
++            &state, resources.machine_config.vcpu_count, memory, false,
++        ).map_err(invalid)?;
++        Ok(Self { state, machine })
++    }
++}
++
++// The agent writes the selected VM's fields before issuing the one-shot bind.
++// Publish them together without mutating the multithreaded process environment.
++static IDENTITY: std::sync::OnceLock<std::collections::BTreeMap<String, String>> =
++    std::sync::OnceLock::new();
++
++pub(crate) fn setting(name: &str) -> Result<String, std::env::VarError> {
++    if let Some(value) = IDENTITY.get().and_then(|identity| identity.get(name)) {
++        return Ok(value.clone());
++    }
++    std::env::var(name)
++}
++
 +pub(crate) fn build(
++    shell: Option<Shell>,
 +    info: &InstanceInfo,
 +    resources: &mut crate::resources::VmResources,
 +    events: &mut EventManager,
 +    filters: &crate::seccomp::BpfThreadMap,
 +) -> io::Result<Arc<Mutex<Vmm>>> {
-+    let path = std::env::var("FC_E2_CLONE_STATE").map_err(invalid)?;
-+    let mut state: MicrovmState = bitcode::deserialize(&fs::read(path)?).map_err(invalid)?;
++    let Shell { mut state, machine } = match shell {
++        Some(shell) => {
++            let identity = serde_json::from_slice(&fs::read("receiver.json")?)?;
++            IDENTITY.set(identity).map_err(|_| invalid("receiver already bound"))?;
++            shell
++        }
++        None => Shell::new(resources)?,
++    };
 +    if let VirtioDevicesState::Mmio(devices) = &mut state.device_states.virtio_state {
 +        if let Some(vsock) = &mut devices.vsock_device {
 +            vsock.device_state.frontend.cid = crate::ept_adopt::number("FC_E2_CID")?;
-+            vsock.device_state.backend.uds_path = std::env::var("FC_E2_VSOCK").map_err(invalid)?;
++            vsock.device_state.backend.uds_path = setting("FC_E2_VSOCK").map_err(invalid)?;
 +        }
 +    }
 +    // A second decode supplies the semantic state to the resident worker restore path.
-+    let semantic = bitcode::deserialize(&bitcode::serialize(&state).map_err(invalid)?).map_err(invalid)?;
-+    let memory = resources.allocate_guest_memory().map_err(invalid)?;
-+    let vmm = crate::builder::build_microvm_from_snapshot(
-+        info, events, state, memory, None, filters, resources, false,
++    let semantic = if standby() { None } else {
++        Some(bitcode::deserialize(&bitcode::serialize(&state).map_err(invalid)?).map_err(invalid)?)
++    };
++    let vmm = crate::builder::finish_snapshot_machine(
++        info, events, state, machine, None, filters, resources,
 +    ).map_err(invalid)?;
 +    let mut worker = vmm.lock().unwrap();
-+    if standby() {
-+        // No KVM_RUN and no RAM image. The regular first import installs the actual
-+        // owner's CPU/device state, page table and slot table into this prepared worker.
-+        worker.ept_prepare(events)?;
-+    } else {
++    if let Some(semantic) = semantic {
 +        worker.memory_tier().map_err(invalid)?;
 +        worker.prepare_worker().map_err(invalid)?;
 +        worker.restore_worker_state(semantic).map_err(invalid)?;
 +        worker.device_manager.acpi_devices.do_post_restore_vmgenid().map_err(invalid)?;
++    } else {
++        // No KVM_RUN and no RAM image. The regular first import installs the actual
++        // owner's CPU/device state, page table and slot table into this prepared worker.
++        worker.ept_prepare(events)?;
++        if let Ok(epoch) = setting("FC_E2_PREVIOUS_EXPORT") {
++            crate::ept_adopt::sparse::previous_export(epoch.parse().map_err(invalid)?);
++        }
 +    }
 +    drop(worker);
 +    Ok(vmm)
@@ -4441,7 +4631,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/e2_handoff.rs
-@@ -0,0 +1,809 @@
+@@ -0,0 +1,811 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! The sparse RAM file owns all guest and daemon aliases. Its slot table travels
 +//! in the VM's private metadata extent. The small semantic packet names the table.
@@ -4570,7 +4760,7 @@
 +    static META: OnceLock<crate::cxl_ram::View> = OnceLock::new();
 +    if let Some(v) = META.get() {return Ok(v);}
 +    let wide = number("FC_EPT_DATA_BYTES")? > 8 << 30;
-+    let compact = std::env::var("FC_E2_COMPACT_META").as_deref() == Ok("1");
++    let compact = crate::e2_clone::setting("FC_E2_COMPACT_META").as_deref() == Ok("1");
 +    let (offset,size) = table_region(number("FC_E2_META_OFFSET")?,wide,compact)?;
 +    let (_,dev_size) = crate::cxl_ram::dax_device_geometry(&device())?;
 +    if offset % 4096 != 0 || offset.checked_add(size).is_none_or(|end|end>dev_size) {
@@ -4726,7 +4916,7 @@
 +    }
 +}
 +fn words(epoch:u64,host:u64,state:u64) -> io::Result<[u64;8]> {
-+    let id=std::env::var("FC_POOL_VM_ID").map_err(invalid)?;
++    let id=crate::e2_clone::setting("FC_POOL_VM_ID").map_err(invalid)?;
 +    Ok([MAGIC,number("FC_E2_GENERATION")?,fnv(id.bytes()),epoch,host,state,
 +        number("FC_EPT_DATA_BYTES")?,0])
 +}
@@ -4737,6 +4927,8 @@
 +    }
 +    Ok(())
 +}
++// This host last detached these physical slots at export, even if that FC exited.
++pub(crate) fn previous_export(epoch: u64) { CONSUMED.store(epoch, Ordering::Release); }
 +pub(crate) fn initialized() -> bool { EPOCH.load(Ordering::Acquire)!=0 }
 +pub(crate) fn check_resume() -> io::Result<()> {
 +    if EPOCH.load(Ordering::Acquire) != 0 { owner()?; }
@@ -5292,7 +5484,7 @@
 +pub(crate) fn retained() -> bool {enabled() && !baseline()}
 +fn baseline() -> bool { std::env::var("FC_EPT_BASELINE").as_deref()==Ok("1") }
 +fn invalid(s: impl ToString) -> io::Error { io::Error::other(s.to_string()) }
-+pub(crate) fn number(name: &str) -> io::Result<u64> { std::env::var(name).map_err(invalid)?.parse().map_err(invalid) }
++pub(crate) fn number(name: &str) -> io::Result<u64> { crate::e2_clone::setting(name).map_err(invalid)?.parse().map_err(invalid) }
 +pub(crate) fn window_bytes()->io::Result<u64> {
 +    let bytes=match std::env::var("FC_CXL_WINDOW_BYTES") {Ok(s)=>s.parse().map_err(invalid)?,Err(_)=>0};
 +    if bytes==0 {number("FC_EPT_DATA_BYTES")} else {Ok(bytes)}
@@ -5335,7 +5527,7 @@
 +    ioctl(vm,ADOPT,&mut q)
 +}
 +
-+fn device() -> String {std::env::var("FC_EPT_DEVICE").unwrap_or_else(|_|"/dev/dax0.0".into())}
++fn device() -> String {crate::e2_clone::setting("FC_EPT_DEVICE").unwrap_or_else(|_|"/dev/dax0.0".into())}
 +
 +pub(crate) fn cache_view()->io::Result<std::sync::Arc<crate::cxl_ram::View>> {
 +    static VIEW:std::sync::OnceLock<Mutex<Option<std::sync::Arc<crate::cxl_ram::View>>>>=std::sync::OnceLock::new();
@@ -7384,7 +7576,7 @@
                  self.machine_config.track_dirty_pages,
 --- a/src/vmm/src/rpc_interface.rs
 +++ b/src/vmm/src/rpc_interface.rs
-@@ -100,6 +100,32 @@
+@@ -100,6 +100,34 @@
      PatchMMDS(Value),
      /// Pause the guest, by pausing the microVM VCPUs.
      Pause,
@@ -7394,6 +7586,8 @@
 +    E2TemplateSave,
 +    /// Restore a pre-mount E2 template into a paused worker.
 +    E2CloneStart,
++    /// Allocate an identity-free KVM receiver from a template.
++    E2PrepareShell,
 +    /// Lab timeout snapshot; pauses the owner and leaves it stopped.
 +    VcpuDiagnostics,
 +    #[cfg(target_arch = "x86_64")]
@@ -7417,7 +7611,7 @@
      /// Repopulate the MMDS contents.
      PutMMDS(Value),
      /// Configure the guest vCPU features.
-@@ -155,6 +181,23 @@
+@@ -155,6 +183,23 @@
      HotUnplugDevice(VirtioDeviceId),
  }
  
@@ -7441,19 +7635,40 @@
  /// Wrapper for all errors associated with VMM actions.
  #[derive(Debug, thiserror::Error, displaydoc::Display)]
  pub enum VmmActionError {
-@@ -495,7 +538,11 @@
+@@ -287,6 +332,7 @@
+     event_manager: &'a mut EventManager,
+     /// The [`Vmm`] object constructed through requests
+     pub built_vmm: Option<Arc<Mutex<Vmm>>>,
++    shell: Option<crate::e2_clone::Shell>,
+     // Configuring boot specific resources will set this to true.
+     // Loading from snapshot will not be allowed once this is true.
+     boot_path: bool,
+@@ -353,6 +399,7 @@
+             vm_resources,
+             event_manager,
+             built_vmm: None,
++            shell: None,
+             boot_path: false,
+             fatal_error: None,
+         }
+@@ -495,7 +542,16 @@
              SetBalloonDevice(config) => self.set_balloon_device(config),
              SetVsockDevice(config) => self.set_vsock_device(config),
              SetMmdsConfiguration(config) => self.set_mmds_config(config),
 +
              StartMicroVm => self.start_microvm(),
 +            E2CloneStart => self.start_e2_clone(),
++            E2PrepareShell => {
++                self.shell = Some(crate::e2_clone::Shell::new(self.vm_resources)
++                    .map_err(|error| VmmActionError::InternalVmm(VmmError::MemoryTier(error)))?);
++                Ok(VmmData::Empty)
++            }
 +
 +
              UpdateMachineConfiguration(config) => self.update_machine_config(config),
              SetEntropyDevice(config) => self.set_entropy_device(config),
              SetMemoryHotplugDevice(config) => self.set_memory_hotplug_device(config),
-@@ -503,6 +550,12 @@
+@@ -503,6 +559,12 @@
              CreateSnapshot(_)
              | FlushMetrics
              | Pause
@@ -7466,7 +7681,7 @@
              | Resume
              | GetBalloonStats
              | GetMemoryHotplugStatus
-@@ -518,6 +571,8 @@
+@@ -518,6 +580,8 @@
              | HotUnplugDevice(_) => Err(VmmActionError::OperationNotSupportedPreBoot),
              #[cfg(target_arch = "x86_64")]
              SendCtrlAltDel => Err(VmmActionError::OperationNotSupportedPreBoot),
@@ -7475,7 +7690,7 @@
          }
      }
  
-@@ -625,6 +680,9 @@
+@@ -625,6 +689,9 @@
      // On success, this command will end the pre-boot stage and this controller
      // will be replaced by a runtime controller.
      fn start_microvm(&mut self) -> Result<VmmData, VmmActionError> {
@@ -7485,12 +7700,12 @@
          build_and_boot_microvm(
              &self.instance_info,
              self.vm_resources,
-@@ -638,6 +696,14 @@
+@@ -638,6 +705,14 @@
          .map_err(VmmActionError::StartMicrovm)
      }
  
 +    fn start_e2_clone(&mut self) -> Result<VmmData, VmmActionError> {
-+        let vmm = crate::e2_clone::build(&self.instance_info, self.vm_resources,
++        let vmm = crate::e2_clone::build(self.shell.take(), &self.instance_info, self.vm_resources,
 +            self.event_manager, self.seccomp_filters)
 +            .map_err(|error| VmmActionError::InternalVmm(VmmError::MemoryTier(error)))?;
 +        self.built_vmm = Some(vmm);
@@ -7500,7 +7715,7 @@
      // On success, this command will end the pre-boot stage and this controller
      // will be replaced by a runtime controller.
      fn load_snapshot(
-@@ -700,6 +766,12 @@
+@@ -700,6 +775,12 @@
          event_manager: &mut EventManager,
      ) -> Result<VmmData, VmmActionError> {
          use self::VmmAction::*;
@@ -7513,7 +7728,7 @@
          match request {
              // Supported operations allowed post-boot.
              CreateSnapshot(snapshot_create_cfg) => self.create_snapshot(&snapshot_create_cfg),
-@@ -786,6 +858,65 @@
+@@ -786,6 +867,65 @@
                  .hot_unplug_device(device_id, event_manager)
                  .map(|()| VmmData::Empty),
              Pause => self.pause(),
@@ -7579,15 +7794,16 @@
              PutMMDS(value) => mmds_put_data(
                  self.vmm
                      .lock()
-@@ -857,6 +988,7 @@
+@@ -857,6 +997,8 @@
              | SetEntropyDevice(_)
              | SetMemoryHotplugDevice(_)
              | StartMicroVm
 +            | E2CloneStart
++            | E2PrepareShell
              | UpdateMachineConfiguration(_) => Err(VmmActionError::OperationNotSupportedPostBoot),
          }
      }
-@@ -1041,6 +1173,49 @@
+@@ -1041,6 +1183,49 @@
          MemBackendConfig, MemBackendType, SnapshotLoadHugePageConfig,
      };
  
@@ -7637,20 +7853,23 @@
      fn default_preboot<'a>(
          vm_resources: &'a mut VmResources,
          event_manager: &'a mut EventManager,
-@@ -1073,6 +1248,13 @@
+@@ -1073,6 +1258,15 @@
          preboot.handle_preboot_request(request)
      }
  
 +    #[test]
 +    fn test_e2_clone_start_loads_state_before_vm_construction() {
 +        // Run with FC_E2_CLONE_STATE unset. A cold start would return MissingKernelConfig.
-+        assert!(matches!(preboot_request(VmmAction::E2CloneStart),
-+            Err(VmmActionError::InternalVmm(VmmError::MemoryTier(_)))));
++        for action in [VmmAction::E2PrepareShell, VmmAction::E2CloneStart] {
++            assert!(matches!(preboot_request(action),
++                Err(VmmActionError::InternalVmm(VmmError::MemoryTier(_)))));
++        }
 +    }
 +
      #[test]
      fn test_preboot_get_vm_config() {
          assert_eq!(
+deleted file mode 100644
 --- a/src/vmm/src/snapshot/crc.rs
 +++ /dev/null
 @@ -1,92 +0,0 @@

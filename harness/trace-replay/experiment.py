@@ -1264,10 +1264,21 @@ def fc_resident_charge(v):
     return v['node0_mean_mib']
 
 
-def fc_mixed_admission(profiles, boot_jobs, template_images=None):
-    """Owner-only DRAM workers and two FC/mapper instances for every pool VM."""
+def fc_worker_overhead(profiles, live, receiver):
+    def charge(v):
+        return 64 + math.ceil(v['mib']/1024) + math.ceil(v['n0']/512)
+    if receiver == 'standby':
+        return sum(map(charge, profiles))
+    total = sum(map(charge, live))
+    if receiver.startswith('pool:'):
+        shapes = {(v.get('vcpus', 2), v['mib'], v['n0'], bool(v.get('rootfs'))):v for v in profiles}
+        total += int(receiver.split(':')[1]) * sum(map(charge, shapes.values()))
+    return total
+
+
+def fc_mixed_admission(profiles, boot_jobs, template_images=None, receiver='standby'):
+    """Budget startup on each physical host for its owners and receiver mode."""
     pool = [v for v in profiles if v['tier'] == 'pool']
-    mapper_fc = sum(64 + math.ceil(v['mib']/1024) + math.ceil(v['n0']/512) for v in pool)
     images = {id(v): template_images[i] for i, v in enumerate(profiles)
               if template_images is not None and v['tier'] == 'pool'}
     limits = []
@@ -1277,9 +1288,10 @@ def fc_mixed_admission(profiles, boot_jobs, template_images=None):
         guest = math.fsum(fc_resident_charge(v) for v in live)
         if template_images is None:
             # Cold boot can create an owner or a standby on this host.
-            startup = sorted((v['n0'] for v in pool), reverse=True)
+            candidates = pool if receiver == 'standby' else local_pool
+            startup = sorted((v['n0'] for v in candidates), reverse=True)
             standby = sorted((FC_BOOT_MIB[v['kind']] for v in pool if v['owner'] != host), reverse=True)
-            boot_pool = sum(standby[:boot_jobs])
+            boot_pool = sum(standby[:boot_jobs]) if receiver == 'standby' else 0
             resident = math.fsum(fc_pool_charge(v) for v in local_pool)
         else:
             # Only owners fill an image. Restored standbys start with empty RAM.
@@ -1288,6 +1300,7 @@ def fc_mixed_admission(profiles, boot_jobs, template_images=None):
             boot_pool = 0
             resident = math.fsum(max(fc_pool_charge(v), images[id(v)]['node1_pages']/256)
                                  for v in local_pool)
+        mapper_fc = fc_worker_overhead(pool, local_pool, receiver)
         overhead = 64 * (len(live) - len(local_pool)) + mapper_fc + sum(startup[:boot_jobs])
         # Keep space for a full node 0 transfer.
         staging = max((v['n0'] for v in pool), default=0)
@@ -1303,7 +1316,7 @@ def fc_tier(profile, memory):
     return profile.get('tier', 'dram' if memory == 'dram' else 'pool')
 
 
-def fc_admission(profiles, stage, boot_jobs=1, *, expected=False, template_images=None):
+def fc_admission(profiles, stage, boot_jobs=1, *, expected=False, template_images=None, receiver='standby'):
     """MiB per physical host. Standby boots sequentially and releases its data."""
     if stage in ('merge','guest'):
         # Both standalone guest nodes are backed by ordinary host node 0 RAM.
@@ -1316,10 +1329,12 @@ def fc_admission(profiles, stage, boot_jobs=1, *, expected=False, template_image
     paired = two or stage in ('method1','method2')
     workers = profiles if two or not paired else profiles*2
     # Private FC/VM allowance plus dense mapper table and node 0 page pointers.
-    overhead = sum(64 + (v['mib']+1023)//1024 + (v['n0']+511)//512 for v in workers)
     limits = []
     for i, live in enumerate(sides):
-        standby = sides[1-i] if two else (live if paired else [])
+        overhead = fc_worker_overhead(workers, live, receiver)
+        standby = []
+        if receiver == 'standby' and paired:
+            standby = sides[1-i] if two else live
         if template_images is not None:
             limits.append(fc_start.image_reservations(profiles, live, template_images, boot_jobs, overhead, paired, expected))
             continue
@@ -1327,7 +1342,7 @@ def fc_admission(profiles, stage, boot_jobs=1, *, expected=False, template_image
             # A disposable standby has no workload. Reserve 512 MiB per concurrent
             # first-touch boot on each host, bounded by the virtual node 1 size.
             slow = round(math.fsum(max(0, v['expected_mib'] - v['n0']) for v in live), 3)
-            transient = sum(sorted((min(512, v['n1']) for v in profiles), reverse=True)[:boot_jobs])
+            transient = sum(sorted((min(512, v['n1']) for v in (profiles if receiver=='standby' else live)), reverse=True)[:boot_jobs])
         else:
             slow = sum(v['mib']-v['n0'] for v in live)
             transient = sum(sorted((v['mib']-v['n0'] for v in standby),reverse=True)[:boot_jobs])
@@ -1449,6 +1464,8 @@ def fc_options(argv):
     p.add_argument('--rootfs',help='ext4 filename in each bundle, e.g. swe-{vm}.raw')
     p.add_argument('--describe',action='store_true')
     a = p.parse_args(argv)
+    if a.receiver != 'standby' and (a.memory != 'e2' or a.stage not in ('method1','method2','two-host')):
+        p.error('dynamic receivers need E2 hand-off workers')
     if a.warm_pool < 0 or (a.warm_pool and a.start != 'restore'):
         p.error('warm pool needs restore and a nonnegative count')
     if a.start == 'restore' and (a.memory != 'e2' or a.stage not in ('method1','method2','two-host')):
@@ -1562,11 +1579,11 @@ def fc_options(argv):
     pool_ids = [vm for vm, v in enumerate(a.profiles) if fc_tier(v, a.memory) == 'pool']
     pool_profiles = [a.profiles[vm] for vm in pool_ids]
     if a.mixed:
-        a.limits = fc_mixed_admission(a.profiles, a.boot_jobs, template_images)
+        a.limits = fc_mixed_admission(a.profiles, a.boot_jobs, template_images, a.receiver)
     else:
-        a.limits = fc_admission(a.profiles,a.stage,a.boot_jobs,expected=a.expected_bundle,template_images=template_images)
+        a.limits = fc_admission(a.profiles,a.stage,a.boot_jobs,expected=a.expected_bundle,template_images=template_images,receiver=a.receiver)
     pool_images = {i: template_images[vm] for i, vm in enumerate(pool_ids)} if template_images is not None else None
-    strict = fc_admission(pool_profiles, a.stage, a.boot_jobs, template_images=pool_images) if a.expected_bundle else a.limits
+    strict = fc_admission(pool_profiles, a.stage, a.boot_jobs, template_images=pool_images, receiver=a.receiver) if a.expected_bundle else a.limits
     need = max(l['pool_mib'] for l in strict) * len(strict)
     if a.main_bundle and plan['memory']=='e2':
         if a.pool_mib not in (None,plan['data_mib']): p.error('pool size differs from the planned data lanes')
@@ -1708,7 +1725,8 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
                 dest=source
             if compare and a.policy=='alternate' and dest==source:
                 raise RuntimeError('forced hand-off reservation failed')
-            record('placement',vm=vm,tier=tier,source=source,dest=dest,active=running,free_pages=free,issued_s=begin/1e9-start,
+            decision_ns = time.monotonic_ns()
+            record('placement',decision_ns=decision_ns,vm=vm,tier=tier,source=source,dest=dest,active=running,free_pages=free,issued_s=begin/1e9-start,
                    predicted_cpu_s=predicted,predicted_from=predicted_from,loads=loads,decision=decision,
                    reserved_pages=previous_reserved,heavy=row['heavy'],heavy_vcpus=running_heavy,due_s=due,
                    dispatch_s=time.monotonic()-start,decision_wall_ns=time.monotonic_ns()-begin,
@@ -1859,6 +1877,8 @@ def fc_experiment(argv):
     failures = {}
     hosts = {}
     hop_count = 0
+    decisions = {}
+    transfers = []
     mutex = threading.Lock()
     origin = time.monotonic()
     monitor=None
@@ -1869,7 +1889,11 @@ def fc_experiment(argv):
         with mutex:
             journal.write(json.dumps(row)+'\n')
             journal.flush()
-            if kind=='handoff': hop_count+=1
+            if kind == 'placement' and fields['source'] != fields['dest']:
+                decisions[fields['vm']] = fields['decision_ns']
+            if kind=='handoff':
+                hop_count += 1
+                transfers.append(fields)
     def host(role):
         return hosts[role if role in physical else 'A']
     def call(role, vm, op, **args):
@@ -1893,18 +1917,43 @@ def fc_experiment(argv):
         epoch = epochs[vm] = epochs.get(vm,1)+1
         def timed(role, name):
             return dict(handoff_phase=(epoch,'source' if role==source else 'dest',name))
-        start = time.monotonic_ns()
+        start = decisions.pop(vm, time.monotonic_ns())
         if not claimed and not call(source,vm,'reserve'):
             raise RuntimeError(f'vm {vm} has insufficient node 0 staging capacity')
-        fence=call(source,vm,'serial',name='demote',command_timeout=a.command_timeout,**timed(source,'demote_all'))
-        record('demote',vm=vm,host=source,cause='handoff',**fence['demote'])
-        if fence['rc'] != 0:
-            raise RuntimeError('guest demote_all failed')
-        call(source,vm,'action',name='EptAdoptClean',**timed(source,'arm'))
-        bitmap = call(source,vm,'bitmap',**timed(source,'bitmap'))
-        call(source,vm,'action',name='EptAdoptClean',**timed(source,'precopy'))
+        preparing = None
+        if a.receiver != 'standby':
+            preparing = host(dest).submit('prepare_receiver', role=dest, vm=vm, shape=a.profiles[vm], epoch=epoch)
+        try:
+            fence=call(source,vm,'serial',name='demote',command_timeout=a.command_timeout,**timed(source,'demote_all'))
+            record('demote',vm=vm,host=source,cause='handoff',**fence['demote'])
+            if fence['rc'] != 0:
+                raise RuntimeError('guest demote_all failed')
+            call(source,vm,'action',name='EptAdoptClean',**timed(source,'arm'))
+            bitmap = call(source,vm,'bitmap',**timed(source,'bitmap'))
+            call(source,vm,'action',name='EptAdoptClean',**timed(source,'precopy'))
+        except BaseException:
+            if preparing is not None:
+                preparing.result(timeout=340)
+                call(dest,vm,'discard_receiver',epoch=epoch)
+            raise
         # The destination invalidates what the running source has published so far.
-        call(dest,vm,'action',name='EptAdoptPreinvalidate',**timed(dest,'preinvalidate'))
+        wait_start = time.monotonic_ns()
+        wait_cpu = time.thread_time_ns()
+        prep = preparing.result(timeout=340) if preparing is not None else None
+        wait_end = time.monotonic_ns()
+        waited = wait_end-wait_start if preparing is not None else 0
+        wait_cpu = time.thread_time_ns()-wait_cpu if preparing is not None else 0
+        if prep is None:
+            record('E2_HOST_PHASE', vm=vm, epoch=epoch, side='dest', name='prepare_receiver',
+                   start_ns=start, end_ns=start, wall_ns=0, cpu_ns=0, clock='controller')
+        else:
+            record('E2_HOST_PHASE', vm=vm, **prep)
+        record('E2_HOST_PHASE', vm=vm, epoch=epoch, side='controller', name='wait_receiver',
+               start_ns=wait_start, end_ns=wait_start+waited, wall_ns=waited, cpu_ns=wait_cpu)
+        # This existing live-phase RPC also brackets the destination's clock.
+        pre_sent = time.monotonic_ns()
+        pre = call(dest,vm,'action',name='EptAdoptPreinvalidate',**timed(dest,'preinvalidate'))
+        pre_ack = time.monotonic_ns()
         direct = a.handoff_link=='direct' and len(physical)==2
         link = {}
         if direct:
@@ -1916,22 +1965,41 @@ def fc_experiment(argv):
         controller_cpu=time.thread_time_ns()
         if direct:
             outgoing=call(source,vm,'send_to_peer',endpoint=endpoint,**timed(source,'export'))
-            incoming=importing.result(timeout=340)
+            try:
+                incoming=importing.result(timeout=340)
+            except BaseException:
+                if preparing is not None:
+                    call(source,vm,'release_receiver',epoch=epoch)
+                raise
             link['direct_link']={**outgoing, **incoming}
             rpc_ns=time.monotonic_ns()-send_start
         else:
             packet=call(source,vm,'send',**timed(source,'export'))
             send_ns=time.monotonic_ns()-send_start
             receive_start=time.monotonic_ns()
-            call(dest,vm,'receive',packet=packet,**timed(dest,'import'))
+            try:
+                call(dest,vm,'receive',packet=packet,**timed(dest,'import'))
+            except BaseException:
+                if preparing is not None:
+                    call(source,vm,'release_receiver',epoch=epoch)
+                raise
             rpc_ns=send_ns+time.monotonic_ns()-receive_start
         receive_end=time.monotonic_ns()
         rpc_cpu=time.thread_time_ns()-controller_cpu
         owner[vm] = dest
         envelope=receive_end-send_start
+        if pre and 'agent_begin_ns' in pre:
+            link['dest_offset_low_ns'] = pre['agent_end_ns']-pre_ack
+            link['dest_offset_high_ns'] = pre['agent_begin_ns']-pre_sent
         record('handoff',vm=vm,source=source,dest=dest,bitmap=bitmap,epoch=epoch,stop_envelope_ns=envelope,
                rpc_controller_cpu_ns=rpc_cpu,rpc_ns=rpc_ns,wall_ns=receive_end-start,
-               export_to_import_ns=envelope,ready_ns=time.monotonic_ns()-start,**link)
+               export_to_import_ns=envelope,ready_ns=receive_end-start,decision_ns=start,
+               prepare_receiver_wall_ns=prep['wall_ns'] if prep else 0,
+               prepare_receiver_cpu_ns=prep['cpu_ns'] if prep else 0,
+               receiver_total_cpu_ns=prep['cpu_ns'] if prep else 0,
+               shell_build_cpu_ns=prep['shell_cpu_ns'] if prep else 0, wait_receiver_ns=waited, **link)
+        if preparing is not None:
+            call(source,vm,'release_receiver',epoch=epoch)
 
     try:
         for vm,reason in a.skipped.items(): record('not_admitted',vm=vm,**reason)
@@ -1941,7 +2009,7 @@ def fc_experiment(argv):
             argv = ['env', 'E2_CPUS='+os.environ.get('E2_CPUS',''), 'python3','-B',bundle/'e2_cpus.py',
                     'python3','-B',bundle/'e2_host.py','--bundle',bundle,'--out',out,
                     '--method',a.method,'--generation',generation,'--capacity',a.pool_mib<<20,
-                    '--vms',a.vms,'--start',a.start,'--templates',a.templates,
+                    '--vms',a.vms,'--receiver',a.receiver,'--start',a.start,'--templates',a.templates,
                     '--warm-pool',a.warm_pool,'--boot-jobs',a.boot_jobs,'--io-engine',a.io_engine,'--engine',a.engine,'--memory',a.memory]
             if hops and len(physical)==2:
                 argv.append('--separate-daemon')
@@ -1976,8 +2044,10 @@ def fc_experiment(argv):
         initial_free = {p:hosts[p].call('free') for p in physical} if a.stage!='guest' and a.memory=='e2' else {}
         if a.stage=='pool':
             record('reuse',**host('A').call('pool'))
-        if a.start == 'restore':
+        if a.start == 'restore' or a.receiver != 'standby':
             images = {}
+            stock = {}
+            shapes = fc_start.start_module()
             for vm, source in owner.items():
                 if fc_tier(a.profiles[vm], a.memory) == 'dram':
                     continue
@@ -1986,11 +2056,15 @@ def fc_experiment(argv):
                 if hops:
                     peer = 'B' if source=='A' else 'A'
                     call(peer,vm,'template',shape=a.profiles[vm])
+                if a.receiver.startswith('pool:'):
+                    key = shapes.shape_key(a.profiles[vm], a)
+                    stock.setdefault(key, vm)
+        if a.start == 'restore':
             if a.mixed:
-                a.limits = fc_mixed_admission(a.profiles, a.boot_jobs, images)
+                a.limits = fc_mixed_admission(a.profiles, a.boot_jobs, images, a.receiver)
             else:
                 a.limits = fc_admission(a.profiles,a.stage,a.boot_jobs,expected=a.expected_bundle,
-                                        template_images=images)
+                                        template_images=images, receiver=a.receiver)
         dram_budget={}
         for i,role in enumerate(physical):
             free_mib=hosts[role].call('dram')
@@ -2005,6 +2079,10 @@ def fc_experiment(argv):
                 dram_budget[role] = min(guest_budget, free_mib - limit['overhead_mib'])
             else:
                 dram_budget[role] = min(free_mib, guest_budget) - limit['overhead_mib']
+        if a.receiver.startswith('pool:'):
+            for vm in stock.values():
+                for side in physical:
+                    call(side,vm,'stock_shells',shape=a.profiles[vm])
         if a.main_bundle:
             from bundle_monitor import BundleMonitor
         if a.expected_bundle and hops:
@@ -2016,7 +2094,7 @@ def fc_experiment(argv):
             monitor.start()
         def boot_owner(vm,source):
             tier = fc_tier(a.profiles[vm], a.memory)
-            if hops and tier == 'pool':
+            if hops and tier == 'pool' and a.receiver == 'standby':
                 dest='B' if source=='A' else 'A'
                 call(dest,vm,'boot',standby=True,shape=a.profiles[vm])
                 if a.start == 'boot':
@@ -2047,7 +2125,7 @@ def fc_experiment(argv):
                 boot_owner(vm,source)
         creation_slots = threading.BoundedSemaphore(a.boot_jobs)
         def warm_pair(vm, source):
-            if hops:
+            if hops and a.receiver == 'standby':
                 dest='B' if source=='A' else 'A'
                 call(dest,vm,'warm',standby=True,shape=a.profiles[vm])
             call(source,vm,'warm',standby=False,shape=a.profiles[vm])
@@ -2103,6 +2181,7 @@ def fc_experiment(argv):
         cpu={p:{k:after[p][k]-before[p][k] for k in ('fc_cpu_s','daemon_cpu_s','host_runner_cpu_s','allocated_core_busy_s')} for p in physical}
         cpu['A']['controller_cpu_s']=controller_cpu
         counters={'copy_bytes':0,'discard_bytes':0,'errors':0}
+        arrivals = {(f"{h['vm']}-{h['dest']}", h['epoch']): h for h in transfers}
         for p in physical:
             intervals=list(last_intervals[p].values())
             for name,detail in receipts[p].get('serial_errors',{}).items():
@@ -2110,13 +2189,35 @@ def fc_experiment(argv):
             for name,events in receipts[p].items():
                 if name in ('engine_bytes','serial_errors','recorded_samples'):
                     continue
-                intervals.extend(e['data']['reply']['stats'] for e in events
-                                 if e['event']=='E2_DAEMON' and e['data']['op']=='unregister')
+                for event in events:
+                    data = event['data']
+                    if event['event'] == 'E2_DAEMON' and data['op'] == 'unregister':
+                        intervals.append(data['reply']['stats'])
+                    elif event['event'] == 'E2_HOST_PHASE' and data['name'] == 'refill_receiver':
+                        hop = arrivals.get((name, data['epoch']))
+                        if hop is not None:
+                            hop['refill_receiver_cpu_ns'] = data['cpu_ns']
+                            hop['receiver_total_cpu_ns'] = hop['prepare_receiver_cpu_ns'] + data['cpu_ns']
+                    elif event['event'] == 'E2_IMPORT' and 'resumed_ns' in data:
+                        hop = arrivals.get((name, data['epoch']))
+                        if hop is not None and 'dest_offset_low_ns' in hop:
+                            elapsed = data['resumed_ns']-hop['decision_ns']
+                            low = elapsed-hop['dest_offset_high_ns']
+                            high = elapsed-hop['dest_offset_low_ns']
+                            hop.update(decision_to_resume_ns=(low+high)//2,
+                                       decision_to_resume_low_ns=low, decision_to_resume_high_ns=high)
             for interval in intervals:
                 for key in counters: counters[key]+=interval[key]
         engine_bytes=sum(receipts[p].get('engine_bytes',{}).get(a.engine,0) for p in physical)
-        final_free={p:hosts[p].call('finish') for p in physical}
-        report=dict(start=a.start,tiering=a.tiering,warm_pool=a.warm_pool,boot_jobs=a.boot_jobs,create_at_arrival=a.create_at_arrival,bundle_plan=a.bundle_plan,memory=a.memory,admitted_vms=a.admitted,skipped_vms=a.skipped,dram_budget_gib=a.dram_budget_gib,
+        final_free, process_events = {}, {}
+        for p in physical:
+            final = hosts[p].call('finish',timeline=True)
+            if isinstance(final, dict):
+                final_free[p] = final['free']
+                process_events[p] = final['process_events']
+            else:
+                final_free[p] = final
+        report=dict(receiver=a.receiver,handoffs=transfers,fc_process_events=process_events,start=a.start,tiering=a.tiering,warm_pool=a.warm_pool,boot_jobs=a.boot_jobs,create_at_arrival=a.create_at_arrival,bundle_plan=a.bundle_plan,memory=a.memory,admitted_vms=a.admitted,skipped_vms=a.skipped,dram_budget_gib=a.dram_budget_gib,
                     dram_overcommit=a.dram_overcommit, pool_overcommit=a.pool_overcommit,
                     method=a.method,stage=a.stage,generation=generation,owners=owner,profiles=a.profiles,admission=a.limits,before=before,after=after,
                     core_seconds=cpu,replay_wall_s=replay_wall_s,pv=counters,engine=a.engine if a.memory=='e2' else None,engine_copy_bytes=engine_bytes,

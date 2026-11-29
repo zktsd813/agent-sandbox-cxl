@@ -545,7 +545,7 @@ def stage(bundle, payload, initrd, manifests):
                 assets.add(p['tb_payload'])
             if not p['rootfs']: continue
             disk=Path(p['image'])
-            if p['kind']=='terminal':
+            if p.get('kind')=='terminal':
                 if not disk.exists():
                     sandbox.IMAGES=disk.parent.parent
                     sandbox.IMAGES.mkdir(exist_ok=True,parents=True)
