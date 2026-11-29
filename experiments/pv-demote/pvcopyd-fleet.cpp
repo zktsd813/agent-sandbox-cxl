@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <sys/epoll.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
@@ -103,9 +104,22 @@ struct Guest {
     std::vector<Region> regions;
     int listener = -1, drain_client = -1;
     bool draining = false;
-    u64 deadline = 0;
+    u64 deadline = 0, drain_cpu = 0;
     std::deque<Stream *> queue;
     Stats stats;
+    std::vector<u64> written;
+    bool have_writes = false;
+
+    void mark_write(u64 offset, size_t bytes) {
+        if (written.empty()) return;
+        size_t first = offset/PVCP_PAGE, end = first+bytes/PVCP_PAGE;
+        while (first < end) {
+            unsigned bit = first%64, count = std::min<size_t>(64-bit,end-first);
+            written[first/64] |= (UINT64_MAX >> (64-count)) << bit;
+            first += count;
+        }
+        have_writes = true;
+    }
     ~Guest() {
         for (unsigned i = 0; i < memory.nmap; ++i) {
             auto &m = memory.maps[i];
@@ -259,6 +273,12 @@ class Server {
         g->id_json = json::serialize(id);
         g->memory.id_json = g->id_json.c_str();
         for (const auto &m : maps) register_map(*g, m.as_object(), c.fds, guests);
+        if (auto sparse = request.if_contains("e2pool"); sparse && sparse->as_bool()) {
+            check(c.fds.size()==1, "sparse VM needs one RAM file");
+            struct stat st{};
+            syscheck(fstat(c.fds[0], &st)==0, "stat sparse RAM");
+            g->written.resize((st.st_size/PVCP_PAGE+63)/64);
+        }
         auto &slow = g->memory.nodes[1];
         slow.mode = TARGET_HEADROOM;
         slow.rule_pages = 8192;
@@ -352,6 +372,7 @@ class Server {
             auto &g = *current->second;
             if (!g.draining || !g.queue.empty()) continue;
             if (std::any_of(streams.begin(),streams.end(),[&](const auto &p){ return &p.second.g == &g; })) continue;
+            auto before = cpu();
             auto result = g.stats.json_stats();
             u64 generation = g.memory.generation;
             auto total = g.stats.copy_total();
@@ -359,20 +380,75 @@ class Server {
             int fd = g.drain_client;
             retired_queue += g.stats.queue; retired_copy_queue += g.stats.copy_queue; retired_wait += g.stats.wait;
             release_listener(g.listener);
+            // A partial DSA request can have modified its destinations even
+            // when PVCP returns an error. Deliver the complete set before ACK.
+            int ledger_error = 0;
+            if (g.have_writes && ioctl(g.memory.maps[0].fd, _IO('E',18), g.written.data()) < 0)
+                ledger_error = errno;
+            auto drain_cpu = g.drain_cpu;
             guests.erase(current); // unmap and close BEFORE making ack writable
-            if (fd >= 0) reply_control(fd, {{"ok",true},{"generation",generation},{"stats",std::move(result)}});
+            if (fd >= 0) {
+                if (ledger_error) reply_control(fd, {{"ok",false},{"error","host write log"},{"errno",ledger_error}});
+                else reply_control(fd, {{"ok",true},{"control_cpu_ns",drain_cpu+cpu()-before},{"generation",generation},{"stats",std::move(result)}});
+            }
         }
+    }
+    // FC offers at most 4 MiB per RPC so guest copies and other stopped
+    // owners can use the shared WQ between slices. The two file windows
+    // map packed lists of DRAM and DAX pages assembled by the mapper.
+    Object copy_homes(int fd, const Object &o, const string &id) {
+        auto start = cpu();
+        const size_t bytes = integer(o,"bytes"), src = integer(o,"src"), dst = integer(o,"dst");
+        check(bytes && bytes <= 2*CHUNK && !((bytes|src|dst)%PVCP_PAGE), "bad home copy window");
+        void *from = mmap(nullptr,bytes,PROT_READ,MAP_SHARED,fd,src);
+        syscheck(from != MAP_FAILED, "mmap home source");
+        void *to = mmap(nullptr,bytes,PROT_READ|PROT_WRITE,MAP_SHARED,fd,dst);
+        if (to == MAP_FAILED) { int e=errno; munmap(from,bytes); errno=e; syscheck(false,"mmap home destination"); }
+        bool hw = false;
+        auto quoted = json::serialize(id);
+        vm memory{};
+        memory.id_json = quoted.c_str();
+        copy_owner owner{&memory,0,0,false,0};
+        if (madvise(from,bytes,MADV_POPULATE_READ)<0 || madvise(to,bytes,MADV_POPULATE_WRITE)<0) {
+            owner.error = errno;
+        } else {
+            // The DSA engine accepts up to 2 MiB per leaf.
+            void *sources[2], *destinations[2];
+            pvcp_entry entries[2]{};
+            copy_owner *owners[2] = {&owner,&owner};
+            unsigned n = 0;
+            for (size_t i=0; i<bytes; i+=CHUNK, ++n) {
+                sources[n] = static_cast<char *>(from)+i;
+                destinations[n] = static_cast<char *>(to)+i;
+                entries[n].len = std::min<size_t>(CHUNK, bytes-i);
+            }
+            u64 wait=0;
+            batch_stats stats{};
+            hw = fleet_copy(sources,destinations,entries,n,&wait,&stats,owners);
+        }
+        munmap(to,bytes);
+        munmap(from,bytes);
+        if (owner.error) { errno=owner.error; syscheck(false,"copy homes"); }
+        return {{"ok",true},{"cpu_ns",cpu()-start},{"dsa",hw && !owner.fallback}};
     }
     void command(int fd, const Object &o) {
         auto &c = controls.at(fd);
         string op = field(o,"op");
+        if (op == "copy_homes") {
+            string id = field(o,"vm");
+            check(!guests.count(id) && c.fds.size()==1, "home copy requires drained VM and one RAM fd");
+            reply_control(fd,copy_homes(c.fds[0],o,id));
+            return;
+        }
         check(op == "register" || c.fds.empty(), "unexpected SCM_RIGHTS");
         if (op == "stats" && !o.contains("vm")) { reply_control(fd,stats()); return; }
         string id = field(o,"vm");
         Object reply{{"ok",true}};
         if (op == "register") {
             check(!stopping, "daemon stopping", "EBUSY");
+            auto before = cpu();
             register_guest(id,o,c);
+            reply["control_cpu_ns"]=cpu()-before;
             reply["generation"] = last_generation;
         } else {
             auto it = guests.find(id);
@@ -382,8 +458,9 @@ class Server {
             else {
                 check(!g.draining,"VM draining","EBUSY");
                 if (op == "unregister") {
+                    auto before = cpu();
                     watch(fd,EPOLL_CTL_DEL,0); c.deferred = true;
-                    begin_drain(g,fd); return;
+                    begin_drain(g,fd); g.drain_cpu = cpu()-before; return;
                 } else if (op == "get") {
                     json::array nodes;
                     const char *modes[] = {"none","set","headroom"};
@@ -591,6 +668,7 @@ class Server {
                         }
                     }
                 }
+                if (!discard) s.g.mark_write(m.offset+gpa-m.gpa, n);
                 part.copies.push_back({source,reinterpret_cast<void *>(dst),n});
                 part.engine_bytes += n;
             }

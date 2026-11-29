@@ -9,6 +9,8 @@ import tempfile
 import threading
 import hashlib
 import array
+from contextlib import redirect_stdout
+import io
 import os
 import socket
 import struct
@@ -29,6 +31,7 @@ class FakeHost:
         self.role=log.stem[-1]
         self.data={}
         self.receipts={}
+        self.checks="--handoff-checks" in " ".join(argv).split()
     def call(self,op,vm=0,role='A',**args):
         if op in ('free','finish'): return 1<<22
         if op=='dram': return 65536
@@ -53,7 +56,7 @@ class FakeHost:
         if op=='bitmap': return {'pages':42}
         if op in ('send','receive'):
             event='E2_EXPORT' if op=='send' else 'E2_IMPORT'
-            self.receipts.setdefault(f'{vm}-{role}',[]).append(dict(event=event,data=dict(epoch=2,ept_root=4096,present_leaves=512)))
+            self.receipts.setdefault(f'{vm}-{role}',[]).append(dict(event=event,data=dict(epoch=2,ept_root=4096,mapping_pages=[512,0,0],present_leaves=512 if self.checks else None)))
             if op=='send': return json.dumps(self.data.pop(vm))
             self.data[vm]=json.loads(args['packet'])
         if op in ('cpu','stats'): return dict(fc_cpu_s=1,daemon_cpu_s=1,host_runner_cpu_s=1,allocated_core_busy_s=1,pvcopy={})
@@ -64,6 +67,123 @@ class FakeHost:
 
 
 class DispatchTest(unittest.TestCase):
+    def test_bundle_cache_rechecks_replaced_file_and_changed_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle=Path(tmp)/'bundle'
+            bundle.mkdir()
+            cache=Path(tmp)/'cache'
+            files=[bundle/'root.ext4',bundle/'firecracker']
+            for f in files: f.write_bytes(f.name.encode())
+            manifest=bundle/'SHA256SUMS'
+            def sign():
+                manifest.write_text(''.join(hashlib.sha256(f.read_bytes()).hexdigest()+'  ./'+f.name+'\n' for f in files))
+            sign()
+            self.assertEqual(e2_host.verify_bundle(bundle,cache)['hashed'],2)
+            self.assertEqual(e2_host.verify_bundle(bundle,cache)['reused'],2)
+            mods=bundle/'modules'
+            mods.mkdir()
+            (mods/'kvm.ko').write_bytes(b'kvm')
+            (mods/'SHA256SUMS').write_text(hashlib.sha256(b'kvm').hexdigest()+'  kvm.ko\n')
+            self.assertEqual(e2_host.verify_bundle(mods,cache)['hashed'],1)
+            self.assertEqual(e2_host.verify_bundle(mods,cache)['reused'],1)
+            image=files[0]
+            st=image.stat()
+            other=bundle/'replacement'
+            other.write_bytes(b'!'*st.st_size)
+            os.utime(other,ns=(st.st_atime_ns,st.st_mtime_ns))
+            other.replace(image)
+            with self.assertRaisesRegex(ValueError,'checksum mismatch'):
+                e2_host.verify_bundle(bundle,cache)
+            sign()
+            self.assertEqual(e2_host.verify_bundle(bundle,cache),dict(files=2,hashed=1,reused=1))
+            manifest.write_text('0'*64+manifest.read_text()[64:])
+            with self.assertRaisesRegex(ValueError,'checksum mismatch'):
+                e2_host.verify_bundle(bundle,cache)
+
+    def test_dram_budget_preserves_manifest_ids_and_uses_only_static_dram(self):
+        seen=[]
+        class DramHost(FakeHost):
+            def __init__(self,argv,log):
+                super().__init__(argv,log)
+                assert '--sparse' not in argv and '/dev/dax' not in ' '.join(argv)
+            def call(self,op,vm=0,role='A',**args):
+                seen.append((op,vm,role,args.get('name')))
+                if op=='boot':
+                    assert not args['standby']
+                    return 'FC_DRAM 6.12.119 nodes=1 srat=0'
+                if op=='seal': return {}
+                if op=='evidence': return dict(engine_bytes=dict(cpu=0,dsa=0),serial_errors={})
+                if op=='finish': return None
+                assert op in ('dram','stats','cpu','serial','disk','proof'),op
+                assert op!='serial' or args['name']=='exec'
+                return super().call(op,vm,role,**args)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(replay,'FCHost',DramHost):
+            root=Path(tmp)
+            (root/'SHA256SUMS').write_text('ab'*32+'  ./root.ext4\n')
+            (root/'root.ext4').touch()
+            profiles=[dict(mib=m,n0=256,rootfs='root.ext4',argv=['sh','-c'],cwd='/testbed') for m in (2048,4096,1024)*2]
+            cmds=[dict(vm=i,index=0,heavy=True,gap_s=0,command='true',expected_rc=0) for i in range(6)]
+            trace=root/'main.json'
+            trace.write_text(json.dumps(dict(format='fc-e2-swe-v1',vms=profiles,commands=cmds)))
+            args=['--stage','two-host','--bundle',tmp,'--out',tmp,'--peer-bundle',tmp,'--peer-out',tmp,
+                  '--memory','dram','--trace',str(trace),'--idle-seconds','0']
+            self.assertEqual(replay.fc_options(args).admitted,list(range(6)))
+            self.assertEqual(replay.fc_options(args+['--dram-budget-gib','0']).admitted,[])
+            args+=['--dram-budget-gib','3']
+            replay.fc_experiment(args)
+            result=json.loads((root/'results.json').read_text())
+            self.assertEqual((result['memory'],result['policy'],result['admitted_vms']),('dram','static',[0,2,3,5]))
+            self.assertEqual({vm:v['host'] for vm,v in result['skipped_vms'].items()},{'1':'A','4':'B'})
+            self.assertEqual([(vm,host) for op,vm,host,_ in seen if op=='boot'],[(0,'A'),(2,'A'),(3,'B'),(5,'B')])
+            events=[json.loads(l) for l in (root/'events.jsonl').read_text().splitlines()]
+            self.assertEqual({r['vm'] for r in events if r['event']=='command'},{0,2,3,5})
+            self.assertEqual(events[-1]['hops'],0)
+            self.assertEqual([v['guest_mib'] for v in result['admission']],[3072,3072])
+            self.assertEqual(result['coverage']['disk_checked_vms'],[0,2,3,5])
+            self.assertEqual(result['coverage']['engine_copy_bytes'],0)
+            with self.assertRaises(SystemExit): replay.fc_options(args+['--policy','alternate'])
+            with self.assertRaises(SystemExit): replay.fc_options(args+['--handoff-checksums'])
+
+    def test_phase_table_keeps_local_clock_domains_and_charges_daemon_once(self):
+        path=ROOT/'harness/trace-replay/policy_compare.py'
+        spec=importlib.util.spec_from_file_location('phase_report',path)
+        report=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(report)
+        ms=1000000
+        def event(kind,**data): return dict(event=kind,data=dict(epoch=2,**data))
+        def rpc(side,name,start,end,cpu):
+            return event('E2_HOST_PHASE',side=side,name=name,start_ns=start*ms,end_ns=end*ms,
+                         wall_ns=(end-start)*ms,cpu_ns=cpu*ms)
+        src=[rpc('source','export',100,110,4),
+             event('E2_PHASES',side='source',operation='export',stages=[['finish_daemon',3*ms,3*ms,2*ms]]),
+             event('E2_EXPORT',pause_request_ns=102*ms,paused_ns=103*ms)]
+        interrupted=rpc('source','incomplete_handoff',101,105,4)
+        interrupted['data']['epoch']=3
+        src.append(interrupted)
+        dst=[rpc('dest','import',900,920,6),event('E2_IMPORT',resume_request_ns=915*ms,resumed_ns=917*ms),
+             rpc('dest','verification',930,935,4),rpc('dest','verification',950,960,2)]
+        run=dict(res=dict(receipts={'A':{'7-A':src},'B':{'7-B':dst}}),
+                 hand=[dict(vm=7,epoch=2,stop_envelope_ns=36*ms,rpc_ns=33*ms,rpc_controller_cpu_ns=ms)])
+        buf=io.StringIO()
+        with redirect_stdout(buf): report.phase_table(run)
+        text=buf.getvalue()
+        self.assertNotIn('incomplete_handoff',text)
+        self.assertIn('median [25.000, 31.000]',text)
+        self.assertIn('median 0.013000, sum 0.013000',text)
+        self.assertRegex(text,r'verification\s+1\s+15.000\s+15.000\s+0.006000')
+
+    def test_fc_runtime_keeps_the_last_sample_from_an_exited_thread(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths=[Path(tmp)/str(i) for i in range(2)]
+            worker=object.__new__(e2_host.Worker)
+            worker.schedstat=dict.fromkeys(paths,0)
+            for p in paths: p.write_text('50 0 1')
+            self.assertEqual(worker.scheduled_cpu_ns(),100)
+            paths[0].unlink()
+            paths[1].write_text('65 0 2')
+            self.assertEqual(worker.scheduled_cpu_ns(),115)
+
     def test_live_load_and_both_capacity_checks(self):
         args=({'A':2,'B':0},{'A':100,'B':90},{'A':0,'B':0},80)
         self.assertEqual(replay.fc_place('A',True,*args),'B')
@@ -149,7 +269,10 @@ sys.stdin.read()
             self.assertGreater(heavy['decision_cpu_ns'],0)
             self.assertEqual([(x['command'],x['host']) for x in events if x['event']=='command' and x['vm']==1],
                              [('move','B'),('next','B')])
-            self.assertEqual(json.loads((d/'results.json').read_text())['owners']['1'],'B')
+            result=json.loads((d/'results.json').read_text())
+            self.assertEqual(result['owners']['1'],'B')
+            self.assertFalse(result['handoff_checks'] or result['handoff_checksums'])
+            self.assertEqual(next(e['verification_ns'] for e in events if e['event']=='handoff'),0)
 
 
     def test_arrivals_during_handoff_count_only_commands(self):

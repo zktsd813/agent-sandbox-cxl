@@ -367,6 +367,19 @@ static void test_dsa_population_gate(void)
 
 int main(void)
 {
+    /* Alignment of a partial DSA completion need not match a cache line. */
+    unsigned char input[192], output[192];
+    for (unsigned i=0; i<sizeof(input); i++) input[i]=(unsigned char)(i+1);
+    for (unsigned off=0; off<64; off++) {
+        memset(output,0x5a,sizeof(output));
+        nt_copy(input+7,output+off,97);
+        _mm_sfence();
+        assert(!memcmp(input+7,output+off,97) && output[off+97]==0x5a);
+        nt_copy(NULL,output+off,3);
+        _mm_sfence();
+        assert(!output[off] && !output[off+1] && !output[off+2] && output[off+3]==input[10]);
+    }
+
     work.src = calloc(max_entries, sizeof(*work.src));
     work.dst = calloc(max_entries, sizeof(*work.dst));
     work.ranges = calloc(max_entries, sizeof(*work.ranges));

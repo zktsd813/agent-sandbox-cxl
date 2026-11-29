@@ -90,23 +90,25 @@ module_dir() {
 precheck() {
     local b=$1 stage=$2 vms=$5 capacity=$6 m p
     local dram=${11} free_mib mods
-    mods=$(module_dir "$b")
     free_mib=$(awk '/MemFree:|Inactive\(file\):/ {kb+=$4} END {print int(kb/1024)}' /sys/devices/system/node/node0/meminfo)
     ((free_mib>=dram)) || { echo "node0 free ${free_mib} MiB, need $dram MiB" >&2; return 1; }
-    (cd "$b" && sha256sum --strict -c SHA256SUMS >&2)
+    python3 -B "$b/e2_host.py" verify-bundle "$b" >&2
     (cd "$b" && awk '$2 !~ /^.\/modules\// {print}' SHA256SUMS | sort -k2)
     command -v setpriv >/dev/null
     if [[ $4 = B ]]; then
         [[ $(hostname -s) = bud04 || " $(hostname -I) " = *" 143.248.188.22 "* ]]
     fi
+    # DRAM workers boot the installed KVM on each host.
+    if ((capacity==0)); then test -c /dev/kvm; return; fi
+    mods=$(module_dir "$b")
     if [[ -s $mods/wide-kvm.srcversion ]]; then
         test "$(modinfo -F srcversion "$mods/kvm.ko")" = "$(cat "$mods/wide-kvm.srcversion")"
     else
         [[ -z ${14:-} ]]
-        test "$(modinfo -F srcversion "$mods/kvm.ko")" = 047DCEE263C776938CA260A
+        test "$(modinfo -F srcversion "$mods/kvm.ko")" = CAF2F60C68ABB362F48F5B9
     fi
     test "$(modinfo -F srcversion "$mods/kvm-intel.ko")" = 390AC658FAB3461BDC5A951
-    (cd "$mods" && sha256sum --strict -c SHA256SUMS >&2)
+    python3 -B "$b/e2_host.py" verify-bundle "$mods" >&2
     if [[ $stage != scrub ]]; then
         for m in kvm kvm_intel; do
             p="$mods/${m/_/-}.ko"
@@ -180,8 +182,9 @@ CEDT
 setup() {
     local state=$1 b=$2 stage=$3 role=$4 capacity=$6 m p base bytes pages first count
     local mods engine=$8 scrub_engine=$9
-    mods=$(module_dir "$b")
     mkdir -p "$state"
+    if ((capacity==0)); then return; fi
+    mods=$(module_dir "$b")
     if [[ $stage != scrub ]]; then
         for m in kvm kvm_intel; do
             cat /sys/module/$m/srcversion > "$state/$m.stock"
@@ -370,7 +373,7 @@ if [[ $stage == restore-lanes ]]; then
     roles=()
     exit 0
 fi
-if ((peer_locked)); then
+if ((peer_locked && pool_mib)); then
     # Both snapshots (and every offline/busy check) precede the first write.
     a_lanes=$(lane_action A snapshot)
     b_lanes=$(lane_action B snapshot)
@@ -417,7 +420,7 @@ PEER_IDLE
 fi
 for role in "${roles[@]}"; do on_host "$role" precheck >"$root/geometry-$role"; done
 if [[ $stage = two-host ]]; then cmp "$root/geometry-A" "$root/geometry-B"; fi
-if [[ $stage != guest && $stage != merge ]]; then
+if ((pool_mib)) && [[ $stage != guest && $stage != merge ]]; then
     for role in A B; do on_host "$role" maintain invalidate >"$root/invalidate-$role.log"; done
     if [[ $stage = two-host ]]; then
         on_host A maintain peer-write >"$root/canary-write.log"

@@ -1309,6 +1309,8 @@ def fc_options(argv):
     p.add_argument('--mib',type=int,default=512)
     p.add_argument('--n0',type=int)
     p.add_argument('--pool-mib',type=int)
+    p.add_argument('--memory',choices=('e2','dram'),default='e2')
+    p.add_argument('--dram-budget-gib',type=float,help='Maximum guest RAM per host in DRAM mode')
     p.add_argument('--idle-seconds',type=float,default=5)
     p.add_argument('--io-engine',choices=('Async','Sync'),default='Async')
     p.add_argument('--method',type=int,choices=(1,2))
@@ -1317,7 +1319,7 @@ def fc_options(argv):
         p.add_argument('--'+name,action='store_true')
     p.add_argument('--trace',type=Path)
     p.add_argument('--command-timeout',type=int,default=300,help='Seconds allowed for one guest command and its demote')
-    p.add_argument('--policy',choices=('least-active','static','overload','alternate'),default='least-active',
+    p.add_argument('--policy',choices=('least-active','static','overload','alternate'),default=None,
                    help='two-host placement at heavy commands: least-active = host with fewer running commands; '
                         'overload = move only if running heavy vCPUs exceed --host-cores and the peer has room; '
                         'static = never; alternate = force a hand-off at each heavy command (stress)')
@@ -1327,13 +1329,18 @@ def fc_options(argv):
     p.add_argument('--allow-diverged',action='store_true',
                    help='record a command whose exit code differs from the trace and continue (demote failures stay fatal)')
     p.add_argument('--keep-going',action='store_true',help='finish the other VMs and report every failed VM')
-    p.add_argument('--no-handoff-checks',action='store_true',
-                   help='skip intermediate guest token/hash, disk and paused proof; keep baseline and final checks')
+    p.add_argument('--handoff-checks',action=argparse.BooleanOptionalAction,default=False,
+                   help='run intermediate guest, disk and paused EPT proofs on each hand-off')
     p.add_argument('--handoff-checksums',action='store_true',
                    help='diagnostic run: compare stopped source DRAM and both hosts’ CXL homes before resume')
     p.add_argument('--rootfs',help='ext4 filename in each bundle, e.g. swe-{vm}.raw')
     p.add_argument('--describe',action='store_true')
     a = p.parse_args(argv)
+    a.policy = a.policy or ('static' if a.memory=='dram' else 'least-active')
+    if a.memory=='dram' and (a.stage!='two-host' or a.policy!='static' or a.handoff_checksums or a.handoff_checks):
+        p.error('DRAM requires a static two-host run')
+    if a.dram_budget_gib is not None and (a.memory!='dram' or not math.isfinite(a.dram_budget_gib) or a.dram_budget_gib<0):
+        p.error('DRAM budget must be a finite nonnegative number in DRAM mode')
     if a.stage in ('merge','guest'):
         a.engine = 'cpu'  # DRAM smoke runs without a WQ.
     if a.n0 is None:
@@ -1383,7 +1390,7 @@ def fc_options(argv):
     for v in a.profiles:
         mib,n0 = v['mib'],v['n0']
         legacy=a.stage=='merge' and n0==0
-        if (not legacy and not 4<=n0<mib) or not 128<=mib<=16384 or (mib|n0)%2 or mib-n0<128:
+        if not 128<=mib<=16384 or mib%2 or (a.memory=='e2' and ((not legacy and not 4<=n0<mib) or n0%2 or mib-n0<128)):
             p.error('guest needs aligned NUMA regions with >=128 MiB on node 1, <=16 GiB total')
         if a.main_bundle and (v.get('owner') not in ('A','B') or type(v.get('vcpus'))!=int or not 1<=v['vcpus']<=8
                               or not math.isfinite(v['start_s']) or v['start_s']<0):
@@ -1391,13 +1398,32 @@ def fc_options(argv):
         recorded = a.main_bundle and v['kind'] in ('desktop','browser','android')
         if a.swe and ((not v.get('rootfs') and not recorded) or not v.get('argv') or not Path(v['cwd']).is_absolute()):
             p.error('SWE session requires an ext4 image, cwd and interpreter')
-    images={v['rootfs'] for v in a.profiles if v.get('rootfs')}
+    split=(a.vms+1)//2
+    a.skipped={}
+    a.admitted=[]
+    guest_mib=[0,0]
+    counts=[0,0]
+    for vm,profile in enumerate(a.profiles):
+        side='AB'.index(profile.get('owner','B' if vm>=split else 'A'))
+        if a.dram_budget_gib is not None and guest_mib[side]+profile['mib'] > a.dram_budget_gib*1024:
+            a.skipped[vm]=dict(host='AB'[side],mib=profile['mib'],admitted_mib=guest_mib[side],reason='dram_budget')
+        else:
+            a.admitted.append(vm)
+            guest_mib[side]+=profile['mib']
+            counts[side]+=1
+    images={a.profiles[v]['rootfs'] for v in a.admitted if a.profiles[v].get('rootfs')}
     if images:
         files={line.split(maxsplit=1)[1].removeprefix('./') for line in (a.bundle/'SHA256SUMS').read_text().splitlines()}
         for name in images:
             if Path(name).name != name or name not in files or not (a.bundle/name).is_file():
                 p.error(f'rootfs missing from verified bundle: {name}')
     a.commands=fc_trace(data['commands'] if a.swe else data,a.vms,a.swe)
+    if a.memory=='dram':
+        a.limits=[dict(pool_mib=0,dram_mib=mib+64*n,guest_mib=mib,overhead_mib=64*n) for mib,n in zip(guest_mib,counts)]
+        if a.main_bundle and (a.skipped or any(l['dram_mib']>plan['dram_mib_per_host'] for l in a.limits)):
+            p.error('DRAM budget differs from the complete mixed fleet')
+        a.pool_mib=a.pool_need_mib=0
+        return a
     a.limits=fc_admission(a.profiles,a.stage,a.boot_jobs)
     if a.main_bundle and plan['memory']=='e2':
         if a.pool_mib not in (None,plan['data_mib']): p.error('pool size differs from the planned data lanes')
@@ -1431,9 +1457,9 @@ def fc_experiment(argv):
     a.out.mkdir(parents=True,exist_ok=True)
     generation = time.time_ns()
     physical = ['A','B'] if a.stage=='two-host' else ['A']
-    hops = a.stage in ('method1','method2','two-host')
+    hops = a.memory=='e2' and a.stage in ('method1','method2','two-host')
     owner = {i:a.profiles[i].get('owner','B' if len(physical)==2 and i >= (a.vms+1)//2 else 'A')
-             for i in range(a.vms)}
+             for i in a.admitted}
     hashes = {}
     disk_hashes = {}
     final_disks = set()
@@ -1470,17 +1496,21 @@ def fc_experiment(argv):
             vm_error(vm,phase,err)
 
     def command(role,vm,cmd,rc=0):
+        if a.memory=='dram':
+            actual=call(role,vm,'serial',name='exec',command=cmd,command_timeout=a.command_timeout)
+            if actual!=rc: raise RuntimeError(f'vm {vm} command returned {actual}, expected {rc}')
+            return
         result = call(role,vm,'serial',name='run',command=cmd,command_timeout=a.command_timeout)
         actual=result['rc']
         record('demote',vm=vm,host=role,cause='command',**result['demote'])
         if actual != rc:
             raise RuntimeError(f'vm {vm} command returned {actual}, expected {rc}')
         return result['demote']
-    def disk_check(role, vm, phase):
+    def disk_check(role, vm, phase, **timing):
         if not a.profiles[vm].get('rootfs'):
             return
         expected=disk_hashes.get(vm,'baseline')
-        row=call(role,vm,'disk',expected=expected,command_timeout=a.command_timeout)
+        row=call(role,vm,'disk',expected=expected,command_timeout=a.command_timeout,**timing)
         record('disk_check',host=role,vm=vm,phase=phase,**{k:v for k,v in row.items() if k!='event'})
         digest=row['content_sha256']+':'+row['metadata_sha256']
         if (not row['files'] or not row['equal'] or not row['first_ok'] or row['ext4_errors']
@@ -1490,77 +1520,92 @@ def fc_experiment(argv):
         if phase=='final':
             final_disks.add(vm)
 
-    def verify_local(role, vm):
-        call(role,vm,'pause')
-        call(role,vm,'action',name='MemoryTier')
-        call(role,vm,'resume')
+    def verify_local(role, vm, **timing):
+        call(role,vm,'pause',**timing)
+        call(role,vm,'action',name='MemoryTier',**timing)
+        call(role,vm,'resume',**timing)
 
+    epochs = {}
     def handoff(vm,source,dest,claimed=False):
+        epoch = epochs[vm] = epochs.get(vm,1)+1
+        def timed(role, name):
+            return dict(handoff_phase=(epoch,'source' if role==source else 'dest',name))
         start = time.monotonic_ns()
         if not claimed and not call(source,vm,'reserve'):
             raise RuntimeError(f'vm {vm} has insufficient node 0 staging capacity')
-        fence=call(source,vm,'serial',name='demote',command_timeout=a.command_timeout)
+        fence=call(source,vm,'serial',name='demote',command_timeout=a.command_timeout,**timed(source,'demote_all'))
         record('demote',vm=vm,host=source,cause='handoff',**fence['demote'])
         if fence['rc'] != 0:
             raise RuntimeError('guest demote_all failed')
-        call(source,vm,'action',name='EptAdoptClean')
-        bitmap = call(source,vm,'bitmap')
-        call(source,vm,'action',name='EptAdoptClean')
+        call(source,vm,'action',name='EptAdoptClean',**timed(source,'arm'))
+        bitmap = call(source,vm,'bitmap',**timed(source,'bitmap'))
+        call(source,vm,'action',name='EptAdoptClean',**timed(source,'precopy'))
         if a.handoff_checksums:
-            call(source,vm,'audit_source')
+            call(source,vm,'audit_source',**timed(source,'verification'))
         transfer = time.monotonic_ns()
         owner[vm] = None  # After export starts an RPC failure leaves ownership uncertain.
+        send_cpu=time.thread_time_ns()
+        send_start=time.monotonic_ns()
         try:
-            packet = call(source,vm,'send')
+            packet = call(source,vm,'send',**timed(source,'export'))
         finally:
+            send_ns=time.monotonic_ns()-send_start
+            rpc_cpu=time.thread_time_ns()-send_cpu
             if a.handoff_checksums:
-                audit=call(source,vm,'audit_read')
-                record('handoff_checksum',phase='export',vm=vm,host=source,gen=bitmap.get('gen'),**audit)
+                audit=call(source,vm,'audit_read',**timed(source,'verification'))
+                record('handoff_checksum',phase='export',vm=vm,epoch=epoch,host=source,gen=bitmap.get('gen'),**audit)
         if a.handoff_checksums:
-            call(dest,vm,'audit_expect',hashes=[audit['home_node0'],audit['home_node1']])
+            call(dest,vm,'audit_expect',hashes=[audit['home_node0'],audit['home_node1']],**timed(dest,'verification'))
+        receive_cpu=time.thread_time_ns()
+        receive_start=time.monotonic_ns()
         try:
-            call(dest,vm,'receive',packet=packet)
+            call(dest,vm,'receive',packet=packet,**timed(dest,'import'))
+            receive_end=time.monotonic_ns()
+            receive_ns=receive_end-receive_start
+            rpc_cpu+=time.thread_time_ns()-receive_cpu
             owner[vm] = dest
         finally:
             if a.handoff_checksums:
-                record('handoff_checksum',phase='import',vm=vm,host=dest,gen=bitmap.get('gen'),
-                       **call(dest,vm,'audit_read'))
+                record('handoff_checksum',phase='import',vm=vm,epoch=epoch,host=dest,gen=bitmap.get('gen'),
+                       **call(dest,vm,'audit_read',**timed(dest,'verification')))
         transport_ns = time.monotonic_ns()-transfer
         elapsed = time.monotonic_ns()-start
         check_start=time.monotonic_ns()
-        if not a.no_handoff_checks and call(dest,vm,'proof') != hashes[vm]:
+        if a.handoff_checks and call(dest,vm,'proof',**timed(dest,'verification')) != hashes[vm]:
             raise RuntimeError(f'vm {vm} hash after {source} to {dest} changed')
         settle_start=time.monotonic_ns()
-        call(dest,vm,'settle')
-        settle_ns=time.monotonic_ns()-settle_start
-        if not a.no_handoff_checks:
-            disk_check(dest,vm,'handoff')
-            verify_local(dest,vm)
-        check_ns=time.monotonic_ns()-check_start-settle_ns if not a.no_handoff_checks else 0
+        if a.handoff_checks: call(dest,vm,'settle',**timed(dest,'verification_wait'))
+        settle_ns=time.monotonic_ns()-settle_start if a.handoff_checks else 0
+        if a.handoff_checks:
+            disk_check(dest,vm,'handoff',**timed(dest,'verification'))
+            verify_local(dest,vm,**timed(dest,'verification'))
+        check_ns=time.monotonic_ns()-check_start-settle_ns if a.handoff_checks else 0
         if not a.trace:
             copy=command(dest,vm,'rm -f /tmp/e2-hop && dd if=/dev/zero of=/tmp/e2-hop bs=1M count=8')
             if not copy['host_wall_ns'] or copy['migrated']<=copy['fallback_pages']:
                 raise RuntimeError(f'vm {vm} has no acknowledged PV COPY after import')
-        record('handoff',vm=vm,source=source,dest=dest,bitmap=bitmap,wall_ns=elapsed,export_to_import_ns=transport_ns,
+        record('handoff',vm=vm,source=source,dest=dest,bitmap=bitmap,epoch=epoch,stop_envelope_ns=receive_end-send_start,rpc_controller_cpu_ns=rpc_cpu,rpc_ns=send_ns+receive_ns,wall_ns=elapsed,export_to_import_ns=transport_ns,
                settle_wait_ns=settle_ns,verification_ns=check_ns,ready_ns=time.monotonic_ns()-start,
                checksums=a.handoff_checksums)
 
     try:
+        for vm,reason in a.skipped.items(): record('not_admitted',vm=vm,**reason)
         for role in physical:
             bundle = a.bundle.resolve() if role=='A' else a.peer_bundle
             out = (a.out if role=='A' else a.peer_out) / ('agent-'+role)
             argv = ['env', 'E2_CPUS='+os.environ.get('E2_CPUS',''), 'python3','-B',bundle/'e2_cpus.py',
                     'python3','-B',bundle/'e2_host.py','--bundle',bundle,'--out',out,
                     '--method',a.method,'--generation',generation,'--capacity',a.pool_mib<<20,
-                    '--vms',a.vms,'--io-engine',a.io_engine,'--engine',a.engine]
-            if a.stage not in ('merge','guest'):
+                    '--vms',a.vms,'--io-engine',a.io_engine,'--engine',a.engine,'--memory',a.memory]
+            if a.memory=='e2' and a.stage not in ('merge','guest'):
                 argv.append('--sparse')
-            for flag in ('noscan','batch_promotion','remote_memmap','tuned'):
+            for flag in ('noscan','batch_promotion','remote_memmap','tuned','handoff_checks'):
                 if getattr(a, flag): argv.append('--'+flag.replace('_','-'))
-            prefix='E2_PEER_' if role=='B' else 'E2_'
-            data=os.environ.get(prefix+'DATA_DEVICES',os.environ.get('E2_DATA_DEVICES','dax62.0')).split(',')
-            meta=os.environ.get(prefix+'EPT_DEVICES',os.environ.get('E2_EPT_DEVICES','dax63.0')).split(',')
-            argv.extend(['--data','/dev/'+data[0],'--ept',','.join('/dev/'+name for name in meta)])
+            if a.memory=='e2':
+                prefix='E2_PEER_' if role=='B' else 'E2_'
+                data=os.environ.get(prefix+'DATA_DEVICES',os.environ.get('E2_DATA_DEVICES','dax62.0')).split(',')
+                meta=os.environ.get(prefix+'EPT_DEVICES',os.environ.get('E2_EPT_DEVICES','dax63.0')).split(',')
+                argv.extend(['--data','/dev/'+data[0],'--ept',','.join('/dev/'+name for name in meta)])
             argv = list(map(str,argv))
             if role=='B':
                 argv=['runuser','-u','ijkim','--','ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=10','bud04',
@@ -1575,7 +1620,7 @@ def fc_experiment(argv):
             record('pass',vm_count=1,hops=0,guest=ready)
             print(ready)
             return
-        initial_free = {p:hosts[p].call('free') for p in physical} if a.stage!='guest' else {}
+        initial_free = {p:hosts[p].call('free') for p in physical} if a.stage!='guest' and a.memory=='e2' else {}
         if a.stage=='pool':
             record('reuse',**host('A').call('pool'))
         dram_budget={}
@@ -1597,9 +1642,10 @@ def fc_experiment(argv):
             ready=call(source,vm,'boot',standby=False,shape=a.profiles[vm])
             vcpus=a.profiles[vm].get('vcpus',2)
             cpulist='0' if vcpus==1 else f'0-{vcpus-1}'
-            if ready!=f'E2_READY 6.12.119 {cpulist}':
+            expected='FC_DRAM 6.12.119 nodes=1 srat=0' if a.memory=='dram' else f'E2_READY 6.12.119 {cpulist}'
+            if ready!=expected:
                 raise RuntimeError(f'unexpected guest {ready}')
-            zones=call(source,vm,'zones')
+            zones=call(source,vm,'zones') if a.memory=='e2' else dict(nodes=1,cxl=0)
             profile=None
             if hops:
                 profile=call(source,vm,'profile')
@@ -1638,6 +1684,7 @@ def fc_experiment(argv):
             } for p in physical},sync_requests={p:idle_after[p]['sync_requests']-idle_before[p]['sync_requests']
                 for p in physical if 'sync_requests' in idle_before[p]})
         before={p:hosts[p].call('stats') for p in physical}
+        replay_start=time.monotonic()
         controller_cpu=time.process_time()
         if a.stage in ('method1','method2'):
             for vm in owner:
@@ -1757,15 +1804,18 @@ def fc_experiment(argv):
             record('command',vm=vm,host=dest,command=row['command'],index=row.get('index'),
                    session_id=spec.get('id'),source=row.get('source'),source_index=row.get('source_index'),
                    finished_s=ended,exec_s=ended-exec_start,rc=rc,expected_rc=row.get('expected_rc',0))
-            fence=call(dest,vm,'serial',name='demote',command_timeout=a.command_timeout)
-            record('demote',vm=vm,host=dest,cause='command',**fence['demote'])
+            demote_rc=0
+            if a.memory=='e2':
+                fence=call(dest,vm,'serial',name='demote',command_timeout=a.command_timeout)
+                record('demote',vm=vm,host=dest,cause='command',**fence['demote'])
+                demote_rc=fence['rc']
             expected=row.get('expected_rc',0)
             if (spec.get('kind') in ('desktop','browser','android') and rc) or (spec.get('kind')=='terminal' and rc==254):
                 raise RuntimeError(f'vm {vm} guest replay helper failed, rc={rc}')
-            if a.allow_diverged and not fence['rc'] and expected is not None and rc!=expected:
+            if a.allow_diverged and not demote_rc and expected is not None and rc!=expected:
                 record('diverged',vm=vm,index=row.get('index'),rc=rc,expected_rc=expected)
-            elif fence['rc'] or (expected is not None and rc!=expected):
-                raise RuntimeError(f'vm {vm} command rc {rc}, expected {expected}, demote rc {fence["rc"]}')
+            elif demote_rc or (expected is not None and rc!=expected):
+                raise RuntimeError(f'vm {vm} command rc {rc}, expected {expected}, demote rc {demote_rc}')
 
         # Absolute arrivals remain independent. SWE gaps start at the preceding
         # command exit while demotion may still be running on the same guest.
@@ -1777,7 +1827,7 @@ def fc_experiment(argv):
             heapq.heappush(timed,(due,serial_number,row))
             serial_number+=1
         for row in trace:
-            if row['vm'] in failures:
+            if row['vm'] not in owner or row['vm'] in failures:
                 continue
             if a.swe:
                 waiting[row['vm']].append(row)
@@ -1829,6 +1879,9 @@ def fc_experiment(argv):
                         timed=[job for job in timed if job[2]['vm']!=vm]
                         heapq.heapify(timed)
         if monitor: monitor.finish()
+        replay_wall_s=time.monotonic()-replay_start
+        after={p:hosts[p].call('stats') for p in physical}
+        controller_cpu=time.process_time()-controller_cpu
         for vm,p in owner.items():
             if vm not in failures:
                 with vm_step(vm,'final'):
@@ -1836,10 +1889,9 @@ def fc_experiment(argv):
                         raise RuntimeError(f'vm {vm} final state changed')
                     disk_check(p,vm,'final')
                     if hops:
+                        if vm in epochs: call(p,vm,'settle')
                         verify_local(p,vm)
                     record('vm_complete',vm=vm,host=p)
-        after={p:hosts[p].call('stats') for p in physical}
-        controller_cpu=time.process_time()-controller_cpu
         last_intervals={p:hosts[p].call('seal') for p in physical}
         receipts={p:hosts[p].call('evidence') for p in physical}
         cpu={p:{k:after[p][k]-before[p][k] for k in ('fc_cpu_s','daemon_cpu_s','host_runner_cpu_s','allocated_core_busy_s')} for p in physical}
@@ -1859,9 +1911,12 @@ def fc_experiment(argv):
                         d=e['data']
                         key=(name.split('-')[0], d['epoch'])
                         roots=exports if e['event']=='E2_EXPORT' else imports
-                        if key in roots or not d['ept_root'] or not d['present_leaves']:
+                        leaves=d.get('present_leaves')
+                        mapping_pages=d.get('mapping_pages',[])
+                        if (key in roots or not d['ept_root'] or not (leaves or any(mapping_pages))
+                            or (a.handoff_checks and not leaves)):
                             vm_error(int(key[0]),'EPT',RuntimeError('duplicate epoch or empty shared EPT proof'))
-                        roots[key]=(d['ept_root'],d['present_leaves'])
+                        roots[key]=(d['ept_root'],mapping_pages,leaves)
                 intervals.extend(e['data']['reply']['stats'] for e in events
                                  if e['event']=='E2_DAEMON' and e['data']['op']=='unregister')
             for interval in intervals:
@@ -1889,29 +1944,30 @@ def fc_experiment(argv):
                 local_proofs[vm]=checks[-1]['present']
         engine_bytes=sum(receipts[p].get('engine_bytes',{}).get(a.engine,0) for p in physical)
         coverage=dict(shared_roots=len(exports),present_node0_leaves=local_proofs,
-                      disk_checked_vms=sorted(final_disks),engine=a.engine,engine_copy_bytes=engine_bytes)
+                      disk_checked_vms=sorted(final_disks),engine=a.engine if a.memory=='e2' else None,engine_copy_bytes=engine_bytes)
         final_free={p:hosts[p].call('finish') for p in physical}
-        report=dict(bundle_plan=a.bundle_plan,method=a.method,stage=a.stage,generation=generation,owners=owner,profiles=a.profiles,admission=a.limits,before=before,after=after,
-                    core_seconds=cpu,pv=counters,coverage=coverage,receipts=receipts,initial_free=initial_free,final_free=final_free,
+        report=dict(bundle_plan=a.bundle_plan,memory=a.memory,admitted_vms=a.admitted,skipped_vms=a.skipped,dram_budget_gib=a.dram_budget_gib,
+                    method=a.method,stage=a.stage,generation=generation,owners=owner,profiles=a.profiles,admission=a.limits,before=before,after=after,
+                    core_seconds=cpu,replay_wall_s=replay_wall_s,pv=counters,coverage=coverage,receipts=receipts,initial_free=initial_free,final_free=final_free,
                     failed_vms=sorted(failures),vm_errors=failures,policy=a.policy,keep_going=a.keep_going,
-                    handoff_checks=not a.no_handoff_checks,handoff_checksums=a.handoff_checksums)
+                    handoff_checks=a.handoff_checks,handoff_checksums=a.handoff_checksums)
         (a.out/'results.json').write_text(json.dumps(report,indent=2)+'\n')
         if initial_free and sum(initial_free.values())!=sum(final_free.values()):
             raise RuntimeError('shared pool failed conservation across all VMs and hosts')
-        if counters['errors'] or (not a.trace and (not counters['copy_bytes'] or not counters['discard_bytes'])):
+        if counters['errors'] or (a.memory=='e2' and not a.trace and (not counters['copy_bytes'] or not counters['discard_bytes'])):
             raise RuntimeError(f'PV COPY/DISCARD evidence failed {counters}')
         if len(exports)!=hop_count or imports!=exports:
             raise RuntimeError('EPT root/epoch receipts differ from acknowledged hand-offs')
         if counters['copy_bytes']!=engine_bytes:
             raise RuntimeError('successful COPY bytes differ from the selected engine log')
-        if not a.trace and a.stage!='guest' and a.engine=='dsa' and any(not receipts[h]['engine_bytes']['dsa'] for h in physical):
+        if a.memory=='e2' and not a.trace and a.stage!='guest' and a.engine=='dsa' and any(not receipts[h]['engine_bytes']['dsa'] for h in physical):
             raise RuntimeError('no successful DSA COPY on a participating host')
-        if a.stage=='two-host' and a.vms>=4 and not a.trace and not hop_count:
+        if hops and a.policy!='static' and a.stage=='two-host' and a.vms>=4 and not a.trace and not hop_count:
             raise RuntimeError('builtin trace did not exercise cross-host placement')
         if failures:
             raise RuntimeError(f'failed VMs {sorted(failures)}; see results.json vm_errors')
-        record('pass',vm_count=a.vms,hops=hop_count,pv=counters,core_seconds=cpu)
-        print(f'{a.stage} PASS, {a.vms} VMs, {hop_count} hand-offs, {a.out}/results.json')
+        record('pass',vm_count=len(owner),hops=hop_count,pv=counters,core_seconds=cpu)
+        print(f'{a.stage} {a.memory} PASS, {len(owner)}/{a.vms} VMs, {hop_count} hand-offs, {a.out}/results.json')
     except BaseException as error:
         record('failed',error=str(error),failed_vms=sorted(failures))
         raise
