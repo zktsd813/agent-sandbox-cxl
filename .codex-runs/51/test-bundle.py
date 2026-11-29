@@ -134,14 +134,16 @@ class BundleTest(unittest.TestCase):
             for k,(memory,policy) in enumerate([('dram','static'),('e2','static'),('e2','overload')]):
                 d=root/str(k); d.mkdir()
                 profiles=[dict(id='s',kind='coding',rootfs='disk')]
-                plan=dict(memory=memory,data_mib=0 if k==0 else 61440,dram_mib_per_host=10000,seed=51,manifest_sha256=memory)
+                plan=dict(memory=memory,data_mib=0 if k==0 else 61440,dram_mib_per_host=10000,seed=51,library_sha256='lib',host_cores=32,manifest_sha256=memory)
                 (d/'results.json').write_text(json.dumps(dict(bundle_plan=plan,policy=policy,profiles=profiles)))
                 events=[dict(event='boot',vm=0),dict(event='placement',vm=0,dispatch_s=1,issued_s=.5),
                         dict(event='command',vm=0,source='trace',session_id='s',source_index=0,command='cmd',
                              rc=int(k==2),finished_s=2,exec_s=.8),dict(event='pass')]
                 (d/'events.jsonl').write_text(''.join(json.dumps(e)+'\n' for e in events))
                 runs.append(analyze.fc_bundle_run(d))
-            report=analyze.bundle_tables(runs,1024,1)
+            output=root/'comparison.md'
+            analyze.bundle_main([*(str(root/str(i)) for i in range(3)),'--out',str(output)])
+            report=output.read_text()
             self.assertIn('DRAM static → CXL static | 1 | 0',report)
             self.assertIn('CXL static → CXL overload | 0 | 1',report)
             self.assertAlmostEqual(next(iter(runs[0]['commands'].values()))[1],1.5)

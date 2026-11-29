@@ -271,6 +271,7 @@ def main():
     ap.add_argument('--pool-gib',type=int,default=64); ap.add_argument('--seed',type=int,default=51)
     ap.add_argument('--boot-jobs',type=int,default=1); ap.add_argument('--record-block',type=int,default=30)
     ap.add_argument('--vms',type=int); ap.add_argument('--smoke',action='store_true',help='8 guests, two RL siblings, short excerpts')
+    ap.add_argument('--smoke-handoff',action='store_true',help='mark just both coding-0 excerpts for a 16 GiB out-and-back with --policy alternate')
     ap.add_argument('--catalog',type=Path,default=STORE/'wt48/policy-20261128/catalog.json')
     ap.add_argument('--inventory',type=Path,default=ROOT/'experiments/contention/candidates-all.json')
     ap.add_argument('--pilots',type=Path,default=STORE/'core-trace/runs')
@@ -282,6 +283,7 @@ def main():
         (a.memory=='e2' and a.pool_gib<4) or not 1<=a.boot_jobs<=32 or a.record_block<1 or
         (a.vms is not None and not 13<=a.vms<=512 and not (a.smoke and a.vms==8)) or (a.smoke and a.vms not in (8,None))):
         ap.error('invalid budget, group size, boot limit or recording block')
+    if a.smoke_handoff and not a.smoke: ap.error('--smoke-handoff requires --smoke')
     inputs=Inputs(a)
     if a.smoke or a.vms: totals=[8 if a.smoke else a.vms]
     else:
@@ -301,6 +303,8 @@ def main():
                     packed[cmd]=(len(commands),len(cmd))
                     commands.extend(cmd)
                 row['packed']=packed[cmd]
+            if a.smoke_handoff:
+                row.update(workload_heavy=row['heavy'],heavy=p['id']=='coding-0',heavy_source='smoke_handoff')
             rows.append(dict(row,vm=vm,index=idx))
     blob='commands-'+digest(commands)+'.bin'
     (a.payload/blob).write_bytes(commands)
@@ -308,6 +312,7 @@ def main():
         if p['kind'] in ('coding','rl'): p['shell_blob']=blob
     manifest=dict(format='fc-e2-bundle-v2',seed=a.seed,smoke=a.smoke,library_sha256=inputs.library_sha,
                   pilot_sha256=inputs.pilot_hashes,admission=admission,vms=profiles,commands=rows)
+    if a.smoke_handoff: manifest['diagnostic']='16 GiB coding-0 out-and-back'
     a.out.parent.mkdir(parents=True,exist_ok=True); a.out.write_text(json.dumps(manifest,ensure_ascii=False)+'\n')
     print(json.dumps(dict(vms=len(profiles),commands=len(rows),**admission)))
 
