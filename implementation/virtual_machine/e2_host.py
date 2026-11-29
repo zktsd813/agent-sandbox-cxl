@@ -362,7 +362,9 @@ class Host:
 
     def call(self, op, vm=0, role='A', **args):
         if op == 'dram':
-            return int(next(line.split()[3] for line in Path('/sys/devices/system/node/node0/meminfo').read_text().splitlines() if 'MemFree:' in line)) // 1024
+            # Free plus clean inactive page cache (e.g. rootfs images just checksummed); memfd faults reclaim it.
+            info = {l.split()[2].rstrip(':'): int(l.split()[3]) for l in Path('/sys/devices/system/node/node0/meminfo').read_text().splitlines()}
+            return (info['MemFree'] + info['Inactive(file)']) // 1024
         if op == 'free':
             return free_pages()
         if op == 'finish':

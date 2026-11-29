@@ -41,6 +41,8 @@ fi
 shape=$("${N[@]}" python3 "$repo/harness/trace-replay/experiment.py" fc-e2 "${args[@]}" "$@" --describe)
 read -r vms pool_mib dram_a dram_b <<< "$shape"
 if [[ $stage == lanes ]]; then pool_mib=23808; fi
+# Each VM owns an 80 MiB EPT/metadata area; a 2 GiB lane holds 25 of them.
+meta_lanes=$(( (vms*80 + 2047) / 2048 ))
 data= meta= peer_data= peer_meta=
 mkdir -p "$root"
 printf 'Stage %s, results %s\n' "$stage" "$root"
@@ -85,7 +87,7 @@ precheck() {
     local b=$1 stage=$2 vms=$5 capacity=$6 m p
     local dram=${11} free_mib mods
     mods=$(module_dir "$b")
-    free_mib=$(awk '/MemFree:/ {print int($4/1024)}' /sys/devices/system/node/node0/meminfo)
+    free_mib=$(awk '/MemFree:|Inactive\(file\):/ {kb+=$4} END {print int(kb/1024)}' /sys/devices/system/node/node0/meminfo)
     ((free_mib>=dram)) || { echo "node0 free ${free_mib} MiB, need $dram MiB" >&2; return 1; }
     (cd "$b" && sha256sum --strict -c SHA256SUMS >&2)
     (cd "$b" && awk '$2 !~ /^.\/modules\// {print}' SHA256SUMS | sort -k2)
@@ -307,11 +309,11 @@ on_host() {
 lane_action() {
     local role=$1 action=$2 base=${E2_LANE_BASE:-0x3900000000}
     if [[ $role == A ]]; then
-        "${N[@]}" python3 "$bundle/e2_lanes.py" "$action" "$root/state/lanes.json" --base "$base" --data-mib "$pool_mib"
+        "${N[@]}" python3 "$bundle/e2_lanes.py" "$action" "$root/state/lanes.json" --base "$base" --data-mib "$pool_mib" --meta-lanes "$meta_lanes"
     else
-        peer_shell "$remote_bundle" "$action" "$remote_root/state/lanes.json" "$base" "$pool_mib" <<'LANE'
+        peer_shell "$remote_bundle" "$action" "$remote_root/state/lanes.json" "$base" "$pool_mib" "$meta_lanes" <<'LANE'
 set -eu
-exec python3 -B "$1/e2_lanes.py" "$2" "$3" --base "$4" --data-mib "$5"
+exec python3 -B "$1/e2_lanes.py" "$2" "$3" --base "$4" --data-mib "$5" --meta-lanes "$6"
 LANE
     fi
 }

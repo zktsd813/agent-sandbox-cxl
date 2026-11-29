@@ -1303,6 +1303,8 @@ def fc_options(argv):
     p.add_argument('--command-timeout',type=int,default=300,help='Seconds allowed for one guest command and its demote')
     p.add_argument('--policy',choices=('least-active','static'),default='least-active',
                    help='two-host placement at heavy commands: move to the host with fewer running commands, or never move')
+    p.add_argument('--pool-overcommit',action='store_true',
+                   help='allow --pool-mib below the worst-case sum; slots are allocated on first touch')
     p.add_argument('--allow-diverged',action='store_true',
                    help='record a command whose exit code differs from the trace and continue (demote failures stay fatal)')
     p.add_argument('--rootfs',help='ext4 filename in each bundle, e.g. swe-{vm}.raw')
@@ -1355,7 +1357,8 @@ def fc_options(argv):
     need=max(v['pool_mib'] for v in a.limits)*len(a.limits)
     if a.pool_mib is None:
         a.pool_mib=max(2048,(need+3)//4*4)
-    if a.pool_mib%4 or a.pool_mib>1<<20 or a.pool_mib<need:
+    a.pool_need_mib=need
+    if a.pool_mib%4 or a.pool_mib>1<<20 or (a.pool_mib<need and not a.pool_overcommit):
         p.error(f'pool needs at least {need} MiB including staged node 0 and standby boot')
     return a
 
@@ -1479,7 +1482,7 @@ def fc_experiment(argv):
             free_mib=hosts[role].call('dram')
             limit=a.limits[i]
             record('admission',host=role,free_dram_mib=free_mib,**limit)
-            if free_mib<limit['dram_mib'] or (initial_free and initial_free[role]<limit['pool_mib']*256):
+            if free_mib<limit['dram_mib'] or (initial_free and not a.pool_overcommit and initial_free[role]<limit['pool_mib']*256):
                 raise RuntimeError(f'{role} lacks node 0 DRAM or free pool for startup')
             dram_budget[role]=free_mib-limit['overhead_mib']
         for vm,source in owner.items():

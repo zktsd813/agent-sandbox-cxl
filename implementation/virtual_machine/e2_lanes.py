@@ -47,16 +47,16 @@ def idle(row):
             raise ValueError(f"{dev} is in use or unreadable")
 
 
-def snapshot(start, mib, path):
+def snapshot(start, mib, path, meta=1):
     n = (mib + 2047)//2048
     devices = {}
     for dev in (DAX/"devices").glob("dax*.*"):
         base = number(dev/"resource")
-        if start <= base < start + (n+1)*LANE:
+        if start <= base < start + (n+meta)*LANE:
             if base in devices:
                 raise ValueError(f"duplicate lane HPA {base:#x}")
             devices[base] = dev.name
-    rows = [inspect(devices[start+i*LANE]) for i in range(n+1)]
+    rows = [inspect(devices[start+i*LANE]) for i in range(n+meta)]
     path.parent.mkdir(parents=True,exist_ok=True)
     with path.open("x") as f:
         json.dump(rows,f,indent=2)
@@ -114,14 +114,18 @@ def main():
     p.add_argument("state", type=Path)
     p.add_argument("--base",type=lambda s:int(s,0),default=0x3900000000)
     p.add_argument("--data-mib",type=int,default=23808)
+    p.add_argument("--meta-lanes",type=int,default=1,help="EPT/metadata lanes after the data lanes (80 MiB per VM)")
     args=p.parse_args()
     if any((MODULES/m).exists() for m in ("e2pool","pool_memory_module")):
         p.error("a pool mapper owns a DAX range")
     if args.action == "snapshot":
         if args.data_mib <= 0 or args.base % LANE:
             p.error("invalid data size or base HPA")
-        rows=snapshot(args.base,args.data_mib,args.state)
-        print(",".join(r["name"] for r in rows[:-1]),rows[-1]["name"])
+        if args.meta_lanes < 1:
+            p.error("need at least one metadata lane")
+        rows=snapshot(args.base,args.data_mib,args.state,args.meta_lanes)
+        k=args.meta_lanes
+        print(",".join(r["name"] for r in rows[:-k]),",".join(r["name"] for r in rows[-k:]))
         return
     rows=json.loads(args.state.read_text())
     admit(rows, restoring=args.action in ("check-restore", "restore"))
