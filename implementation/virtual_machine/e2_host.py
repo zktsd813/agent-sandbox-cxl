@@ -174,7 +174,9 @@ def verify_bundle(bundle, cache_dir):
         return [st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns]
     for line in (bundle/'SHA256SUMS').read_text().splitlines():
         digest,name=line.split('  ',1)
-        if not re.fullmatch('[a-f0-9]{64}',digest) or not name.startswith('./') or name in records:
+        relative=Path(name)
+        if (not re.fullmatch('[a-f0-9]{64}',digest) or relative.is_absolute() or '..' in relative.parts
+            or not relative.parts or name in records):
             raise ValueError(f'invalid bundle manifest line {line!r}')
         path=bundle/name
         record=[digest,*identity(path.stat())]

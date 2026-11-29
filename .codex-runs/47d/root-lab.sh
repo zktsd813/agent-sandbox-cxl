@@ -99,7 +99,7 @@ precheck() {
     mods=$(module_dir "$b")
     test "$(modinfo -F srcversion "$mods/kvm.ko")" = CAF2F60C68ABB362F48F5B9  # guest TLB flush on import and range tier updates
     test "$(modinfo -F srcversion "$mods/kvm-intel.ko")" = 390AC658FAB3461BDC5A951
-    (cd "$mods" && sha256sum --strict -c SHA256SUMS >&2)
+    python3 -B "$b/e2_host.py" verify-bundle "$mods" >&2
     if [[ $stage != scrub ]]; then
         for m in kvm kvm_intel; do
             p="$mods/${m/_/-}.ko"

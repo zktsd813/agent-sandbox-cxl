@@ -80,6 +80,12 @@ class DispatchTest(unittest.TestCase):
             sign()
             self.assertEqual(e2_host.verify_bundle(bundle,cache)['hashed'],2)
             self.assertEqual(e2_host.verify_bundle(bundle,cache)['reused'],2)
+            mods=bundle/'modules'
+            mods.mkdir()
+            (mods/'kvm.ko').write_bytes(b'kvm')
+            (mods/'SHA256SUMS').write_text(hashlib.sha256(b'kvm').hexdigest()+'  kvm.ko\n')
+            self.assertEqual(e2_host.verify_bundle(mods,cache)['hashed'],1)
+            self.assertEqual(e2_host.verify_bundle(mods,cache)['reused'],1)
             image=files[0]
             st=image.stat()
             other=bundle/'replacement'
