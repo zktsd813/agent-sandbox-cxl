@@ -2,6 +2,7 @@
 
 Per command: wall = command finished_s - placement dispatch_s (includes any hand-off before it).
 Only sandbox command time is compared (no LLM-wait gaps)."""
+from collections import defaultdict
 import json
 import statistics as st
 import sys
@@ -27,6 +28,46 @@ def load(run):
     return dict(cmds=cmds, hand=hand, div=div, failed=failed, res=res, events=ev)
 
 
+def phase_table(run):
+    # Sum repeated verification calls / promotion batches for one VM epoch
+    # before taking medians. Host RPC envelopes and VMM details overlap.
+    samples = defaultdict(lambda: defaultdict(lambda: [0, 0]))
+    def add(group, side, name, hop, wall, cpu):
+        pair = samples[group, side, name][hop]
+        pair[0] += wall
+        pair[1] += cpu
+    for workers in run['res'].get('receipts', {}).values():
+        for worker, events in workers.items():
+            if not isinstance(events, list): continue
+            vm = int(worker.split('-')[0])
+            for event in events:
+                kind, d = event['event'], event['data']
+                if 'epoch' not in d: continue
+                hop = (vm, d['epoch'])
+                if kind == 'E2_HOST_PHASE':
+                    add('host RPC',d['side'],d['name'],hop,d['wall_ns'],d['cpu_ns'])
+                elif kind == 'E2_PHASES':
+                    for stage,wall,cpu in d['stages']:
+                        add('VMM detail',d['side'],stage,hop,wall,cpu)
+                elif kind == 'E2_PROMOTE':
+                    add('VMM detail','dest','background_promotion',hop,d['wall_ns'],d['cpu_ns'])
+    for h in run['hand']:
+        if 'rpc_ns' not in h: continue
+        hop = h['vm'], h['epoch']
+        local = [samples['host RPC',side,name].get(hop) for side,name in
+                 [('source','export'),('dest','import')]]
+        if all(local):
+            add('transport','A','rpc_outside_host',hop,h['rpc_ns']-sum(v[0] for v in local),
+                h['rpc_controller_cpu_ns'])
+    if any(samples.values()):
+        print('  scope       side   phase                         hops   wall med ms   wall sum ms   CPU med core-s   CPU sum core-s')
+        for (group,side,stage),pairs in sorted(samples.items()):
+            if not pairs: continue
+            wall,cpu = zip(*pairs.values())
+            print(f'  {group:11} {side:6} {stage:29} {len(pairs):4} {st.median(wall)/1e6:13.3f} '
+                  f'{sum(wall)/1e6:13.3f} {st.median(cpu)/1e9:16.6f} {sum(cpu)/1e9:16.6f}')
+
+
 def summary(name, r):
     c = r['cmds']
     heavy = [v['wall'] for v in c.values() if v['heavy']]
@@ -36,6 +77,7 @@ def summary(name, r):
     if r['hand']:
         w = [h['wall_ns']/1e6 for h in r['hand']]
         print(f"  hand-off wall ms: median {st.median(w):.1f}, max {max(w):.1f}")
+    phase_table(r)
     cs = r['res'].get('core_seconds')
     if cs:
         print(f"  core-seconds: {json.dumps(cs)[:400]}")

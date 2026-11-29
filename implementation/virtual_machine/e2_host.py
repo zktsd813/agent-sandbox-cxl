@@ -197,6 +197,7 @@ class Worker:
         self.proc = None
         self.fd = None if legacy else memory(self.mib*256, self.n0*256, host.method == 2, host.sparse)
         self.cid = ident + 30
+        self.phases = []
         self.seq = 0
         self.pos = 0
 
@@ -257,6 +258,7 @@ class Worker:
         ready = self.wait('FC_LEGACY ' if self.fd is None else 'E2_READY ',120)
         if h.tuned and self.fd is not None and not standby:
             rpc(h.control, dict(op='headroom', vm=self.vm, node=1, pages=2048))
+        self.schedstat = list(Path(f"/proc/{self.proc.pid}/task").glob("*/schedstat"))
         return ready
 
     def wait(self, marker, timeout):
@@ -414,6 +416,7 @@ class Host:
                     match = re.search(r'(E2_[A-Z]+|METAL_EPT_HVA_CHECK|METAL_BLOCK_IO|METAL_BLOCK_DRAIN_RETRY|METAL_PROMOTION_WINDOW)_JSON (\{.*\})',line)
                     if match:
                         rows.append(dict(event=match[1],data=json.loads(match[2])))
+                rows.extend(w.phases)
                 receipts[f'{ident}-{r}'] = rows
             counts={'cpu':0,'dsa':0}
             with (self.out/'pv.jsonl').open() as stream:
@@ -558,7 +561,25 @@ def serve():
         host=Host(args,short)
         def handle(msg):
             try:
-                result={'result':host.call(**msg['request'])}
+                request = msg['request']
+                phase = request.pop('handoff_phase', None)
+                if phase:
+                    worker = host.workers[request['vm'], request['role']]
+                    def sample():
+                        # schedstat is ns per FC thread. Other workers and the
+                        # shared daemon's unrelated requests never enter it.
+                        fc = sum(int(path.read_text().split()[0]) for path in worker.schedstat if path.exists())
+                        return time.monotonic_ns(), time.thread_time_ns(), fc
+                    begin, runner, fc = sample()
+                value = host.call(**request)
+                if phase:
+                    end, used, worker_cpu = sample()
+                    epoch, side, name = phase
+                    daemon = value['demote']['host_cpu_ns'] if name == 'demote_all' else 0
+                    worker.phases.append(dict(event='E2_HOST_PHASE',data=dict(epoch=epoch,side=side,name=name,
+                        wall_ns=end-begin,cpu_ns=used-runner+worker_cpu-fc+daemon,
+                        runner_cpu_ns=used-runner,fc_cpu_ns=worker_cpu-fc,daemon_cpu_ns=daemon)))
+                result={'result':value}
             except Exception as err:
                 result={'error':str(err)}
             with write_lock:

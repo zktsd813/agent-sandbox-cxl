@@ -4472,7 +4472,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/e2_handoff.rs
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,432 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! The sparse RAM file owns all guest and daemon aliases. Its slot table travels
 +//! in the VM's private metadata extent. The small semantic packet names the table.
@@ -4495,6 +4495,27 @@
 +const NONE: u32 = u32::MAX;
 +static EPOCH: AtomicU64 = AtomicU64::new(0);
 +static PENDING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
++// One record per operation. Wall uses CLOCK_MONOTONIC, CPU is the VMM
++// thread plus joined work. No process-wide sampling across concurrent VMs.
++struct Phases {
++    wall: Instant,
++    cpu: crate::cpu_time::Timer,
++    stages: Vec<(&'static str, u64, u64)>,
++}
++impl Phases {
++    fn new() -> Self {
++        Self {wall: Instant::now(), cpu: crate::cpu_time::Timer::new(), stages: Vec::new()}
++    }
++    fn mark(&mut self, name: &'static str) {
++        self.stages.push((name, self.wall.elapsed().as_nanos() as u64, self.cpu.elapsed()));
++        self.wall = Instant::now();
++        self.cpu = crate::cpu_time::Timer::new();
++    }
++    fn emit(&self, epoch: u64, side: &str) {
++        crate::logger::info_unrestricted!("E2_PHASES_JSON {}", serde_json::json!({
++            "epoch":epoch, "side":side, "stages":self.stages}));
++    }
++}
 +#[derive(PartialEq, Eq)]
 +enum Phase { Idle, Armed, Copied }
 +static PHASE: Mutex<Phase> = Mutex::new(Phase::Idle);
@@ -4644,10 +4665,12 @@
 +pub(crate) fn clean(vmm:&mut Vmm) -> io::Result<()> {
 +    owner()?;
 +    if vmm.instance_info.state!=VmState::Running {return Err(invalid("sparse precopy requires running owner"));}
++    let mut times=Phases::new();
 +    let mut phase=PHASE.lock().unwrap();
 +    match *phase {
 +        Phase::Idle => {
 +            vmm.pause_vm_inner().map_err(invalid)?;
++            times.mark("arm_pause");
 +            vmm.worker_restore_failed=true;
 +            e2::registration(false)?;
 +            vmm.device_manager.prepare_memory_remap();
@@ -4660,11 +4683,16 @@
 +            crate::noncoherent::collect(vm)?;
 +            *phase=Phase::Armed;
 +            vmm.worker_restore_failed=false;
-+            vmm.resume_vm().map_err(invalid)
++            times.mark("arm_drain_ledger");
++            vmm.resume_vm().map_err(invalid)?;
++            times.mark("arm_resume");
++            times.emit(EPOCH.load(Ordering::Acquire)+1,"source");
++            Ok(())
 +        }
 +        Phase::Armed => {
 +            let vm=vmm.vm.as_kvm().unwrap();
 +            let bitmap=snapshot(vm)?;
++            times.mark("bitmap_read");
 +            let start=Instant::now();
 +            let cpu=crate::cpu_time::Timer::new();
 +            let copied=memop(PRECOPY,bitmap.as_ref().map_or(0,|b|b.as_ptr() as usize))?;
@@ -4672,6 +4700,8 @@
 +                "source":if bitmap.is_some() {"0010"} else {"faulted"},
 +                "selected_pages":bitmap.as_ref().map(|b|b.iter().map(|x|x.count_ones() as u64).sum::<u64>()),
 +                "wall_ns":start.elapsed().as_nanos(),"cpu_ns":cpu.elapsed(),"copied_pages":copied}));
++            times.mark("precopy");
++            times.emit(EPOCH.load(Ordering::Acquire)+1,"source");
 +            *phase=Phase::Copied;
 +            Ok(())
 +        }
@@ -4688,7 +4718,9 @@
 +    }
 +    let cpu=crate::cpu_time::Timer::new();
 +    let start=Instant::now();
++    let mut times=Phases::new();
 +    vmm.pause_vm().map_err(invalid)?;
++    times.mark("pause");
 +    vmm.worker_restore_failed=true;
 +    timing.mark("pause");
 +    e2::registration(false)?;
@@ -4699,17 +4731,22 @@
 +    if !devices_ok(&devices) {return Err(invalid("sparse export device contract"));}
 +    let vm=vmm.vm.as_kvm().unwrap();
 +    vmm.device_manager.mark_virtio_queue_memory_dirty(vm.guest_memory());
++    times.mark("device_drain");
 +    let ledger=crate::noncoherent::collect(vm)?;
++    times.mark("dirty_log");
 +    let n=n0()?;
 +    let dirty_pages=ledger.fresh[n.start/64..n.end/64].iter().map(|w|w.count_ones() as u64).sum::<u64>();
 +    let recopied=memop(FINISH,ledger.fresh.as_ptr() as usize)?;
++    times.mark("finish");
 +    for chunk in chunks()? {crate::ept_tier::kernel(vm,guest_chunk(chunk),0,false)?;}
++    times.mark("remove_local_ept");
 +    timing.mark("dirty_recopy");
 +    let VirtioDevices::Mmio(mmio)=&mut vmm.device_manager.virtio_devices else {unreachable!()};
 +    mmio.suspend_events(events);
 +    let pages=number("FC_EPT_DATA_BYTES")? as usize/4096;
 +    let mut slots=vec![NONE;pages];
 +    memop(TABLE,slots.as_mut_ptr() as usize)?;
++    times.mark("table");
 +    let leaves=check_slots(vm,&slots)?;
 +    let ptr=unsafe {meta()?.ptr.cast::<u32>().add(1024)};
 +    unsafe {std::ptr::copy_nonoverlapping(slots.as_ptr(),ptr,pages);}
@@ -4718,6 +4755,7 @@
 +    ioctl(vm,RELEASE,&mut ept)?;
 +    ept.flags=0;
 +    maintain(&ept,false)?;
++    times.mark("table_publish_ept_release");
 +    timing.mark("ept_release");
 +    let state=MicrovmState {vm_info:VmInfo::from(&*vmm),device_states:devices,
 +        vcpu_states:vm.save_vcpu_states_without_kick().map_err(invalid)?,
@@ -4730,9 +4768,12 @@
 +    if packet.len()>=65536 {return Err(invalid("sparse semantic packet exceeds mailbox"));}
 +    let mut published=marker;
 +    published[7]=packet_digest(&packet,&slots);
++    times.mark("serialize");
 +    memop(DETACH,0)?;
 +    publish(published)?;
 +    EPOCH.store(epoch,Ordering::Release);
++    times.mark("detach_publish");
++    times.emit(epoch,"source");
 +    vmm.ept_retire_epoch=Some(epoch);
 +    *PHASE.lock().unwrap()=Phase::Idle;
 +    crate::logger::info_unrestricted!("E2_EXPORT_JSON {}",serde_json::json!({
@@ -4742,6 +4783,7 @@
 +    Ok(packet)
 +}
 +pub(super) fn receive(vmm:&mut Vmm,events:&mut EventManager,bytes:&[u8]) -> io::Result<()> {
++    let mut times=Phases::new();
 +    vmm.ept_retire(events)?;
 +    if vmm.worker_prepared.is_none() || vmm.worker_restore_failed || bytes.len()>=65536 {
 +        return Err(invalid("sparse receiver is not ready"));
@@ -4764,10 +4806,13 @@
 +    let slots=unsafe {std::slice::from_raw_parts(ptr,pages)}.to_vec();
 +    if packet_digest(bytes,&slots)!=published[7] {return Err(invalid("sparse packet/table checksum"));}
 +    let vm=vmm.vm.as_kvm().unwrap();
++    times.mark("deserialize_table");
 +    memop(IMPORT,slots.as_ptr() as usize)?;
++    times.mark("import");
 +    maintain(&p.ept,true)?;
 +    ioctl(vm,ADOPT,&mut p.ept)?;
 +    let leaves=check_slots(vm,&slots)?;
++    times.mark("ept_adopt");
 +    let mut pending=Vec::new();
 +    for c in chunks()? {
 +        if slots[c as usize*512..(c as usize+1)*512].iter().any(|s|*s!=NONE) { pending.push(c); }
@@ -4783,9 +4828,12 @@
 +    mmio.resume_events(vm,events).map_err(invalid)?;
 +    e2::registration(true)?;
 +    vmm.worker_restore_failed=false;
++    times.mark("restore_devices_vcpus");
 +    let count=pending.len();
 +    crate::ept_tier::proof_window(count!=0);
 +    vmm.resume_vm().map_err(invalid)?;
++    times.mark("resume");
++    times.emit(epoch,"dest");
 +    *PENDING.lock().unwrap()=pending;
 +    if count!=0 {crate::ept_tier::bg_event().write(1)?;}
 +    crate::logger::info_unrestricted!("E2_IMPORT_JSON {}",serde_json::json!({"epoch":epoch,"ept_root":p.ept.base+p.ept.root,"present_leaves":leaves,"promote_chunks":count}));
@@ -4821,7 +4869,7 @@
 +    vmm.worker_restore_failed=false;
 +    vmm.resume_vm().map_err(invalid)?;
 +    crate::logger::info_unrestricted!("E2_PROMOTE_JSON {}",serde_json::json!({
-+        "chunks":count,"remaining":pending.len(),"cpu_ns":cpu.elapsed(),"wall_ns":start.elapsed().as_nanos()}));
++        "epoch":EPOCH.load(Ordering::Acquire),"chunks":count,"remaining":pending.len(),"cpu_ns":cpu.elapsed(),"wall_ns":start.elapsed().as_nanos()}));
 +    if !pending.is_empty() {crate::ept_tier::bg_event().write(1)?;}
 +    Ok(())
 +}

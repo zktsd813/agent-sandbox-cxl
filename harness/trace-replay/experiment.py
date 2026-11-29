@@ -1423,11 +1423,11 @@ def fc_experiment(argv):
         if actual != rc:
             raise RuntimeError(f'vm {vm} command returned {actual}, expected {rc}')
         return result['demote']
-    def disk_check(role, vm, phase):
+    def disk_check(role, vm, phase, **timing):
         if not a.profiles[vm].get('rootfs'):
             return
         expected=disk_hashes.get(vm,'baseline')
-        row=call(role,vm,'disk',expected=expected,command_timeout=a.command_timeout)
+        row=call(role,vm,'disk',expected=expected,command_timeout=a.command_timeout,**timing)
         record('disk_check',host=role,vm=vm,phase=phase,**{k:v for k,v in row.items() if k!='event'})
         digest=row['content_sha256']+':'+row['metadata_sha256']
         if (not row['files'] or not row['equal'] or not row['first_ok'] or row['ext4_errors']
@@ -1437,36 +1437,48 @@ def fc_experiment(argv):
         if phase=='final':
             final_disks.add(vm)
 
-    def verify_local(role, vm):
-        call(role,vm,'pause')
-        call(role,vm,'action',name='MemoryTier')
-        call(role,vm,'resume')
+    def verify_local(role, vm, **timing):
+        call(role,vm,'pause',**timing)
+        call(role,vm,'action',name='MemoryTier',**timing)
+        call(role,vm,'resume',**timing)
 
+    epochs = {}
     def handoff(vm,source,dest,claimed=False):
+        epoch = epochs[vm] = epochs.get(vm,1)+1
+        def timed(role, name):
+            return dict(handoff_phase=(epoch,'source' if role==source else 'dest',name))
         start = time.monotonic_ns()
         if not claimed and not call(source,vm,'reserve'):
             raise RuntimeError(f'vm {vm} has insufficient node 0 staging capacity')
-        fence=call(source,vm,'serial',name='demote',command_timeout=a.command_timeout)
+        fence=call(source,vm,'serial',name='demote',command_timeout=a.command_timeout,**timed(source,'demote_all'))
         record('demote',vm=vm,host=source,cause='handoff',**fence['demote'])
         if fence['rc'] != 0:
             raise RuntimeError('guest demote_all failed')
-        call(source,vm,'action',name='EptAdoptClean')
-        bitmap = call(source,vm,'bitmap')
-        call(source,vm,'action',name='EptAdoptClean')
+        call(source,vm,'action',name='EptAdoptClean',**timed(source,'arm'))
+        bitmap = call(source,vm,'bitmap',**timed(source,'bitmap'))
+        call(source,vm,'action',name='EptAdoptClean',**timed(source,'precopy'))
         if a.handoff_checksums:
             call(source,vm,'audit_source')
         transfer = time.monotonic_ns()
         owner[vm] = None  # After export starts an RPC failure leaves ownership uncertain.
+        send_cpu=time.thread_time_ns()
+        send_start=time.monotonic_ns()
         try:
-            packet = call(source,vm,'send')
+            packet = call(source,vm,'send',**timed(source,'export'))
         finally:
+            send_ns=time.monotonic_ns()-send_start
+            rpc_cpu=time.thread_time_ns()-send_cpu
             if a.handoff_checksums:
                 audit=call(source,vm,'audit_read')
                 record('handoff_checksum',phase='export',vm=vm,host=source,gen=bitmap.get('gen'),**audit)
         if a.handoff_checksums:
             call(dest,vm,'audit_expect',hashes=[audit['home_node0'],audit['home_node1']])
+        receive_cpu=time.thread_time_ns()
+        receive_start=time.monotonic_ns()
         try:
-            call(dest,vm,'receive',packet=packet)
+            call(dest,vm,'receive',packet=packet,**timed(dest,'import'))
+            receive_ns=time.monotonic_ns()-receive_start
+            rpc_cpu+=time.thread_time_ns()-receive_cpu
             owner[vm] = dest
         finally:
             if a.handoff_checksums:
@@ -1475,20 +1487,20 @@ def fc_experiment(argv):
         transport_ns = time.monotonic_ns()-transfer
         elapsed = time.monotonic_ns()-start
         check_start=time.monotonic_ns()
-        if not a.no_handoff_checks and call(dest,vm,'proof') != hashes[vm]:
+        if not a.no_handoff_checks and call(dest,vm,'proof',**timed(dest,'verification')) != hashes[vm]:
             raise RuntimeError(f'vm {vm} hash after {source} to {dest} changed')
         settle_start=time.monotonic_ns()
         call(dest,vm,'settle')
         settle_ns=time.monotonic_ns()-settle_start
         if not a.no_handoff_checks:
-            disk_check(dest,vm,'handoff')
-            verify_local(dest,vm)
+            disk_check(dest,vm,'handoff',**timed(dest,'verification'))
+            verify_local(dest,vm,**timed(dest,'verification'))
         check_ns=time.monotonic_ns()-check_start-settle_ns if not a.no_handoff_checks else 0
         if not a.trace:
             copy=command(dest,vm,'rm -f /tmp/e2-hop && dd if=/dev/zero of=/tmp/e2-hop bs=1M count=8')
             if not copy['host_wall_ns'] or copy['migrated']<=copy['fallback_pages']:
                 raise RuntimeError(f'vm {vm} has no acknowledged PV COPY after import')
-        record('handoff',vm=vm,source=source,dest=dest,bitmap=bitmap,wall_ns=elapsed,export_to_import_ns=transport_ns,
+        record('handoff',vm=vm,source=source,dest=dest,bitmap=bitmap,epoch=epoch,rpc_controller_cpu_ns=rpc_cpu,rpc_ns=send_ns+receive_ns,wall_ns=elapsed,export_to_import_ns=transport_ns,
                settle_wait_ns=settle_ns,verification_ns=check_ns,ready_ns=time.monotonic_ns()-start,
                checksums=a.handoff_checksums)
 
