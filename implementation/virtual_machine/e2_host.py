@@ -165,6 +165,8 @@ def proc_seconds(proc):
 class Worker:
     def __init__(self, host, ident, role, shape, legacy=False):
         self.mib, self.n0, self.rootfs = shape["mib"], shape["n0"], shape.get("rootfs")
+        self.tier = shape.get('tier', 'dram' if host.memory == 'dram' else 'pool')
+        self.sparse_dram = self.tier == 'dram' and (host.dram_overcommit or 'tier' in shape)
         self.vcpus = shape.get("vcpus", 2)
         self.meta_slot = shape.get("meta_slot")
         self.host = host
@@ -178,7 +180,7 @@ class Worker:
         self.vsock = self.short / 'vsock'
         (self.directory/'api.sock').symlink_to(self.api_sock)
         self.proc = None
-        self.fd = None if legacy or host.memory=="dram" else memory(self.mib*256, self.n0*256, host.method == 2, host.sparse)
+        self.fd = None if legacy or self.tier == 'dram' else memory(self.mib*256, self.n0*256, host.method == 2, host.sparse)
         self.cid = ident + 30
         self.phases = []
         self.seq = 0
@@ -193,9 +195,9 @@ class Worker:
                    FC_POOL_VM_ID=self.vm, FC_E2_METHOD=str(h.method), FC_E2_CID=str(self.cid),
                    FC_E2_VSOCK=str(self.vsock), FC_E2_CONTROL=str(h.control),
                    FC_E2_STANDBY=str(int(standby)), FC_DAX_FIXED_HVA='0x400000000000')
-        if h.memory == 'dram' and h.dram_overcommit:
+        if self.sparse_dram:
             env['FC_DRAM_MEMFD'] = '1'
-        if h.sparse:
+        if h.sparse and self.fd is not None:
             meta_devices=h.ept.split(',')
             if self.meta_slot is None:
                 lane = ident % len(meta_devices)
@@ -238,10 +240,10 @@ class Worker:
         if self.rootfs:
             args += ' fc_rootfs=1'
         if self.fd is None:
-            args += ' fc_dram=1 swiotlb=noforce' if h.memory=='dram' else ' fc_legacy=1'
+            args += ' fc_dram=1 swiotlb=noforce' if self.tier=='dram' else ' fc_legacy=1'
         elif h.method == 2:
             args += ' movable_node'
-        api(self.directory,'/machine-config','PUT',dict(vcpu_count=self.vcpus,mem_size_mib=self.mib,track_dirty_pages=h.memory!='dram'))
+        api(self.directory,'/machine-config','PUT',dict(vcpu_count=self.vcpus,mem_size_mib=self.mib,track_dirty_pages=self.tier!='dram'))
         api(self.directory,'/boot-source','PUT',dict(kernel_image_path=str(h.bundle/'vmlinux'),
             initrd_path=str(h.bundle/'initramfs.cpio'),boot_args=args))
         if self.rootfs:
@@ -250,7 +252,7 @@ class Worker:
         if self.fd is not None:
             api(self.directory,'/vsock','PUT',dict(guest_cid=self.cid,uds_path=str(self.vsock)))
         self.action('InstanceStart')
-        ready = self.wait('FC_DRAM ' if h.memory=='dram' else 'FC_LEGACY ' if self.fd is None else 'E2_READY ',120)
+        ready = self.wait('FC_DRAM ' if self.tier=='dram' else 'FC_LEGACY ' if self.fd is None else 'E2_READY ',120)
         if h.tuned and self.fd is not None and not standby:
             rpc(h.control, dict(op='headroom', vm=self.vm, node=1, pages=2048))
         self.schedstat = dict.fromkeys(Path(f"/proc/{self.proc.pid}/task").glob("*/schedstat"),0)
@@ -484,22 +486,25 @@ class Host:
                     cpu['sync_requests']=sum(v['sync_requests'] for v in registered.values())
                 return cpu
             rss = anon = shmem = hwm = 0
+            tier_rss = dict(dram=0, pool=0)
             for w in self.workers.values():
                 if not w.proc or w.proc.poll() is not None: continue
                 fields = dict(line.split(':',1) for line in Path(f'/proc/{w.proc.pid}/status').read_text().splitlines())
-                rss += int(fields['VmRSS'].split()[0])
+                worker_rss = int(fields['VmRSS'].split()[0])
+                rss += worker_rss
+                tier_rss[w.tier] += worker_rss
                 anon += int(fields['RssAnon'].split()[0])
                 shmem += int(fields['RssShmem'].split()[0])
                 hwm += int(fields['VmHWM'].split()[0])
             info = node0_meminfo()
-            memory = dict(fc_rss_mib=rss/1024,fc_anon_mib=anon/1024,fc_shmem_mib=shmem/1024,fc_sum_high_water_mib=hwm/1024,
+            memory = dict(fc_rss_mib=rss/1024, fc_rss_by_tier_mib={t:kib/1024 for t,kib in tier_rss.items()},fc_anon_mib=anon/1024,fc_shmem_mib=shmem/1024,fc_sum_high_water_mib=hwm/1024,
                           node0_used_mib=(info['MemTotal']-info['MemFree'])/1024)
             if self.sparse:
-                memory['guest_local_dram_mib']=sum(fcntl.ioctl(w.fd,0x4518) for w in self.workers.values())/256
+                memory['guest_local_dram_mib']=sum(fcntl.ioctl(w.fd,0x4518) for w in self.workers.values() if w.fd is not None)/256
             return dict(cpu, memory=memory, allocated_cpus=len(os.sched_getaffinity(0)), cpu_ids=sorted(os.sched_getaffinity(0)),allocated_core_busy_s=core_seconds(),
                         pvcopy=rpc(self.control,{'op':'stats'}) if self.daemon else {},
-                        pool_lock={f'{n}-{r}':lock_counts(w.fd) for (n,r),w in self.workers.items()} if self.sparse else {},
-                        pages={f'{n}-{r}':page_counts(w.fd) for (n,r),w in self.workers.items()} if self.sparse else {})
+                        pool_lock={f'{n}-{r}':lock_counts(w.fd) for (n,r),w in self.workers.items() if w.fd is not None} if self.sparse else {},
+                        pages={f'{n}-{r}':page_counts(w.fd) for (n,r),w in self.workers.items() if w.fd is not None} if self.sparse else {})
         w = self.workers[key]
         if op == 'reserve':
             try:
@@ -511,7 +516,7 @@ class Host:
         if op == 'action':
             return w.action(args['name'])
         if op == 'serial':
-            urgent = self.daemon and self.tuned and args['name'] in ('run','exec','execfile')
+            urgent = w.fd is not None and self.daemon and self.tuned and args['name'] in ('run','exec','execfile')
             if urgent:
                 rpc(self.control, dict(op='deadline', vm=w.vm, at_ns=time.monotonic_ns()))
             try:

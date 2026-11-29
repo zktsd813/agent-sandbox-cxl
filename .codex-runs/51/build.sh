@@ -11,7 +11,7 @@ b=$d/bundle
 mkdir -p "$b"
 if [[ $1 == native ]]; then
     export E2_BUILD_ROOT=$d
-    bash "$repo/.codex-runs/48/build-modules.sh" 6.6.0-rc6-roam-20261128
+    bash "$repo/.codex-runs/48/build-modules.sh" --bound 6.6.0-rc6-roam-20261128
     mods=$b/modules/6.6.0-rc6-roam-20261128
     modinfo -F srcversion "$mods/kvm.ko" > "$mods/wide-kvm.srcversion"
     mkdir -p "$d/fc"; rsync -ac --delete --exclude=/build "$prev/fc/" "$d/fc/"

@@ -11,6 +11,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
+#include <signal.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -122,7 +124,7 @@ static int serve(int listener, const char *trace) {
 }
 
 int main(int argc, char **argv) {
-    if (argc==5 && !strcmp(argv[1], "exec")) {
+    if ((argc==5 || argc==6) && !strcmp(argv[1], "exec")) {
         /* Commands are immutable byte ranges in the manifest's guest payload.
          * Preserve trailing newlines and avoid sending base64 over the UART. */
         int fd=open(argv[2], O_RDONLY|O_CLOEXEC);
@@ -132,8 +134,35 @@ int main(int argc, char **argv) {
         char *command=malloc(length+1);
         if (!command || pread(fd,command,length,offset)!=length) return 253;
         command[length]=0;
-        execl("/bin/sh", "sh", "-c", command, (char *)NULL);
-        return 253;
+        if (argc==5) {
+            execl("/bin/sh", "sh", "-c", command, (char *)NULL);
+            return 253;
+        }
+        /* The recorded agent killed this command at its tool timeout. Do the
+         * same: kill the whole process group after the limit and report 124. */
+        int limit=atoi(argv[5]);
+        pid_t child=fork();
+        if (child<0) return 253;
+        if (!child) {
+            setpgid(0,0);
+            execl("/bin/sh", "sh", "-c", command, (char *)NULL);
+            _exit(253);
+        }
+        setpgid(child,child);
+        int64_t until=ns(CLOCK_MONOTONIC)+(int64_t)limit*SECOND;
+        for (;;) {
+            int status;
+            pid_t r=waitpid(child,&status,WNOHANG);
+            if (r==child) return WIFEXITED(status) ? WEXITSTATUS(status) : 128+WTERMSIG(status);
+            if (r<0) return 253;
+            if (ns(CLOCK_MONOTONIC)>=until) {
+                kill(-child,SIGKILL);
+                waitpid(child,&status,0);
+                return 124;
+            }
+            struct timespec pause={0,50*1000*1000};
+            nanosleep(&pause,NULL);
+        }
     }
     if (argc!=4) return 2;
     int first=atoi(argv[2]), end=atoi(argv[3]);
