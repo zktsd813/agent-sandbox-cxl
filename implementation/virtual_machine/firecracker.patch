@@ -4494,7 +4494,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/e2_handoff.rs
-@@ -0,0 +1,566 @@
+@@ -0,0 +1,567 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! The sparse RAM file owns all guest and daemon aliases. Its slot table travels
 +//! in the VM's private metadata extent. The small semantic packet names the table.
@@ -4799,7 +4799,7 @@
 +            let wb_pages=memop(WRITEBACK,0)?;
 +            times.mark("running_writeback");
 +            crate::logger::info_unrestricted!("E2_PRECOPY_JSON {}",serde_json::json!({
-+                "source":if bitmap.is_some() {"0010"} else {"faulted"},
++                "epoch":EPOCH.load(Ordering::Acquire)+1,"source":if bitmap.is_some() {"0010"} else {"faulted"},
 +                "selected_pages":bitmap.as_ref().map(|b|b.iter().map(|x|x.count_ones() as u64).sum::<u64>()),
 +                "wall_ns":start.elapsed().as_nanos(),"cpu_ns":cpu.elapsed(),"daemon_cpu_ns":daemon_cpu,"wb_pages":wb_pages,"dsa_pages":dsa_pages,"copied_pages":copied}));
 +            times.mark("precopy_done");
@@ -4861,7 +4861,7 @@
 +    times.mark("final_home_writeback");
 +    memop(TABLE,table.as_ptr() as usize)?;
 +    times.mark("table_copy_audit");
-+    let leaves=check_slots(vm,&slots)?;
++    let leaves=if handoff_checks() {Some(check_slots(vm,&slots)?)} else {None};
 +    let ptr=unsafe {meta()?.ptr.cast::<u32>().add(1024)};
 +    unsafe {std::ptr::copy_nonoverlapping(slots.as_ptr(),ptr,pages);}
 +    crate::cxl_ram::cache(ptr as usize,pages*4,false);
@@ -4878,6 +4878,7 @@
 +    publish_log(meta()?,epoch,pages,&changed)?;
 +    let marker=words(epoch,number("FC_NONCOHERENT_NODE")?,2,0)?;
 +    let root=ept.base+ept.root;
++    let mapping_pages=ept.pages;
 +    let packet=bitcode::serialize(&Packet{version:50,marker,node0_start:n.start as u64,
 +        node0_pages:n.len() as u64,ept,state}).map_err(invalid)?;
 +    if packet.len()>=65536 {return Err(invalid("sparse semantic packet exceeds mailbox"));}
@@ -4893,7 +4894,7 @@
 +    vmm.ept_retire_epoch=Some(epoch);
 +    *PHASE.lock().unwrap()=Phase::Idle;
 +    crate::logger::info_unrestricted!("E2_EXPORT_JSON {}",serde_json::json!({
-+        "epoch":epoch,"pause_request_ns":pause_request,"paused_ns":paused,"ept_root":root,"present_leaves":leaves,"node0_pages":slots[n].iter().filter(|s|**s!=NONE).count(),
++        "epoch":epoch,"pause_request_ns":pause_request,"paused_ns":paused,"ept_root":root,"mapping_pages":mapping_pages,"present_leaves":leaves,"node0_pages":slots[n].iter().filter(|s|**s!=NONE).count(),
 +        "wb_pages":wb_pages,"logged_pages":changed.iter().map(|w|w.count_ones() as u64).sum::<u64>(),
 +        "dsa_pages":dsa_pages,"daemon_cpu_ns":daemon_cpu,"dirty_pages":dirty_pages,"recopied_pages":recopied,"cpu_ns":cpu.elapsed(),
 +        "stopped_wall_ns":start.elapsed().as_nanos(),"table_bytes":pages*4,"packet_bytes":packet.len()}));
@@ -4932,7 +4933,7 @@
 +    times.mark("home_invalidate_audit");
 +    maintain(&p.ept,true)?;
 +    ioctl(vm,ADOPT,&mut p.ept)?;
-+    let leaves=check_slots(vm,&slots)?;
++    let leaves=if handoff_checks() {Some(check_slots(vm,&slots)?)} else {None};
 +    times.mark("ept_adopt");
 +    let mut pending=Vec::new();
 +    let mut empty=Vec::new();
@@ -4962,7 +4963,7 @@
 +    times.emit(epoch,"dest","import");
 +    *PENDING.lock().unwrap()=pending;
 +    if count!=0 {crate::ept_tier::bg_event().write(1)?;}
-+    crate::logger::info_unrestricted!("E2_IMPORT_JSON {}",serde_json::json!({"epoch":epoch,"resume_request_ns":resume_request,"resumed_ns":resumed,"inv_pages":inv_pages,"ept_root":p.ept.base+p.ept.root,"present_leaves":leaves,"promote_chunks":count}));
++    crate::logger::info_unrestricted!("E2_IMPORT_JSON {}",serde_json::json!({"epoch":epoch,"resume_request_ns":resume_request,"resumed_ns":resumed,"inv_pages":inv_pages,"ept_root":p.ept.base+p.ept.root,"mapping_pages":p.ept.pages,"present_leaves":leaves,"promote_chunks":count}));
 +    Ok(())
 +}
 +pub(crate) fn promote(vmm:&mut Vmm) -> io::Result<()> {

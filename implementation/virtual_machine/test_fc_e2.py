@@ -31,6 +31,7 @@ class FakeHost:
         self.role=log.stem[-1]
         self.data={}
         self.receipts={}
+        self.checks="--handoff-checks" in " ".join(argv).split()
     def call(self,op,vm=0,role='A',**args):
         if op in ('free','finish'): return 1<<22
         if op=='dram': return 65536
@@ -55,7 +56,7 @@ class FakeHost:
         if op=='bitmap': return {'pages':42}
         if op in ('send','receive'):
             event='E2_EXPORT' if op=='send' else 'E2_IMPORT'
-            self.receipts.setdefault(f'{vm}-{role}',[]).append(dict(event=event,data=dict(epoch=2,ept_root=4096,present_leaves=512)))
+            self.receipts.setdefault(f'{vm}-{role}',[]).append(dict(event=event,data=dict(epoch=2,ept_root=4096,mapping_pages=[512,0,0],present_leaves=512 if self.checks else None)))
             if op=='send': return json.dumps(self.data.pop(vm))
             self.data[vm]=json.loads(args['packet'])
         if op in ('cpu','stats'): return dict(fc_cpu_s=1,daemon_cpu_s=1,host_runner_cpu_s=1,allocated_core_busy_s=1,pvcopy={})

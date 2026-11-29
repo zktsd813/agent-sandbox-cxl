@@ -208,10 +208,14 @@ static void nt_copy(const void *src, void *dst, size_t len)
      * main PV path is page aligned. Flush any cached edge stores. */
     const unsigned char *from = src;
     unsigned char *to = dst;
-    while (len && ((uintptr_t)to & 15)) {
-        *to = from ? *from++ : 0;
-        _mm_clflush(to++);
-        len--;
+    size_t prefix = -(uintptr_t)to & 15;
+    if (prefix > len) prefix = len;
+    if (prefix) {
+        if (from) { memcpy(to, from, prefix); from += prefix; }
+        else memset(to, 0, prefix);
+        _mm_clflush(to);
+        to += prefix;
+        len -= prefix;
     }
     while (len >= 16) {
         __m128i value = from ? _mm_loadu_si128((const __m128i *)from) : _mm_setzero_si128();
@@ -225,7 +229,7 @@ static void nt_copy(const void *src, void *dst, size_t len)
         else memset(to, 0, len);
         _mm_clflush(to);
     }
-    _mm_sfence();
+    /* The caller fences once before publishing its completion. */
 }
 static void verify_proc_shared(const char *path, const struct mapping *m)
 {
@@ -647,6 +651,7 @@ static void cpu_leaf(const struct dsa_hw_desc *d, struct copy_owner *owner)
     if (owner->error || d->opcode == DSA_OPCODE_NOOP) return;
     void *dst = (void *)(uintptr_t)d->dst_addr;
     nt_copy(d->opcode == DSA_OPCODE_MEMFILL ? NULL : (const void *)(uintptr_t)d->src_addr, dst, d->xfer_size);
+    _mm_sfence();
     owner->fallback = true;
 }
 
@@ -869,6 +874,7 @@ static unsigned copy_request(const struct pvcp_entry *entries, unsigned n, struc
     }
     s->fallback = dsa;
     for (unsigned i = 0; i < n; i++) nt_copy(work.src[i], work.dst[i], le64toh(entries[i].len));
+    _mm_sfence();
     return 0;
 }
 
@@ -1365,6 +1371,7 @@ bool fleet_copy(void **src, void **dst, const struct pvcp_entry *entries, unsign
         size_t len = le64toh(entries[i].len);
         nt_copy(src[i], dst[i], len);
     }
+    _mm_sfence();
     return false;
 }
 #endif

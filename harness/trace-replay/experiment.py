@@ -1498,7 +1498,7 @@ def fc_experiment(argv):
             rpc_cpu=time.thread_time_ns()-send_cpu
             if a.handoff_checksums:
                 audit=call(source,vm,'audit_read',**timed(source,'verification'))
-                record('handoff_checksum',phase='export',vm=vm,host=source,gen=bitmap.get('gen'),**audit)
+                record('handoff_checksum',phase='export',vm=vm,epoch=epoch,host=source,gen=bitmap.get('gen'),**audit)
         if a.handoff_checksums:
             call(dest,vm,'audit_expect',hashes=[audit['home_node0'],audit['home_node1']],**timed(dest,'verification'))
         receive_cpu=time.thread_time_ns()
@@ -1511,7 +1511,7 @@ def fc_experiment(argv):
             owner[vm] = dest
         finally:
             if a.handoff_checksums:
-                record('handoff_checksum',phase='import',vm=vm,host=dest,gen=bitmap.get('gen'),
+                record('handoff_checksum',phase='import',vm=vm,epoch=epoch,host=dest,gen=bitmap.get('gen'),
                        **call(dest,vm,'audit_read',**timed(dest,'verification')))
         transport_ns = time.monotonic_ns()-transfer
         elapsed = time.monotonic_ns()-start
@@ -1813,9 +1813,12 @@ def fc_experiment(argv):
                         d=e['data']
                         key=(name.split('-')[0], d['epoch'])
                         roots=exports if e['event']=='E2_EXPORT' else imports
-                        if key in roots or not d['ept_root'] or not d['present_leaves']:
+                        leaves=d.get('present_leaves')
+                        mapping_pages=d.get('mapping_pages',[])
+                        if (key in roots or not d['ept_root'] or not (leaves or any(mapping_pages))
+                            or (a.handoff_checks and not leaves)):
                             vm_error(int(key[0]),'EPT',RuntimeError('duplicate epoch or empty shared EPT proof'))
-                        roots[key]=(d['ept_root'],d['present_leaves'])
+                        roots[key]=(d['ept_root'],mapping_pages,leaves)
                 intervals.extend(e['data']['reply']['stats'] for e in events
                                  if e['event']=='E2_DAEMON' and e['data']['op']=='unregister')
             for interval in intervals:
