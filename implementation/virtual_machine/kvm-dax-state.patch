@@ -430,14 +430,10 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +        call_rcu(&sp->rcu_head, ept_header_free_rcu);
 +    }
 +    write_unlock(&kvm->mmu_lock);
-+    /* RUNs/slots and root acquisition are excluded. A zero count now cannot
-+     * become nonzero until the next adopt. Count decrements after last access. */
-+    if (atomic_read(&s->pending_callbacks)) {
-+        q->flags = 4;
-+        rcu_barrier();
-+    } else {
-+        q->flags = 8;
-+    }
++    /* Pending free callbacks only mark CXL tables reusable in this host's
++     * private bitmap; they never touch CXL. The next import on this host
++     * drains them before rebuilding that bitmap, so release does not wait. */
++    q->flags = atomic_read(&s->pending_callbacks) ? 4 : 8;
 +    return 0;
 +}
 +
@@ -459,13 +455,17 @@ diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
 +        role.guest_mode || role.smm || role.ad_disabled ||
 +        role.level < PG_LEVEL_4K || role.level > PT64_ROOT_5LEVEL)
 +        return -EINVAL;
++    /* Free callbacks from this host's last release must not mark a table
++     * reusable after the bitmap is rebuilt below. Usually none remain. */
++    if (atomic_read(&s->pending_callbacks))
++        rcu_barrier();
 +    seen = bitmap_zalloc(s->extent / PAGE_SIZE, GFP_KERNEL);
 +    if (!seen)
 +        return -ENOMEM;
 +    s->bump = q->bump; /* Packet high-water mark; only the owner changes it. */
 +    ret = ept_adopt_walk(s, q->root, role, 0, NULL, seen, &pages);
 +    if (!ret) {
-+        /* Previous owner drained RCU before release. Unreachable tables are free. */
++        /* This host drained its own callbacks above. Unreachable tables are free. */
 +        bitmap_zero(s->reusable, s->extent / PAGE_SIZE);
 +        bitmap_complement(s->reusable, seen, s->bump >> PAGE_SHIFT);
 +        bitmap_clear(s->reusable, s->bump >> PAGE_SHIFT,

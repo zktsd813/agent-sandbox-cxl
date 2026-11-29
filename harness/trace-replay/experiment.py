@@ -1633,6 +1633,8 @@ def fc_experiment(argv):
         call(source,vm,'action',name='EptAdoptClean',**timed(source,'arm'))
         bitmap = call(source,vm,'bitmap',**timed(source,'bitmap'))
         call(source,vm,'action',name='EptAdoptClean',**timed(source,'precopy'))
+        # The destination invalidates what the running source has published so far.
+        call(dest,vm,'action',name='EptAdoptPreinvalidate',**timed(dest,'preinvalidate'))
         transfer = time.monotonic_ns()
         owner[vm] = None  # After export starts an RPC failure leaves ownership uncertain.
         send_cpu=time.thread_time_ns()

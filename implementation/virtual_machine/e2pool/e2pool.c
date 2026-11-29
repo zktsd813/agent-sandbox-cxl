@@ -42,6 +42,10 @@ struct transfer { __u64 slots, changed; }; /* dense slot table + logical-page bi
 #define ARM_DIRTY _IO('E', 19) /* first harvest before the running precopy */
 #define WRITEBACK _IO('E', 25) /* flush the current harvest and retain the peer's union */
 #define ACQUIRE _IO('E', 26) /* invalidate claimed homes before allowing guest faults */
+#define PRELOG  _IO('E', 27) /* running source: snapshot slots + changed, then track later changes */
+#define LATE    _IO('E', 28) /* sealed source: pages changed since PRELOG */
+#define INVAL_SLOTS _IO('E', 29) /* destination: invalidate listed homes ahead of the stop */
+struct slot_list { __u64 slots, count; };
 #define REVOKE _IO('E', 23) /* before the final dirty-log harvest */
 #define COPY_DONE _IO('E', 22) /* all staged writes have completed */
 #define PROMOTE _IO('E', 7) /* node0 chunk, in dense file chunks */
@@ -81,6 +85,9 @@ struct ram {
 	/* local_dirty selects DRAM for recopy. cached selects homes for WB.
 	 * changed also includes zero/reassigned homes for peer invalidation. */
 	unsigned long *local_dirty, *cached, *changed;
+	/* late: changed after PRELOG; the destination invalidated the rest early. */
+	unsigned long *late;
+	bool pre_active;
 	u32 *plan, plan_count, dram_count;
 	bool copying, sealed;
 	bool frozen, copied, stopped;
@@ -260,6 +267,7 @@ static int allocate(struct ram *r, u32 i, bool overwrite)
 		scrub_slots(s, 1);
 	r->slot[i] = s;
 	__set_bit(i, r->changed);
+	if (r->pre_active) __set_bit(i, r->late);
 	return 0;
 }
 /* All aliases and EPT mappings for this range have been invalidated.
@@ -289,6 +297,7 @@ static void give_back(struct ram *r, u32 begin, u32 end)
 		r->returned += nr;
 		memset(r->slot + i, 0xff, nr * sizeof(*r->slot));
 		bitmap_clear(r->changed, i, nr);
+		if (r->late) bitmap_clear(r->late, i, nr);
 		bitmap_clear(r->cached, i, nr);
 		lock_home(r);
 		bitmap_clear(busy, slot, nr);
@@ -526,8 +535,9 @@ static int acquire_homes(struct ram *r)
 	bitmap_zero(r->cached, r->pages);
 	bitmap_zero(r->local_dirty, r->n0pages);
 	bitmap_zero(r->local_chunks,r->n0pages/512);
+	bitmap_zero(r->late, r->pages);
 	r->frozen = r->stopped = r->copied = r->sealed = false;
-	r->claimed = false;
+	r->claimed = r->pre_active = false;
 	return ret;
 }
 static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
@@ -578,8 +588,48 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 		if (!r->copied || r->copying || (r->stopped && !r->sealed) || r->frozen) { ret = -EBUSY; break; }
 		ret = maintain_homes(r, r->cached, false);
 		bitmap_or(r->changed, r->changed, r->cached, r->pages);
+		if (r->pre_active) bitmap_or(r->late, r->late, r->cached, r->pages);
 		bitmap_zero(r->cached, r->pages);
 		break;
+	case PRELOG:
+		if (r->frozen || r->stopped || !r->copied || r->copying) { ret = -EBUSY; break; }
+		if (copy_from_user(&t, (void __user *)arg, sizeof(t))) { ret = -EFAULT; break; }
+		if (copy_to_user(u64_to_user_ptr(t.slots), r->slot, r->pages*sizeof(u32)) ||
+		    copy_to_user(u64_to_user_ptr(t.changed), r->changed, BITS_TO_LONGS(r->pages)*sizeof(long))) {
+			ret = -EFAULT; break;
+		}
+		bitmap_zero(r->late, r->pages);
+		r->pre_active = true;
+		break;
+	case LATE:
+		if (!r->sealed || r->frozen || !r->pre_active) { ret = -EBUSY; break; }
+		if (copy_to_user((void __user *)arg, r->late, BITS_TO_LONGS(r->pages)*sizeof(long)))
+			ret = -EFAULT;
+		break;
+	case INVAL_SLOTS: {
+		struct slot_list q;
+		u32 *list;
+		u64 k;
+		if (copy_from_user(&q, (void __user *)arg, sizeof(q))) { ret = -EFAULT; break; }
+		if (q.count > MAX_PAGES) { ret = -EINVAL; break; }
+		if (!q.count) break;
+		list = vmemdup_user(u64_to_user_ptr(q.slots), array_size(q.count, sizeof(u32)));
+		if (IS_ERR(list)) { ret = PTR_ERR(list); break; }
+		mb();
+		for (k = 0; k < q.count; k++) {
+			char *p;
+			unsigned int off;
+			if (list[k] >= capacity) { ret = -EINVAL; break; }
+			p = address(list[k]);
+			for (off = 0; off < PAGE_SIZE; off += 64)
+				clflushopt(p+off);
+			if (!(k & 1023)) cond_resched();
+		}
+		mb();
+		kvfree(list);
+		if (!ret) ret = q.count;
+		break;
+	}
 	case REVOKE:
 		if (r->frozen || r->copying || !r->copied || r->stopped) { ret = -EBUSY; break; }
 		r->stopped = true;
@@ -621,6 +671,7 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 	case STANDBY:
 		if (r->frozen || (op == DETACH && !r->sealed)) { ret = -EBUSY; break; }
 		r->frozen = true;
+		r->pre_active = false;
 		unmap_mapping_range(f->f_mapping,0,0,1);
 		drop_dram(r);
 		if (op == DETACH) {
@@ -695,6 +746,7 @@ static int release(struct inode *inode, struct file *f)
 	bitmap_free(r->local_dirty);
 	bitmap_free(r->cached);
 	bitmap_free(r->changed);
+	bitmap_free(r->late);
 	kvfree(r->dram);
 	kvfree(r->slot);
 	bitmap_free(r->local_chunks);
@@ -793,7 +845,8 @@ static long create(struct file *ctl, unsigned int op, unsigned long arg)
 	r->local_dirty = bitmap_zalloc(r->n0pages, GFP_KERNEL);
 	r->cached = bitmap_zalloc(r->pages, GFP_KERNEL);
 	r->changed = bitmap_zalloc(r->pages, GFP_KERNEL);
-	if (!r->slot || !r->dram || !r->local_chunks || !r->local_dirty || !r->cached || !r->changed) { fput(f); return -ENOMEM; }
+	r->late = bitmap_zalloc(r->pages, GFP_KERNEL);
+	if (!r->slot || !r->dram || !r->local_chunks || !r->local_dirty || !r->cached || !r->changed || !r->late) { fput(f); return -ENOMEM; }
 	bitmap_fill(r->local_chunks,r->n0pages/512);
 	fd = get_unused_fd_flags(O_CLOEXEC);
 	if (fd < 0) { fput(f); return fd; }
