@@ -9,6 +9,13 @@ mount -t devtmpfs devtmpfs /dev
 mount -t tmpfs tmpfs /tmp
 # Kernel messages on the serial console can split the E2_* lines the host parses.
 echo 4 > /proc/sys/kernel/printk  # errors and worse only
+# Same process environment as the tier-ratio reference guest: loopback, hostname, pts and shm.
+# Without lo, Java test forks (Maven surefire) wait forever on a localhost connection.
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts
+mount -t tmpfs -o mode=1777 tmpfs /dev/shm
+ip link set lo up
+hostname swe-microvm
 if grep -qw fc_rootfs=1 /proc/cmdline; then
     for i in $(seq 100); do [ -b /dev/vda ] && break; sleep .1; done
     test -b /dev/vda
@@ -17,8 +24,9 @@ if grep -qw fc_rootfs=1 /proc/cmdline; then
     mount -t overlay overlay -o lowerdir=/lower,upperdir=/tmp/upper,workdir=/tmp/work /worktree
     for fs in dev proc sys tmp; do
         mkdir -p "/worktree/$fs"
-        mount -o bind "/$fs" "/worktree/$fs"
+        mount -o rbind "/$fs" "/worktree/$fs"
     done
+    printf '127.0.0.1 localhost swe-microvm\n::1 localhost ip6-localhost ip6-loopback\n' > /worktree/etc/hosts
 fi
 exec </dev/ttyS0 >/dev/ttyS0 2>&1
 stty -echo

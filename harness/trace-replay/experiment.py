@@ -1301,6 +1301,10 @@ def fc_options(argv):
         p.add_argument('--'+name,action='store_true')
     p.add_argument('--trace',type=Path)
     p.add_argument('--command-timeout',type=int,default=300,help='Seconds allowed for one guest command and its demote')
+    p.add_argument('--policy',choices=('least-active','static'),default='least-active',
+                   help='two-host placement at heavy commands: move to the host with fewer running commands, or never move')
+    p.add_argument('--allow-diverged',action='store_true',
+                   help='record a command whose exit code differs from the trace and continue (demote failures stay fatal)')
     p.add_argument('--rootfs',help='ext4 filename in each bundle, e.g. swe-{vm}.raw')
     p.add_argument('--describe',action='store_true')
     a = p.parse_args(argv)
@@ -1533,7 +1537,7 @@ def fc_experiment(argv):
             n0=spec['n0']
             source=owner[vm]
             begin,cpu=time.monotonic_ns(),time.thread_time_ns()
-            compare=row['heavy'] and len(physical)>1
+            compare=row['heavy'] and len(physical)>1 and a.policy!='static'
             with capacity_lock if compare else nullcontext():
                 dest=source
                 free={p:hosts[p].call('free') for p in physical} if compare else {}
@@ -1577,7 +1581,9 @@ def fc_experiment(argv):
             fence=call(dest,vm,'serial',name='demote',command_timeout=a.command_timeout)
             record('demote',vm=vm,host=dest,cause='command',**fence['demote'])
             expected=row.get('expected_rc',0)
-            if fence['rc'] or (expected is not None and rc!=expected):
+            if a.allow_diverged and not fence['rc'] and expected is not None and rc!=expected:
+                record('diverged',vm=vm,index=row.get('index'),rc=rc,expected_rc=expected)
+            elif fence['rc'] or (expected is not None and rc!=expected):
                 raise RuntimeError(f'vm {vm} command rc {rc}, expected {expected}, demote rc {fence["rc"]}')
 
         # Absolute arrivals remain independent. SWE gaps start at the preceding
