@@ -316,11 +316,12 @@
 +}
 --- a/src/firecracker/src/api_server/request/actions.rs
 +++ b/src/firecracker/src/api_server/request/actions.rs
-@@ -16,6 +16,15 @@
+@@ -16,6 +16,16 @@
  #[derive(Debug, Deserialize, Serialize)]
  enum ActionType {
      FlushMetrics,
 +    MemoryTier,
++    E2TemplateSave,
 +    VcpuDiagnostics,
 +    EptAdoptInit,
 +    EptAdoptExport,
@@ -332,11 +333,12 @@
      InstanceStart,
      SendCtrlAltDel,
  }
-@@ -35,6 +44,15 @@
+@@ -35,6 +45,16 @@
      })?;
 
      match action_body.action_type {
 +        ActionType::VcpuDiagnostics => Ok(ParsedRequest::new_sync(VmmAction::VcpuDiagnostics)),
++        ActionType::E2TemplateSave => Ok(ParsedRequest::new_sync(VmmAction::E2TemplateSave)),
 +        ActionType::MemoryTier => Ok(ParsedRequest::new_sync(VmmAction::MemoryTier)),
 +        ActionType::EptAdoptInit => Ok(ParsedRequest::new_sync(VmmAction::EptAdoptInit)),
 +        ActionType::EptAdoptExport => Ok(ParsedRequest::new_sync(VmmAction::EptAdoptExport)),
@@ -348,7 +350,7 @@
          ActionType::FlushMetrics => Ok(ParsedRequest::new_sync(VmmAction::FlushMetrics)),
          ActionType::InstanceStart => Ok(ParsedRequest::new_sync(VmmAction::StartMicroVm)),
          ActionType::SendCtrlAltDel => {
-@@ -57,6 +75,10 @@
+@@ -57,6 +77,10 @@
 
      #[test]
      fn test_parse_put_actions_request() {
@@ -1616,13 +1618,13 @@
 
 -        let kvm_cpuid = CpuId::try_from(cpuid)?;
 +        let mut kvm_cpuid = CpuId::try_from(cpuid)?;
-+        if crate::ept_adopt::enabled() {
++        if crate::ept_adopt::enabled() || crate::e2_clone::template() {
 +            for leaf in kvm_cpuid.as_mut_slice() {
 +                if leaf.function == 1 { leaf.ecx &= !(1 << 5); }
 +                if leaf.function == 0x80000001 { leaf.ecx &= !(1 << 2); }
 +            }
 +        }
-+        if crate::ept_adopt::enabled() {
++        if crate::ept_adopt::enabled() || crate::e2_clone::template() {
 +            // The EPT worker supports PV clock and excludes APF/steal/PV EOI,
 +            // PMU perf_event bindings and hardware TSC-deadline timers.
 +            for leaf in kvm_cpuid.as_mut_slice() {
@@ -2973,7 +2975,20 @@
  }
 
  /// Holds the states of the non-virtio (platform) devices connected over the MMIO transport.
-@@ -266,6 +266,40 @@
+@@ -206,6 +206,12 @@
+
+         acpi_devices.replay_gsi_allocations(vm)?;
+
++        if crate::e2_clone::standby() {
++            // Prepared receivers retain IRQ bindings while the owner's RAM is absent.
++            vm.register_irq(&acpi_devices.vmgenid().interrupt_evt, acpi_devices.vmgenid().gsi)?;
++            vm.register_irq(&acpi_devices.vmclock().interrupt_evt, acpi_devices.vmclock().gsi)?;
++            return Ok(acpi_devices);
++        }
+         acpi_devices.activate_vmgenid(vm)?;
+         acpi_devices.do_post_restore_vmgenid()?;
+
+@@ -266,6 +272,40 @@
      }
  }
 
@@ -3374,12 +3389,14 @@
              metrics: BlockMetricsPerDevice::alloc(config.drive_id),
          })
      }
-@@ -744,13 +758,30 @@
+@@ -744,13 +758,31 @@
 
      /// Prepare device for being snapshotted.
      pub fn prepare_save(&mut self) {
+-        if !self.is_activated() {
 +        self.snapshot_prepare_error = None;
-         if !self.is_activated() {
++        if !self.is_activated() || crate::e2_clone::empty_standby() {
++            // A fresh template receiver has empty host I/O queues and absent guest RAM.
              return;
          }
 
@@ -3406,7 +3423,7 @@
          }
      }
  }
-@@ -985,8 +1016,9 @@
+@@ -985,8 +1017,9 @@
 
              assert_eq!(size, u64::from(SECTOR_SIZE) * num_sectors);
              assert_eq!(disk_properties.nsectors, num_sectors);
@@ -3418,7 +3435,7 @@
 
              let res = DiskProperties::new("invalid-disk-path".to_string(), true, engine);
              assert!(
-@@ -1968,6 +2000,58 @@
+@@ -1968,6 +2001,58 @@
          }
      }
 
@@ -3477,7 +3494,7 @@
      #[test]
      fn test_prepare_save() {
          for engine in [FileEngineType::Sync, FileEngineType::Async] {
-@@ -1983,6 +2067,7 @@
+@@ -1983,6 +2068,7 @@
              add_flush_requests_batch(&mut block, &vq, 5);
              simulate_queue_event(&mut block, None);
              block.prepare_save();
@@ -4152,6 +4169,181 @@
 +        });
 +        control(a,json!({"op":"register"}),Some(&f)).unwrap();
 +        thread.join().unwrap();
++    }
++}
+--- /dev/null
++++ b/src/vmm/src/e2_clone.rs
+@@ -0,0 +1,172 @@
++// SPDX-License-Identifier: Apache-2.0
++//! E2 pre-mount templates. Memory records contain a dense offset and one nonzero page.
++use std::fs::{self, File};
++use std::io::{self, BufWriter, Write};
++use std::path::Path;
++use std::os::fd::AsRawFd;
++use std::os::unix::fs::FileExt;
++use std::sync::{Arc, Mutex};
++
++use serde_json::json;
++
++use crate::device_manager::VirtioDevicesState;
++use crate::persist::{MicrovmState, VmInfo};
++use crate::vmm_config::instance_info::{InstanceInfo, VmState};
++use crate::{EventManager, Vmm};
++
++fn invalid(error: impl ToString) -> io::Error { io::Error::other(error.to_string()) }
++
++pub(crate) fn template() -> bool { std::env::var_os("FC_E2_TEMPLATE_OUT").is_some() }
++pub(crate) fn requested() -> bool { std::env::var_os("FC_E2_CLONE_STATE").is_some() }
++pub(crate) fn standby() -> bool {
++    requested() && std::env::var("FC_E2_STANDBY").as_deref() == Ok("1")
++}
++
++pub(crate) fn empty_standby() -> bool {
++    standby() && !crate::ept_adopt::sparse::initialized()
++}
++
++fn write_record(output: &mut impl Write, offset: u64, page: &[u8; 4096]) -> io::Result<bool> {
++    if page.iter().all(|byte| *byte == 0) { return Ok(false); }
++    output.write_all(&offset.to_le_bytes())?;
++    output.write_all(page)?;
++    Ok(true)
++}
++
++fn write_memory_image(ram: &File, output: &mut impl Write, n0: u64, high: bool) -> io::Result<[u64; 2]> {
++    let total = ram.metadata()?.len();
++    let boundary = if high { total-n0 } else { n0 };
++    let mut counts = [0; 2];
++    let mut next = 0;
++    let mut page = [0; 4096];
++    while next < total {
++        let data = unsafe { libc::lseek(ram.as_raw_fd(), next as libc::off_t, libc::SEEK_DATA) };
++        if data < 0 {
++            let error = io::Error::last_os_error();
++            if error.raw_os_error() == Some(libc::ENXIO) { break; }
++            return Err(error);
++        }
++        let hole = unsafe { libc::lseek(ram.as_raw_fd(), data, libc::SEEK_HOLE) };
++        if hole < 0 { return Err(io::Error::last_os_error()); }
++        for offset in (data as u64..(hole as u64).min(total)).step_by(4096) {
++            ram.read_exact_at(&mut page, offset)?;
++            if write_record(output, offset, &page)? {
++                counts[usize::from((offset < boundary) == high)] += 1;
++            }
++        }
++        next = hole as u64;
++    }
++    Ok(counts)
++}
++
++pub(crate) fn save(vmm: &mut Vmm) -> io::Result<()> {
++    if vmm.instance_info.state != VmState::Paused || !crate::e2::enabled() {
++        return Err(invalid("template save requires a paused E2 guest"));
++    }
++    let root = std::env::var("FC_E2_TEMPLATE_OUT").map_err(invalid)?;
++    let root = Path::new(&root);
++    crate::e2::registration(false)?;
++    if let crate::device_manager::VirtioDevices::Mmio(mmio) = &vmm.device_manager.virtio_devices {
++        mmio.e2_transport_reset().map_err(invalid)?;
++    }
++    let info = VmInfo::from(&*vmm);
++    let state = vmm.save_state(&info).map_err(invalid)?;
++    vmm.check_block_snapshot_preparation().map_err(invalid)?;
++    fs::write(root.join("state.bin"), bitcode::serialize(&state).map_err(invalid)?)?;
++    let mut output = BufWriter::new(File::create(root.join("memory.bin"))?);
++    let ram = crate::e2::file()?;
++    let total = ram.metadata()?.len();
++    let n0 = crate::ept_adopt::number("FC_GUEST_NODE0_BYTES")?;
++    // Allocated memfd extents include both vCPU and daemon writes. Holes stay
++    // absent while the snapshot writer omits zero pages inside those extents.
++    let counts = write_memory_image(ram, &mut output, n0, crate::e2::movable())?;
++    output.flush()?;
++    fs::write(root.join("image.json"), serde_json::to_vec(&json!({
++        "version":1,"pages":counts.iter().sum::<u64>(),"node0_pages":counts[0],
++        "node1_pages":counts[1],"image_bytes":counts.iter().sum::<u64>()*4104,
++        "ram_bytes":total,"vmgenid":true
++    }))?)?;
++    Ok(())
++}
++
++pub(crate) fn build(
++    info: &InstanceInfo,
++    resources: &mut crate::resources::VmResources,
++    events: &mut EventManager,
++    filters: &crate::seccomp::BpfThreadMap,
++) -> io::Result<Arc<Mutex<Vmm>>> {
++    let path = std::env::var("FC_E2_CLONE_STATE").map_err(invalid)?;
++    let mut state: MicrovmState = bitcode::deserialize(&fs::read(path)?).map_err(invalid)?;
++    if let VirtioDevicesState::Mmio(devices) = &mut state.device_states.virtio_state {
++        if let Some(vsock) = &mut devices.vsock_device {
++            vsock.device_state.frontend.cid = crate::ept_adopt::number("FC_E2_CID")?;
++            vsock.device_state.backend.uds_path = std::env::var("FC_E2_VSOCK").map_err(invalid)?;
++        }
++    }
++    // A second decode supplies the semantic state to the resident worker restore path.
++    let semantic = bitcode::deserialize(&bitcode::serialize(&state).map_err(invalid)?).map_err(invalid)?;
++    let memory = resources.allocate_guest_memory().map_err(invalid)?;
++    let vmm = crate::builder::build_microvm_from_snapshot(
++        info, events, state, memory, None, filters, resources, false,
++    ).map_err(invalid)?;
++    let mut worker = vmm.lock().unwrap();
++    if standby() {
++        // No KVM_RUN and no RAM image. The regular first import installs the actual
++        // owner's CPU/device state, page table and slot table into this prepared worker.
++        worker.ept_prepare(events)?;
++    } else {
++        worker.memory_tier().map_err(invalid)?;
++        worker.prepare_worker().map_err(invalid)?;
++        worker.restore_worker_state(semantic).map_err(invalid)?;
++        worker.device_manager.acpi_devices.do_post_restore_vmgenid().map_err(invalid)?;
++    }
++    drop(worker);
++    Ok(vmm)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn sparse_records_preserve_dense_offsets_and_skip_zero_pages() {
++        let mut output = Vec::new();
++        assert!(!write_record(&mut output, 0, &[0; 4096]).unwrap());
++        let mut page = [0; 4096];
++        page[4095] = 7;
++        let offset = 3u64 << 30;
++        assert!(write_record(&mut output, offset, &page).unwrap());
++        assert_eq!(output.len(), 4104);
++        assert_eq!(&output[..8], &offset.to_le_bytes());
++        assert_eq!(&output[8..], &page);
++        assert!(!write_record(&mut output, offset+4096, &[0;4096]).unwrap());
++        assert_eq!(output.len(), 4104);
++    }
++    #[test]
++    fn allocated_memory_captures_host_writes_and_both_numa_orders() {
++        let ram = vmm_sys_util::tempfile::TempFile::new().unwrap().into_file();
++        ram.set_len(16<<20).unwrap();
++        for (offset, byte) in [(0,1), (4<<20,2), (12<<20,3)] {
++            ram.write_all_at(&[byte], offset).unwrap();
++        }
++        ram.write_all_at(&[0;4096], 8<<20).unwrap();
++        let mut output = Vec::new();
++        assert_eq!(write_memory_image(&ram, &mut output, 8<<20, false).unwrap(), [2,1]);
++        assert_eq!(output.len(), 3*4104);
++        for (record, offset) in output.chunks_exact(4104).zip([0u64,4<<20,12<<20]) {
++            assert_eq!(&record[..8], &offset.to_le_bytes());
++        }
++        output.clear();
++        assert_eq!(write_memory_image(&ram, &mut output, 4<<20, true).unwrap(), [1,2]);
++        assert_eq!(output.len(), 3*4104);
++    }
++
++    #[test]
++    fn record_write_errors_propagate() {
++        struct Broken;
++        impl Write for Broken {
++            fn write(&mut self, _: &[u8]) -> io::Result<usize> { Err(io::ErrorKind::WriteZero.into()) }
++            fn flush(&mut self) -> io::Result<()> { Ok(()) }
++        }
++        assert!(write_record(&mut Broken, 0, &[1;4096]).is_err());
 +    }
 +}
 --- /dev/null
@@ -5870,7 +6062,7 @@
          slab: &mut slab::Slab<T>,
 --- a/src/vmm/src/lib.rs
 +++ b/src/vmm/src/lib.rs
-@@ -81,6 +81,14 @@
+@@ -81,6 +81,15 @@
  /// Emulates virtual and hardware devices.
  #[allow(missing_docs)]
  pub mod devices;
@@ -5879,13 +6071,14 @@
 +pub mod dsa;
 +pub(crate) mod cpu_time;
 +mod e2;
++mod e2_clone;
 +pub(crate) mod worker;
 +pub(crate) mod ept_adopt;
 +pub(crate) mod ept_tier;
  /// minimalist HTTP/TCP/IPv4 stack named DUMBO
  pub mod dumbo;
  /// Support for GDB debugging the guest
-@@ -217,6 +225,12 @@
+@@ -217,6 +226,12 @@
  /// have permissions to open the KVM fd).
  #[derive(Debug, thiserror::Error, displaydoc::Display)]
  pub enum VmmError {
@@ -5898,7 +6091,7 @@
      #[cfg(target_arch = "aarch64")]
      /// Invalid command line error.
      Cmdline,
-@@ -303,6 +317,10 @@
+@@ -303,6 +318,10 @@
      pub machine_config: MachineConfig,
      boot_source_config: BootSourceConfig,
      shutdown_exit_code: Option<FcExitCode>,
@@ -5909,7 +6102,7 @@
 
      /// VM object.
      pub vm: Vm,
-@@ -459,8 +477,98 @@
+@@ -459,8 +478,98 @@
          }
      }
 
@@ -6008,7 +6201,7 @@
          let kvm_vm = self
              .vm
              .as_kvm()
-@@ -468,11 +576,71 @@
+@@ -468,11 +577,71 @@
          self.device_manager.kick_virtio_devices();
          kvm_vm.resume_vcpus()?;
          self.instance_info.state = VmState::Running;
@@ -6080,7 +6273,7 @@
          let kvm_vm = self
              .vm
              .as_kvm()
-@@ -764,6 +932,7 @@
+@@ -764,6 +933,7 @@
 
  impl Drop for Vmm {
      fn drop(&mut self) {
@@ -6088,7 +6281,7 @@
          if let Some(kvm_vm) = self.vm.as_kvm() {
              info!("Killing vCPU threads");
              kvm_vm.shutdown_vcpus();
-@@ -791,6 +960,10 @@
+@@ -791,6 +961,10 @@
      fn process(&mut self, event: Events, _: &mut EventOps) {
          let source = event.fd();
          let event_set = event.event_set();
@@ -6099,7 +6292,7 @@
 
          match &self.vm {
              Vm::Kvm(kvm_vm) => {
-@@ -828,6 +1001,9 @@
+@@ -828,6 +1002,9 @@
      }
 
      fn init(&mut self, ops: &mut EventOps) {
@@ -6109,7 +6302,7 @@
          match &self.vm {
              Vm::Kvm(kvm_vm) => {
                  if let Err(err) = ops.add(Events::new(kvm_vm.vcpus_exit_evt(), EventSet::IN)) {
-@@ -837,3 +1013,5 @@
+@@ -837,3 +1014,5 @@
          }
      }
  }
@@ -6966,12 +7159,14 @@
                  self.machine_config.track_dirty_pages,
 --- a/src/vmm/src/rpc_interface.rs
 +++ b/src/vmm/src/rpc_interface.rs
-@@ -100,6 +100,28 @@
+@@ -100,6 +100,30 @@
      PatchMMDS(Value),
      /// Pause the guest, by pausing the microVM VCPUs.
      Pause,
 +    /// Move all VM-private RAM between DRAM and CXL while paused.
 +    MemoryTier,
++    /// Save a paused E2 pre-mount template.
++    E2TemplateSave,
 +    /// Lab timeout snapshot; pauses the owner and leaves it stopped.
 +    VcpuDiagnostics,
 +    #[cfg(target_arch = "x86_64")]
@@ -6995,7 +7190,7 @@
      /// Repopulate the MMDS contents.
      PutMMDS(Value),
      /// Configure the guest vCPU features.
-@@ -155,6 +177,23 @@
+@@ -155,6 +179,23 @@
      HotUnplugDevice(VirtioDeviceId),
  }
 
@@ -7019,7 +7214,7 @@
  /// Wrapper for all errors associated with VMM actions.
  #[derive(Debug, thiserror::Error, displaydoc::Display)]
  pub enum VmmActionError {
-@@ -495,7 +534,10 @@
+@@ -495,7 +536,10 @@
              SetBalloonDevice(config) => self.set_balloon_device(config),
              SetVsockDevice(config) => self.set_vsock_device(config),
              SetMmdsConfiguration(config) => self.set_mmds_config(config),
@@ -7030,11 +7225,12 @@
              UpdateMachineConfiguration(config) => self.update_machine_config(config),
              SetEntropyDevice(config) => self.set_entropy_device(config),
              SetMemoryHotplugDevice(config) => self.set_memory_hotplug_device(config),
-@@ -503,6 +545,11 @@
+@@ -503,6 +547,12 @@
              CreateSnapshot(_)
              | FlushMetrics
              | Pause
 +            | VcpuDiagnostics
++            | E2TemplateSave
 +            | MemoryTier
 +
 +
@@ -7042,7 +7238,7 @@
              | Resume
              | GetBalloonStats
              | GetMemoryHotplugStatus
-@@ -518,6 +565,8 @@
+@@ -518,6 +568,8 @@
              | HotUnplugDevice(_) => Err(VmmActionError::OperationNotSupportedPreBoot),
              #[cfg(target_arch = "x86_64")]
              SendCtrlAltDel => Err(VmmActionError::OperationNotSupportedPreBoot),
@@ -7051,7 +7247,21 @@
          }
      }
 
-@@ -700,6 +749,12 @@
+@@ -625,6 +677,13 @@
+     // On success, this command will end the pre-boot stage and this controller
+     // will be replaced by a runtime controller.
+     fn start_microvm(&mut self) -> Result<VmmData, VmmActionError> {
++        if crate::e2_clone::requested() {
++            let vmm = crate::e2_clone::build(&self.instance_info, self.vm_resources,
++                self.event_manager, self.seccomp_filters)
++                .map_err(|error| VmmActionError::InternalVmm(VmmError::MemoryTier(error)))?;
++            self.built_vmm = Some(vmm);
++            return Ok(VmmData::Empty);
++        }
+         build_and_boot_microvm(
+             &self.instance_info,
+             self.vm_resources,
+@@ -700,6 +759,12 @@
          event_manager: &mut EventManager,
      ) -> Result<VmmData, VmmActionError> {
          use self::VmmAction::*;
@@ -7064,12 +7274,17 @@
          match request {
              // Supported operations allowed post-boot.
              CreateSnapshot(snapshot_create_cfg) => self.create_snapshot(&snapshot_create_cfg),
-@@ -786,6 +841,60 @@
+@@ -786,6 +851,65 @@
                  .hot_unplug_device(device_id, event_manager)
                  .map(|()| VmmData::Empty),
              Pause => self.pause(),
 +            VcpuDiagnostics => {
 +                self.vmm.lock().expect("Poisoned lock").vcpu_diagnostics()?;
++                Ok(VmmData::Empty)
++            }
++            E2TemplateSave => {
++                crate::e2_clone::save(&mut self.vmm.lock().expect("Poisoned lock"))
++                    .map_err(|error| VmmActionError::InternalVmm(VmmError::MemoryTier(error)))?;
 +                Ok(VmmData::Empty)
 +            }
 +            MemoryTier => {
@@ -7125,7 +7340,7 @@
              PutMMDS(value) => mmds_put_data(
                  self.vmm
                      .lock()
-@@ -1041,6 +1150,49 @@
+@@ -1041,6 +1165,49 @@
          MemBackendConfig, MemBackendType, SnapshotLoadHugePageConfig,
      };
 

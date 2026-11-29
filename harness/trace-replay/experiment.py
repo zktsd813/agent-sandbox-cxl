@@ -3,6 +3,7 @@
 import argparse
 import csv
 import heapq
+import importlib.util
 import json
 import math
 import os
@@ -21,6 +22,11 @@ import uuid
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager
+
+# File-based consumers load this runner outside the trace-replay directory too.
+_start_spec = importlib.util.spec_from_file_location('fc_start', Path(__file__).with_name('fc_start.py'))
+fc_start = importlib.util.module_from_spec(_start_spec)
+_start_spec.loader.exec_module(fc_start)
 
 
 PERF_EVENTS = "{instructions,cycles,cache-references,cache-misses,cpu/event=0xd1,umask=0x20,name=retired_l3_misses/}"
@@ -1239,7 +1245,7 @@ def fc_dram_limit(guest_mib, count):
                 dram_mib=math.ceil(guest_mib) + 64*count)
 
 
-def fc_admission(profiles, stage, boot_jobs=1, *, expected=False):
+def fc_admission(profiles, stage, boot_jobs=1, *, expected=False, template_images=None):
     """MiB per physical host. Standby boots sequentially and releases its data."""
     if stage in ('merge','guest'):
         # Both standalone guest nodes are backed by ordinary host node 0 RAM.
@@ -1256,6 +1262,9 @@ def fc_admission(profiles, stage, boot_jobs=1, *, expected=False):
     limits = []
     for i, live in enumerate(sides):
         standby = sides[1-i] if two else (live if paired else [])
+        if template_images is not None:
+            limits.append(fc_start.image_reservations(profiles, live, template_images, boot_jobs, overhead, paired, expected))
+            continue
         if expected:
             # A disposable standby has no workload. Reserve 512 MiB per concurrent
             # first-touch boot on each host, bounded by the virtual node 1 size.
@@ -1327,6 +1336,7 @@ def fc_place(current, heavy, active, free, reserved, handoff_pages):
 
 def fc_options(argv):
     p = argparse.ArgumentParser(prog='experiment.py fc-e2',allow_abbrev=False)
+    fc_start.add_options(p)
     p.add_argument('--stage',choices=['merge','guest','pool','method1','method2','two-host'],required=True)
     p.add_argument('--bundle',type=Path,required=True)
     p.add_argument('--out',type=Path,required=True)
@@ -1373,6 +1383,12 @@ def fc_options(argv):
     p.add_argument('--rootfs',help='ext4 filename in each bundle, e.g. swe-{vm}.raw')
     p.add_argument('--describe',action='store_true')
     a = p.parse_args(argv)
+    if a.warm_pool < 0 or (a.warm_pool and a.start != 'restore'):
+        p.error('warm pool needs restore and a nonnegative count')
+    if a.start == 'restore' and (a.memory != 'e2' or a.stage not in ('method1','method2','two-host')):
+        p.error('restore needs E2 hand-off workers')
+    if a.create_at_arrival and (a.start != 'restore' or a.stage != 'two-host' or not a.trace):
+        p.error('arrival creation needs a two-host restore trace')
     a.policy = a.policy or ('static' if a.memory=='dram' else 'least-active')
     if a.memory=='dram' and (a.stage!='two-host' or a.policy!='static'):
         p.error('DRAM requires a static two-host run')
@@ -1398,10 +1414,12 @@ def fc_options(argv):
     if a.host_cores is None: a.host_cores=plan.get('host_cores',8)
     if a.host_cores<1: p.error('host cores must be positive')
     if a.boot_jobs is None: a.boot_jobs=plan.get('boot_jobs',1)
-    if not 1<=a.boot_jobs<=32 or a.boot_jobs>plan.get('boot_jobs',32):
+    if not 1<=a.boot_jobs<=32 or (a.start=='boot' and a.boot_jobs>plan.get('boot_jobs',32)):
         p.error('boot limit exceeds planned headroom')
     if a.main_bundle and plan['memory']!=getattr(a,'memory','e2'):
         p.error('manifest and runner memory mode differ')
+    if a.create_at_arrival and not a.swe:
+        p.error('arrival creation requires session start_s in a session trace')
     if a.swe:
         if data.get('format') not in ('fc-e2-swe-v1','fc-e2-bundle-v2','fc-e2-bundle-v3') or not isinstance(data.get('vms'),list):
             p.error('unknown SWE trace format')
@@ -1468,8 +1486,9 @@ def fc_options(argv):
             p.error('complete mixed fleet exceeds DRAM budget (use --dram-overcommit for material RSS p75)')
         a.pool_mib=a.pool_need_mib=0
         return a
-    a.limits=fc_admission(a.profiles,a.stage,a.boot_jobs,expected=a.expected_bundle)
-    strict = fc_admission(a.profiles, a.stage, a.boot_jobs) if a.expected_bundle else a.limits
+    template_images = fc_start.cached_images(a) if a.start=='restore' else None
+    a.limits=fc_admission(a.profiles,a.stage,a.boot_jobs,expected=a.expected_bundle,template_images=template_images)
+    strict = fc_admission(a.profiles,a.stage,a.boot_jobs,template_images=template_images) if a.expected_bundle else a.limits
     need = max(l['pool_mib'] for l in strict) * len(strict)
     if a.main_bundle and plan['memory']=='e2':
         if a.pool_mib not in (None,plan['data_mib']): p.error('pool size differs from the planned data lanes')
@@ -1489,7 +1508,7 @@ def fc_options(argv):
             p.error('invalid data or metadata lane geometry')
         budget_field = 'guest_mib' if a.expected_bundle else 'dram_mib'
         if sum(grants.values())!=a.pool_mib or any(l[budget_field]>plan['dram_mib_per_host'] or
-                l['boot_pool_mib']>grants[h] for h,l in zip(('A','B'),a.limits)):
+                (a.start=='boot' and l['boot_pool_mib']>grants[h]) for h,l in zip(('A','B'),a.limits)):
             p.error('bundle exceeds startup budget')
         if a.expected_bundle:
             need = sum(l['pool_mib'] for l in strict)
@@ -1610,7 +1629,8 @@ def fc_experiment(argv):
             argv = ['env', 'E2_CPUS='+os.environ.get('E2_CPUS',''), 'python3','-B',bundle/'e2_cpus.py',
                     'python3','-B',bundle/'e2_host.py','--bundle',bundle,'--out',out,
                     '--method',a.method,'--generation',generation,'--capacity',a.pool_mib<<20,
-                    '--vms',a.vms,'--io-engine',a.io_engine,'--engine',a.engine,'--memory',a.memory]
+                    '--vms',a.vms,'--start',a.start,'--templates',a.templates,
+                    '--warm-pool',a.warm_pool,'--boot-jobs',a.boot_jobs,'--io-engine',a.io_engine,'--engine',a.engine,'--memory',a.memory]
             if a.dram_overcommit:
                 argv.append('--dram-overcommit')
             if a.memory=='e2' and a.stage not in ('merge','guest'):
@@ -1642,6 +1662,16 @@ def fc_experiment(argv):
         initial_free = {p:hosts[p].call('free') for p in physical} if a.stage!='guest' and a.memory=='e2' else {}
         if a.stage=='pool':
             record('reuse',**host('A').call('pool'))
+        if a.start == 'restore':
+            images = {}
+            for vm, source in owner.items():
+                images[vm] = call(source,vm,'template',shape=a.profiles[vm])
+                record('template',vm=vm,host=source,**images[vm])
+                if hops:
+                    peer = 'B' if source=='A' else 'A'
+                    call(peer,vm,'template',shape=a.profiles[vm])
+            a.limits = fc_admission(a.profiles,a.stage,a.boot_jobs,expected=a.expected_bundle,
+                                    template_images=images)
         dram_budget={}
         for i,role in enumerate(physical):
             free_mib=hosts[role].call('dram')
@@ -1669,15 +1699,16 @@ def fc_experiment(argv):
             if hops:
                 dest='B' if source=='A' else 'A'
                 call(dest,vm,'boot',standby=True,shape=a.profiles[vm])
-                call(dest,vm,'pause')
-                call(dest,vm,'action',name='EptAdoptInit')
+                if a.start == 'boot':
+                    call(dest,vm,'pause')
+                    call(dest,vm,'action',name='EptAdoptInit')
             ready=call(source,vm,'boot',standby=False,shape=a.profiles[vm])
             vcpus=a.profiles[vm].get('vcpus',2)
             cpulist='0' if vcpus==1 else f'0-{vcpus-1}'
             expected='FC_DRAM 6.12.119 nodes=1 srat=0' if a.memory=='dram' else f'E2_READY 6.12.119 {cpulist}'
             if ready!=expected:
                 raise RuntimeError(f'unexpected guest {ready}')
-            if hops:
+            if hops and a.start == 'boot':
                 call(source,vm,'pause')
                 call(source,vm,'action',name='MemoryTier')
                 call(source,vm,'resume')
@@ -1689,7 +1720,18 @@ def fc_experiment(argv):
             vm,source=item
             with vm_step(vm,'boot'):
                 boot_owner(vm,source)
-        if a.boot_jobs==1:
+        creation_slots = threading.BoundedSemaphore(a.boot_jobs)
+        def warm_pair(vm, source):
+            if hops:
+                dest='B' if source=='A' else 'A'
+                call(dest,vm,'warm',standby=True,shape=a.profiles[vm])
+            call(source,vm,'warm',standby=False,shape=a.profiles[vm])
+            record('warm_ready',vm=vm,host=source)
+        if a.warm_pool:
+            fc_start.prewarm(list(owner.items()),a.profiles,a.warm_pool,a.boot_jobs,warm_pair)
+        if a.create_at_arrival:
+            pass
+        elif a.boot_jobs==1:
             for item in owner.items(): boot_pair(item)
         else:
             with ThreadPoolExecutor(max_workers=a.boot_jobs) as boots:
@@ -1735,6 +1777,10 @@ def fc_experiment(argv):
                 if ticket:
                     h,vcpus=ticket.pop()
                     heavy_active[h]-=vcpus
+
+        def create_session(vm):
+            with creation_slots:
+                boot_owner(vm,owner[vm])
 
         def execute(row,due):
             ticket=[]
@@ -1882,6 +1928,9 @@ def fc_experiment(argv):
             nonlocal serial_number
             heapq.heappush(timed,(due,serial_number,row))
             serial_number+=1
+        if a.create_at_arrival:
+            for vm in owner:
+                schedule(dict(vm=vm,create=True),a.profiles[vm].get('start_s',0))
         for row in trace:
             if row['vm'] not in owner or row['vm'] in failures:
                 continue
@@ -1905,6 +1954,12 @@ def fc_experiment(argv):
                 while timed and timed[0][0]<=now:
                     due,_,row=heapq.heappop(timed)
                     vm=row['vm']
+                    if row.get('create'):
+                        busy.add(vm)
+                        future=pool.submit(create_session,vm)
+                        future.add_done_callback(lambda f,v=vm:messages.put(('done',v,(f,None))))
+                        record('session_arrival',vm=vm,due_s=due,actual_s=now)
+                        continue
                     ready[vm].append((row,due))
                     if vm not in busy: runnable[vm]=None
                     record('arrival',vm=vm,index=row.get('index'),due_s=due,actual_s=now)
@@ -1958,7 +2013,7 @@ def fc_experiment(argv):
                 for key in counters: counters[key]+=interval[key]
         engine_bytes=sum(receipts[p].get('engine_bytes',{}).get(a.engine,0) for p in physical)
         final_free={p:hosts[p].call('finish') for p in physical}
-        report=dict(bundle_plan=a.bundle_plan,memory=a.memory,admitted_vms=a.admitted,skipped_vms=a.skipped,dram_budget_gib=a.dram_budget_gib,
+        report=dict(start=a.start,warm_pool=a.warm_pool,boot_jobs=a.boot_jobs,create_at_arrival=a.create_at_arrival,bundle_plan=a.bundle_plan,memory=a.memory,admitted_vms=a.admitted,skipped_vms=a.skipped,dram_budget_gib=a.dram_budget_gib,
                     dram_overcommit=a.dram_overcommit, pool_overcommit=a.pool_overcommit,
                     method=a.method,stage=a.stage,generation=generation,owners=owner,profiles=a.profiles,admission=a.limits,before=before,after=after,
                     core_seconds=cpu,replay_wall_s=replay_wall_s,pv=counters,engine=a.engine if a.memory=='e2' else None,engine_copy_bytes=engine_bytes,

@@ -16,25 +16,32 @@ mount -t devpts devpts /dev/pts
 mount -t tmpfs -o mode=1777 tmpfs /dev/shm
 ip link set lo up
 hostname swe-microvm
-if grep -qw fc_rootfs=1 /proc/cmdline; then
-    for i in $(seq 100); do [ -b /dev/vda ] && break; sleep .1; done
-    test -b /dev/vda
-    mkdir -p /lower /worktree /tmp/upper /tmp/work
-    mount -t ext4 -o ro,noload /dev/vda /lower
-    mount -t overlay overlay -o lowerdir=/lower,upperdir=/tmp/upper,workdir=/tmp/work /worktree
-    if [ -d /e2-replay ]; then
-        mkdir -p /worktree/e2-replay
-        mount -o bind /e2-replay /worktree/e2-replay
+mount_vm() {
+    name=${1:-swe-microvm}
+    hostname "$name"
+    if grep -qw fc_rootfs=1 /proc/cmdline; then
+        for i in $(seq 100); do [ -b /dev/vda ] && break; sleep .1; done
+        test -b /dev/vda
+        mkdir -p /lower /worktree /tmp/upper /tmp/work
+        blockdev --flushbufs /dev/vda
+        mount -t ext4 -o ro,noload /dev/vda /lower
+        mount -t overlay overlay -o lowerdir=/lower,upperdir=/tmp/upper,workdir=/tmp/work /worktree
+        if [ -d /e2-replay ]; then
+            mkdir -p /worktree/e2-replay
+            mount -o bind /e2-replay /worktree/e2-replay
+        fi
+        for fs in dev proc sys tmp; do
+            mkdir -p "/worktree/$fs"
+            mount -o rbind "/$fs" "/worktree/$fs"
+        done
+        printf '%s\n' "$name" > /worktree/etc/hostname
+        printf '127.0.0.1 localhost %s\n::1 localhost ip6-localhost ip6-loopback\n' "$name" > /worktree/etc/hosts
     fi
-    for fs in dev proc sys tmp; do
-        mkdir -p "/worktree/$fs"
-        mount -o rbind "/$fs" "/worktree/$fs"
-    done
-    printf '127.0.0.1 localhost swe-microvm\n::1 localhost ip6-localhost ip6-loopback\n' > /worktree/etc/hosts
-fi
+}
 exec </dev/ttyS0 >/dev/ttyS0 2>&1
 stty -echo
 if grep -qw fc_legacy=1 /proc/cmdline; then
+    mount_vm swe-microvm
     test "$(cat /sys/devices/system/node/online)" = 0
     test ! -e /sys/firmware/acpi/tables/SRAT
     echo "FC_LEGACY $(uname -r) nodes=1 srat=0"
@@ -49,7 +56,7 @@ if grep -qw fc_dram=1 /proc/cmdline; then
     test "$(cat /sys/devices/system/node/online)" = 0
     test ! -e /sys/firmware/acpi/tables/SRAT
     dram=1
-    echo "FC_DRAM $(uname -r) nodes=1 srat=0"
+
 else
     p=/sys/kernel/mm/pv_copy
     b=/sys/kernel/mm/pv_balloon
@@ -78,6 +85,36 @@ else
     test "$(cat /sys/devices/system/node/online)" = 0-1
     test -z "$(cat /sys/devices/system/node/node1/cpulist)"
     test "$(cat /sys/devices/system/node/node0/cpulist)" = "$(cat /sys/devices/system/cpu/online)"
+
+fi
+# Snapshot boundary includes common kernel setup and excludes per-VM mounts.
+if grep -qw e2_template=1 /proc/cmdline; then
+    if grep -qw fc_rootfs=1 /proc/cmdline; then
+        for i in $(seq 100); do [ -b /dev/vda ] && break; sleep .1; done
+        test -b /dev/vda
+    fi
+    echo "E2_TEMPLATE_READY $(uname -r)"
+    read -r seq op payload
+    test "$op" = mount
+    identity=$(printf '%s' "$payload" | base64 -d)
+    set -- $identity
+    name=$1
+    sectors=${2:-0}
+    if [ "$sectors" != 0 ]; then
+        for i in $(seq 100); do
+            [ "$(cat /sys/class/block/vda/size)" = "$sectors" ] && break
+            sleep .1
+        done
+        test "$(cat /sys/class/block/vda/size)" = "$sectors"
+    fi
+    mount_vm "$name"
+    echo "E2_DONE $seq 0"
+else
+    mount_vm swe-microvm
+fi
+if [ "$dram" = 1 ]; then
+    echo "FC_DRAM $(uname -r) nodes=1 srat=0"
+else
     echo "E2_READY $(uname -r) $(cat /sys/devices/system/node/node0/cpulist)"
 fi
 demote() {
