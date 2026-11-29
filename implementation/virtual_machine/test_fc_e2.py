@@ -9,6 +9,8 @@ import tempfile
 import threading
 import hashlib
 import array
+from contextlib import redirect_stdout
+import io
 import os
 import socket
 import struct
@@ -90,6 +92,30 @@ class DispatchTest(unittest.TestCase):
             manifest.write_text('0'*64+manifest.read_text()[64:])
             with self.assertRaisesRegex(ValueError,'checksum mismatch'):
                 e2_host.verify_bundle(bundle,cache)
+
+    def test_phase_table_keeps_local_clock_domains_and_charges_daemon_once(self):
+        path=ROOT/'harness/trace-replay/policy_compare.py'
+        spec=importlib.util.spec_from_file_location('phase_report',path)
+        report=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(report)
+        ms=1000000
+        def event(kind,**data): return dict(event=kind,data=dict(epoch=2,**data))
+        def rpc(side,name,start,end,cpu):
+            return event('E2_HOST_PHASE',side=side,name=name,start_ns=start*ms,end_ns=end*ms,
+                         wall_ns=(end-start)*ms,cpu_ns=cpu*ms)
+        src=[rpc('source','export',100,110,4),
+             event('E2_PHASES',side='source',operation='export',stages=[['finish_daemon',3*ms,3*ms,2*ms]]),
+             event('E2_EXPORT',pause_request_ns=102*ms,paused_ns=103*ms)]
+        dst=[rpc('dest','import',900,920,6),event('E2_IMPORT',resume_request_ns=915*ms,resumed_ns=917*ms),
+             rpc('dest','verification',930,935,4),rpc('dest','verification',950,960,2)]
+        run=dict(res=dict(receipts={'A':{'7-A':src},'B':{'7-B':dst}}),
+                 hand=[dict(vm=7,epoch=2,stop_envelope_ns=36*ms,rpc_ns=33*ms,rpc_controller_cpu_ns=ms)])
+        buf=io.StringIO()
+        with redirect_stdout(buf): report.phase_table(run)
+        text=buf.getvalue()
+        self.assertIn('median [25.000, 31.000]',text)
+        self.assertIn('median 0.013000, sum 0.013000',text)
+        self.assertRegex(text,r'verification\s+1\s+15.000\s+15.000\s+0.006000')
 
     def test_live_load_and_both_capacity_checks(self):
         args=({'A':2,'B':0},{'A':100,'B':90},{'A':0,'B':0},80)
@@ -176,7 +202,10 @@ sys.stdin.read()
             self.assertGreater(heavy['decision_cpu_ns'],0)
             self.assertEqual([(x['command'],x['host']) for x in events if x['event']=='command' and x['vm']==1],
                              [('move','B'),('next','B')])
-            self.assertEqual(json.loads((d/'results.json').read_text())['owners']['1'],'B')
+            result=json.loads((d/'results.json').read_text())
+            self.assertEqual(result['owners']['1'],'B')
+            self.assertFalse(result['handoff_checks'] or result['handoff_checksums'])
+            self.assertEqual(next(e['verification_ns'] for e in events if e['event']=='handoff'),0)
 
 
     def test_arrivals_during_handoff_count_only_commands(self):

@@ -32,6 +32,8 @@ def phase_table(run):
     # Sum repeated verification calls / promotion batches for one VM epoch
     # before taking medians. Host RPC envelopes and VMM details overlap.
     samples = defaultdict(lambda: defaultdict(lambda: [0, 0]))
+    edges = defaultdict(dict)
+    outside_fc = defaultdict(int)
     def add(group, side, name, hop, wall, cpu):
         pair = samples[group, side, name][hop]
         pair[0] += wall
@@ -46,11 +48,18 @@ def phase_table(run):
                 hop = (vm, d['epoch'])
                 if kind == 'E2_HOST_PHASE':
                     add('host RPC',d['side'],d['name'],hop,d['wall_ns'],d['cpu_ns'])
+                    if d['name'] in ('export','import'): edges[hop][d['name']]=d
                 elif kind == 'E2_PHASES':
-                    for stage,wall,cpu in d['stages']:
+                    for stage,wall,cpu,*daemon in d['stages']:
                         add('VMM detail',d['side'],stage,hop,wall,cpu)
+                        if daemon: outside_fc[d['side'],d['operation'],hop]+=daemon[0]
+                elif kind in ('E2_EXPORT','E2_IMPORT'):
+                    edges[hop][kind]=d
                 elif kind == 'E2_PROMOTE':
                     add('VMM detail','dest','background_promotion',hop,d['wall_ns'],d['cpu_ns'])
+    for (side,op,hop),cpu in outside_fc.items():
+        if hop in samples['host RPC',side,op]: samples['host RPC',side,op][hop][1]+=cpu
+    stops=[]
     for h in run['hand']:
         if 'rpc_ns' not in h: continue
         hop = h['vm'], h['epoch']
@@ -59,6 +68,25 @@ def phase_table(run):
         if all(local):
             add('transport','A','rpc_outside_host',hop,h['rpc_ns']-sum(v[0] for v in local),
                 h['rpc_controller_cpu_ns'])
+            e=edges[hop]
+            if ('pause_request_ns' in e.get('E2_EXPORT',{}) and 'resume_request_ns' in e.get('E2_IMPORT',{})
+                and 'start_ns' in e['export'] and 'end_ns' in e['import'] and 'stop_envelope_ns' in h):
+                # Each subtraction uses one host clock. The controller's
+                # between-RPC interval is entirely inside the paused interval.
+                x,y=e['E2_EXPORT'],e['E2_IMPORT']
+                gap=h['stop_envelope_ns']-h['rpc_ns']
+                lower=e['export']['end_ns']-x['paused_ns']+gap+y['resume_request_ns']-e['import']['start_ns']
+                upper=h['stop_envelope_ns']-(x['pause_request_ns']-e['export']['start_ns'])-(e['import']['end_ns']-y['resumed_ns'])
+                stops.append((lower/1e6,upper/1e6))
+    if stops:
+        lo,hi=zip(*stops)
+        print(f'  VM stop bounds ms: median [{st.median(lo):.3f}, {st.median(hi):.3f}], sum [{sum(lo):.3f}, {sum(hi):.3f}]')
+    totals=defaultdict(int)
+    for (group,side,stage),pairs in samples.items():
+        if group=='transport' or (group=='host RPC' and stage not in ('verification','verification_wait')):
+            for hop,(_,cpu) in pairs.items(): totals[hop]+=cpu
+    if totals:
+        print(f'  source + destination foreground core-s per hand-off: median {st.median(totals.values())/1e9:.6f}, sum {sum(totals.values())/1e9:.6f}')
     if any(samples.values()):
         print('  scope       side   phase                         hops   wall med ms   wall sum ms   CPU med core-s   CPU sum core-s')
         for (group,side,stage),pairs in sorted(samples.items()):
@@ -77,15 +105,26 @@ def summary(name, r):
     if r['hand']:
         w = [h['wall_ns']/1e6 for h in r['hand']]
         print(f"  hand-off wall ms: median {st.median(w):.1f}, max {max(w):.1f}")
+    if r['res']:
+        print(f"  memory {r['res'].get('memory','e2')}, admitted {len(r['res'].get('owners',{}))}, "
+              f"budget skips {len(r['res'].get('skipped_vms',{}))}, failed VMs {r['res'].get('failed_vms',[])}")
+        for when in ('before','after'):
+            for role,stats in r['res'].get(when,{}).items():
+                used=dict(stats.get('memory',{}))
+                if stats.get('pages'):
+                    used['cxl_home_mib']=sum(p[0]+p[1] for p in stats['pages'].values())/256
+                if used: print(f'  {role} {when} replay, memory MiB {json.dumps(used)}')
     phase_table(r)
     cs = r['res'].get('core_seconds')
     if cs:
         print(f"  core-seconds: {json.dumps(cs)[:400]}")
 
 
-def main(a, b):
-    ra, rb = load(a), load(b)
+def main(a, b=None):
+    ra = load(a)
     summary('A=' + Path(a).name, ra)
+    if b is None: return
+    rb = load(b)
     summary('B=' + Path(b).name, rb)
     common = sorted(set(ra['cmds']) & set(rb['cmds']), key=lambda k: (k[0], k[1]))
     hv = [k for k in common if ra['cmds'][k]['heavy']]

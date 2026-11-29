@@ -259,7 +259,8 @@ class Worker:
                        FC_EPT_DATA_BYTES=str(self.mib*MIB),FC_CXL_WINDOW_BYTES=str(h.capacity),
                        FC_EPT_PACKET=str(self.directory/'packet'),FC_E2_META_OFFSET=str(ept_offset+16*MIB),
                        FC_E2_GENERATION=str(h.generation),FC_E2_BITMAP=str(self.directory/'bitmap.json'),
-                       FC_BG_PROMOTE='1',FC_RESTORE_TIMING='1',FC_METAL_PROOF='1')
+                       FC_BG_PROMOTE='1',FC_RESTORE_TIMING='1')
+            if h.handoff_checks: env.update(FC_METAL_PROOF='1',FC_E2_HANDOFF_CHECKS='1')
         if self.rootfs:
             image = h.bundle / self.rootfs.format(vm=ident)
             if not image.is_file():
@@ -579,6 +580,7 @@ class Host:
 
 def serve():
     p=argparse.ArgumentParser()
+    p.add_argument('--handoff-checks',action='store_true')
     p.add_argument('--bundle',type=Path,required=True)
     p.add_argument('--out',type=Path,required=True)
     p.add_argument('--method',type=int,choices=[1,2],required=True)
@@ -614,7 +616,7 @@ def serve():
                     epoch, side, name = phase
                     daemon = value['demote']['host_cpu_ns'] if name == 'demote_all' else 0
                     worker.phases.append(dict(event='E2_HOST_PHASE',data=dict(epoch=epoch,side=side,name=name,
-                        wall_ns=end-begin,cpu_ns=used-runner+worker_cpu-fc+daemon,
+                        start_ns=begin,end_ns=end,wall_ns=end-begin,cpu_ns=used-runner+worker_cpu-fc+daemon,
                         runner_cpu_ns=used-runner,fc_cpu_ns=worker_cpu-fc,daemon_cpu_ns=daemon)))
                 result={'result':value}
             except Exception as err:

@@ -1311,8 +1311,8 @@ def fc_options(argv):
     p.add_argument('--allow-diverged',action='store_true',
                    help='record a command whose exit code differs from the trace and continue (demote failures stay fatal)')
     p.add_argument('--keep-going',action='store_true',help='finish the other VMs and report every failed VM')
-    p.add_argument('--no-handoff-checks',action='store_true',
-                   help='skip intermediate guest token/hash, disk and paused proof; keep baseline and final checks')
+    p.add_argument('--handoff-checks',action=argparse.BooleanOptionalAction,default=False,
+                   help='run intermediate guest, disk and paused EPT proofs on each hand-off')
     p.add_argument('--handoff-checksums',action='store_true',
                    help='diagnostic run: compare stopped source DRAM and both hosts’ CXL homes before resume')
     p.add_argument('--rootfs',help='ext4 filename in each bundle, e.g. swe-{vm}.raw')
@@ -1458,7 +1458,7 @@ def fc_experiment(argv):
         bitmap = call(source,vm,'bitmap',**timed(source,'bitmap'))
         call(source,vm,'action',name='EptAdoptClean',**timed(source,'precopy'))
         if a.handoff_checksums:
-            call(source,vm,'audit_source')
+            call(source,vm,'audit_source',**timed(source,'verification'))
         transfer = time.monotonic_ns()
         owner[vm] = None  # After export starts an RPC failure leaves ownership uncertain.
         send_cpu=time.thread_time_ns()
@@ -1469,38 +1469,39 @@ def fc_experiment(argv):
             send_ns=time.monotonic_ns()-send_start
             rpc_cpu=time.thread_time_ns()-send_cpu
             if a.handoff_checksums:
-                audit=call(source,vm,'audit_read')
+                audit=call(source,vm,'audit_read',**timed(source,'verification'))
                 record('handoff_checksum',phase='export',vm=vm,host=source,gen=bitmap.get('gen'),**audit)
         if a.handoff_checksums:
-            call(dest,vm,'audit_expect',hashes=[audit['home_node0'],audit['home_node1']])
+            call(dest,vm,'audit_expect',hashes=[audit['home_node0'],audit['home_node1']],**timed(dest,'verification'))
         receive_cpu=time.thread_time_ns()
         receive_start=time.monotonic_ns()
         try:
             call(dest,vm,'receive',packet=packet,**timed(dest,'import'))
-            receive_ns=time.monotonic_ns()-receive_start
+            receive_end=time.monotonic_ns()
+            receive_ns=receive_end-receive_start
             rpc_cpu+=time.thread_time_ns()-receive_cpu
             owner[vm] = dest
         finally:
             if a.handoff_checksums:
                 record('handoff_checksum',phase='import',vm=vm,host=dest,gen=bitmap.get('gen'),
-                       **call(dest,vm,'audit_read'))
+                       **call(dest,vm,'audit_read',**timed(dest,'verification')))
         transport_ns = time.monotonic_ns()-transfer
         elapsed = time.monotonic_ns()-start
         check_start=time.monotonic_ns()
-        if not a.no_handoff_checks and call(dest,vm,'proof',**timed(dest,'verification')) != hashes[vm]:
+        if a.handoff_checks and call(dest,vm,'proof',**timed(dest,'verification')) != hashes[vm]:
             raise RuntimeError(f'vm {vm} hash after {source} to {dest} changed')
         settle_start=time.monotonic_ns()
-        call(dest,vm,'settle')
-        settle_ns=time.monotonic_ns()-settle_start
-        if not a.no_handoff_checks:
+        if a.handoff_checks: call(dest,vm,'settle',**timed(dest,'verification_wait'))
+        settle_ns=time.monotonic_ns()-settle_start if a.handoff_checks else 0
+        if a.handoff_checks:
             disk_check(dest,vm,'handoff',**timed(dest,'verification'))
             verify_local(dest,vm,**timed(dest,'verification'))
-        check_ns=time.monotonic_ns()-check_start-settle_ns if not a.no_handoff_checks else 0
+        check_ns=time.monotonic_ns()-check_start-settle_ns if a.handoff_checks else 0
         if not a.trace:
             copy=command(dest,vm,'rm -f /tmp/e2-hop && dd if=/dev/zero of=/tmp/e2-hop bs=1M count=8')
             if not copy['host_wall_ns'] or copy['migrated']<=copy['fallback_pages']:
                 raise RuntimeError(f'vm {vm} has no acknowledged PV COPY after import')
-        record('handoff',vm=vm,source=source,dest=dest,bitmap=bitmap,epoch=epoch,rpc_controller_cpu_ns=rpc_cpu,rpc_ns=send_ns+receive_ns,wall_ns=elapsed,export_to_import_ns=transport_ns,
+        record('handoff',vm=vm,source=source,dest=dest,bitmap=bitmap,epoch=epoch,stop_envelope_ns=receive_end-send_start,rpc_controller_cpu_ns=rpc_cpu,rpc_ns=send_ns+receive_ns,wall_ns=elapsed,export_to_import_ns=transport_ns,
                settle_wait_ns=settle_ns,verification_ns=check_ns,ready_ns=time.monotonic_ns()-start,
                checksums=a.handoff_checksums)
 
@@ -1514,7 +1515,7 @@ def fc_experiment(argv):
                     '--vms',a.vms,'--io-engine',a.io_engine,'--engine',a.engine]
             if a.stage not in ('merge','guest'):
                 argv.append('--sparse')
-            for flag in ('noscan','batch_promotion','remote_memmap','tuned'):
+            for flag in ('noscan','batch_promotion','remote_memmap','tuned','handoff_checks'):
                 if getattr(a, flag): argv.append('--'+flag.replace('_','-'))
             prefix='E2_PEER_' if role=='B' else 'E2_'
             data=os.environ.get(prefix+'DATA_DEVICES',os.environ.get('E2_DATA_DEVICES','dax62.0')).split(',')
@@ -1745,6 +1746,8 @@ def fc_experiment(argv):
                         ready[vm].clear()
                         timed=[job for job in timed if job[2]['vm']!=vm]
                         heapq.heapify(timed)
+        after={p:hosts[p].call('stats') for p in physical}
+        controller_cpu=time.process_time()-controller_cpu
         for vm,p in owner.items():
             if vm not in failures:
                 with vm_step(vm,'final'):
@@ -1752,9 +1755,8 @@ def fc_experiment(argv):
                         raise RuntimeError(f'vm {vm} final state changed')
                     disk_check(p,vm,'final')
                     if hops:
+                        if vm in epochs: call(p,vm,'settle')
                         verify_local(p,vm)
-        after={p:hosts[p].call('stats') for p in physical}
-        controller_cpu=time.process_time()-controller_cpu
         last_intervals={p:hosts[p].call('seal') for p in physical}
         receipts={p:hosts[p].call('evidence') for p in physical}
         cpu={p:{k:after[p][k]-before[p][k] for k in ('fc_cpu_s','daemon_cpu_s','host_runner_cpu_s','allocated_core_busy_s')} for p in physical}
@@ -1799,7 +1801,7 @@ def fc_experiment(argv):
         report=dict(method=a.method,stage=a.stage,generation=generation,owners=owner,profiles=a.profiles,admission=a.limits,before=before,after=after,
                     core_seconds=cpu,pv=counters,coverage=coverage,receipts=receipts,initial_free=initial_free,final_free=final_free,
                     failed_vms=sorted(failures),vm_errors=failures,policy=a.policy,keep_going=a.keep_going,
-                    handoff_checks=not a.no_handoff_checks,handoff_checksums=a.handoff_checksums)
+                    handoff_checks=a.handoff_checks,handoff_checksums=a.handoff_checksums)
         (a.out/'results.json').write_text(json.dumps(report,indent=2)+'\n')
         if initial_free and sum(initial_free.values())!=sum(final_free.values()):
             raise RuntimeError('shared pool failed conservation across all VMs and hosts')
