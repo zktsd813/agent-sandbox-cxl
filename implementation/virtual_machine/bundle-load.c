@@ -95,7 +95,10 @@ static int serve(int listener, const char *trace) {
         int64_t origin=ns(CLOCK_MONOTONIC);
         for (; row<end; row++) {
             double cores, rss;
-            if (fscanf(samples, "%lf %lf", &cores, &rss)!=2 || !(cores>=0) || !(rss>=0)) return 1;
+            if (fscanf(samples, "%lf %lf", &cores, &rss)!=2 || !(rss>=0)) return 1;
+            /* The library's per-second CPU is a counter difference; noise can make
+             * it slightly negative. Replay such a second as idle. */
+            if (!(cores>=0)) cores=0;
             int64_t start_cpu=ns(CLOCK_PROCESS_CPUTIME_ID);
             deadline=ns(CLOCK_MONOTONIC)+SECOND;
             size_t next=resize(arena,resident,capacity,rss);
