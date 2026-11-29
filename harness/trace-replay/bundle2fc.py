@@ -14,7 +14,7 @@ import shutil
 import sys
 
 from trace2fc import session
-from experiment import fc_admission, fc_guest_command
+from experiment import fc_admission, fc_dram_limit, fc_guest_command, fc_metadata_layout
 
 ROOT = Path(__file__).resolve().parents[2]
 LATEST = Path('/home/ijkim/agent-sandbox-cxl-latest')
@@ -25,16 +25,28 @@ TIER_LABELS = dict(coding='chain', rl='swe4x4', terminal='tb2rec', **LABELS)
 LANE_MIB = 2048
 
 
-def counts(total, smoke):
+# Caps in MiB. Heavy-second RSS medians are 1957/1125/3419/1324/768/3624.
+# Use the fleet's 2 GiB ceiling and leave half of a 2 GiB Android guest for tiering.
+NODE0_MIB = dict(coding=2048, rl=1280, desktop=2048, browser=1280, terminal=768, android=1024)
+
+
+def arrivals(smoke):
+    """A budget-independent stream. Admit RL rollouts as an indivisible group."""
+    served = Counter()
+    for kind in SHARES:
+        width = (2 if smoke else 8) if kind == 'rl' else 1
+        yield kind, range(width)
+        served[kind] = width
     if smoke:
-        return dict(coding=2, rl=2, desktop=1, browser=1, terminal=1, android=1)
-    # Keep complete RL groups. Assign each remaining seat to the largest deficit.
-    rl = min(max(8, 8 * int(total * .2 / 8 + .5)), (total-5)//8*8)
-    sizes = {k: rl if k=='rl' else 1 for k in SHARES}
-    for _ in range(total-sum(sizes.values())):
-        k = max((k for k in sizes if k!='rl'), key=lambda k: total*SHARES[k]/100-sizes[k])
-        sizes[k] += 1
-    return sizes
+        yield 'coding', range(1, 2)
+        return
+    # Choose the earliest midpoint in each material's target share of the stream.
+    widths = {kind: 8 if kind == 'rl' else 1 for kind in SHARES}
+    while True:
+        kind = min(SHARES, key=lambda k: (served[k] + widths[k] / 2) / SHARES[k])
+        start = served[kind]
+        served[kind] += widths[kind]
+        yield kind, range(start, served[kind])
 
 
 def digest(data):
@@ -104,9 +116,14 @@ class Inputs:
             self.lib = {k:z[k] for k in ('wl','group','trace','names','offsets','cpu','rss')}
         self.library_sha = digest(args.library.read_bytes())
         self.ids = {k:np.flatnonzero(self.lib['wl']==label).tolist() for k,label in TIER_LABELS.items()}
-        offsets=self.lib['offsets']; rss=self.lib['rss']
-        self.rss75 = {k:round(float(np.percentile(np.concatenate([rss[offsets[i]:offsets[i+1]] for i in ids]),75)),3)
-                      for k,ids in self.ids.items()}
+        offsets = self.lib['offsets']
+        self.rss75, self.mean_cpu = {}, {}
+        for kind, ids in self.ids.items():
+            slices = [slice(offsets[i], offsets[i+1]) for i in ids]
+            rss = np.concatenate([self.lib['rss'][r] for r in slices])
+            cpu = np.concatenate([self.lib['cpu'][r] for r in slices])
+            self.rss75[kind] = round(float(np.percentile(rss, 75)), 3)
+            self.mean_cpu[kind] = float(np.mean(cpu, dtype=np.float64))
         self.android = defaultdict(list)
         for i in self.ids['android']:
             self.android[int(self.lib['group'][i])].append(i)
@@ -233,58 +250,71 @@ class Inputs:
         p['tb_payload_sha256']=directory_digest(host)
 
 
-def layout(inputs,total):
-    a=inputs.a; sizes=counts(total,a.smoke)
-    metadata_lanes=(total+24)//25 if a.memory=='e2' else 0
-    data_mib=a.pool_gib*1024-metadata_lanes*LANE_MIB if metadata_lanes else 0
-    if metadata_lanes and data_mib<LANE_MIB: return None
-    budget=int(a.dram_gib*1024)
-    groups=[]
-    for kind,n in sizes.items():
-        width=8 if kind in ('rl','android') else 1
-        for i in range(0,n,width):
-            groups.append((i/SHARES[kind],kind,i,[inputs.profile(kind,j) for j in range(i,min(n,i+width))]))
-    groups=[g for _,_,_,g in sorted(groups)]
-    shapes=Counter((p['kind'],p['mib']) for g in groups for p in g)
-    if sum(mib*n for (_,mib),n in shapes.items())>2*budget+data_mib: return None
-    # Size the slow tier from previous runs of the whole material, without
-    # using the selected session's future. Keep at least a quarter in DRAM.
-    last=None
-    for pct in (range(100,-1,-1) if data_mib else [0]):
-        tier={}
-        for kind,mib in shapes:
-            if data_mib:
-                demand=min(inputs.rss75[kind],mib)*pct/100
-                limit=(mib*3//4)//128*128
-                tier[kind,mib]=max(128,min(limit,round(demand/128)*128))
-            else:
-                tier[kind,mib]=0
-        if tier==last: continue
-        last=tier
-        if sum(tier[s]*n for s,n in shapes.items())>data_mib: continue
-        used=dict(A=0,B=0); profiles=[]
-        for group in groups:
-            # Placement observes current reservations only. All siblings get one owner.
-            owner=min(used,key=used.get)
-            for p in group:
-                mib=p['mib']; slow=tier[p['kind'],mib]
-                used[owner]+=mib-slow
-                profiles.append(dict(p,owner=owner,n0=mib-slow,n1=slow))
-        if a.memory=='dram':
-            limits=[dict(dram_mib=used[h]+64*sum(v['owner']==h for v in profiles),pool_mib=0) for h in used]
-        else:
-            limits=fc_admission(profiles,'two-host',a.boot_jobs)
-        spare=data_mib-sum(l.get('boot_pool_mib',0) for l in limits)
-        if spare>=0 and all(l['dram_mib']<=budget for l in limits): break
-    else: return None
-    # At creation, grant each host its live node 1 commitment and boot transient.
-    # Split the remaining slots equally. These disjoint ranges can cross a lane.
-    first=limits[0].get('boot_pool_mib',0)+spare//2
-    grants={'A':first,'B':data_mib-first}
-    return profiles,dict(memory=a.memory,dram_mib_per_host=budget,pool_mib=a.pool_gib*1024 if metadata_lanes else 0,
-                         data_mib=data_mib,initial_pool_mib=grants,metadata_lanes=metadata_lanes,boot_jobs=a.boot_jobs,
-                         limits=dict(zip(used,limits)),counts=sizes,host_cores=32,
-                         tier_rss_p75_mib=inputs.rss75 if data_mib else {},tier_percent=pct)
+def layout(inputs, total=None):
+    """Admit one prefix using material priors and the state at each arrival."""
+    a = inputs.a
+    e2 = a.memory == 'e2'
+    budget = int(a.dram_gib * 1024)
+    pool = a.pool_gib * 1024 if e2 else 0
+    target = total if total is not None else 512
+    fleet = []
+    expected = dict(A=0., B=0.)
+    charged = dict(A=0., B=0.)
+    owners = {}
+    stopped = None
+    for kind, indices in arrivals(a.smoke):
+        if len(fleet) + len(indices) > target:
+            stopped = dict(kind=kind, width=len(indices), reason='VM limit')
+            break
+        group = [dict(inputs.profile(kind, i)) for i in indices]
+        u = inputs.rss75[kind]
+        for v in group:
+            n0 = min(NODE0_MIB[kind], v['mib'] - 128) if e2 else v['mib']
+            v.update(n0=n0, n1=v['mib'] - n0, expected_mib=u)
+        charge = sum(v['n0'] for v in group) if e2 else round(u * len(group), 3)
+        family = group[0]['group']
+        candidates = [owners[family]] if family in owners else sorted(expected, key=expected.get)
+        host = next((h for h in candidates if charged[h] + charge <= budget), None)
+        if host is None:
+            stopped = dict(kind=kind, width=len(indices), reason='host DRAM', charge_mib=charge,
+                           available_mib={h: round(budget - charged[h], 3) for h in candidates})
+            break
+        for v in group:
+            v['owner'] = host
+        if e2:
+            trial = fleet + group
+            _, lanes = fc_metadata_layout(trial)
+            data = pool - len(lanes) * LANE_MIB
+            limits = fc_admission(trial, 'two-host', a.boot_jobs, expected=True)
+            needed = sum(l['boot_pool_mib'] for l in limits)
+            if data < LANE_MIB or needed > data:
+                stopped = dict(kind=kind, width=len(indices), reason='shared CXL', required_mib=needed, data_mib=data)
+                break
+        if family is not None:
+            owners[family] = host
+        charged[host] = round(charged[host] + charge, 3)
+        expected[host] = round(expected[host] + u * len(group), 3)
+        fleet.extend(group)
+    sizes = Counter(v['kind'] for v in fleet)
+    if set(sizes) != set(SHARES) or (total is not None and len(fleet) != total):
+        return None
+    lanes = fc_metadata_layout(fleet)[1] if e2 else []
+    data = pool - len(lanes) * LANE_MIB
+    if e2:
+        limits = fc_admission(fleet, 'two-host', a.boot_jobs, expected=True)
+        spare = data - sum(l['boot_pool_mib'] for l in limits)
+        first = limits[0]['boot_pool_mib'] + spare // 2
+    else:
+        limits = [fc_dram_limit(expected[h], sum(v['owner']==h for v in fleet)) for h in expected]
+        first = 0
+    plan = dict(memory=a.memory, dram_mib_per_host=budget, pool_mib=pool, data_mib=data,
+                initial_pool_mib=dict(A=first, B=data-first), metadata_lanes=len(lanes), metadata_used_mib=lanes,
+                boot_jobs=a.boot_jobs, limits=dict(zip(expected, limits)), counts=dict(sizes), host_cores=32,
+                tier_rss_p75_mib=inputs.rss75, node0_cap_mib=NODE0_MIB, material_mean_cpu=inputs.mean_cpu,
+                expected_mib={h: round(v, 3) for h, v in expected.items()},
+                mean_cpu={h: sum(inputs.mean_cpu[v['kind']] for v in fleet if v['owner']==h) for h in expected},
+                next_group=stopped)
+    return fleet, plan
 
 
 def main():
@@ -299,25 +329,22 @@ def main():
     ap.add_argument('--inventory',type=Path,default=ROOT/'experiments/contention/candidates-all.json')
     ap.add_argument('--pilots',type=Path,default=STORE/'core-trace/runs')
     ap.add_argument('--library',type=Path,default=LATEST/'experiments/core-trace/.local/bundle/lib4.npz')
-    ap.add_argument('--tb-root',type=Path,default=STORE/'tb2'); ap.add_argument('--tb-cache',type=Path,default=STORE/'wt48/51/tb-images')
+    ap.add_argument('--tb-root',type=Path,default=STORE/'tb2'); ap.add_argument('--tb-cache',type=Path,help='private cache for missing pinned TB images (default: build root or output directory)')
     ap.add_argument('--tb-tools',type=Path,default=LATEST/'experiments/tier-ratio'); ap.add_argument('--tb-traj',type=Path)
     a=ap.parse_args(); a.tb_traj=a.tb_traj or a.tb_tools/'.local/tb2/traj'
+    a.tb_cache = a.tb_cache or Path(os.environ.get('E2_BUILD_ROOT', a.out.parent))/'tb-images'
     if (not math.isfinite(a.dram_gib) or a.dram_gib<=0 or not 0<=a.pool_gib<=64 or a.pool_gib%2 or
         (a.memory=='e2' and a.pool_gib<4) or not 1<=a.boot_jobs<=32 or a.record_block<1 or
         (a.vms is not None and not 13<=a.vms<=512 and not (a.smoke and a.vms==8)) or (a.smoke and a.vms not in (8,None))):
         ap.error('invalid budget, group size, boot limit or recording block')
     if a.smoke_handoff and not a.smoke: ap.error('--smoke-handoff requires --smoke')
     inputs=Inputs(a)
-    if a.smoke or a.vms: totals=[8 if a.smoke else a.vms]
-    else:
-        # Every non-RL seat is apportioned; 512 exceeds the current 64 GiB lab window at nominal shapes.
-        upper=min(512, int((2*a.dram_gib+a.pool_gib)/6)+16)
-        totals=range(upper,12,-1)
-    chosen=next((plan for n in totals if (plan:=layout(inputs,n)) is not None),None)
-    if chosen is None: ap.error('no complete mixed fleet fits these per-host and lane budgets')
+    chosen = layout(inputs, 8 if a.smoke else a.vms)
+    if chosen is None: ap.error('mixed prefix exceeds the budgets or the requested VM count splits an RL group')
     profiles,admission=chosen; rows=[]; a.payload.mkdir(parents=True,exist_ok=True)
-    commands=bytearray(); packed={}
     for vm,p in enumerate(profiles):
+        # A session keeps the same file, offsets and command bytes in every fleet prefix.
+        commands=bytearray(); packed={}
         for idx,row in enumerate(inputs.commands(p,a.payload)):
             if p['kind'] in ('coding','rl'):
                 cmd=fc_guest_command(p,row).encode()
@@ -329,11 +356,11 @@ def main():
             if a.smoke_handoff:
                 row.update(workload_heavy=row['heavy'],heavy=p['id']=='coding-0',heavy_source='smoke_handoff')
             rows.append(dict(row,vm=vm,index=idx))
-    blob='commands-'+digest(commands)+'.bin'
-    (a.payload/blob).write_bytes(commands)
-    for p in profiles:
-        if p['kind'] in ('coding','rl'): p['shell_blob']=blob
-    manifest=dict(format='fc-e2-bundle-v2',seed=a.seed,smoke=a.smoke,library_sha256=inputs.library_sha,
+        if commands:
+            blob = 'commands-'+digest(commands)+'.bin'
+            (a.payload/blob).write_bytes(commands)
+            p['shell_blob'] = blob
+    manifest=dict(format='fc-e2-bundle-v3',seed=a.seed,smoke=a.smoke,library_sha256=inputs.library_sha,
                   pilot_sha256=inputs.pilot_hashes,admission=admission,vms=profiles,commands=rows)
     if a.smoke_handoff: manifest['diagnostic']='16 GiB coding-0 out-and-back'
     a.out.parent.mkdir(parents=True,exist_ok=True); a.out.write_text(json.dumps(manifest,ensure_ascii=False)+'\n')

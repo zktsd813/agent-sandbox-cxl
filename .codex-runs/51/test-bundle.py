@@ -1,5 +1,7 @@
 """Device-free contracts for mixed admission, fleet failure isolation, slot loans and pairing."""
-from contextlib import ExitStack
+from collections import Counter
+from contextlib import ExitStack, redirect_stderr
+import io
 import hashlib
 import json
 import os
@@ -24,45 +26,108 @@ from test_fc_e2 import FakeHost
 
 
 class BundleTest(unittest.TestCase):
-    def test_full_groups_and_apportionment(self):
-        for n in range(13,513):
-            sizes=bundle2fc.counts(n,False)
-            self.assertEqual(sum(sizes.values()),n)
-            self.assertGreaterEqual(min(sizes.values()),1)
-            self.assertEqual(sizes['rl']%8,0)
-        self.assertEqual(list(bundle2fc.counts(200,False).values()),[90,40,30,20,16,4])
-        self.assertEqual(sum(bundle2fc.counts(8,True).values()),8)
+    def test_prefix_group_owners_and_admission(self):
+        priors = dict(coding=2288.781, rl=1349.484, desktop=3561.027, browser=1411.547,
+                      terminal=989.504, android=3837.645)
+        def profile(kind, index):
+            mib = dict(coding=16384, desktop=4096, browser=4096).get(kind, 2048)
+            family = f'{kind}-{index//8}' if kind in ('rl','android') else None
+            return dict(id=f'{kind}-{index}', group=family, kind=kind, mib=mib)
+        a = SimpleNamespace(dram_gib=116, pool_gib=64, smoke=False, boot_jobs=1)
+        inputs = SimpleNamespace(a=a, profile=profile, rss75=priors, mean_cpu=dict.fromkeys(priors, .25))
+        for a.dram_gib in (64, 116):
+            a.memory='dram'
+            dram, _ = bundle2fc.layout(inputs)
+            a.memory='e2'
+            fleet, plan = bundle2fc.layout(inputs)
+            self.assertGreater(len(fleet), len(dram))
+            self.assertEqual([(v['id'],v['owner']) for v in dram], [(v['id'],v['owner']) for v in fleet[:len(dram)]])
+            self.assertEqual(sum(plan['mean_cpu'].values()), len(fleet)*.25)
+            self.assertEqual(sum(plan['initial_pool_mib'].values()) + 2048*plan['metadata_lanes'], 65536)
+            for h in 'AB':
+                self.assertLessEqual(sum(v['expected_mib'] for v in dram if v['owner']==h), a.dram_gib*1024)
+                live = [v for v in fleet if v['owner']==h]
+                l = plan['limits'][h]
+                self.assertAlmostEqual(l['spill_mib'],sum(max(0, priors[v['kind']]-v['n0']) for v in live))
+                self.assertEqual(l['guest_mib'],sum(v['n0'] for v in live))
+                self.assertLessEqual(l['guest_mib'],a.dram_gib*1024)
+                self.assertLessEqual(l['boot_pool_mib'], plan['initial_pool_mib'][h])
+                self.assertEqual(l['boot_extra_mib'],512)
+            families = Counter(v['group'] for v in fleet if v['group'])
+            for family, n in families.items():
+                self.assertEqual(len({v['owner'] for v in fleet if v['group']==family}),1)
+                if family.startswith('rl-'): self.assertEqual(n,8)
+            rejected = len(fleet) + plan['next_group']['width']
+            self.assertIsNone(bundle2fc.layout(inputs, rejected))
+        a.smoke=True
+        self.assertEqual(len(bundle2fc.layout(inputs, 8)[0]), 8)
+        a.smoke=False; a.dram_gib=2
+        self.assertIsNone(bundle2fc.layout(inputs))
 
-    def test_group_owners_and_lane_headroom(self):
-        a=SimpleNamespace(memory='e2',dram_gib=1024,pool_gib=64,smoke=False,boot_jobs=2)
-        def profile(kind,index):
-            return dict(id=f'{kind}-{index}',kind=kind,mib=16384 if kind=='coding' else 2048)
-        prior=dict(coding=2289,rl=1349,desktop=3561,browser=1412,terminal=990,android=3838)
-        inputs=SimpleNamespace(a=a,profile=profile,rss75=prior)
-        for total in (25,26,50,51,160):
-            fleet,plan=bundle2fc.layout(inputs,total)
-            self.assertEqual(plan['data_mib']+(total+24)//25*2048,65536)
-            self.assertEqual(sum(plan['initial_pool_mib'].values()),plan['data_mib'])
-            for host,limit in plan['limits'].items():
-                self.assertLessEqual(limit['boot_pool_mib'],plan['initial_pool_mib'][host])
-            rl=[v['owner'] for v in fleet if v['kind']=='rl']
-            self.assertTrue(all(len(set(rl[i:i+8]))==1 for i in range(0,len(rl),8)))
-        # The measured class prior lets co-located short sessions use more
-        # than a fixed half even without a move. The guest sizes stay fixed.
-        def measured_profile(kind,index):
-            mib=16384 if kind=='coding' else 4096 if kind in ('desktop','browser') else 2048
-            return dict(id=f'{kind}-{index}',kind=kind,mib=mib)
-        inputs.profile=measured_profile
-        a.dram_gib=116; a.boot_jobs=1
-        fleet,plan=bundle2fc.layout(inputs,29)
-        self.assertGreater(max(sum(v['n1'] for v in fleet if v['owner']==h) for h in 'AB'),plan['data_mib']/2)
-        self.assertTrue(all(v['n0']+v['n1']==v['mib'] and v['n0']>=v['mib']/4 for v in fleet))
-        a.memory='dram'
-        fleet,plan=bundle2fc.layout(inputs,25)
-        self.assertTrue(all(v['n0']==v['mib'] and v['n1']==0 for v in fleet))
-        self.assertEqual(plan['pool_mib'],0)
-        a.dram_gib=2
-        self.assertIsNone(bundle2fc.layout(inputs,25))
+    def test_runner_uses_expected_dram_only_on_opt_in(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            profiles=[dict(id=f'desktop-{i}',kind='desktop',owner=h,mib=4096,n0=4096,n1=0,
+                           expected_mib=1500.25,vcpus=4,start_s=0,rootfs=None,cwd='/',argv=['sh','-c'])
+                      for i,h in enumerate('ABAB')]
+            plan=dict(memory='dram',tier_rss_p75_mib={'desktop':1500.25},node0_cap_mib={'desktop':2048},
+                      dram_mib_per_host=3001,initial_pool_mib={'A':0,'B':0})
+            trace=root/'trace'
+            trace.write_text(json.dumps(dict(format='fc-e2-bundle-v3',seed=51,library_sha256='fixture',
+                admission=plan,vms=profiles,commands=[dict(vm=0,heavy=False,gap_s=0,command='true')])))
+            digest=hashlib.sha256(trace.read_bytes()).hexdigest()
+            (root/'bundle-manifests.json').write_text(json.dumps(dict(manifests=[digest])))
+            args=['--stage','two-host','--trace',str(trace),'--bundle',temp,'--out',temp,'--peer-bundle',temp,
+                  '--peer-out',temp,'--memory','dram','--dram-budget-gib',str(3001/1024)]
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit): fc.fc_options(args)
+            options=fc.fc_options([*args,'--dram-overcommit'])
+            self.assertEqual(options.admitted,list(range(4)))
+            self.assertEqual(options.limits,[dict(pool_mib=0,guest_mib=3000.5,overhead_mib=128,dram_mib=3129)]*2)
+
+    def test_first_touch_pool_grants_include_boot_and_metadata(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp)
+            vms=[dict(id=f'desktop-{i}',kind='desktop',owner=h,mib=4096,n0=2048,n1=2048,
+                      expected_mib=2304,vcpus=4,start_s=0,rootfs=None,cwd='/',argv=['sh','-c'])
+                 for i,h in enumerate('ABAB')]
+            a=dict(memory='e2',tier_rss_p75_mib={'desktop':2304},node0_cap_mib={'desktop':2048},
+                   dram_mib_per_host=4096,pool_mib=4096,data_mib=2048,initial_pool_mib=dict(A=1024,B=1024),
+                   metadata_lanes=1,metadata_used_mib=[128])
+            trace=root/'trace'
+            def pack():
+                trace.write_text(json.dumps(dict(format='fc-e2-bundle-v3',seed=51,library_sha256='fixture',
+                    admission=a,vms=vms,commands=[dict(vm=i,index=0,source='fixture',source_index=0,
+                        expected_rc=0,heavy=False,gap_s=0,command='true') for i in range(4)])))
+                sha=hashlib.sha256(trace.read_bytes()).hexdigest()
+                (root/'bundle-manifests.json').write_text(json.dumps(dict(manifests=[sha])))
+            args=['--stage','two-host','--trace',str(trace),'--bundle',temp,'--out',temp,'--peer-bundle',temp,'--peer-out',temp]
+            pack()
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit): fc.fc_options(args)
+            args.append('--pool-overcommit')
+            options=fc.fc_options(args)
+            self.assertTrue(all(l['boot_pool_mib']==1024 for l in options.limits))
+            self.assertEqual(options.profiles[-1]['meta_slot'],(0,96,32))
+            class Host(FakeHost):
+                def call(self, op, vm=0, role='A', **kwargs):
+                    if op in ('free','finish'): return 1024*256
+                    if op=='boot':
+                        assert kwargs['shape']['meta_slot']==(0,vm*32,32)
+                        return 'E2_READY 6.12.119 0-3'
+                    if op=='sample':
+                        return dict(busy_s=0,node0_used_mib=1,cxl_free_mib=1024,cxl_reserved_mib=0,cxl_used_mib=0)
+                    return super().call(op,vm,role,**kwargs)
+            with patch.object(fc,'FCHost',Host):
+                fc.fc_experiment([*args,'--engine','cpu','--policy','static','--idle-seconds','0'])
+            events=[json.loads(row)['event'] for row in (root/'events.jsonl').read_text().splitlines()]
+            self.assertLess(events.index('boot_resource'),events.index('boot'))
+            self.assertLess(events.index('boot'),events.index('resource'))
+            self.assertEqual(events[-1],'pass')
+            a['initial_pool_mib']=dict(A=1023,B=1025)
+            pack()
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit): fc.fc_options(args)
+            a['initial_pool_mib']=dict(A=1024,B=1024); a['metadata_used_mib']=[112]
+            pack()
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit): fc.fc_options(args)
 
     def test_measured_cpu_accounts_for_idle_samples(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -191,6 +256,24 @@ class BundleTest(unittest.TestCase):
             for i in range(160): control(ctl,dict(op='unregister',vm=str(i)))
             self.assertEqual(control(ctl,dict(op='stats'))['vms'],{})
             print(f'160 real daemon clients: {tasks} thread(s), {fds} open FDs, 160 verified 4 KiB copies')
+
+    def test_operator_maintains_exact_metadata_spans(self):
+        script=(repo/'.codex-runs/47d/root-lab.sh').read_text()
+        functions=(script[script.index('meta_span_mib() {'):script.index('precheck() {')]+
+                   script[script.index('maintain() {'):script.index('functions=$(declare -f')])
+        with tempfile.TemporaryDirectory() as temp:
+            probe=Path(temp)/'metal-probe'
+            probe.write_text('#!/bin/sh\ncat >/dev/null\necho "$@"\n')
+            probe.chmod(0o755)
+            args=[temp,'two-host','','A','125','57344','prepare','1','','m0,m1,m2,m3','0','cpu','cpu','30085','2048,2048,2048,544']
+            result=subprocess.check_output(['bash','-eu','-c',functions+'\nmaintain "$@"','bash',*args],text=True)
+            ends=Counter()
+            for line in result.splitlines():
+                dev,off,size=line.split()
+                self.assertEqual(ends[dev],int(off))
+                self.assertLessEqual(int(size),64<<20)
+                ends[dev]+=int(size)
+            self.assertEqual(ends,{f'/dev/m{i}':m<<20 for i,m in enumerate((2048,2048,2048,544))})
 
     def test_kernel_free_interval_between_two_disjoint_hosts(self):
         src=(repo/'implementation/virtual_machine/e2pool/e2pool.c').read_text()

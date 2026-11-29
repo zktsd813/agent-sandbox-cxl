@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Transfer only missing image bytes. Both destination directories belong to run 51.
+# Transfer only missing image bytes. Reuse verified images from existing bundles in a private peer directory.
 set -euo pipefail
 d=${E2_BUILD_ROOT:-/Serverless/agent-sandbox-cxl/wt48/51}
 b=$d/bundle
-peer=/Serverless/agent-sandbox-cxl/metal51/bundle
+run=51
+if [[ $d =~ ^/Serverless/agent-sandbox-cxl/wt48/([0-9]+)(/|$) ]]; then run=${BASH_REMATCH[1]}; fi
+peer=${E2_PEER_BUNDLE:-/Serverless/agent-sandbox-cxl/metal$run/bundle}
 old=/Serverless/agent-sandbox-cxl/metal48/bundle
+[[ $peer =~ ^/Serverless/agent-sandbox-cxl/metal[0-9]+/bundle$ && $peer != "$old" ]]
 [[ -s $b/SHA256SUMS && -s $b/bundle-manifests.json ]]
 mode=${1:-install}
 [[ $mode == install || $mode == --dry-run ]]

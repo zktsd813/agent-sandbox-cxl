@@ -29,23 +29,42 @@ def boot(item):
     opts='console=ttyS0 rdinit=/init panic=1 nokaslr swiotlb=noforce nmi_watchdog=0'
     if dram:
         opts+=' fc_dram=1'
+        args[args.index('-machine')+1] += ',memory-backend=n0'
     else:
-        args+=['-object',f'memory-backend-ram,id=n0,size={v["n0"]}M','-numa',f'node,nodeid=0,memdev=n0,cpus={mask}',
-               '-object',f'memory-backend-ram,id=n1,size={v["n1"]}M','-numa','node,nodeid=1,memdev=n1']
+        args+=['-numa',f'node,nodeid=0,memdev=n0,cpus={mask}', '-numa','node,nodeid=1,memdev=n1']
     if v['rootfs']:
         opts+=' fc_rootfs=1'
         args+=['-drive',f'id=lower,if=none,format=raw,readonly=on,file={opt.bundle/v["rootfs"]}',
                '-device','virtio-blk-pci,drive=lower']
     args+=['-append',opts]
-    log=run/'serial.log'; (run/'qemu.cmd').write_text(shlex.join(list(map(str,args)))+'\n')
+    log=run/'serial.log'
     results=[]; baseline=None
+    ram = []
     try:
+        for node, mib in enumerate([v['mib']] if dram else [v['n0'], v['n1']]):
+            fd = os.memfd_create(f'tcg-vm{vm}-node{node}')
+            ram.append(fd)
+            os.ftruncate(fd, mib << 20)
+            if os.fstat(fd).st_blocks: raise RuntimeError("TCG memfd allocated before boot")
+            args += ['-object', f'memory-backend-file,id=n{node},size={mib}M,mem-path=/proc/self/fd/{fd},'
+                                'share=on,prealloc=off,host-nodes=0,policy=bind']
+        (run/'qemu.cmd').write_text(shlex.join(list(map(str,args)))+'\n')
         with boot_slots:
+            if all_ready.broken: raise threading.BrokenBarrierError
             with log.open('wb') as stream:
-                w.proc=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=stream,stderr=subprocess.STDOUT)
+                w.proc=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=stream,stderr=subprocess.STDOUT,pass_fds=tuple(ram))
             expected='FC_DRAM 6.12.119 nodes=1 srat=0' if dram else f'E2_READY 6.12.119 {mask}'
             ready=w.wait(expected.split()[0]+' ',180)
             if ready!=expected: raise RuntimeError(f'{ready}, expected {expected}')
+            ready_ram = [os.fstat(fd).st_blocks / 2048 for fd in ram]
+            if not 0 < sum(ready_ram) < v['mib']:
+                raise RuntimeError(f"unexpected resident RAM at guest READY: {ready_ram}")
+            maps = Path(f'/proc/{w.proc.pid}/numa_maps').read_text().splitlines()
+            mappings = [l for l in maps if f'tcg-vm{vm}-node' in l]
+            if (any(not any(f'tcg-vm{vm}-node{n}' in l for l in mappings) for n in range(len(ram))) or
+                    any('bind:0' not in l or ' N1=' in l for l in mappings)):
+                raise RuntimeError(f'unexpected TCG RAM binding: {mappings}')
+            (run/'boot-ram.json').write_text(json.dumps(dict(ready_mib=ready_ram, mappings=mappings))+'\n')
             if not dram and w.serial('exec','echo 0 > /sys/kernel/mm/pv_copy/enabled',30):
                 raise RuntimeError('guest pv_copy knob')
             if v['rootfs']: baseline=w.disk_check('baseline',120)
@@ -78,23 +97,25 @@ def boot(item):
     finally:
         if w.proc:
             stop(w.proc); w.proc.stdin.close()
+        for fd in ram: os.close(fd)
     serial=log.read_text(errors='replace')
     if GUEST_ERROR.search(serial): raise RuntimeError(f'guest error in {log}')
     samples=[l.split() for l in serial.splitlines() if l.startswith('E2_SAMPLE ')]
     if len(samples)!=v.get('samples',0): raise RuntimeError(f'missing measured seconds in {log}')
     result=dict(vm=vm,id=v['id'],kind=v['kind'],owner=v['owner'],vcpus=cpus,mib=v['mib'],
-                ready=ready,commands=results,samples=samples)
+                ready=ready,ready_ram_mib=ready_ram,commands=results,samples=samples)
     (run/'result.json').write_text(json.dumps(result,indent=2)+'\n')
     return result
 
 
 def snapshot():
-    row={h:dict(core_s=0.,anon_mib=0.) for h in ('A','B')}
+    row={h:dict(core_s=0.,anon_mib=0.,shmem_mib=0.) for h in ('A','B')}
     for vm,proc in processes.items():
-        role=row[manifest['vms'][vm]['owner']]
-        role['core_s']+=proc_seconds(proc)
+        host = row[manifest['vms'][vm]['owner']]
+        host['core_s'] += proc_seconds(proc)
         fields=Path(f'/proc/{proc.pid}/status').read_text().splitlines()
-        role['anon_mib']+=int(next(line.split()[1] for line in fields if line.startswith('RssAnon:')))/1024
+        for name, key in [('RssAnon:', 'anon_mib'), ('RssShmem:', 'shmem_mib')]:
+            host[key] += int(next(l.split()[1] for l in fields if l.startswith(name))) / 1024
     return dict(s=time.monotonic()-origin[0],hosts=row)
 
 
@@ -125,7 +146,13 @@ if __name__=='__main__':
                 pass
             finally:
                 observed.set()
-            rows=[f.result() for f in futures]
+            rows = []
+            for future in futures:
+                try:
+                    rows.append(future.result())
+                except threading.BrokenBarrierError:
+                    # Another guest failed to boot. Report that guest's original error.
+                    continue
     (out/'results.json').write_text(json.dumps(rows,indent=2)+'\n')
     with (out/'roles.jsonl').open('w') as log:
         for sample in samples: log.write(json.dumps(sample)+'\n')
@@ -133,7 +160,7 @@ if __name__=='__main__':
     for s,t in zip(samples,samples[1:]):
         dt=t['s']-s['s']
         cpu=[(t['hosts'][h]['core_s']-s['hosts'][h]['core_s'])/dt for h in ('A','B')]
-        mem=[t['hosts'][h]['anon_mib'] for h in ('A','B')]
+        mem=[t['hosts'][h]['anon_mib']+t['hosts'][h]['shmem_mib'] for h in ('A','B')]
         if abs(cpu[0]-cpu[1])>=1 and abs(mem[0]-mem[1])>=1024: joint+=dt
     print(f'TCG {manifest["admission"]["memory"]}: {len(rows)} simultaneous guests, {sum(len(v["commands"]) for v in rows)} commands, '
           f'{len(samples)} process samples, {joint:.2f}s joint skew (>=1 core and >=1 GiB)')

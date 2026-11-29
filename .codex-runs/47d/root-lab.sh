@@ -39,14 +39,18 @@ if [[ $stage == restore-lanes ]]; then
     shift
 fi
 shape=$("${N[@]}" python3 "$repo/harness/trace-replay/experiment.py" fc-e2 "${args[@]}" "$@" --describe)
-read -r vms pool_mib dram_a dram_b pool_a_mib <<< "$shape"
+read -r vms pool_mib dram_a dram_b pool_a_mib meta_used <<< "$shape"
 if [[ -n $pool_a_mib && $pool_mib != 0 ]]; then
     : "${E2_LANE_BASE:=0x3880000000}"
     ((E2_LANE_BASE == 0x3880000000)) || { echo 'main bundle requires region 1 base 0x3880000000' >&2; exit 2; }
 fi
 if [[ $stage == lanes ]]; then pool_mib=23808; fi
-# Each VM owns an 80 MiB EPT/metadata area; a 2 GiB lane holds 25 of them.
-meta_lanes=$(( (vms + 24) / 25 ))
+if [[ -n $meta_used ]]; then
+    IFS=, read -ra used <<< "$meta_used"
+    meta_lanes=${#used[@]}
+else
+    meta_lanes=$(( (vms + 24) / 25 ))
+fi
 data= meta= peer_data= peer_meta=
 mkdir -p "$root"
 printf 'Stage %s, results %s\n' "$stage" "$root"
@@ -86,6 +90,17 @@ module_dir() {
     local mods="$1/modules/$(uname -r)"
     test -s "$mods/SHA256SUMS" || { echo "missing modules for $(uname -r) in $1" >&2; return 1; }
     printf '%s\n' "$mods"
+}
+meta_span_mib() {
+    local vms=$1 lanes=$2 index=$3 used_csv=$4
+    if [[ -n $used_csv ]]; then
+        local -a used
+        IFS=, read -ra used <<< "$used_csv"
+        (( ${#used[@]} == lanes && used[index] > 0 && used[index] <= 2048 )) || return 1
+        echo "${used[index]}"
+    else
+        echo $(( (vms+lanes-1-index)/lanes*80 ))
+    fi
 }
 precheck() {
     local b=$1 stage=$2 vms=$5 capacity=$6 m p
@@ -139,7 +154,7 @@ precheck() {
             python3 -B "$b/configure.py" setup --dry-run --wqs 1 --engines 1 --state-file "$3/dsa.json" >&2
         fi
         local -a lanes epts devices
-        local total=0 base size prev=0 k slots
+        local total=0 base size prev=0 k span
         IFS=, read -ra lanes <<< "${9}"
         IFS=, read -ra epts <<< "${10}"
         devices=("${lanes[@]}" "${epts[@]}")
@@ -156,8 +171,8 @@ precheck() {
         ((total >= (capacity<<20))) || { echo "dedicated data window too small for ${capacity} MiB" >&2; return 1; }
         for k in "${!epts[@]}"; do
             m=${epts[k]}
-            slots=$(( (vms+${#epts[@]}-1-k)/${#epts[@]} ))
-            (( $(cat "/sys/bus/dax/devices/$m/size") >= slots*80*(1<<20) ))
+            span=$(meta_span_mib "$vms" "${#epts[@]}" "$k" "${15:-}")
+            (( $(cat "/sys/bus/dax/devices/$m/size") >= span*(1<<20) ))
             (( $(cat "/sys/bus/dax/devices/$m/resource") % (16<<20) == 0 ))
         done
         sha256sum /sys/firmware/acpi/tables/CEDT >&2
@@ -262,7 +277,7 @@ restore() {
 }
 maintain() {
     local b=$1 stage=$2 state=$3 role=$4 vms=$5 capacity=$6 action=$7 seed=$8
-    local mib=$((1<<20)) vm off bytes left op dev
+    local mib=$((1<<20)) off bytes left op dev
     [[ $stage != guest && $stage != merge ]] || return 0
     local -a lanes epts
     IFS=, read -ra lanes <<< "${9}"
@@ -295,14 +310,17 @@ maintain() {
         refresh) op=$'inv\nquit';;
         *) return 1;;
     esac
-    for ((vm=0; vm<vms; vm++)); do
-        dev=/dev/${epts[vm % ${#epts[@]}]}
-        off=$((vm/${#epts[@]}*80*mib))
-        printf '%s\n' "$op" | "$b/metal-probe" "$dev" "$off" "$((16*mib))"
-        printf '%s\n' "$op" | "$b/metal-probe" "$dev" "$((off+16*mib))" "$((64*mib))"
+    local k span
+    for k in "${!epts[@]}"; do
+        dev=/dev/${epts[k]}
+        span=$(meta_span_mib "$vms" "${#epts[@]}" "$k" "${15:-}")
+        for ((off=0; off<span; off+=64)); do
+            bytes=$(( (span-off<64 ? span-off : 64)*mib ))
+            printf '%s\n' "$op" | "$b/metal-probe" "$dev" "$((off*mib))" "$bytes"
+        done
     done
 }
-functions=$(declare -f lane_geometry module_dir precheck setup restore maintain)
+functions=$(declare -f lane_geometry module_dir meta_span_mib precheck setup restore maintain)
 on_host() {
     local role=$1 op=$2 action=${3:-} dram=$dram_a
     if [[ $role = B ]]; then dram=$dram_b; fi
@@ -313,9 +331,9 @@ on_host() {
     esac
     local code=$'set -eo pipefail\n'"$functions"$'\n'"$invoke"
     if [[ $role = A ]]; then
-        "${N[@]}" bash -se -- "$bundle" "$stage" "$root/state" "$role" "$vms" "$pool_mib" "$action" "$seed" "$data" "$meta" "$dram" "$engine" "$scrub_engine" "$pool_a_mib" <<< "$code"
+        "${N[@]}" bash -se -- "$bundle" "$stage" "$root/state" "$role" "$vms" "$pool_mib" "$action" "$seed" "$data" "$meta" "$dram" "$engine" "$scrub_engine" "$pool_a_mib" "$meta_used" <<< "$code"
     else
-        peer_shell "$remote_bundle" "$stage" "$remote_root/state" "$role" "$vms" "$pool_mib" "$action" "$seed" "$peer_data" "$peer_meta" "$dram" "$engine" "$scrub_engine" "$pool_a_mib" <<< "$code"
+        peer_shell "$remote_bundle" "$stage" "$remote_root/state" "$role" "$vms" "$pool_mib" "$action" "$seed" "$peer_data" "$peer_meta" "$dram" "$engine" "$scrub_engine" "$pool_a_mib" "$meta_used" <<< "$code"
     fi
 }
 lane_action() {
