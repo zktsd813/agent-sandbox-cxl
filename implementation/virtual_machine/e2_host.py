@@ -246,7 +246,7 @@ class Worker:
             if self.fd is not None:
                 api(self.directory,'/vsock','PUT',dict(guest_cid=self.cid,uds_path=str(self.vsock)))
         with phase(self, 'state_load'):
-            self.action('InstanceStart')
+            self.action('E2CloneStart' if getattr(self, 'clone_template', None) else 'InstanceStart')
         if getattr(self, 'clone_template', None):
             ready = 'E2_STANDBY_READY' if standby else 'E2_CLONE_PAUSED'
         else:

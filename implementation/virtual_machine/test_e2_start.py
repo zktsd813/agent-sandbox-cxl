@@ -3,6 +3,7 @@ from array import array
 from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
+import io
 import mmap
 import os
 from pathlib import Path
@@ -171,6 +172,52 @@ class Images(unittest.TestCase):
                 self.assertEqual((worker.directory/'data.raw').resolve(),root/'bundle/root.ext4')
             finally:
                 os.close(worker.fd)
+
+    def test_starts_create_selects_clone_for_owner_and_standby(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ('out', 'short', 'bundle', 'template'):
+                (root/name).mkdir()
+            template = root/'template'
+            (template/'state.bin').write_bytes(b'cpu-device-state')
+            (template/'memory.bin').write_bytes(struct.pack('<Q', 0)+b'x'*4096)
+            (template/'image.json').write_text('{"pages":1,"image_bytes":4104}')
+            host = SimpleNamespace(out=root/'out', short=root/'short', bundle=root/'bundle',
+                memory='e2', method=1, sparse=False, control=root/'copy.sock',
+                dram_overcommit=False, noscan=False, batch_promotion=False,
+                remote_memmap=False, io_engine='Sync', tuned=False,
+                start='restore', boot_jobs=2, workers={}, engine='cpu')
+            starts = e2_start.Starts(host)
+            starts.templates.get = lambda *args: template
+            shape = dict(mib=8, n0=4, vcpus=1)
+            def process(*args, **kwargs):
+                return SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO(),
+                    poll=lambda:0, wait=lambda *args:0)
+            def api(directory, path, method, body):
+                self.assertIn(path, ('/machine-config', '/actions'))
+                if path == '/actions':
+                    self.assertEqual(body, dict(action_type='E2CloneStart'))
+            try:
+                with patch.object(e2_host.subprocess, 'Popen', side_effect=process) as spawn, \
+                     patch.object(e2_host, 'wait_socket'), \
+                     patch.object(e2_host, 'api', side_effect=api), \
+                     patch.object(e2_host.Worker, 'wait', side_effect=AssertionError('guest cold boot wait')), \
+                     patch.object(starts, 'mount', return_value='E2_READY 6.12.119 0') as mount:
+                    for vm, role, standby in ((4, 'A', False), (5, 'B', True)):
+                        with self.subTest(standby=standby):
+                            ready = starts.create(vm, role, shape, standby=standby, warm=True)
+                            self.assertEqual(ready, 'E2_STANDBY_READY' if standby else 'E2_CLONE_PAUSED')
+                            worker = host.workers[vm, role]
+                            env = spawn.call_args.kwargs['env']
+                            self.assertEqual(env['FC_E2_CLONE_STATE'], str(template/'state.bin'))
+                            self.assertEqual(env['FC_E2_STANDBY'], str(int(standby)))
+                            self.assertEqual(os.pread(worker.fd,4096,0), bytes(4096) if standby else b'x'*4096)
+                            self.assertNotIn('guest_initialization', [row['data']['name'] for row in worker.phases])
+                            starts.create(vm, role, shape, standby=standby)
+                    self.assertEqual(spawn.call_count, 2)
+                    mount.assert_called_once_with(host.workers[4,'A'])
+            finally:
+                for worker in host.workers.values(): worker.close()
 
     def test_mount_keeps_serialized_disk_path_relative(self):
         with tempfile.TemporaryDirectory() as tmp:

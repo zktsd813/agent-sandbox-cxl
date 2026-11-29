@@ -1,0 +1,100 @@
+--- a/src/firecracker/src/api_server/request/actions.rs
++++ b/src/firecracker/src/api_server/request/actions.rs
+@@ -18,6 +18,7 @@
+     FlushMetrics,
+     MemoryTier,
+     E2TemplateSave,
++    E2CloneStart,
+     VcpuDiagnostics,
+     EptAdoptInit,
+     EptAdoptExport,
+@@ -46,6 +47,7 @@
+ 
+     match action_body.action_type {
+         ActionType::VcpuDiagnostics => Ok(ParsedRequest::new_sync(VmmAction::VcpuDiagnostics)),
++        ActionType::E2CloneStart => Ok(ParsedRequest::new_sync(VmmAction::E2CloneStart)),
+         ActionType::E2TemplateSave => Ok(ParsedRequest::new_sync(VmmAction::E2TemplateSave)),
+         ActionType::MemoryTier => Ok(ParsedRequest::new_sync(VmmAction::MemoryTier)),
+         ActionType::EptAdoptInit => Ok(ParsedRequest::new_sync(VmmAction::EptAdoptInit)),
+@@ -75,6 +77,12 @@
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn test_e2_clone_start_action() {
++        let parsed = parse_put_actions(&Body::new(r#"{"action_type":"E2CloneStart"}"#)).unwrap();
++        assert_eq!(parsed, ParsedRequest::new_sync(VmmAction::E2CloneStart));
++    }
++
+     #[test]
+     fn test_parse_put_actions_request() {
+         for action in ["VcpuDiagnostics", "EptAdoptInit", "EptAdoptExport", "EptAdoptImport", "EptAdoptClean", "EptAdoptRetire", "EptAdoptPreinvalidate"] {
+--- a/src/vmm/src/rpc_interface.rs
++++ b/src/vmm/src/rpc_interface.rs
+@@ -104,6 +104,8 @@
+     MemoryTier,
+     /// Save a paused E2 pre-mount template.
+     E2TemplateSave,
++    /// Restore a pre-mount E2 template into a paused worker.
++    E2CloneStart,
+     /// Lab timeout snapshot; pauses the owner and leaves it stopped.
+     VcpuDiagnostics,
+     #[cfg(target_arch = "x86_64")]
+@@ -538,6 +540,7 @@
+             SetMmdsConfiguration(config) => self.set_mmds_config(config),
+ 
+             StartMicroVm => self.start_microvm(),
++            E2CloneStart => self.start_e2_clone(),
+ 
+ 
+             UpdateMachineConfiguration(config) => self.update_machine_config(config),
+@@ -678,11 +681,7 @@
+     // will be replaced by a runtime controller.
+     fn start_microvm(&mut self) -> Result<VmmData, VmmActionError> {
+         if crate::e2_clone::requested() {
+-            let vmm = crate::e2_clone::build(&self.instance_info, self.vm_resources,
+-                self.event_manager, self.seccomp_filters)
+-                .map_err(|error| VmmActionError::InternalVmm(VmmError::MemoryTier(error)))?;
+-            self.built_vmm = Some(vmm);
+-            return Ok(VmmData::Empty);
++            return self.start_e2_clone();
+         }
+         build_and_boot_microvm(
+             &self.instance_info,
+@@ -697,6 +696,14 @@
+         .map_err(VmmActionError::StartMicrovm)
+     }
+ 
++    fn start_e2_clone(&mut self) -> Result<VmmData, VmmActionError> {
++        let vmm = crate::e2_clone::build(&self.instance_info, self.vm_resources,
++            self.event_manager, self.seccomp_filters)
++            .map_err(|error| VmmActionError::InternalVmm(VmmError::MemoryTier(error)))?;
++        self.built_vmm = Some(vmm);
++        Ok(VmmData::Empty)
++    }
++
+     // On success, this command will end the pre-boot stage and this controller
+     // will be replaced by a runtime controller.
+     fn load_snapshot(
+@@ -981,6 +988,7 @@
+             | SetEntropyDevice(_)
+             | SetMemoryHotplugDevice(_)
+             | StartMicroVm
++            | E2CloneStart
+             | UpdateMachineConfiguration(_) => Err(VmmActionError::OperationNotSupportedPostBoot),
+         }
+     }
+@@ -1240,6 +1248,13 @@
+         preboot.handle_preboot_request(request)
+     }
+ 
++    #[test]
++    fn test_e2_clone_start_loads_state_before_vm_construction() {
++        // Run with FC_E2_CLONE_STATE unset. A cold start would return MissingKernelConfig.
++        assert!(matches!(preboot_request(VmmAction::E2CloneStart),
++            Err(VmmActionError::InternalVmm(VmmError::MemoryTier(_)))));
++    }
++
+     #[test]
+     fn test_preboot_get_vm_config() {
+         assert_eq!(

@@ -28,7 +28,7 @@ if [[ $1 == native ]]; then
     exit
 fi
 [[ $1 == pack && $# -ge 2 ]]; shift
-cp "$v/"{e2_host,e2_cpus,e2_lanes,metal,handoff_bench,lab,nfs_bench,experiment_sources}.py "$b/"
+cp "$v/"{e2_host,e2_start,e2_cpus,e2_lanes,metal,handoff_bench,lab,nfs_bench,experiment_sources}.py "$b/"
 cp "$v/e2pool/configure.py" "$b/"
 image=$(mktemp -d "$d/initrd.XXXXXXXX"); trap 'rm -rf -- "$image"' EXIT
 mkdir -p "$image/"{bin,dev,sys,proc,tmp,e2-replay}

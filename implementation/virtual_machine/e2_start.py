@@ -212,6 +212,7 @@ class Starts:
             try:
                 with phase(worker, 'create_total', warm=warm, standby=standby) as total:
                     if template is not None:
+                        worker.clone_template = template
                         meta = json.loads((template/'image.json').read_text())
                         with phase(worker, 'memory_fill', standby=standby) as detail:
                             worker.image = dict(image_bytes=meta['image_bytes'], filled_pages=0, dsa_pages=0, daemon_cpu_ns=0)
