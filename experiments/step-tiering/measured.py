@@ -136,8 +136,19 @@ def costs(ev):
     inflate = sum(e.get("balloon_inflate_ns") or 0 for e in b) / 1e9
     discard = sum(e.get("balloon_discard_host_ns") or 0 for e in b) / 1e9
     late = sum(e.get("late_start_s") or 0 for e in b)
+    # free page reporting counters are cumulative per VM life; take the last value of each
+    rep = {}
+    for e in b:
+        if "report_pages" in e:
+            rep[(e["vm"], e.get("generation"))] = e
+    rep_gib = sum(int(e["report_pages"]) for e in rep.values()) * 4 / 1024 / 1024
+    rep_s = sum(int(e["report_ns"]) for e in rep.values()) / 1e9
+    rep_host_s = sum(int(e["report_host_ns"]) for e in rep.values()) / 1e9
+    rep_calls = sum(int(e["report_calls"]) for e in rep.values())
+    rep_bad = sum(int(e["report_rejects"]) + int(e["report_errors"]) for e in rep.values())
     cmds = [e for e in ev if e["event"] == "command"]
-    return dict(n_cmds=len(cmds), cmd_cpu_s=sum(e.get("cpu_s") or 0 for e in cmds), ops=len(b), guest_wall_s=wall, demoted_gib=dem, returned_gib=ret, mark_s=mark,
+    return dict(report_gib=rep_gib, report_s=rep_s, report_host_s=rep_host_s, report_calls=rep_calls, report_bad=rep_bad,
+                n_cmds=len(cmds), cmd_cpu_s=sum(e.get("cpu_s") or 0 for e in cmds), ops=len(b), guest_wall_s=wall, demoted_gib=dem, returned_gib=ret, mark_s=mark,
                 sys_cpu_s=sys_cpu, inflate_s=inflate, discard_host_s=discard, late_s=late,
                 cold_share=(idle_p / scanned if scanned else None), fc_cpu_s=fc, daemon_cpu_s=daemon)
 
@@ -196,7 +207,8 @@ def main():
         print(f"  {label:14} ops {c['ops']:5d} guest wall {c['guest_wall_s']:7.2f} s  late starts {c['late_s']:6.2f} s  "
               f"guest sys CPU {c['sys_cpu_s']:6.2f}  balloon inflate {c['inflate_s']:6.2f}  host discard {c['discard_host_s']:6.2f} s  mark {c['mark_s']:6.2f} s  "
               f"demoted {c['demoted_gib']:6.2f} GiB  returned {c['returned_gib']:7.2f} GiB  "
-              f"VM cores busy {c['fc_cpu_s']:8.1f}  commands {c['n_cmds']} (guest CPU {c['cmd_cpu_s']:.1f})  daemon CPU {c['daemon_cpu_s']:6.1f} core-s  cold share {c['cold_share']}")
+              f"VM cores busy {c['fc_cpu_s']:8.1f}  commands {c['n_cmds']} (guest CPU {c['cmd_cpu_s']:.1f})  daemon CPU {c['daemon_cpu_s']:6.1f} core-s  cold share {c['cold_share']}  "
+              f"reported {c['report_gib']:6.2f} GiB in {c['report_calls']} calls, guest {c['report_s']:6.2f} s, host {c['report_host_s']:6.2f} s, failed {c['report_bad']}")
     print("\n## guest page moves (GiB): promoted / kswapd demoted / file refault")
     for label, p, ev, mem, peak in data:
         v = vmstat(ev)
