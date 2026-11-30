@@ -73,6 +73,17 @@ else
     p=/sys/kernel/mm/pv_copy
     b=/sys/kernel/mm/pv_balloon
     d=/sys/kernel/mm/page_idle/demote_all
+    idle=/sys/kernel/mm/page_idle/demote_idle
+    headroom_mib=32
+    n0_target=0
+    read -r cmdline </proc/cmdline
+    for arg in $cmdline; do
+        case "$arg" in e2_n0_headroom_mib=*) headroom_mib=${arg#*=} ;; esac
+    done
+    case "$headroom_mib" in
+        ''|*[!0-9]*) echo 'invalid e2_n0_headroom_mib'; exit 1 ;;
+    esac
+    headroom_pages=$(awk -v mib="$headroom_mib" 'BEGIN {printf "%.0f\n", mib * 256}')
     echo 8192 > "$p/bulk_pages"
     echo 8192 > "$p/max_entries"
     echo 1 > "$p/inflight"
@@ -130,11 +141,107 @@ else
     echo "E2_READY $(uname -r) $(cat /sys/devices/system/node/node0/cpulist)"
 fi
 start_memlog
+clock_ns() { /bin/e2-memlog --clock; }
+boundary_error() {
+    echo "E2_BOUNDARY_ERROR $seq $*"
+    exit 1
+}
+balloon_state() {
+    read -r balloon_row < "$b/stats"
+    set -- $balloon_row
+    # Five fields per node follow the global counters.
+    shift $(($# - 10))
+    held=$1 returned=$2 pending=$3
+}
+balloon_delta() {
+    awk -v before="$1" -v after="$2" 'BEGIN {
+        split(before, a); count = split(after, b)
+        split("inflate_calls inflate_pages inflate_ns inflate_failures deflate_calls deflate_pages deflate_ns discard_requests discard_bytes discard_status1 discard_status2 discard_transport_errors discard_host_ns sync_requests sync_errors demote_pre_deflate_pages demote_post_inflate_pages promotion_nospace shrinker_deflate_pages oom_deflate_pages watermark_stops", keys)
+        for (i = 1; i <= count - 10; i++)
+            printf " balloon_%s=%.0f", keys[i], b[i] - a[i]
+    }'
+}
+return_node0() {
+    [ "$(cat "$b/enabled")" = 1 ] || boundary_error 'node-0 return needs pv_balloon enabled'
+    balloon_state
+    previous_returned=$returned
+    free=$(awk '$3 == "MemFree:" {print int($4 / 4)}' /sys/devices/system/node/node0/meminfo)
+    room=$((free - headroom_pages))
+    if [ "$room" -lt 0 ]; then room=0; fi
+    n0_target=$((held + room))
+    began=$(clock_ns)
+    last_progress=$began
+    last_returned=$returned
+    echo "$n0_target" > "$b/target_node0"
+    while :; do
+        balloon_state
+        now=$(clock_ns)
+        if [ "$returned" -ge "$n0_target" ] && [ "$pending" = 0 ]; then break; fi
+        if [ "$returned" != "$last_returned" ]; then
+            last_progress=$now
+            last_returned=$returned
+        fi
+        if [ "$((now - began))" -ge 2000000000 ] ||
+           { [ "$pending" = 0 ] && [ "$((now - last_progress))" -ge 200000000 ]; }; then
+            break
+        fi
+        sleep .02
+    done
+    [ "$pending" = 0 ] || boundary_error 'node-0 DISCARD did not complete'
+    pages_returned=$((returned > previous_returned ? returned - previous_returned : 0))
+    return_wait_ns=$((now - began))
+}
+deflate_node0() {
+    [ "$n0_target" -gt 0 ] || return 0
+    began=$(clock_ns)
+    balloon_state
+    previous_held=$held
+    echo 0 > "$b/target_node0"
+    n0_target=0
+    while :; do
+        balloon_state
+        now=$(clock_ns)
+        if [ "$held" = 0 ]; then break; fi
+        [ "$((now - began))" -lt 2000000000 ] || boundary_error 'node-0 balloon did not deflate'
+        sleep .005
+    done
+    echo "E2_DEFLATE $seq deflate_ns=$((now - began)) deflate_pages=$previous_held"
+}
 demote() {
-    echo host > "$b/mode_node1"
-    echo '0 1 0' > "$d"
-    echo guest > "$b/mode_node1"
-    echo "E2_DEMOTE $seq $(cat "$d")"
+    action=${1:-all}
+    do_return=${2:-0}
+    began_boundary=$(clock_ns)
+    balloon_state
+    before=$balloon_row
+    timing=
+    case "$action" in
+        all|idle)
+            path=$d args='0 1 0'
+            if [ "$action" = idle ]; then path=$idle args='0 1'; fi
+            [ -w "$path" ] || boundary_error "missing $path"
+            echo host > "$b/mode_node1"
+            timing=$(/bin/e2-memlog --measure-write "$path" "$args") ||
+                boundary_error "write failed for $path"
+            echo guest > "$b/mode_node1"
+            if [ "$action" = all ]; then
+                echo "E2_DEMOTE $seq $(cat "$path")"
+            else
+                echo "E2_DEMOTE_IDLE $seq $(cat "$path")"
+            fi
+            ;;
+        none) ;;
+        *) boundary_error "invalid action $action" ;;
+    esac
+    pages_returned=0 return_wait_ns=0
+    case "$do_return" in
+        1) return_node0 ;;
+        0) ;;
+        *) boundary_error "invalid return flag $do_return" ;;
+    esac
+    balloon_state
+    delta=$(balloon_delta "$before" "$balloon_row")
+    wall_ns=$(($(clock_ns) - began_boundary))
+    echo "E2_BOUNDARY $seq guest_wall_ns=$wall_ns pages_returned=$pages_returned return_wait_ns=$return_wait_ns node0_held_pages=$held $timing$delta"
 }
 while read -r seq op payload; do
     rc=0
@@ -142,7 +249,10 @@ while read -r seq op payload; do
         first) printf '%s' "$payload" > /tmp/e2-cmd.b64 ;;
         part) printf '%s' "$payload" >> /tmp/e2-cmd.b64 ;;
         run|runfile|exec|execfile)
-            if [ "$dram" = 0 ]; then echo host > "$b/mode_node1"; fi
+            if [ "$dram" = 0 ]; then
+                deflate_node0
+                echo host > "$b/mode_node1"
+            fi
             if [ "$op" = runfile ] || [ "$op" = execfile ]; then
                 base64 -d /tmp/e2-cmd.b64 > /tmp/command
             else
@@ -156,7 +266,16 @@ while read -r seq op payload; do
             fi
             case "$op" in run|runfile) demote ;; esac
             ;;
-        demote) demote ;;
+        demote)
+            if [ -n "$payload" ]; then
+                decoded=$(printf '%s' "$payload" | base64 -d)
+                set -- $decoded
+                [ "$#" = 2 ] || boundary_error 'expected action and return flag'
+                demote "$@"
+            else
+                demote
+            fi
+            ;;
         bitmap)
             echo 0 > /sys/kernel/mm/pv_handoff/prepare
             echo "E2_BITMAP $(cat /sys/kernel/mm/pv_handoff/prepare)"

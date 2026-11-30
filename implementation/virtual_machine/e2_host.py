@@ -65,6 +65,9 @@ MIB = 1 << 20
 PAGE = 4096
 CREATE = 0x40184501
 USAGE = 0x80284509
+USAGE_RETURN = 0x80384509
+MAPPER_FIELDS = ('node0_homes', 'node1_homes', 'pool_free_pages', 'returned', 'scrub_ns',
+                 'node0_punched_pages', 'node0_zero_refault_pages')
 GUEST_ERROR = re.compile(r'\b(?:Oops:|BUG: (?:unable to handle|kernel NULL pointer|Bad page|kernel paging)|'
                          r'kernel BUG at |general protection fault|Kernel panic|EXT4-fs (?:error|warning)|Buffer I/O error)')
 
@@ -133,6 +136,19 @@ def memory(pages, n0, high, sparse):
 def page_counts(fd):
     return struct.unpack('=5Q', fcntl.ioctl(fd, USAGE, bytes(40)))
 
+
+def mapper_stats(fd):
+    try:
+        counts = struct.unpack('=7Q', fcntl.ioctl(fd, USAGE_RETURN, bytes(56)))
+    except OSError as err:
+        if err.errno != errno.ENOTTY:
+            raise
+        counts = page_counts(fd)
+    return dict(zip(MAPPER_FIELDS, counts))
+
+
+def guest_counters(fields):
+    return {key: int(value) for key, value in (word.split('=', 1) for word in fields)}
 
 def lock_counts(fd):
     values = struct.unpack('=3Q',fcntl.ioctl(fd,0x8018450d,bytes(24)))
@@ -379,7 +395,7 @@ class Worker:
             pass
         return ready
 
-    def wait(self, marker, timeout):
+    def wait(self, marker, timeout, observe=None):
         end = time.monotonic() + timeout
         path = self.directory/'serial.log'
         with changes(path,self.proc) as until, path.open('rb') as f:
@@ -394,6 +410,8 @@ class Worker:
                     line = line.decode(errors='replace').strip('\r')
                     if GUEST_ERROR.search(line):
                         raise RuntimeError(f'{path}: {line}')
+                    if observe is not None:
+                        observe(line)
                     if line.startswith(marker):
                         return line
                 text = lines[-1]
@@ -430,14 +448,27 @@ class Worker:
         self.seq += 1
         self.proc.stdin.write(f'{self.seq} {op} {payload}\n'.encode())
         self.proc.stdin.flush()
-        demote=None
-        if op in ('run','runfile','demote'):
-            row=self.wait(f'E2_DEMOTE {self.seq} ',timeout).split()[2:]
-            fields=('scanned','isolated','migrated','remaining','dropped','wall_ns','requests',
-                    'bytes','host_wall_ns','host_cpu_ns','fallback_pages')
-            demote=dict(zip(fields,map(int,row),strict=True))
-        rc=int(self.wait(f'E2_DONE {self.seq} ',timeout).split()[-1])
-        return {'rc':rc,'demote':demote} if demote is not None else rc
+        reply = {}
+        def observe(line):
+            tag, _, rest = line.partition(' ')
+            seq, _, data = rest.partition(' ')
+            if seq != str(self.seq):
+                return
+            if tag == 'E2_BOUNDARY_ERROR':
+                raise RuntimeError(f'{self.vm}/{self.role}: {data}')
+            if tag == 'E2_DEMOTE':
+                fields = ('scanned','isolated','migrated','remaining','dropped','wall_ns','requests',
+                          'bytes','host_wall_ns','host_cpu_ns','fallback_pages')
+                reply['demote'] = dict(zip(fields, map(int, data.split()), strict=True))
+            elif tag in ('E2_DEMOTE_IDLE', 'E2_BOUNDARY', 'E2_DEFLATE'):
+                key = {'E2_DEMOTE_IDLE':'idle', 'E2_BOUNDARY':'boundary', 'E2_DEFLATE':'deflate'}[tag]
+                reply[key] = guest_counters(data.split())
+        rc = int(self.wait(f'E2_DONE {self.seq} ', timeout, observe).split()[-1])
+        if op == 'demote' and payload and 'boundary' not in reply:
+            raise RuntimeError(f'{self.vm}/{self.role} did not report the requested boundary')
+        if (op in ('run','runfile') or (op == 'demote' and not payload)) and 'demote' not in reply:
+            raise RuntimeError(f'{self.vm}/{self.role} did not report demote_all')
+        return dict(rc=rc, **reply) if reply else rc
 
     def wait_promotion(self, offset):
         path = self.directory/'fc.log'
@@ -684,8 +715,10 @@ class Host:
                     continue
                 if self.sparse and w.fd is not None:
                     dram = fcntl.ioctl(w.fd, 0x4518)/256
-                    cxl = sum(page_counts(w.fd)[:2])/256
+                    stats = mapper_stats(w.fd)
+                    cxl = (stats['node0_homes'] + stats['node1_homes'])/256
                 else:
+                    stats = {}
                     try:
                         fields = Path(f'/proc/{w.proc.pid}/status').read_text().splitlines()
                     except (FileNotFoundError, ProcessLookupError):
@@ -693,10 +726,10 @@ class Host:
                     dram = next((int(l.split()[1])/1024 for l in fields if l.startswith('RssShmem:')), 0)
                     cxl = 0
                 rows[w.vm] = dict(dram_mib=dram, cxl_mib=cxl, executing=w.executing,
-                                  pid=w.proc.pid, generation=w.generation)
+                                  pid=w.proc.pid, generation=w.generation, **stats)
         return dict(live_vms=len(rows), fc_processes=len(live), vcpu_wait_ns=wait, vms=rows)
 
-    def end_worker(self, key, active, generation):
+    def end_worker(self, key, active, generation, report_mapper=False):
         with self.starts.key_lock(key):
             self.last_export.pop(key, None)
             w = self.workers.get(key)
@@ -708,6 +741,7 @@ class Host:
             if active and w.fd is not None and self.daemon:
                 stats = rpc(self.control, dict(op='unregister', vm=w.vm))['stats']
                 w.phases.append(dict(event='E2_DAEMON',data=dict(op='unregister',reply=dict(stats=stats))))
+            counts = mapper_stats(w.fd) if report_mapper and self.sparse and w.fd is not None else {}
             w.close()
             shutil.rmtree(w.short)
             archive = w.directory.with_name(f'{w.directory.name}-session-{generation}')
@@ -715,7 +749,7 @@ class Host:
             w.directory = archive
             self.retired.append((key, w))
             del self.workers[key]
-            return w.proc.pid
+            return dict(pid=w.proc.pid, mapper=counts) if report_mapper else w.proc.pid
 
     def call(self, op, vm=0, role='A', **args):
         if op == 'end_sessions':
@@ -727,7 +761,7 @@ class Host:
                         w.proc.terminate()
             return
         if op == 'end_worker':
-            return self.end_worker((vm, role), args['active'], args['generation'])
+            return self.end_worker((vm, role), args['active'], args['generation'], args.get('mapper_stats', False))
         if op == 'metadata':
             if not self.sparse:
                 return
@@ -907,7 +941,8 @@ class Host:
             return dict(cpu, memory=memory, fc_processes=len(live), process_event_index=process_event_index, allocated_cpus=len(os.sched_getaffinity(0)), cpu_ids=sorted(os.sched_getaffinity(0)),allocated_core_busy_s=core_seconds(),
                         pvcopy=rpc(self.control,{'op':'stats'}) if self.daemon else {},
                         pool_lock={f'{n}-{r}':lock_counts(w.fd) for (n,r),w in workers if w.fd is not None} if self.sparse else {},
-                        pages={f'{n}-{r}':page_counts(w.fd) for (n,r),w in workers if w.fd is not None} if self.sparse else {})
+                        pages={f'{n}-{r}':page_counts(w.fd) for (n,r),w in workers if w.fd is not None} if self.sparse else {},
+                        mapper={f'{n}-{r}':mapper_stats(w.fd) for (n,r),w in workers if w.fd is not None} if self.sparse else {})
         w = self.workers[key]
         if op == 'reserve':
             try:
@@ -919,13 +954,14 @@ class Host:
         if op == 'action':
             return w.action(args['name'])
         if op == 'serial':
-            workload = getattr(self, 'steady', False) and args['name'] in ('run','exec','execfile','upload')
-            if workload:
+            workload = args['name'] in ('run','runfile','exec','execfile')
+            interruptible = getattr(self, 'steady', False) and (workload or args['name'] in ('upload','demote'))
+            if interruptible:
                 with self.session_lock:
                     if self.ending:
                         raise RuntimeError('session duration elapsed')
                     w.in_command_rpc = True
-                    w.executing = args['name'] != 'upload'
+                    w.executing = workload
             urgent = w.fd is not None and self.daemon and self.tuned and args['name'] in ('run','exec','execfile')
             if urgent:
                 rpc(self.control, dict(op='deadline', vm=w.vm, at_ns=time.monotonic_ns()))
@@ -936,11 +972,11 @@ class Host:
                     return dict(result=result, cpu_ns=w.scheduled_cpu_ns()-before)
                 return w.serial(args['name'],args.get('command',''),args.get('command_timeout',300))
             except (RuntimeError, OSError) as err:
-                if workload and self.ending:
+                if interruptible and self.ending:
                     raise RuntimeError('session duration elapsed') from err
                 raise
             finally:
-                if workload:
+                if interruptible:
                     w.in_command_rpc = w.executing = False
                 if urgent:
                     rpc(self.control, dict(op='deadline', vm=w.vm, at_ns=0))

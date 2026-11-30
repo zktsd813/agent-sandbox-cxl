@@ -62,6 +62,7 @@ struct slot_list { __u64 slots, count; };
 #define FREE_PAGES _IOR('E', 10, __u64) /* host-wide unreserved slots */
 #define LOCK_STATS _IOR('E', 13, __u64[3]) /* calls, contended calls, wait ns */
 #define USAGE   _IOR('E', 9, __u64[5])
+#define USAGE_RETURN _IOR('E', 9, __u64[7])
 
 static DEFINE_MUTEX(pool_lock);
 static unsigned long *available, *busy, *virgin;
@@ -96,7 +97,7 @@ struct ram {
 	unsigned long *local_chunks;
 	/* local_dirty selects DRAM for recopy. cached selects homes for WB.
 	 * changed also includes zero/reassigned homes for peer invalidation. */
-	unsigned long *local_dirty, *cached, *changed;
+	unsigned long *local_dirty, *cached, *changed, *punched;
 	/* late: changed after PRELOG; the destination invalidated the rest early. */
 	unsigned long *late, *remapped, *unbooked, *mapped;
 	/* held counts this file's live homes or revocable directory entries.
@@ -109,6 +110,7 @@ struct ram {
 	bool frozen, copied, stopped;
 	bool claimed;
 	u64 returned, scrub_ns, lock_calls, contended, wait_ns;
+	u64 node0_punched, node0_zero_refaults;
 };
 
 static bool node0(struct ram *r, u32 i)
@@ -372,13 +374,19 @@ static vm_fault_t ram_fault(struct vm_fault *vmf)
 		struct page **p = &r->dram[i-r->n0];
 		if (!*p) {
 			*p = alloc_page(GFP_KERNEL | __GFP_ZERO);
-			if (*p) r->dram_count++;
+			if (*p) {
+				r->dram_count++;
+				if (test_and_clear_bit(i-r->n0, r->punched))
+					r->node0_zero_refaults++;
+			}
 		}
 		ret = *p ? vmf_insert_page(vmf->vma, vmf->address, *p) : VM_FAULT_OOM;
 	} else if (!allocate(r, i, false)) {
 		pfn_t pfn = phys_to_pfn_t(base + ((unsigned long)r->slot[i] << PAGE_SHIFT),
 					  PFN_DEV | PFN_MAP);
 		ret = vmf_insert_mixed(vmf->vma, vmf->address, pfn);
+		if (node0(r, i))
+			__clear_bit(i-r->n0, r->punched);
 	}
 out:
 	mutex_unlock(&r->lock);
@@ -402,10 +410,19 @@ static int ram_mmap(struct file *f, struct vm_area_struct *vma)
 	vma->vm_ops = &vmops;
 	return 0;
 }
+static void drop_dram_page(struct ram *r, u32 j)
+{
+	if (r->dram[j]) {
+		put_page(r->dram[j]);
+		r->dram[j] = NULL;
+		r->dram_count--;
+	}
+}
+
 static long punch(struct file *f, int mode, loff_t off, loff_t len)
 {
 	struct ram *r = f->private_data;
-	unsigned long i, end;
+	u32 i, end, j, begin0, end0;
 	if (mode != (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE))
 		return -EOPNOTSUPP;
 	if (off < 0 || len <= 0 || (off | len) & (PAGE_SIZE-1) ||
@@ -413,16 +430,28 @@ static long punch(struct file *f, int mode, loff_t off, loff_t len)
 		return -EINVAL;
 	i = off >> PAGE_SHIFT;
 	end = (off + len) >> PAGE_SHIFT;
-	if (i < r->n0+r->n0pages && end > r->n0)
-		return -EINVAL;
+	begin0 = max(i, r->n0);
+	end0 = min(end, r->n0 + r->n0pages);
 	mutex_lock(&r->lock);
-	if (r->frozen || r->stopped) {
+	/* A running PRECOPY may still use a packed alias of the page and its
+	 * home. Keep both until COPY_DONE; the balloon retries a busy punch. */
+	if (r->frozen || r->stopped || (r->copying && begin0 < end0)) {
 		mutex_unlock(&r->lock);
 		return -EBUSY;
 	}
 	/* Notifies KVM as well as unmapping every alias of this logical inode.
 	 * The caller holds the balloon pages and serializes COPY and DISCARD. */
 	unmap_mapping_range(f->f_mapping, off, len, 1);
+	for (j = begin0; j < end0; j++) {
+		u32 local = j - r->n0;
+
+		drop_dram_page(r, local);
+		__clear_bit(local, r->local_dirty);
+		if (!test_and_set_bit(local, r->punched))
+			r->node0_punched++;
+	}
+	/* A removed home is a hole in the hand-off table, even if its
+	 * pre-copy bytes were already sent. The next allocation is zeroed. */
 	give_back(r, i, end);
 	mutex_unlock(&r->lock);
 	return 0;
@@ -432,11 +461,7 @@ static void drop_dram(struct ram *r)
 	u32 i;
 	if (!r->dram_count) return;
 	for (i = 0; i < r->n0pages; i++)
-		if (r->dram[i]) {
-			put_page(r->dram[i]);
-			r->dram[i] = NULL;
-		}
-	r->dram_count = 0;
+		drop_dram_page(r, i);
 }
 /* The daemon reports before unregister ACK. PML and the FC device ledger
  * are harvested at arm and after pause. Classify by the physical backing
@@ -479,7 +504,7 @@ static int plan_copy(struct ram *r, unsigned long arg, bool final)
 	if (!r->plan) { ret = -ENOMEM; goto out; }
 	for_each_set_bit(j, r->local_dirty, r->n0pages) {
 		u32 i = r->n0+j;
-		if (!r->dram[j]) continue;
+		if (!test_bit(j/512, r->local_chunks) || !r->dram[j]) continue;
 		/* A historically dirty page outside the guest's live set can be
 		 * a zero hole. Only inspect such candidates while the VM runs. */
 		if (selected && !test_bit(j, selected) && r->slot[i] == NONE &&
@@ -669,6 +694,7 @@ static int acquire_homes(struct ram *r)
 	bitmap_zero(r->changed, r->pages);
 	bitmap_zero(r->cached, r->pages);
 	bitmap_zero(r->local_dirty, r->n0pages);
+	bitmap_zero(r->punched, r->n0pages);
 	bitmap_zero(r->local_chunks,r->n0pages/512);
 	bitmap_zero(r->late, r->pages);
 	r->frozen = r->stopped = r->copied = r->sealed = false;
@@ -681,7 +707,7 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 	u32 i, begin;
 	struct transfer t;
 	long ret = 0;
-	u64 usage[5] = {};
+	u64 usage[7] = {};
 	mutex_lock(&r->lock);
 	switch (op) {
 	case RESERVE:
@@ -706,6 +732,7 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 		ret = r->dram_count;
 		break;
 	case USAGE:
+	case USAGE_RETURN:
 		if (r->slot_state == SLOTS_LIVE) {
 			usage[0] = r->node0_homes;
 			usage[1] = r->held - r->node0_homes;
@@ -713,7 +740,9 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 		usage[2] = READ_ONCE(free_pages_count);
 		usage[3] = r->returned;
 		usage[4] = r->scrub_ns;
-		if (copy_to_user((void __user *)arg,usage,sizeof(usage)))
+		usage[5] = r->node0_punched;
+		usage[6] = r->node0_zero_refaults;
+		if (copy_to_user((void __user *)arg,usage,_IOC_SIZE(op)))
 			ret = -EFAULT;
 		break;
 	case HOST_DIRTY:
@@ -900,9 +929,15 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 				}
 				if (!*p) { ret = -ENOMEM; break; }
 				copy_page(page_address(*p),address(r->slot[i]));
-				__set_bit(i-r->n0, r->local_dirty);
 			}
-		if (ret) break;
+		if (ret) {
+			while (i > begin)
+				drop_dram_page(r, --i-r->n0);
+			break;
+		}
+		for (i = begin; i < begin+512; i++)
+			if (r->dram[i-r->n0])
+				__set_bit(i-r->n0, r->local_dirty);
 		unmap_mapping_range(f->f_mapping,(loff_t)begin<<PAGE_SHIFT,SZ_2M,1);
 		give_back(r, begin, begin + 512);
 		__set_bit((begin-r->n0)/512,r->local_chunks);
@@ -931,6 +966,7 @@ static int release(struct inode *inode, struct file *f)
 	bitmap_free(r->unbooked);
 	bitmap_free(r->remapped);
 	bitmap_free(r->local_dirty);
+	bitmap_free(r->punched);
 	bitmap_free(r->cached);
 	bitmap_free(r->changed);
 	bitmap_free(r->late);
@@ -1038,13 +1074,14 @@ static long create(struct file *ctl, unsigned int op, unsigned long arg)
 	r->dram = kvcalloc(r->n0pages,sizeof(struct page *),GFP_KERNEL);
 	r->local_chunks = bitmap_zalloc(r->n0pages/512,GFP_KERNEL);
 	r->local_dirty = bitmap_zalloc(r->n0pages, GFP_KERNEL);
+	r->punched = bitmap_zalloc(r->n0pages, GFP_KERNEL);
 	r->cached = bitmap_zalloc(r->pages, GFP_KERNEL);
 	r->changed = bitmap_zalloc(r->pages, GFP_KERNEL);
 	r->late = bitmap_zalloc(r->pages, GFP_KERNEL);
 	r->remapped = bitmap_zalloc(r->pages, GFP_KERNEL);
 	r->unbooked = bitmap_zalloc(r->pages, GFP_KERNEL);
 	r->mapped = bitmap_zalloc(r->pages, GFP_KERNEL);
-	if (!r->remapped || !r->unbooked || !r->mapped || !r->slot || !r->dram || !r->local_chunks || !r->local_dirty || !r->cached || !r->changed || !r->late) { fput(f); return -ENOMEM; }
+	if (!r->remapped || !r->unbooked || !r->mapped || !r->slot || !r->dram || !r->local_chunks || !r->local_dirty || !r->punched || !r->cached || !r->changed || !r->late) { fput(f); return -ENOMEM; }
 	mutex_lock(&pool_lock);
 	fd = idr_alloc(&ram_ids, r, 1, 0, GFP_KERNEL);
 	if (fd > 0) r->id = fd;

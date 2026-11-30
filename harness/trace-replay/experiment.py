@@ -1469,15 +1469,24 @@ def fc_options(argv):
     p.add_argument('--dst-wait-cores',type=float,default=0.25,help='adaptive: the destination must wait less than this')
     p.add_argument('--dst-busy-frac',type=float,default=0.8,help='adaptive: destination busy cores + the VM vCPUs must stay below this share of cores')
     p.add_argument('--move-cooldown-s',type=float,default=60.0,help='adaptive: do not move the same VM again within this many seconds')
-    p.add_argument('--tiering',choices=('step','kernel'),default='step',
-                   help='step: pool guests demote node 0 to CXL at every command end; kernel: no command-end demotion, '
-                        'the guest kernel demotes under node 0 pressure and NUMA balancing promotes (traditional tiering). '
-                        'A hand-off still demotes the moving guest first.')
+    p.add_argument('--tiering', choices=('step','kernel'), help='Legacy spelling for --boundary step or kernel')
+    p.add_argument('--boundary', choices=('kernel','kernel-return','step','step-return','idle-return'),
+                   help='Pool VM policy at command end and during waits (default step)')
+    p.add_argument('--boundary-t', type=float, default=2, metavar='SECONDS')
+    p.add_argument('--boundary-t2', type=float, default=30, metavar='SECONDS', help='Idle-return full demotion timer; inf disables it')
     p.add_argument('--promote-after-handoff',action='store_true',
                    help='copy node 0 residual homes back to destination DRAM after arrival (default: keep them on CXL)')
     p.add_argument('--rootfs',help='ext4 filename in each bundle, e.g. swe-{vm}.raw')
     p.add_argument('--describe',action='store_true')
     a = p.parse_args(argv)
+    if a.tiering and a.boundary and a.tiering != a.boundary:
+        p.error('--tiering and --boundary specify different policies')
+    a.boundary = a.boundary or a.tiering or 'step'
+    a.tiering = a.tiering or ('step' if a.boundary in ('step', 'step-return') else 'kernel')
+    if not math.isfinite(a.boundary_t) or a.boundary_t < 0 or not a.boundary_t2 >= a.boundary_t:
+        p.error('boundary timers require 0 <= T <= T2 and finite T')
+    if a.boundary.endswith('-return') and a.guest_balloon == 'off':
+        p.error('return policies require --guest-balloon on')
     if a.templates is None:
         a.templates = fc_start.start_module().DEFAULT_TEMPLATES
         release = a.bundle/'template-release'
@@ -1684,6 +1693,57 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
     command_lock=threading.Lock()
     start=time.monotonic()
     messages=Queue()
+    boundary = getattr(a, 'boundary', a.tiering)
+
+    def wait_until(when):
+        time.sleep(max(0, when-time.monotonic()))
+        return True
+
+    def boundaries(vm, ended, due, wait, tail=False):
+        if fc_tier(a.profiles[vm], a.memory) != 'pool':
+            return
+        if boundary in ('step','step-return') and not tail:
+            ops = [(0, 'command-end', 'all', boundary == 'step-return')]
+        elif boundary == 'kernel-return':
+            ops = [(a.boundary_t, 'wait-T', 'none', True)]
+        elif boundary == 'idle-return':
+            ops = [(a.boundary_t, 'wait-T', 'idle', True),
+                   (a.boundary_t2, 'wait-T2', 'all', True)]
+        else:
+            return
+        for delay, cause, action, give_back in ops:
+            when = ended + delay
+            if cause != 'command-end':
+                if not math.isfinite(when) or (due is None and not tail) or (due is not None and due <= when):
+                    break
+                if not wait(start+when) or (due is not None and time.monotonic()-start >= due):
+                    break
+            if expired():
+                break
+            host = owner[vm]
+            issued = time.monotonic()-start
+            args = {} if boundary == 'step' else dict(command=f'{action} {int(give_back)}')
+            fence = call(host, vm, 'serial', name='demote', command_timeout=a.command_timeout, **args)
+            finished = time.monotonic()-start
+            if fence['rc']:
+                raise RuntimeError(f'vm {vm} boundary {cause} failed, rc={fence["rc"]}')
+            all_stats, idle_stats = fence.get('demote', {}), fence.get('idle', {})
+            if action == 'idle' and not {'demoted','kept'} <= idle_stats.keys():
+                raise RuntimeError(f'vm {vm} did not report demote_idle counters')
+            stats = fence.get('boundary', {})
+            event = dict(stats)
+            event.update(vm=vm, host=host, generation=a.profiles[vm].get('generation', 0),
+                         policy=boundary, cause=cause, action=action,
+                         started_s=issued, finished_s=finished, wait_so_far_s=max(0, issued-ended),
+                         pages_demoted=all_stats.get('migrated', idle_stats.get('demoted', 0)),
+                         pages_kept=all_stats.get('remaining', idle_stats.get('kept', 0)),
+                         pages_returned=stats.get('pages_returned', 0),
+                         guest_wall_ns=stats.get('guest_wall_ns', all_stats.get('wall_ns')),
+                         next_due_s=due, late_start_s=max(0, finished-max(issued, due)) if due is not None else None,
+                         demote=all_stats, idle=idle_stats)
+            record('boundary', **event)
+            if boundary == 'step':
+                record('demote', vm=vm, host=host, cause='command', **all_stats)
 
     def release_demand(ticket):
         with capacity_lock:
@@ -1691,12 +1751,18 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
                 h,vcpus=ticket.pop()
                 heavy_active[h]-=vcpus
 
-    def execute(row,due):
+    def execute(row,due,following=None):
         ticket=[]
         try:
             if expired():
                 return
-            return dispatch(row,due,ticket)
+            ended = dispatch(row,due,ticket)
+            if ended is not None and not steady:
+                next_due = None
+                if following is not None:
+                    next_due = ended+following['gap_s'] if a.swe else following['at_s']
+                boundaries(row['vm'], ended, next_due, wait_until)
+            return ended
         except RuntimeError as err:
             if not (expired() and str(err) == 'session duration elapsed'):
                 raise
@@ -1826,23 +1892,24 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
                 active[dest]-=1
             release_demand(ticket)
         history.observe(spec,row['command'],cmd_cpu_s)
+        deflate = {}
+        if isinstance(rc, dict):
+            deflate = rc.get('deflate', {})
+            rc = rc['rc']
         if not steady: messages.put(('ended',vm,ended))
         record('command',vm=vm,host=dest,tier=tier,command=row['command'],index=row.get('index'),
                session_id=spec.get('id'),source=row.get('source'),source_index=row.get('source_index'),
-               finished_s=ended,exec_s=ended-exec_start,rc=rc,expected_rc=row.get('expected_rc',0),
+               generation=spec.get('generation', 0), due_s=due, started_s=exec_start, finished_s=ended,
+               late_start_s=max(0, exec_start-due), exec_s=ended-exec_start, rc=rc, expected_rc=row.get('expected_rc',0),
+               **deflate,
                cpu_s=cmd_cpu_s,predicted_cpu_s=predicted,predicted_from=predicted_from)
-        demote_rc=0
-        if tier=='pool' and a.tiering=='step' and not expired():
-            fence=call(dest,vm,'serial',name='demote',command_timeout=a.command_timeout)
-            record('demote',vm=vm,host=dest,cause='command',**fence['demote'])
-            demote_rc=fence['rc']
         expected=row.get('expected_rc',0)
         if (spec.get('kind') in ('desktop','browser','android') and rc) or (spec.get('kind')=='terminal' and rc==254):
             raise RuntimeError(f'vm {vm} guest replay helper failed, rc={rc}')
-        if a.allow_diverged and not demote_rc and expected is not None and rc!=expected:
+        if a.allow_diverged and expected is not None and rc!=expected:
             record('diverged',vm=vm,index=row.get('index'),rc=rc,expected_rc=expected)
-        elif demote_rc or (expected is not None and rc!=expected):
-            raise RuntimeError(f'vm {vm} command rc {rc}, expected {expected}, demote rc {demote_rc}')
+        elif expected is not None and rc!=expected:
+            raise RuntimeError(f'vm {vm} command rc {rc}, expected {expected}')
 
         return ended
 
@@ -1862,11 +1929,19 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
             start = time.monotonic()
             return start
         return fc_steady.replay(a, hosts, owner, start_clock, execute, create_session, destroy_session,
-                                reassign, record, HEAVY_RSS_MIB, vm_error)
+                                reassign, record, HEAVY_RSS_MIB, vm_error, boundaries)
 
     # Absolute arrivals remain independent. SWE gaps start at the preceding
     # command exit while demotion may still be running on the same guest.
     waiting={vm:deque() for vm in owner}
+    successors={}
+    previous={}
+    ordered = trace if a.swe else sorted(trace, key=lambda row: row['at_s'])
+    for row in ordered:
+        vm = row['vm']
+        if vm in previous:
+            successors[id(previous[vm])] = row
+        previous[vm] = row
     timed=[]
     serial_number=0
     def schedule(row,due):
@@ -1911,7 +1986,7 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
             for vm in runnable:
                 busy.add(vm)
                 row,due=ready[vm].popleft()
-                future=pool.submit(execute,row,due)
+                future=pool.submit(execute,row,due,successors.get(id(row)))
                 future.add_done_callback(lambda f,v=vm,i=row.get('index'):messages.put(('done',v,(f,i))))
             runnable.clear()
             timeout=max(0,start+timed[0][0]-time.monotonic()) if timed else None
@@ -2300,14 +2375,15 @@ def fc_experiment(argv):
             peer = 'B' if source=='A' else 'A'
             if pool:
                 call(peer, vm, 'end_worker', active=False, generation=generation)
-            pid = call(source, vm, 'end_worker', active=True, generation=generation)
+            worker = call(source, vm, 'end_worker', active=True, generation=generation, mapper_stats=True)
             if pool:
                 slot = a.profiles[vm]['meta_slot']
                 call(peer, vm, 'metadata', slot=slot, operation='invalidate')
                 call(source, vm, 'metadata', slot=slot, operation='clear')
             epochs.pop(vm, None)
-            if pid is not None:
-                record('vm_destroyed', vm=vm, generation=generation, host=source, tier=tier, pid=pid)
+            if worker is not None:
+                info = worker if isinstance(worker, dict) else dict(pid=worker)
+                record('vm_destroyed', vm=vm, generation=generation, host=source, tier=tier, **info)
 
         def restore_session(vm, source, decision):
             try:
@@ -2369,6 +2445,7 @@ def fc_experiment(argv):
             else:
                 final_free[p] = final
         report=dict(sessions=a.sessions,duration=a.duration,receiver=a.receiver,
+                    boundary=a.boundary,boundary_t=a.boundary_t,boundary_t2=a.boundary_t2 if math.isfinite(a.boundary_t2) else 'inf',
                     guest_memlog=a.guest_memlog,guest_hmat=a.guest_hmat,guest_balloon=a.guest_balloon,handoffs=transfers,fc_process_events=process_events,start=a.start,tiering=a.tiering,warm_pool=a.warm_pool,boot_jobs=a.boot_jobs,create_at_arrival=a.create_at_arrival,bundle_plan=a.bundle_plan,memory=a.memory,admitted_vms=a.admitted,skipped_vms=a.skipped,dram_budget_gib=a.dram_budget_gib,
                     dram_overcommit=a.dram_overcommit, pool_overcommit=a.pool_overcommit,
                     method=a.method,stage=a.stage,generation=generation,owners=owner,profiles=a.profiles,admission=a.limits,before=before,after=after,

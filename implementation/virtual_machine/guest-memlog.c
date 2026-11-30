@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
 #include <glob.h>
 #include <limits.h>
 #include <poll.h>
@@ -8,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -27,6 +29,38 @@ struct counter {
 static long long ns(struct timespec stamp)
 {
     return (long long)stamp.tv_sec * 1000000000 + stamp.tv_nsec;
+}
+
+static long long monotonic_ns(void)
+{
+    struct timespec stamp;
+    clock_gettime(CLOCK_MONOTONIC, &stamp);
+    return ns(stamp);
+}
+
+static int measure_write(const char *path, const char *value)
+{
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        perror(path);
+        return 1;
+    }
+    size_t len = strlen(value);
+    struct rusage before, after;
+    getrusage(RUSAGE_THREAD, &before);
+    long long start = monotonic_ns();
+    ssize_t written = write(fd, value, len);
+    if (written != (ssize_t)len) {
+        perror(path);
+        return 1;
+    }
+    long long wall = monotonic_ns() - start;
+    getrusage(RUSAGE_THREAD, &after);
+    long long system_ns = (after.ru_stime.tv_sec - before.ru_stime.tv_sec) * 1000000000LL +
+                          (after.ru_stime.tv_usec - before.ru_stime.tv_usec) * 1000LL;
+    close(fd);
+    printf("demote_wall_ns=%lld guest_system_cpu_ns=%lld\n", wall, system_ns);
+    return 0;
 }
 
 static void collect(FILE *file, struct counter *counters, size_t count, bool node)
@@ -190,6 +224,12 @@ done:
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--clock")) {
+        printf("%lld\n", monotonic_ns());
+        return 0;
+    }
+    if (argc == 4 && !strcmp(argv[1], "--measure-write"))
+        return measure_write(argv[2], argv[3]);
     if (argc != 2)
         return 2;
     char *end;

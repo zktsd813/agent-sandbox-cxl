@@ -55,7 +55,8 @@ SLOT_FIELDS = ('kind','owner','tier','fixed_ratio','n0','n1','mib','vcpus','node
                'expected_mib','meta_slot','group','session_pool')
 
 
-def replay(a, hosts, owner, start_clock, execute, create, destroy, reassign, record, median, vm_error):
+def replay(a, hosts, owner, start_clock, execute, create, destroy, reassign, record, median, vm_error,
+           boundaries=None):
     start = deadline = None
     stop = threading.Event()
     families = defaultdict(list)
@@ -70,23 +71,40 @@ def replay(a, hosts, owner, start_clock, execute, create, destroy, reassign, rec
     def live():
         return not stop.is_set() and time.monotonic() < deadline
 
-    def session(vm, rows, began):
+    def wait_until(when, done=stop):
+        done.wait(max(0, min(when, deadline)-time.monotonic()))
+        return live() and not done.is_set()
+
+    def session(vm, rows, began, finish, family_done):
         ended = began
-        for row in rows:
-            due = ended+row['gap_s']
-            stop.wait(max(0, min(due, deadline)-time.monotonic()))
-            if not live():
-                return
-            try:
+        completed = False
+        try:
+            for i, row in enumerate(rows):
+                due = ended+row['gap_s']
+                if not wait_until(due):
+                    return
                 ended_s = execute(dict(row, vm=vm), due-start)
-            except Exception as err:
+                if ended_s is None:
+                    return
+                ended = start+ended_s
+                if boundaries is not None:
+                    next_due = ended_s+rows[i+1]['gap_s'] if i+1 < len(rows) else None
+                    boundaries(vm, ended_s, next_due, wait_until)
+            completed = True
+        except Exception as err:
+            if not (not live() and str(err) == 'session duration elapsed'):
                 vm_error(vm, 'dispatch', err, index=row.get('index'), generation=a.profiles[vm].get('generation',0))
                 if owner[vm] is None:
                     raise
-                return
-            if ended_s is None:
-                return
-            ended = start+ended_s
+        finally:
+            finish()
+        # A finished group member stays live until its siblings finish.
+        if completed and rows and not family_done.is_set() and live() and boundaries is not None:
+            try:
+                boundaries(vm, ended-start, None, lambda when: wait_until(when, family_done), tail=True)
+            except Exception as err:
+                if not (not live() and str(err) == 'session duration elapsed'):
+                    vm_error(vm, 'boundary', err, generation=a.profiles[vm].get('generation',0))
 
     def complete(futures):
         # Drain every sibling before reusing its slot, also on a partial failure.
@@ -114,7 +132,17 @@ def replay(a, hosts, owner, start_clock, execute, create, destroy, reassign, rec
             began = time.monotonic() if generation else start
             record('session_start', slots=members, generation=generation, start_s=began-start,
                    records=[r['profile']['record_id'] for r in group], hosts=[owner[v] for v in members])
-            complete([workers.submit(session, vm, r['commands'], began) for vm,r in zip(members, group)])
+            family_done = threading.Event()
+            family_lock = threading.Lock()
+            remaining = len(members)
+            def finish():
+                nonlocal remaining
+                with family_lock:
+                    remaining -= 1
+                    if not remaining:
+                        family_done.set()
+            complete([workers.submit(session, vm, r['commands'], began, finish, family_done)
+                      for vm,r in zip(members, group)])
             if not live():
                 break
             record('session_end', slots=members, generation=generation)
