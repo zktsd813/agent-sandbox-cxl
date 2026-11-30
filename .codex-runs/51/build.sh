@@ -28,12 +28,13 @@ if [[ $1 == native ]]; then
     exit
 fi
 [[ $1 == pack && $# -ge 2 ]]; shift
-cp "$v/"{e2_host,e2_start,e2_cpus,e2_lanes,metal,handoff_bench,lab,nfs_bench,experiment_sources}.py "$b/"
+cp "$v/"{e2_host,e2_memlog,e2_start,e2_cpus,e2_lanes,metal,handoff_bench,lab,nfs_bench,experiment_sources}.py "$b/"
 cp "$v/e2pool/configure.py" "$b/"
 image=$(mktemp -d "$d/initrd.XXXXXXXX"); trap 'rm -rf -- "$image"' EXIT
 mkdir -p "$image/"{bin,dev,sys,proc,tmp,e2-replay}
 install -m755 /bin/busybox "$image/bin/busybox"
 install -m755 "$v/guest-e2-init.sh" "$image/init"
+gcc -std=gnu11 -Wall -Wextra -Werror -O2 -static "$v/guest-memlog.c" -o "$image/bin/e2-memlog"
 install -m755 "$v/swe-handoff-guest-run.sh" "$image/swe-handoff-guest-run.sh"
 install -m755 "$v/bundle-tb.sh" "$image/e2-replay/tb"
 gcc -std=gnu11 -Wall -Wextra -Werror -O2 -static -pthread "$v/bundle-load.c" -lm -o "$image/e2-replay/load"

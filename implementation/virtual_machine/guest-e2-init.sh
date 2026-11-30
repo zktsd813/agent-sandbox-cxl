@@ -38,6 +38,17 @@ mount_vm() {
         printf '127.0.0.1 localhost %s\n::1 localhost ip6-localhost ip6-loopback\n' "$name" > /worktree/etc/hosts
     fi
 }
+start_memlog() {
+    read -r cmdline </proc/cmdline
+    for arg in $cmdline; do
+        case "$arg" in
+            e2_memlog=0) return ;;
+            e2_memlog=*)
+                /bin/e2-memlog "${arg#*=}" </dev/null >/dev/null 2>&1 &
+                return ;;
+        esac
+    done
+}
 exec </dev/ttyS0 >/dev/ttyS0 2>&1
 stty -echo
 if grep -qw fc_legacy=1 /proc/cmdline; then
@@ -45,6 +56,7 @@ if grep -qw fc_legacy=1 /proc/cmdline; then
     test "$(cat /sys/devices/system/node/online)" = 0
     test ! -e /sys/firmware/acpi/tables/SRAT
     echo "FC_LEGACY $(uname -r) nodes=1 srat=0"
+    start_memlog
     while read -r seq op payload; do
         test "$op" = baseline
         echo "E2_DONE $seq 0"
@@ -117,6 +129,7 @@ if [ "$dram" = 1 ]; then
 else
     echo "E2_READY $(uname -r) $(cat /sys/devices/system/node/node0/cpulist)"
 fi
+start_memlog
 demote() {
     echo host > "$b/mode_node1"
     echo '0 1 0' > "$d"

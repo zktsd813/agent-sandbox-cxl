@@ -151,15 +151,19 @@ class DispatchTest(unittest.TestCase):
         program="""import sys,json
 print('{"ready":true}',flush=True)
 msgs=[json.loads(sys.stdin.readline()) for _ in range(2)]
+print('{"guest_mem":{"vm":8,"data":{"vmstat":{"pgdemote_kswapd":321}}}}',flush=True)
 for m in reversed(msgs): print(json.dumps(dict(id=m['id'],result=m['request']['vm'])),flush=True)
 sys.stdin.read()
 """
         with tempfile.TemporaryDirectory() as d:
             host=replay.FCHost([sys.executable,'-c',program],Path(d)/'log')
+            samples = []
+            host.guest_mem = samples.append
             try:
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     calls=[pool.submit(host.call,'stats',vm=i) for i in (8,9)]
                     self.assertEqual([f.result() for f in calls],[8,9])
+                    self.assertEqual(samples, [{'vm': 8, 'data': {'vmstat': {'pgdemote_kswapd': 321}}}])
             finally:
                 host.close()
 

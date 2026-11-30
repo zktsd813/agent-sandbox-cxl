@@ -31,7 +31,18 @@ def receiver_mode(value):
     raise ValueError('expected standby, lazy, or pool:K with positive K')
 
 
+def memlog_period(value):
+    period = int(value)
+    if not 0 <= period <= 2**31 - 1:
+        raise ValueError('expected a nonnegative number of seconds')
+    return period
+
+
 def add_options(parser):
+    parser.add_argument('--guest-memlog', type=memlog_period, default=0, metavar='SECONDS',
+                        help='sample guest memory every SECONDS (0 disables sampling)')
+    parser.add_argument('--guest-hmat', choices=('on', 'off'), default='off',
+                        help='describe the pool guest CXL node as a lower memory tier')
     parser.add_argument('--receiver', default='lazy', type=receiver_mode)
     parser.add_argument('--start', choices=('boot', 'restore'), default='boot')
     parser.add_argument('--templates', type=Path, default=DEFAULT_TEMPLATES)
@@ -51,6 +62,8 @@ def boot_args(worker, template=False):
         args += ' fc_dram=1 swiotlb=noforce' if worker.tier == 'dram' else ' fc_legacy=1'
     elif h.method == 2:
         args += ' movable_node'
+    if getattr(h, 'guest_memlog', 0):
+        args += f' e2_memlog={h.guest_memlog}'
     if template: args += ' e2_template=1'
     return args
 
@@ -61,6 +74,8 @@ def shape_key(shape, host):
     shape = dict(vcpus=shape.get('vcpus', 2), mib=shape['mib'], n0=shape['mib'] if tier=='dram' else shape['n0'],
                  rootfs=bool(shape.get('rootfs')), method=host.method, io_engine=host.io_engine,
                  noscan=host.noscan, batch_promotion=host.batch_promotion, remote_memmap=host.remote_memmap)
+    if tier == 'pool' and getattr(host, 'guest_hmat', 'off') == 'on':
+        shape['guest_hmat'] = 'on'
     shape['cmdline'] = boot_args(SimpleNamespace(host=host, tier=tier, fd=None if tier=='dram' else 1, rootfs=shape['rootfs']), True)
     return json.dumps(shape, sort_keys=True, separators=(',', ':'))
 

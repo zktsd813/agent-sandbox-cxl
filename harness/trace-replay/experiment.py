@@ -1120,6 +1120,7 @@ class FCHost:
     def __init__(self, argv, log):
         self.lock = threading.Lock()
         self.pending = {}
+        self.guest_mem = None
         self.sequence = 0
         with log.open('w') as err:
             self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -1139,6 +1140,10 @@ class FCHost:
         try:
             for line in self.proc.stdout:
                 msg = json.loads(line)
+                if 'guest_mem' in msg:
+                    if self.guest_mem is not None:
+                        self.guest_mem(msg['guest_mem'])
+                    continue
                 with self.lock:
                     promise = self.pending.pop(msg['id'])
                 if 'error' in msg:
@@ -2089,6 +2094,10 @@ def fc_experiment(argv):
                     '--method',a.method,'--generation',generation,'--capacity',a.pool_mib<<20,
                     '--vms',a.vms,'--receiver',a.receiver,'--start',a.start,'--templates',a.templates,
                     '--warm-pool',a.warm_pool,'--boot-jobs',a.boot_jobs,'--io-engine',a.io_engine,'--engine',a.engine,'--memory',a.memory]
+            if a.guest_memlog:
+                argv.extend(['--guest-memlog', a.guest_memlog])
+            if a.guest_hmat == 'on':
+                argv.extend(['--guest-hmat', 'on'])
             if a.sessions == 'steady':
                 argv.append('--steady')
             if hops and len(physical)==2:
@@ -2112,6 +2121,8 @@ def fc_experiment(argv):
                 argv=['runuser','-u','ijkim','--','ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=10','bud04',
                       shlex.join(['sudo','-n',*argv])]
             hosts[role] = FCHost(argv,a.out/f'agent-{role}.stderr')
+            if a.guest_memlog:
+                hosts[role].guest_mem = lambda row, side=role: record('guest_mem', host=side, **row)
         if a.stage=='merge':
             ready=call('A',0,'boot',standby=False,legacy=True,shape=a.profiles[0])
             if ready!='FC_LEGACY 6.12.119 nodes=1 srat=0' or call('A',0,'serial',name='baseline'):
@@ -2355,7 +2366,8 @@ def fc_experiment(argv):
                 process_events[p] = final['process_events']
             else:
                 final_free[p] = final
-        report=dict(sessions=a.sessions,duration=a.duration,receiver=a.receiver,handoffs=transfers,fc_process_events=process_events,start=a.start,tiering=a.tiering,warm_pool=a.warm_pool,boot_jobs=a.boot_jobs,create_at_arrival=a.create_at_arrival,bundle_plan=a.bundle_plan,memory=a.memory,admitted_vms=a.admitted,skipped_vms=a.skipped,dram_budget_gib=a.dram_budget_gib,
+        report=dict(sessions=a.sessions,duration=a.duration,receiver=a.receiver,
+                    guest_memlog=a.guest_memlog,guest_hmat=a.guest_hmat,handoffs=transfers,fc_process_events=process_events,start=a.start,tiering=a.tiering,warm_pool=a.warm_pool,boot_jobs=a.boot_jobs,create_at_arrival=a.create_at_arrival,bundle_plan=a.bundle_plan,memory=a.memory,admitted_vms=a.admitted,skipped_vms=a.skipped,dram_budget_gib=a.dram_budget_gib,
                     dram_overcommit=a.dram_overcommit, pool_overcommit=a.pool_overcommit,
                     method=a.method,stage=a.stage,generation=generation,owners=owner,profiles=a.profiles,admission=a.limits,before=before,after=after,
                     core_seconds=cpu,replay_wall_s=replay_wall_s,pv=counters,engine=a.engine if a.memory=='e2' else None,engine_copy_bytes=engine_bytes,
@@ -2371,8 +2383,8 @@ def fc_experiment(argv):
         raise
     finally:
         if monitor: monitor.close()
-        journal.close()
         with ExitStack() as close:
+            close.callback(journal.close)
             for h in hosts.values(): close.callback(h.close)
 
 

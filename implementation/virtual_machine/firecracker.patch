@@ -35,30 +35,65 @@
  pub use fadt::Fadt;
  pub use madt::Madt;
  pub use mcfg::Mcfg;
-+pub use numa::{Slit, Srat};
++pub use numa::{Hmat, Slit, Srat};
  pub use rsdp::Rsdp;
  pub use xsdt::Xsdt;
  use zerocopy::little_endian::{U32, U64};
 --- /dev/null
 +++ b/src/acpi-tables/src/numa.rs
-@@ -0,0 +1,272 @@
+@@ -0,0 +1,396 @@
 +// SPDX-License-Identifier: Apache-2.0
-+//! Two-domain guest NUMA tables (ACPI 6.5, sections 5.2.16 and 5.2.17).
++//! ACPI tables for a two-domain guest with CPUs in domain 0.
 +
 +use std::mem::size_of;
 +
 +use vm_memory::{Address, Bytes, GuestAddress, GuestMemory};
-+use zerocopy::little_endian::{U32, U64};
++use zerocopy::little_endian::{U16, U32, U64};
 +use zerocopy::{Immutable, IntoBytes};
 +
 +use crate::{AcpiError, Result, Sdt, SdtHeader, checksum};
 +
-+#[repr(C, packed)]
-+#[derive(Debug, IntoBytes, Immutable)]
-+struct SratHeader {
-+    sdt: SdtHeader,
-+    reserved_one: U32,
-+    reserved: U64,
++#[derive(Debug)]
++struct NumaTable {
++    header: SdtHeader,
++    body: Vec<u8>,
++}
++
++impl NumaTable {
++    fn new(
++        signature: [u8; 4],
++        revision: u8,
++        oem_id: [u8; 6],
++        oem_table_id: [u8; 8],
++        oem_revision: u32,
++        body: Vec<u8>,
++    ) -> Self {
++        let mut header = SdtHeader::new(
++            signature,
++            (size_of::<SdtHeader>() + body.len()).try_into().unwrap(),
++            revision,
++            oem_id,
++            oem_table_id,
++            oem_revision,
++        );
++        header.checksum = checksum(&[header.as_bytes(), &body]);
++        Self { header, body }
++    }
++}
++
++impl Sdt for NumaTable {
++    fn len(&self) -> usize {
++        self.header.length.get() as usize
++    }
++
++    fn write_to_guest<M: GuestMemory>(&mut self, mem: &M, address: GuestAddress) -> Result<()> {
++        mem.write_slice(self.header.as_bytes(), address)?;
++        let body = address
++            .checked_add(size_of::<SdtHeader>() as u64)
++            .ok_or(AcpiError::InvalidGuestAddress)?;
++        mem.write_slice(&self.body, body)?;
++        Ok(())
++    }
 +}
 +
 +#[repr(C, packed)]
@@ -90,10 +125,7 @@
 +
 +/// All CPUs belong to domain 0; two enabled, volatile memory ranges cover RAM.
 +#[derive(Debug)]
-+pub struct Srat {
-+    header: SratHeader,
-+    affinities: Vec<u8>,
-+}
++pub struct Srat(NumaTable);
 +
 +impl Srat {
 +    /// The caller validates 0 < node0_bytes < ram_bytes and contiguous RAM at GPA 0.
@@ -120,6 +152,8 @@
 +    pub fn from_ranges(oem_id: [u8;6], oem_table_id: [u8;8], oem_revision: u32,
 +                       nr_vcpus: u8, ranges: &[(u32,u64,u64,u32)]) -> Self {
 +        let mut affinities = Vec::new();
++        affinities.extend_from_slice(&1u32.to_le_bytes());
++        affinities.extend_from_slice(&0u64.to_le_bytes());
 +        for apic_id in 0..nr_vcpus {
 +            affinities.extend_from_slice(LocalApicAffinity {
 +                kind: 0,
@@ -145,38 +179,128 @@
 +                reserved3: U64::ZERO,
 +            }.as_bytes());
 +        }
-+        let mut header = SratHeader {
-+            sdt: SdtHeader::new(
-+                *b"SRAT",
-+                (size_of::<SratHeader>() + affinities.len()).try_into().unwrap(),
-+                3,
-+                oem_id,
-+                oem_table_id,
-+                oem_revision,
-+            ),
-+            reserved_one: U32::new(1),
-+            reserved: U64::ZERO,
-+        };
-+        header.sdt.checksum = checksum(&[header.as_bytes(), &affinities]);
-+        Self {
-+            header,
-+            affinities,
-+        }
++        Self(NumaTable::new(
++            *b"SRAT", 3, oem_id, oem_table_id, oem_revision, affinities,
++        ))
 +    }
 +}
 +
 +impl Sdt for Srat {
 +    fn len(&self) -> usize {
-+        self.header.sdt.length.get() as usize
++        self.0.len()
 +    }
 +
 +    fn write_to_guest<M: GuestMemory>(&mut self, mem: &M, address: GuestAddress) -> Result<()> {
-+        mem.write_slice(self.header.as_bytes(), address)?;
-+        let entries = address
-+            .checked_add(size_of::<SratHeader>() as u64)
-+            .ok_or(AcpiError::InvalidGuestAddress)?;
-+        mem.write_slice(&self.affinities, entries)?;
-+        Ok(())
++        self.0.write_to_guest(mem, address)
++    }
++}
++
++#[repr(C, packed)]
++#[derive(IntoBytes, Immutable)]
++struct HmatSubtable {
++    kind: U16,
++    reserved: U16,
++    length: U32,
++}
++
++impl HmatSubtable {
++    fn new<T>(kind: u16) -> Self {
++        Self {
++            kind: U16::new(kind),
++            reserved: U16::ZERO,
++            length: U32::new(size_of::<T>() as u32),
++        }
++    }
++}
++
++#[repr(C, packed)]
++#[derive(IntoBytes, Immutable)]
++struct HmatProximity {
++    header: HmatSubtable,
++    flags: U16,
++    reserved1: U16,
++    initiator: U32,
++    target: U32,
++    reserved2: [u8; 20],
++}
++
++#[repr(C, packed)]
++#[derive(IntoBytes, Immutable)]
++struct HmatLocality {
++    header: HmatSubtable,
++    hierarchy: u8,
++    data_type: u8,
++    reserved1: U16,
++    initiators: U32,
++    targets: U32,
++    reserved2: U32,
++    base_unit: U64,
++    initiator_pxm: U32,
++    target_pxms: [U32; 2],
++    entries: [U16; 2],
++}
++
++/// One CPU initiator (domain 0) and two volatile memory targets.
++/// The values describe the tiering policy to the guest.
++#[derive(Debug)]
++pub struct Hmat(NumaTable);
++
++impl Hmat {
++    pub fn new(oem_id: [u8; 6], oem_table_id: [u8; 8], oem_revision: u32) -> Self {
++        const PROCESSOR_DOMAIN_VALID: u16 = 1;
++        const ACCESS_LATENCY: u8 = 0;
++        const ACCESS_BANDWIDTH: u8 = 3;
++
++        let mut body = Vec::new();
++        body.extend_from_slice(&0u32.to_le_bytes());
++        for target in [0, 1] {
++            body.extend_from_slice(
++                HmatProximity {
++                    header: HmatSubtable::new::<HmatProximity>(0),
++                    flags: U16::new(PROCESSOR_DOMAIN_VALID),
++                    reserved1: U16::ZERO,
++                    initiator: U32::ZERO,
++                    target: U32::new(target),
++                    reserved2: [0; 20],
++                }
++                .as_bytes(),
++            );
++        }
++        // Revision 2 uses picoseconds for latency and MB/s for bandwidth.
++        for (data_type, base_unit, entries) in [
++            (ACCESS_LATENCY, 1000, [119, 661]),
++            (ACCESS_BANDWIDTH, 1024, [116, 10]),
++        ] {
++            body.extend_from_slice(
++                HmatLocality {
++                    header: HmatSubtable::new::<HmatLocality>(1),
++                    hierarchy: 0,
++                    data_type,
++                    reserved1: U16::ZERO,
++                    initiators: U32::new(1),
++                    targets: U32::new(2),
++                    reserved2: U32::ZERO,
++                    base_unit: U64::new(base_unit),
++                    initiator_pxm: U32::ZERO,
++                    target_pxms: [U32::ZERO, U32::new(1)],
++                    entries: entries.map(U16::new),
++                }
++                .as_bytes(),
++            );
++        }
++        Self(NumaTable::new(
++            *b"HMAT", 2, oem_id, oem_table_id, oem_revision, body,
++        ))
++    }
++}
++
++impl Sdt for Hmat {
++    fn len(&self) -> usize {
++        self.0.len()
++    }
++
++    fn write_to_guest<M: GuestMemory>(&mut self, mem: &M, address: GuestAddress) -> Result<()> {
++        self.0.write_to_guest(mem, address)
 +    }
 +}
 +
@@ -1376,7 +1500,7 @@
  
  use acpi_tables::fadt::{FADT_F_HW_REDUCED_ACPI, FADT_F_PWR_BUTTON, FADT_F_SLP_BUTTON};
 -use acpi_tables::{Dsdt, Fadt, Madt, Mcfg, Rsdp, Sdt, Xsdt, aml};
-+use acpi_tables::{Dsdt, Fadt, Madt, Mcfg, Rsdp, Sdt, Slit, Srat, Xsdt, aml};
++use acpi_tables::{Dsdt, Fadt, Hmat, Madt, Mcfg, Rsdp, Sdt, Slit, Srat, Xsdt, aml};
  use vm_allocator::AllocPolicy;
 +use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
  
@@ -1433,7 +1557,7 @@
  /// Helper type that holds the guest memory in which we write the tables in and a resource
  /// allocator for allocating space for the tables
  struct AcpiTableWriter<'a> {
-@@ -134,23 +175,50 @@
+@@ -134,23 +175,56 @@
  
      /// Build the XSDT table for the guest
      ///
@@ -1459,13 +1583,14 @@
          self.write_acpi_table(resource_allocator, &mut xsdt)
      }
  
-+    /// Build optional SRAT/SLIT and return their XSDT entries.
++    /// Build the NUMA tables and return their XSDT entries.
 +    fn build_numa(
 +        &mut self,
 +        resource_allocator: &mut ResourceAllocator,
 +        nr_vcpus: u8,
 +        ram_bytes: u64,
 +        config: Option<(u64, u8)>,
++        hmat: bool,
 +    ) -> Result<Vec<u64>, AcpiError> {
 +        let Some((node0_bytes, remote)) = config else {
 +            return Ok(Vec::new());
@@ -1477,16 +1602,21 @@
 +            OEM_ID, *b"FCVMSRAT", OEM_REVISION, nr_vcpus, &ranges,
 +        );
 +        let mut slit = Slit::new(OEM_ID, *b"FCVMSLIT", OEM_REVISION, remote);
-+        Ok(vec![
++        let mut tables = vec![
 +            self.write_acpi_table(resource_allocator, &mut srat)?,
 +            self.write_acpi_table(resource_allocator, &mut slit)?,
-+        ])
++        ];
++        if hmat {
++            let mut hmat = Hmat::new(OEM_ID, *b"FCVMHMAT", OEM_REVISION);
++            tables.push(self.write_acpi_table(resource_allocator, &mut hmat)?);
++        }
++        Ok(tables)
 +    }
 +
      /// Build the MCFG table for the guest.
      fn build_mcfg(
          &mut self,
-@@ -190,13 +258,34 @@
+@@ -190,13 +264,35 @@
      resource_allocator: &mut ResourceAllocator,
      vcpus: &[Vcpu],
  ) -> Result<(), AcpiError> {
@@ -1517,12 +1647,13 @@
 +        vcpus.len().try_into().unwrap(),
 +        ram_bytes,
 +        numa_config,
++        std::env::var("FC_GUEST_HMAT").as_deref() == Ok("on"),
 +    )?;
 +    let xsdt_addr = writer.build_xsdt(resource_allocator, fadt_addr, madt_addr, mcfg_addr, numa_addrs)?;
      writer.build_rsdp(xsdt_addr)
  }
  
-@@ -212,6 +301,83 @@
+@@ -212,6 +308,83 @@
      use crate::vstate::resources::ResourceAllocator;
      use crate::vstate::vm::tests::setup_vm_with_memory;
  
@@ -1570,7 +1701,7 @@
 +            let mut allocator = ResourceAllocator::new();
 +            let config = guest_numa_config(node0, None, 2 << 30).unwrap();
 +            let addrs = writer
-+                .build_numa(&mut allocator, 2, 2 << 30, config)
++                .build_numa(&mut allocator, 2, 2 << 30, config, false)
 +                .unwrap();
 +            assert_eq!(addrs.len(), if config.is_some() { 2 } else { 0 });
 +            for (addr, signature) in addrs.iter().zip([b"SRAT", b"SLIT"]) {

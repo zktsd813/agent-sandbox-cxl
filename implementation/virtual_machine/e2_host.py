@@ -207,6 +207,7 @@ class Worker:
         self.api_sock = self.short / 'fc.sock'
         self.vsock = self.short / 'vsock'
         self.identity_short = None
+        self.memlog_listener = None
         (self.directory/'api.sock').symlink_to(self.api_sock)
         self.proc = None
         self.serving = self.executing = self.in_command_rpc = False
@@ -265,9 +266,14 @@ class Worker:
         self.vsock = assigned/'vsock'
         self.attach_rootfs(ident)
         (self.directory/'receiver.json').write_text(json.dumps(self.identity(ident)))
+        self.listen_memlog()
         self.action('E2CloneStart')
         self.connect_resident()
         self.track_threads()
+
+    def listen_memlog(self):
+        if getattr(self.host, 'memlog', None) is not None:
+            self.memlog_listener = self.host.memlog.listen(self.vsock, self.vm, self.generation, self.proc.pid)
 
     def connect_resident(self):
         if self.host.sparse and self.fd is not None:
@@ -306,6 +312,9 @@ class Worker:
             env.update(FC_ACK_CPU=str(min(os.sched_getaffinity(0))), FC_E2_RAM_FD=fd, FC_GUEST_NODE0_BYTES=str(self.n0*MIB),
                    FC_E2_METHOD=str(h.method), FC_E2_CONTROL=str(h.control),
                    FC_E2_STANDBY=str(int(standby)), FC_DAX_FIXED_HVA='0x400000000000')
+            if getattr(h, 'guest_hmat', 'off') == 'on':
+                env['FC_GUEST_HMAT'] = 'on'
+        memlog = getattr(h, 'guest_memlog', 0)
         if template:
             env['FC_E2_TEMPLATE_OUT'] = str(h.template_out)
         if getattr(self, 'clone_template', None):
@@ -326,6 +335,8 @@ class Worker:
         if ident is not None:
             if self.fd is not None:
                 env.update(self.identity(ident))
+            elif memlog:
+                env.update(FC_E2_CID=str(self.cid), FC_E2_VSOCK=str(self.vsock))
             self.attach_rootfs(ident)
         (self.directory/'fc.log').touch()
         with phase(self, 'process_start'):
@@ -343,13 +354,15 @@ class Worker:
             self.action('E2PrepareShell')
             self.track_threads()
             return
+        if memlog and not template:
+            self.listen_memlog()
         if not getattr(self, 'clone_template', None):
             api(self.directory,'/boot-source','PUT',dict(kernel_image_path=str(h.bundle/'vmlinux'),
                 initrd_path=str(h.bundle/'initramfs.cpio'),boot_args=args))
             if self.rootfs:
                 api(self.directory,'/drives/data','PUT',dict(drive_id='data',is_root_device=False,
                     is_read_only=True,path_on_host='data.raw',io_engine=h.io_engine))
-            if self.fd is not None:
+            if self.fd is not None or memlog:
                 api(self.directory,'/vsock','PUT',dict(guest_cid=self.cid,uds_path=str(self.vsock)))
         with phase(self, 'state_load'):
             self.action('E2CloneStart' if getattr(self, 'clone_template', None) else 'InstanceStart')
@@ -542,6 +555,9 @@ class Worker:
 
     def close(self):
         with self.sample_lock, ExitStack() as close:
+            if self.memlog_listener is not None:
+                self.host.memlog.remove(self.memlog_listener)
+                self.memlog_listener = None
             if self.identity_short is not None:
                 close.callback(shutil.rmtree, self.identity_short)
                 self.identity_short = None
@@ -619,6 +635,7 @@ class Host:
     def __init__(self, args, short):
         self.__dict__.update(vars(args))
         self.processes = Processes()
+        self.memlog = None
         self.session_lock = threading.RLock()
         self.ending = False
         self.retired = []
@@ -736,8 +753,13 @@ class Host:
             row['host_dram_node'] = host_node()
             if host_node() == 0:
                 row['node0_used_mib'] = row['host_dram_used_mib']
-            if op == 'sample' and getattr(self, 'steady', False):
-                row.update(self.session_sample())
+            if op == 'sample':
+                if getattr(self, 'steady', False):
+                    row.update(self.session_sample())
+                if getattr(self, 'guest_memlog', 0):
+                    row['host_node_kib'] = {name: info[name] for name in
+                        ('MemUsed', 'MemFree', 'FilePages', 'AnonPages', 'Active(file)',
+                         'Inactive(file)', 'Shmem', 'Slab', 'PageTables') if name in info}
             return row
         if op in ('lend_free','take_free'):
             with open('/dev/fc-e2pool','rb+',buffering=0) as ctl:
@@ -966,6 +988,7 @@ class Host:
     def close(self):
         self.load_stop.set()
         with ExitStack() as close:
+            if self.memlog: close.callback(self.memlog.close)
             if self.daemon: close.callback(stop,self.daemon)
             for w in self.workers.values(): close.callback(w.close)
             close.callback(self.starts.close)
@@ -1007,13 +1030,23 @@ def serve():
     # One host agent keeps a RAM fd and stdin pipe per worker, with temporary
     # serial/inotify/pidfds per active command. The daemon inherits this limit.
     soft,hard=resource.getrlimit(resource.RLIMIT_NOFILE)
-    wanted=8*args.vms+64
+    wanted=(10 if args.guest_memlog else 8)*args.vms+64
     if hard!=resource.RLIM_INFINITY: wanted=min(wanted,hard)
     if soft!=resource.RLIM_INFINITY and soft<wanted:
         resource.setrlimit(resource.RLIMIT_NOFILE,(wanted,hard))
     write_lock=threading.Lock()
     with tempfile.TemporaryDirectory(prefix='fc47-') as short:
         host=Host(args,short)
+
+        def reply(message):
+            with write_lock:
+                print(json.dumps(message), flush=True)
+
+        if args.guest_memlog:
+            from e2_memlog import GuestMemlog
+
+            host.memlog = GuestMemlog(lambda row: reply(dict(guest_mem=row)))
+
         def handle(msg):
             try:
                 request = msg['request']
@@ -1039,8 +1072,7 @@ def serve():
                 result={'result':value}
             except Exception as err:
                 result={'error':str(err)}
-            with write_lock:
-                print(json.dumps(dict(result,id=msg['id'])),flush=True)
+            reply(dict(result, id=msg['id']))
         try:
             print('{"ready":true}',flush=True)
             # One extra worker for control while command readers sleep.

@@ -1,0 +1,221 @@
+#define _GNU_SOURCE
+#include <errno.h>
+#include <glob.h>
+#include <limits.h>
+#include <poll.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <linux/vm_sockets.h>
+
+/* Firecracker routes guest connections to <vsock UDS>_<port>. */
+#define MEMLOG_PORT 6000
+#define NODE_COUNT 2
+#define BALLOON_NODE_FIELDS 5
+
+struct counter {
+    const char *name;
+    unsigned long long value;
+    bool present;
+};
+
+static long long ns(struct timespec stamp)
+{
+    return (long long)stamp.tv_sec * 1000000000 + stamp.tv_nsec;
+}
+
+static void collect(FILE *file, struct counter *counters, size_t count, bool node)
+{
+    char line[256];
+    while (fgets(line, sizeof(line), file)) {
+        char *key = line;
+        if (node) {
+            key = strchr(line + 5, ' ');
+            if (!key)
+                continue;
+            key++;
+        }
+        char *value = strpbrk(key, ": ");
+        if (!value)
+            continue;
+        *value++ = '\0';
+        for (size_t i = 0; i < count; i++) {
+            if (!strcmp(key, counters[i].name)) {
+                counters[i].value = strtoull(value, NULL, 10);
+                counters[i].present = true;
+                break;
+            }
+        }
+    }
+}
+
+static void fields(FILE *out, const struct counter *counters, size_t count)
+{
+    const char *sep = "";
+    for (size_t i = 0; i < count; i++) {
+        if (counters[i].present) {
+            fprintf(out, "%s\"%s\":%llu", sep, counters[i].name, counters[i].value);
+            sep = ",";
+        }
+    }
+}
+
+static void balloon(FILE *out, unsigned int nodes)
+{
+    FILE *file = fopen("/sys/kernel/mm/pv_balloon/stats", "r");
+    if (!file)
+        return;
+    unsigned long long values[64];
+    size_t count = 0;
+    while (count < sizeof(values) / sizeof(*values) && fscanf(file, "%llu", &values[count]) == 1)
+        count++;
+    fclose(file);
+
+    /* The ABI appends five counters per node after the global counters. */
+    size_t tail = nodes * BALLOON_NODE_FIELDS;
+    if (count <= tail || count == sizeof(values) / sizeof(*values))
+        return;
+    for (unsigned int node = 0; node < nodes; node++) {
+        size_t pos = count - tail + node * BALLOON_NODE_FIELDS;
+        fprintf(out, "%s\"%u\":{\"held\":%llu,\"returned\":%llu}",
+                node ? "," : "", node, values[pos], values[pos + 1]);
+    }
+}
+
+static void tiers(FILE *out)
+{
+    glob_t paths = {0};
+    if (!glob("/sys/devices/virtual/memory_tiering/memory_tier*/nodelist", 0, NULL, &paths)) {
+        const char *sep = "";
+        for (size_t i = 0; i < paths.gl_pathc; i++) {
+            const char *path = paths.gl_pathv[i];
+            const char *end = strrchr(path, '/');
+            const char *name = end;
+            while (name > path && name[-1] != '/')
+                name--;
+            FILE *file = fopen(path, "r");
+            if (!file)
+                continue;
+            char list[64];
+            if (fgets(list, sizeof(list), file)) {
+                list[strcspn(list, "\n")] = '\0';
+                fprintf(out, "%s\"%.*s\":\"%s\"", sep,
+                        (int)(end - name), name, list);
+                sep = ",";
+            }
+            fclose(file);
+        }
+    }
+    globfree(&paths);
+}
+
+static void sample(FILE *out, struct timespec stamp)
+{
+    struct timespec start, end;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &start);
+    fprintf(out, "{\"guest_monotonic_ns\":%lld,\"nodes_kib\":{", ns(stamp));
+    unsigned int nodes = 0;
+    for (unsigned int node = 0; node < NODE_COUNT; node++) {
+        char path[80];
+        snprintf(path, sizeof(path), "/sys/devices/system/node/node%u/meminfo", node);
+        FILE *file = fopen(path, "r");
+        if (!file)
+            continue;
+        struct counter mem[] = {
+            {.name = "MemUsed"}, {.name = "FilePages"}, {.name = "AnonPages"},
+            {.name = "Active(file)"}, {.name = "Inactive(file)"},
+        };
+        collect(file, mem, sizeof(mem) / sizeof(*mem), true);
+        fclose(file);
+        fprintf(out, "%s\"%u\":{", nodes ? "," : "", node);
+        fields(out, mem, sizeof(mem) / sizeof(*mem));
+        fputc('}', out);
+        nodes = node + 1;
+    }
+
+    struct counter vmstat[] = {
+        {.name = "pgdemote_kswapd"}, {.name = "pgdemote_direct"}, {.name = "pgsteal_kswapd"},
+        {.name = "pgsteal_direct"}, {.name = "pgsteal_file"}, {.name = "pgscan_file"},
+        {.name = "workingset_refault_file"}, {.name = "pgpromote_success"},
+        {.name = "numa_hint_faults"}, {.name = "numa_pages_migrated"}, {.name = "pgmigrate_success"},
+    };
+    FILE *file = fopen("/proc/vmstat", "r");
+    if (file) {
+        collect(file, vmstat, sizeof(vmstat) / sizeof(*vmstat), false);
+        fclose(file);
+    }
+    fputs("},\"vmstat\":{", out);
+    fields(out, vmstat, sizeof(vmstat) / sizeof(*vmstat));
+    fputs("},\"pv_balloon_pages\":{", out);
+    balloon(out, nodes);
+    fputs("},\"memory_tiers\":{", out);
+    tiers(out);
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &end);
+    fprintf(out, "},\"sample_cpu_us\":%lld}\n", (ns(end) - ns(start)) / 1000);
+}
+
+static void send_sample(const char *data, size_t len)
+{
+    int fd = socket(AF_VSOCK, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return;
+    struct sockaddr_vm addr = {
+        .svm_family = AF_VSOCK,
+        .svm_cid = VMADDR_CID_HOST,
+        .svm_port = MEMLOG_PORT,
+    };
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr))) {
+        struct pollfd wait = {.fd = fd, .events = POLLOUT};
+        int error;
+        socklen_t size = sizeof(error);
+        if (errno != EINPROGRESS || poll(&wait, 1, 200) != 1 ||
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) || error)
+            goto done;
+    }
+    while (len) {
+        ssize_t sent = send(fd, data, len, MSG_NOSIGNAL);
+        if (sent <= 0)
+            break;
+        data += sent;
+        len -= sent;
+    }
+done:
+    close(fd);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 2)
+        return 2;
+    char *end;
+    unsigned long period = strtoul(argv[1], &end, 10);
+    if (*end || !period || period > INT_MAX)
+        return 2;
+
+    struct timespec next;
+    clock_gettime(CLOCK_MONOTONIC, &next);
+    for (;;) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        char data[4096];
+        FILE *out = fmemopen(data, sizeof(data), "w");
+        if (out) {
+            sample(out, now);
+            if (!fclose(out))
+                send_sample(data, strlen(data));
+        }
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        next.tv_sec += period;
+        if (ns(next) <= ns(now)) {
+            next = now;
+            next.tv_sec += period;
+        }
+        while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL) == EINTR)
+            ;
+    }
+}

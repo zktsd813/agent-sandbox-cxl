@@ -105,6 +105,20 @@ class Images(unittest.TestCase):
         self.assertNotEqual(original,e2_start.shape_key(shape,h))
         self.assertIn('e2_template=1',json.loads(original)['cmdline'])
 
+    def test_template_key_records_memory_options(self):
+        h = SimpleNamespace(method=1, io_engine='Async', noscan=False, batch_promotion=False,
+                            remote_memmap=False)
+        shape = dict(mib=512, n0=256)
+        baseline = e2_start.shape_key(shape, h)
+        h.guest_hmat = 'off'
+        h.guest_memlog = 0
+        self.assertEqual(e2_start.shape_key(shape, h), baseline)
+        h.guest_hmat = 'on'
+        self.assertEqual(json.loads(e2_start.shape_key(shape, h))['guest_hmat'], 'on')
+        h.guest_memlog = 5
+        self.assertIn('e2_memlog=5', json.loads(e2_start.shape_key(shape, h))['cmdline'])
+        self.assertNotIn('guest_hmat', json.loads(e2_start.shape_key(dict(shape, tier='dram'), h)))
+
     def test_standby_warm_slot_skips_image_and_mount(self):
         h = SimpleNamespace(boot_jobs=2,start='restore',workers={})
         starts = e2_start.Starts(h)
