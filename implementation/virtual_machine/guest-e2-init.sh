@@ -215,9 +215,11 @@ demote() {
     before=$balloon_row
     timing=
     case "$action" in
-        all|idle)
+        all|idle|count)
             path=$d args='0 1 0'
             if [ "$action" = idle ]; then path=$idle args='0 1'; fi
+            # count: mark and count node-0 pages unused since the last call, migrate nothing
+            if [ "$action" = count ]; then path=$idle args='0 1 0'; fi
             [ -w "$path" ] || boundary_error "missing $path"
             echo host > "$b/mode_node1"
             timing=$(/bin/e2-memlog --measure-write "$path" "$args") ||

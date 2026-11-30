@@ -1470,7 +1470,7 @@ def fc_options(argv):
     p.add_argument('--dst-busy-frac',type=float,default=0.8,help='adaptive: destination busy cores + the VM vCPUs must stay below this share of cores')
     p.add_argument('--move-cooldown-s',type=float,default=60.0,help='adaptive: do not move the same VM again within this many seconds')
     p.add_argument('--tiering', choices=('step','kernel'), help='Legacy spelling for --boundary step or kernel')
-    p.add_argument('--boundary', choices=('kernel','kernel-return','step','step-return','idle-return'),
+    p.add_argument('--boundary', choices=('kernel','kernel-count','kernel-return','step','step-return','idle-return'),
                    help='Pool VM policy at command end and during waits (default step)')
     p.add_argument('--boundary-t', type=float, default=2, metavar='SECONDS')
     p.add_argument('--boundary-t2', type=float, default=30, metavar='SECONDS', help='Idle-return full demotion timer; inf disables it')
@@ -1706,6 +1706,8 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
             ops = [(0, 'command-end', 'all', boundary == 'step-return')]
         elif boundary == 'kernel-return':
             ops = [(a.boundary_t, 'wait-T', 'none', True)]
+        elif boundary == 'kernel-count':  # traditional tiering; only count node-0 pages unused since the last count
+            ops = [(a.boundary_t, 'wait-T', 'count', False)]
         elif boundary == 'idle-return':
             ops = [(a.boundary_t, 'wait-T', 'idle', True),
                    (a.boundary_t2, 'wait-T2', 'all', True)]
@@ -1728,7 +1730,7 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
             if fence['rc']:
                 raise RuntimeError(f'vm {vm} boundary {cause} failed, rc={fence["rc"]}')
             all_stats, idle_stats = fence.get('demote', {}), fence.get('idle', {})
-            if action == 'idle' and not {'demoted','kept'} <= idle_stats.keys():
+            if action in ('idle', 'count') and not {'demoted','kept'} <= idle_stats.keys():
                 raise RuntimeError(f'vm {vm} did not report demote_idle counters')
             stats = fence.get('boundary', {})
             event = dict(stats)
