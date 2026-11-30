@@ -75,7 +75,7 @@ class Images(unittest.TestCase):
             fd = os.memfd_create('e2-incomplete')
             try:
                 os.ftruncate(fd,1<<20)
-                w = SimpleNamespace(fd=fd,mib=1,host=SimpleNamespace(engine='cpu'))
+                w = SimpleNamespace(fd=fd,mib=1,host=SimpleNamespace(engine='cpu',sparse=False))
                 with self.assertRaises(EOFError): e2_start.fill_image(w, root)
             finally: os.close(fd)
 
@@ -149,30 +149,36 @@ class Images(unittest.TestCase):
         self.assertEqual(maximum,2)
         self.assertTrue(all(row=='E2_READY 6.12.119 0' for row in results))
 
-    def test_mixed_restore_boots_dram_owner_without_template(self):
+    def test_mixed_restore_fills_private_dram_memfd_and_mounts_clone(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             short = root/'short'
             short.mkdir()
             host = SimpleNamespace(memory='e2', start='restore', workers={}, boot_jobs=1,
                                    out=root, short=short, bundle=root, dram_overcommit=False,
-                                   sparse=True, tuned=False)
+                                   engine='dsa', sparse=True, tuned=False)
             starts = e2_start.Starts(host)
+            starts.templates.get = lambda *args: root
+            (root/'image.json').write_text('{"pages":1,"image_bytes":4104}')
+            (root/'memory.bin').write_bytes(struct.pack('<Q', 3*4096)+b'x'*4096)
             profile = dict(mib=256, n0=256, vcpus=1, tier='dram')
             ready = 'FC_DRAM 6.12.119 nodes=1 srat=0'
-            with patch.object(e2_host.Worker, 'wait', return_value=ready) as serial, \
+            with patch.object(e2_host.Worker, 'wait', return_value=ready), \
+                 patch.object(e2_host.Worker, 'serial', return_value=0), \
                  patch.object(e2_host.subprocess, 'Popen', return_value=SimpleNamespace(pid=os.getpid())) as spawn, \
-                 patch.object(e2_host, 'wait_socket'), patch.object(e2_host, 'api') as api:
+                 patch.object(e2_host, 'wait_socket'), patch.object(e2_host, 'api') as api, \
+                 patch('metal.api'), patch.object(e2_start, 'daemon_copy', side_effect=AssertionError):
                 self.assertEqual(starts.create(1, 'A', profile), ready)
             worker = host.workers[1, 'A']
+            self.addCleanup(os.close, worker.dram_fd)
             self.assertIsNone(worker.fd)
-            self.assertEqual(spawn.call_args.kwargs['env']['FC_DRAM_MEMFD'], '1')
-            self.assertEqual([c.args[1] for c in api.call_args_list], ['/machine-config', '/boot-source', '/actions'])
-            machine, boot, action = (c.args[3] for c in api.call_args_list)
-            self.assertFalse(machine['track_dirty_pages'])
-            self.assertIn('fc_dram=1', boot['boot_args'])
-            self.assertEqual(action['action_type'], 'InstanceStart')
-            serial.assert_called_once_with('FC_DRAM ', 120)
+            self.assertEqual(os.pread(worker.dram_fd, 1, 3*4096), b'x')
+            self.assertLess(os.fstat(worker.dram_fd).st_blocks*512, 1<<20)
+            self.assertEqual(spawn.call_args.kwargs['pass_fds'], (worker.dram_fd,))
+            env = spawn.call_args.kwargs['env']
+            self.assertEqual(int(env['FC_DRAM_RAM_FD']), worker.dram_fd)
+            self.assertNotIn('FC_E2_RAM_FD', env)
+            self.assertEqual(api.call_args_list[-1].args[3]['action_type'], 'E2CloneStart')
 
     def test_clone_start_uses_snapshot_device_construction(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -206,7 +212,7 @@ class Images(unittest.TestCase):
             directory.mkdir()
             (directory/'data.raw').symlink_to(image)
             commands=[]
-            w=SimpleNamespace(proc=None,role='A',vm='vm-3',rootfs='actual.ext4',directory=directory,
+            w=SimpleNamespace(proc=None,role='A',tier='pool',vm='vm-3',rootfs='actual.ext4',directory=directory,
                               phases=[],image=dict(image_bytes=4104,filled_pages=1),
                               serial=lambda op,payload:commands.append((op,payload)) or 0,
                               wait=lambda marker,timeout:'E2_READY 6.12.119 0')
@@ -291,7 +297,7 @@ class Replay(unittest.TestCase):
                 dict(vm=i,index=0,heavy=True,gap_s=0,command='true',expected_rc=0) for i in range(2)])))
             args=['--stage','two-host','--bundle',tmp,'--out',str(root/'run'),'--peer-bundle',tmp,
                   '--peer-out',str(root/'peer'),'--trace',str(trace),'--idle-seconds','0','--policy','alternate',
-                  '--start',mode,'--engine','cpu','--handoff-link','controller','--boot-jobs','2','--warm-pool',str(warm)]
+                  '--start',mode,'--receiver','standby','--engine','cpu','--handoff-link','controller','--boot-jobs','2','--warm-pool',str(warm)]
             if arrival: args.append('--create-at-arrival')
             experiment.fc_experiment(args)
             rows=[json.loads(line) for line in (root/'run/events.jsonl').read_text().splitlines()]

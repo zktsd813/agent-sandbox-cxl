@@ -17,7 +17,7 @@ import threading
 import time
 from types import SimpleNamespace
 
-DEFAULT_TEMPLATES = Path('/Serverless/agent-sandbox-cxl/wt48/62/templates')
+DEFAULT_TEMPLATES = Path(os.environ.get('E2_BUILD_ROOT', '/Serverless/agent-sandbox-cxl/wt48/63'))/'templates'
 RECORD = 4104
 PAGE = 4096
 
@@ -32,7 +32,7 @@ def receiver_mode(value):
 
 
 def add_options(parser):
-    parser.add_argument('--receiver', default='standby', type=receiver_mode)
+    parser.add_argument('--receiver', default='lazy', type=receiver_mode)
     parser.add_argument('--start', choices=('boot', 'restore'), default='boot')
     parser.add_argument('--templates', type=Path, default=DEFAULT_TEMPLATES)
     parser.add_argument('--warm-pool', type=int, default=0)
@@ -57,10 +57,11 @@ def boot_args(worker, template=False):
 
 def shape_key(shape, host):
     # Rootfs identity is assigned at mount. Device presence and engine affect state.
-    shape = dict(vcpus=shape.get('vcpus', 2), mib=shape['mib'], n0=shape['n0'],
+    tier = shape.get('tier', 'dram' if getattr(host, 'memory', 'e2') == 'dram' else 'pool')
+    shape = dict(vcpus=shape.get('vcpus', 2), mib=shape['mib'], n0=shape['mib'] if tier=='dram' else shape['n0'],
                  rootfs=bool(shape.get('rootfs')), method=host.method, io_engine=host.io_engine,
                  noscan=host.noscan, batch_promotion=host.batch_promotion, remote_memmap=host.remote_memmap)
-    shape['cmdline'] = boot_args(SimpleNamespace(host=host, fd=1, rootfs=shape['rootfs']), True)
+    shape['cmdline'] = boot_args(SimpleNamespace(host=host, tier=tier, fd=None if tier=='dram' else 1, rootfs=shape['rootfs']), True)
     return json.dumps(shape, sort_keys=True, separators=(',', ':'))
 
 
@@ -107,10 +108,11 @@ def daemon_copy(control, vm, image_fd, ram_fd, first, count):
 
 def fill_image(worker, template):
     meta = json.loads((template/'image.json').read_text())
-    dirty = array('Q', [0]) * ((worker.mib*256+63)//64)
+    dram_fd = getattr(worker, 'dram_fd', None)
+    dirty = array('Q', [0]) * ((worker.mib*256+63)//64) if worker.host.sparse and dram_fd is None else None
     copied = dsa_pages = daemon_cpu = 0
-    use_daemon = worker.host.engine == 'dsa'
-    with (template/'memory.bin').open('rb') as image, mmap.mmap(worker.fd, worker.mib<<20) as ram:
+    use_daemon = dram_fd is None and worker.host.engine == 'dsa'
+    with (template/'memory.bin').open('rb') as image, mmap.mmap(dram_fd if dram_fd is not None else worker.fd, worker.mib<<20) as ram:
         while copied < meta['pages']:
             count = min(1024, meta['pages']-copied)
             block = image.read(count*RECORD)
@@ -130,10 +132,11 @@ def fill_image(worker, template):
                 offset = struct.unpack_from('<Q', block, i*RECORD)[0]
                 if offset % PAGE or offset > len(ram)-PAGE: raise ValueError('template RAM offset')
                 if not used_daemon: ram[offset:offset+PAGE] = block[i*RECORD+8:(i+1)*RECORD]
-                page = offset//PAGE
-                dirty[page//64] |= 1 << (page%64)
+                if dirty is not None:
+                    page = offset//PAGE
+                    dirty[page//64] |= 1 << (page%64)
             copied += count
-    if worker.host.sparse:
+    if dirty is not None:
         fcntl.ioctl(worker.fd, 0x4512, dirty)  # HOST_DIRTY, existing mapper bookkeeping
     return dict(image_bytes=meta['image_bytes'], filled_pages=copied, dsa_pages=dsa_pages,
                 daemon_cpu_ns=daemon_cpu)
@@ -183,7 +186,7 @@ class Templates:
                         if worker: worker.close()
                         try:
                             from e2_host import rpc
-                            if worker: rpc(self.host.control, dict(op='unregister', vm=worker.vm))
+                            if worker and worker.tier == 'pool': rpc(self.host.control, dict(op='unregister', vm=worker.vm))
                         except (OSError, RuntimeError):
                             pass
                         shutil.rmtree(template_host.short)
@@ -260,8 +263,8 @@ class Starts:
             worker.shell_cpu_ns = runner + fc_cpu
             worker.shell_wall_ns = end - start
             if refill is not None:
-                vm, epoch = refill
-                data = dict(epoch=epoch, side='dest', name='refill_receiver', start_ns=start, end_ns=end,
+                vm, epoch, generation = refill
+                data = dict(epoch=epoch, session_generation=generation, side='dest', name='refill_receiver', start_ns=start, end_ns=end,
                             wall_ns=end-start, cpu_ns=runner+fc_cpu, runner_cpu_ns=runner,
                             fc_cpu_ns=fc_cpu, daemon_cpu_ns=0)
                 with self.lock:
@@ -295,7 +298,7 @@ class Starts:
         key = vm, role
         if self.pool:
             template = template_path(self.host.templates, shape_key(shape, self.host))
-            worker = self.pool.take(template, lambda: self.make_shell(shape, role, template, (vm, epoch)))
+            worker = self.pool.take(template, lambda: self.make_shell(shape, role, template, (vm, epoch, shape.get('generation', 0))))
             try:
                 previous_cpu = worker.scheduled_cpu_ns()
                 worker.role = role
@@ -320,16 +323,18 @@ class Starts:
         return data
 
     def create(self, vm, role, shape, standby=False, warm=False, legacy=False, receiver=False):
-        from e2_host import Worker, rpc
+        from e2_host import Worker, memory, rpc
         key = vm, role
         with self.key_lock(key), self.slots:
+            if not receiver and getattr(self.host, 'ending', False):
+                raise RuntimeError('session duration elapsed')
             worker = self.host.workers.get(key)
             if worker is not None:
                 if key in self.warm and not warm:
                     self.warm.remove(key)
                     if not standby: worker.ready = self.mount(worker)
                 return worker.ready
-            restore = (receiver or self.host.start == 'restore') and shape.get('tier', 'pool') == 'pool' and not legacy
+            restore = (receiver or self.host.start == 'restore') and not legacy
             template = self.templates.get(shape, vm, role) if restore else None
             try:
                 worker = Worker(self.host, vm, role, shape, legacy)
@@ -347,7 +352,10 @@ class Starts:
                         meta = json.loads((template/'image.json').read_text())
                         with phase(worker, 'memory_fill', standby=standby) as detail:
                             worker.image = dict(image_bytes=meta['image_bytes'], filled_pages=0, dsa_pages=0, daemon_cpu_ns=0)
-                            if not standby: worker.image = fill_image(worker, template)
+                            if not standby:
+                                if worker.tier == 'dram':
+                                    worker.dram_fd = memory(worker.mib*256, 0, False, False)
+                                worker.image = fill_image(worker, template)
                             detail.update(worker.image)
                     worker.ready = worker.start(vm, standby)
                     if template is not None and not standby and not warm:
@@ -381,6 +389,6 @@ class Starts:
                 api(worker.directory, '/drives/data', 'PATCH', dict(drive_id='data', path_on_host='data.raw'))
                 sectors = image.stat().st_size//512
             if worker.serial('mount', f'{worker.vm} {sectors}'): raise RuntimeError('guest mount failed')
-            ready = worker.wait('E2_READY ', 120)
+            ready = worker.wait('FC_DRAM ' if worker.tier == 'dram' else 'E2_READY ', 120)
         with phase(worker, 'ready', **worker.image): pass
         return ready

@@ -24,8 +24,6 @@ def cached_images(args):
     start = start_module()
     images = {}
     for vm,shape in enumerate(args.profiles):
-        if shape.get('tier') == 'dram':
-            continue
         path = start.template_path(args.templates,start.shape_key(shape,args))/'image.json'
         if path.is_file():
             images[vm] = json.loads(path.read_text())

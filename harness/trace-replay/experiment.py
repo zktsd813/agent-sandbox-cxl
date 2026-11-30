@@ -1253,8 +1253,13 @@ def fc_dram_limit(guest_mib, count):
 FC_BOOT_MIB = dict(coding=255, rl=26, desktop=779, browser=61, terminal=40, android=845)
 
 
+HEAVY_RSS_MIB = dict(coding=1957, rl=1125, desktop=3419, browser=1324, terminal=768, android=3624)
+
+
 def fc_pool_charge(v):
     memmap = v['n1'] / 64
+    if v.get('fixed_ratio'):
+        return memmap + 32
     return v['expected_mib'] + memmap + max(32, FC_BOOT_MIB[v['kind']] - memmap)
 
 
@@ -1280,7 +1285,7 @@ def fc_mixed_admission(profiles, boot_jobs, template_images=None, receiver='stan
     """Budget startup on each physical host for its owners and receiver mode."""
     pool = [v for v in profiles if v['tier'] == 'pool']
     images = {id(v): template_images[i] for i, v in enumerate(profiles)
-              if template_images is not None and v['tier'] == 'pool'}
+              if template_images is not None and i in template_images}
     limits = []
     for host in 'AB':
         live = [v for v in profiles if v['owner'] == host]
@@ -1296,7 +1301,7 @@ def fc_mixed_admission(profiles, boot_jobs, template_images=None, receiver='stan
         else:
             # Only owners fill an image. Restored standbys start with empty RAM.
             startup = sorted((math.ceil(images[id(v)]['image_bytes'] / (1<<20))
-                              for v in local_pool), reverse=True)
+                              for v in live if id(v) in images), reverse=True)
             boot_pool = 0
             resident = math.fsum(max(fc_pool_charge(v), images[id(v)]['node1_pages']/256)
                                  for v in local_pool)
@@ -1414,6 +1419,10 @@ def fc_options(argv):
     p.add_argument('--handoff-address-a',default='143.248.188.122',help='direct link address on host A')
     p.add_argument('--handoff-address-b',default='143.248.188.22',help='direct link address on host B')
     fc_start.add_options(p)
+    p.set_defaults(templates=None)
+    p.add_argument('--sessions', choices=('once','steady'), default='once')
+    p.add_argument('--duration', type=float)
+    p.add_argument('--templates-only', action='store_true')
     p.add_argument('--stage',choices=['merge','guest','pool','method1','method2','two-host'],required=True)
     p.add_argument('--bundle',type=Path,required=True)
     p.add_argument('--out',type=Path,required=True)
@@ -1464,12 +1473,30 @@ def fc_options(argv):
     p.add_argument('--rootfs',help='ext4 filename in each bundle, e.g. swe-{vm}.raw')
     p.add_argument('--describe',action='store_true')
     a = p.parse_args(argv)
-    if a.receiver != 'standby' and (a.memory != 'e2' or a.stage not in ('method1','method2','two-host')):
-        p.error('dynamic receivers need E2 hand-off workers')
+    if a.templates is None:
+        a.templates = fc_start.start_module().DEFAULT_TEMPLATES
+        release = a.bundle/'template-release'
+        if release.is_file():
+            a.templates = a.templates/release.read_text().strip()
+    if a.sessions == 'steady':
+        if not a.trace or a.stage != 'two-host' or not a.duration or not math.isfinite(a.duration) or a.duration <= 0:
+            p.error('steady sessions need a two-host trace and positive --duration')
+        if a.create_at_arrival:
+            p.error('all steady slots start together')
+        a.start = 'restore'
+    elif a.duration is not None:
+        p.error('--duration applies to steady sessions')
+    if a.templates_only:
+        a.start = 'restore'
+    if a.memory == 'dram' or a.stage not in ('method1','method2','two-host'):
+        if a.receiver.startswith('pool:'):
+            p.error('receiver pools need hand-off workers')
+        if a.stage != 'two-host':
+            a.receiver = 'standby'
     if a.warm_pool < 0 or (a.warm_pool and a.start != 'restore'):
         p.error('warm pool needs restore and a nonnegative count')
-    if a.start == 'restore' and (a.memory != 'e2' or a.stage not in ('method1','method2','two-host')):
-        p.error('restore needs E2 hand-off workers')
+    if a.start == 'restore' and a.stage not in ('method1','method2','two-host'):
+        p.error('restore needs a hand-off or two-host stage')
     if a.create_at_arrival and (a.start != 'restore' or a.stage != 'two-host' or not a.trace):
         p.error('arrival creation needs a two-host restore trace')
     a.policy = a.policy or ('static' if a.memory=='dram' else 'least-active')
@@ -1485,6 +1512,10 @@ def fc_options(argv):
         p.error('command timeout must be positive')
     source = a.trace.read_bytes() if a.trace else None
     data = json.loads(source) if source is not None else None
+    a.steady = data.get('steady') if isinstance(data,dict) else None
+    if a.sessions=='steady' and not a.steady:
+        p.error('generate the session library with bundle2fc.py --sessions steady')
+    a.deadline = None
     a.swe = isinstance(data,dict)
     a.expected_bundle = a.swe and data.get('format') == 'fc-e2-bundle-v3'
     a.main_bundle = a.expected_bundle or (a.swe and data.get('format')=='fc-e2-bundle-v2')
@@ -1558,6 +1589,8 @@ def fc_options(argv):
         side='AB'.index(profile.get('owner','B' if vm>=split else 'A'))
         charge = profile['expected_mib'] if a.dram_overcommit else profile['mib']
         if a.dram_budget_gib is not None and guest_mib[side]+charge > a.dram_budget_gib*1024:
+            if a.sessions == 'steady':
+                p.error(f'steady requires all {a.vms} slots; host {"AB"[side]} exceeds --dram-budget-gib at slot {vm}')
             a.skipped[vm]=dict(host='AB'[side],mib=profile['mib'],admitted_mib=guest_mib[side],reason='dram_budget')
         else:
             a.admitted.append(vm)
@@ -1619,8 +1652,17 @@ def fc_options(argv):
     return a
 
 
-def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_error, create_session=None):
+def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_error, create_session=None, destroy_session=None):
     """Replay arrivals against live guests. The transport owns boot and state transfer."""
+    steady = getattr(a, 'sessions', 'once') == 'steady'
+    def expired():
+        return steady and time.monotonic() >= a.deadline
+    families = {}
+    for vm in owner:
+        group = a.profiles[vm].get('group')
+        if steady and group:
+            families.setdefault(group, []).append(vm)
+    grouped = {vm for members in families.values() if len(members)>1 for vm in members}
     physical = list(hosts)
     trace = a.commands
     active={p:0 for p in physical}
@@ -1647,7 +1689,12 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
     def execute(row,due):
         ticket=[]
         try:
-            dispatch(row,due,ticket)
+            if expired():
+                return
+            return dispatch(row,due,ticket)
+        except RuntimeError as err:
+            if not (expired() and str(err) == 'session duration elapsed'):
+                raise
         finally:
             release_demand(ticket)
 
@@ -1664,7 +1711,7 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
         else:
             compare=row['heavy'] and len(physical)>1 and a.policy!='static'
         tier = fc_tier(spec, a.memory)
-        compare = compare and tier == 'pool'
+        compare = compare and tier == 'pool' and vm not in grouped
         loads={p:hosts[p].call('load') for p in physical} if compare and a.policy=='adaptive' else {}
         decision=None
         # RPC may sleep behind this VM's mapper lock. Only local decisions
@@ -1732,6 +1779,9 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
                    dispatch_s=time.monotonic()-start,decision_wall_ns=time.monotonic_ns()-begin,
                    decision_cpu_ns=time.thread_time_ns()-cpu)
             if dest!=source:
+                # A successful source reservation must be consumed or released by teardown.
+                if expired():
+                    return
                 handoff(vm,source,dest,claimed=True)
         finally:
             if claimed_dest!=source:
@@ -1745,6 +1795,8 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
                         committed[claimed_dest]-=n0-resident(vm)
                     elif owner[vm]==source:
                         committed[claimed_dest]-=n0
+        if expired():
+            return
         cmd=row['command']
         if a.swe:
             cmd=fc_guest_command(spec,row)
@@ -1752,6 +1804,8 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
         if len(cmd.encode())>576:  # >768 bytes of serial base64
             call(dest,vm,'serial',name='upload',command=cmd,command_timeout=a.command_timeout)
             op,cmd='execfile',''
+        if expired():
+            return
         with command_lock:
             active[dest]+=1
         try:
@@ -1767,13 +1821,13 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
                 active[dest]-=1
             release_demand(ticket)
         history.observe(spec,row['command'],cmd_cpu_s)
-        messages.put(('ended',vm,ended))
+        if not steady: messages.put(('ended',vm,ended))
         record('command',vm=vm,host=dest,tier=tier,command=row['command'],index=row.get('index'),
                session_id=spec.get('id'),source=row.get('source'),source_index=row.get('source_index'),
                finished_s=ended,exec_s=ended-exec_start,rc=rc,expected_rc=row.get('expected_rc',0),
                cpu_s=cmd_cpu_s,predicted_cpu_s=predicted,predicted_from=predicted_from)
         demote_rc=0
-        if tier=='pool' and a.tiering=='step':
+        if tier=='pool' and a.tiering=='step' and not expired():
             fence=call(dest,vm,'serial',name='demote',command_timeout=a.command_timeout)
             record('demote',vm=vm,host=dest,cause='command',**fence['demote'])
             demote_rc=fence['rc']
@@ -1784,6 +1838,26 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
             record('diverged',vm=vm,index=row.get('index'),rc=rc,expected_rc=expected)
         elif demote_rc or (expected is not None and rc!=expected):
             raise RuntimeError(f'vm {vm} command rc {rc}, expected {expected}, demote rc {demote_rc}')
+
+        return ended
+
+    if steady:
+        import fc_steady
+        def reassign(members, dest):
+            with capacity_lock:
+                for vm in members:
+                    if owner[vm] is not None:
+                        committed[owner[vm]] -= resident(vm)
+                    owner[vm] = dest
+                    if dest is not None:
+                        committed[dest] += resident(vm)
+                    last_move.pop(vm, None)
+        def start_clock():
+            nonlocal start
+            start = time.monotonic()
+            return start
+        return fc_steady.replay(a, hosts, owner, start_clock, execute, create_session, destroy_session,
+                                reassign, record, HEAVY_RSS_MIB, vm_error)
 
     # Absolute arrivals remain independent. SWE gaps start at the preceding
     # command exit while demotion may still be running on the same guest.
@@ -1860,7 +1934,7 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
 def fc_experiment(argv):
     a = fc_options(argv)
     if os.geteuid()==0:
-        os.setpriority(os.PRIO_PROCESS,0,-20)  # placement and hand-off RPCs must not queue behind vCPUs
+        os.setpriority(os.PRIO_PROCESS, 0, int(os.environ.get('E2_NICE', '-20')))
     if a.describe:
         # Consumed by root-lab before it touches either host. Trace is validated above.
         split = [a.bundle_plan["initial_pool_mib"]["A"]] if a.main_bundle else []
@@ -1897,6 +1971,9 @@ def fc_experiment(argv):
     def host(role):
         return hosts[role if role in physical else 'A']
     def call(role, vm, op, **args):
+        if a.deadline is not None and time.monotonic() >= a.deadline:
+            if op=='boot' or (op=='serial' and args.get('name') in ('exec','execfile','run','upload','demote')):
+                raise RuntimeError('session duration elapsed')
         return host(role).call(op,role=role,vm=vm,**args)
     def vm_error(vm, phase, err, **fields):
         failure = dict(phase=phase,host=owner[vm],error=str(err),**fields)
@@ -1991,7 +2068,7 @@ def fc_experiment(argv):
         if pre and 'agent_begin_ns' in pre:
             link['dest_offset_low_ns'] = pre['agent_end_ns']-pre_ack
             link['dest_offset_high_ns'] = pre['agent_begin_ns']-pre_sent
-        record('handoff',vm=vm,source=source,dest=dest,bitmap=bitmap,epoch=epoch,stop_envelope_ns=envelope,
+        record('handoff',vm=vm,session_generation=a.profiles[vm].get('generation',0),source=source,dest=dest,bitmap=bitmap,epoch=epoch,stop_envelope_ns=envelope,
                rpc_controller_cpu_ns=rpc_cpu,rpc_ns=rpc_ns,wall_ns=receive_end-start,
                export_to_import_ns=envelope,ready_ns=receive_end-start,decision_ns=start,
                prepare_receiver_wall_ns=prep['wall_ns'] if prep else 0,
@@ -2006,11 +2083,14 @@ def fc_experiment(argv):
         for role in physical:
             bundle = a.bundle.resolve() if role=='A' else a.peer_bundle
             out = (a.out if role=='A' else a.peer_out) / ('agent-'+role)
-            argv = ['env', 'E2_CPUS='+os.environ.get('E2_CPUS',''), 'python3','-B',bundle/'e2_cpus.py',
+            argv = ['env', 'E2_CPUS='+os.environ.get('E2_CPUS',''),
+                    'E2_HOST_NODE='+os.environ.get('E2_HOST_NODE','0'), 'python3','-B',bundle/'e2_cpus.py',
                     'python3','-B',bundle/'e2_host.py','--bundle',bundle,'--out',out,
                     '--method',a.method,'--generation',generation,'--capacity',a.pool_mib<<20,
                     '--vms',a.vms,'--receiver',a.receiver,'--start',a.start,'--templates',a.templates,
                     '--warm-pool',a.warm_pool,'--boot-jobs',a.boot_jobs,'--io-engine',a.io_engine,'--engine',a.engine,'--memory',a.memory]
+            if a.sessions == 'steady':
+                argv.append('--steady')
             if hops and len(physical)==2:
                 argv.append('--separate-daemon')
             if a.dram_overcommit:
@@ -2024,7 +2104,7 @@ def fc_experiment(argv):
                 data=os.environ.get(prefix+'DATA_DEVICES',os.environ.get('E2_DATA_DEVICES','dax62.0')).split(',')
                 meta=os.environ.get(prefix+'EPT_DEVICES',os.environ.get('E2_EPT_DEVICES','dax63.0')).split(',')
                 argv.extend(['--data','/dev/'+data[0],'--ept',','.join('/dev/'+name for name in meta)])
-            for name in ('FC_E2_FULL_INVALIDATE', 'FC_E2_SYNC_RETIRE'):
+            for name in ('FC_E2_FULL_INVALIDATE', 'FC_E2_SYNC_RETIRE', 'E2_NICE'):
                 if name in os.environ:
                     argv.insert(1, name+'='+os.environ[name])
             argv = list(map(str,argv))
@@ -2048,23 +2128,41 @@ def fc_experiment(argv):
             images = {}
             stock = {}
             shapes = fc_start.start_module()
+            cached = {}
+            def template(vm, side):
+                key = shapes.shape_key(a.profiles[vm], a), side
+                if key not in cached:
+                    cached[key] = call(side,vm,'template',shape=a.profiles[vm])
+                    record('template',vm=vm,host=side,**cached[key])
+                return cached[key]
             for vm, source in owner.items():
-                if fc_tier(a.profiles[vm], a.memory) == 'dram':
+                tier = fc_tier(a.profiles[vm], a.memory)
+                if tier == 'dram' and a.start != 'restore':
                     continue
-                images[vm] = call(source,vm,'template',shape=a.profiles[vm])
-                record('template',vm=vm,host=source,**images[vm])
-                if hops:
+                images[vm] = template(vm, source)
+                if (hops and tier=='pool') or a.sessions=='steady':
                     peer = 'B' if source=='A' else 'A'
-                    call(peer,vm,'template',shape=a.profiles[vm])
-                if a.receiver.startswith('pool:'):
+                    template(vm, peer)
+                if tier=='pool' and a.receiver.startswith('pool:'):
                     key = shapes.shape_key(a.profiles[vm], a)
                     stock.setdefault(key, vm)
-        if a.start == 'restore':
+        if a.templates_only:
+            record('templates_ready', host_shapes=len(cached))
+            return
+        if a.start == 'restore' and a.memory != 'dram':
             if a.mixed:
                 a.limits = fc_mixed_admission(a.profiles, a.boot_jobs, images, a.receiver)
             else:
                 a.limits = fc_admission(a.profiles,a.stage,a.boot_jobs,expected=a.expected_bundle,
                                         template_images=images, receiver=a.receiver)
+        if a.sessions == 'steady' and a.dram_overcommit:
+            # Owners first touch the sparse image and the recorded prime before t=0.
+            # The steady command working set is allocated on demand.
+            for role, limit in zip(physical, a.limits):
+                startup = sum(images[v]['image_bytes']/(1<<20) + a.profiles[v].get('prime_mib',0)
+                              for v,h in owner.items() if h==role)
+                limit.update(expected_dram_mib=limit['dram_mib'], startup_guest_mib=math.ceil(startup),
+                             dram_mib=limit['overhead_mib']+math.ceil(startup))
         dram_budget={}
         for i,role in enumerate(physical):
             free_mib=hosts[role].call('dram')
@@ -2073,7 +2171,7 @@ def fc_experiment(argv):
             if a.main_bundle and initial_free and initial_free[role]!=a.bundle_plan['initial_pool_mib'][role]*256:
                 raise RuntimeError(f'{role} initial slot grant differs from bundle manifest')
             if free_mib<limit['dram_mib'] or (initial_free and not a.pool_overcommit and initial_free[role]<limit['pool_mib']*256):
-                raise RuntimeError(f'{role} lacks node 0 DRAM or free pool for startup')
+                raise RuntimeError(f'{role} lacks local DRAM or free pool for startup')
             guest_budget = a.bundle_plan.get('dram_mib_per_host', free_mib)
             if a.expected_bundle and not a.mixed:
                 dram_budget[role] = min(guest_budget, free_mib - limit['overhead_mib'])
@@ -2092,7 +2190,10 @@ def fc_experiment(argv):
                 record('boot_' + event, **fields)
             monitor = BundleMonitor(hosts, origin, a.pool_mib, boot_record)
             monitor.start()
-        def boot_owner(vm,source):
+        def boot_owner(vm,source,decision=None):
+            if a.deadline and time.monotonic() >= a.deadline:
+                return
+            decision = decision or time.monotonic_ns()
             tier = fc_tier(a.profiles[vm], a.memory)
             if hops and tier == 'pool' and a.receiver == 'standby':
                 dest='B' if source=='A' else 'A'
@@ -2100,29 +2201,37 @@ def fc_experiment(argv):
                 if a.start == 'boot':
                     call(dest,vm,'pause')
                     call(dest,vm,'action',name='EptAdoptInit')
-            ready=call(source,vm,'boot',standby=False,shape=a.profiles[vm])
+            ready=call(source,vm,'boot',standby=False,shape=a.profiles[vm], metrics=True)
+            ready_ns = time.monotonic_ns()
+            create_cpu_ns = None
+            if isinstance(ready, dict):
+                create_cpu_ns, ready = ready['cpu_ns'], ready['ready']
             vcpus=a.profiles[vm].get('vcpus',2)
             cpulist='0' if vcpus==1 else f'0-{vcpus-1}'
             expected='FC_DRAM 6.12.119 nodes=1 srat=0' if tier=='dram' else f'E2_READY 6.12.119 {cpulist}'
             if ready!=expected:
                 raise RuntimeError(f'unexpected guest {ready}')
+            record('boot',vm=vm,host=source,tier=tier,start=a.start, generation=a.profiles[vm].get('generation',0),
+                   decision_to_ready_ns=ready_ns-decision, decision_ns=decision, create_cpu_ns=create_cpu_ns)
             if hops and tier == 'pool' and a.start == 'boot':
                 call(source,vm,'pause')
                 call(source,vm,'action',name='MemoryTier')
                 call(source,vm,'resume')
             prime=fc_prime_command(a.profiles[vm])
+            if a.deadline and time.monotonic() >= a.deadline:
+                return
             if prime and call(source,vm,'serial',name='exec',command=prime,command_timeout=a.command_timeout):
                 raise RuntimeError('cannot initialize the recorded working set')
-            if prime and a.mixed and tier == 'pool' and a.tiering == 'step':
+            if (prime and a.mixed and tier == 'pool' and a.tiering == 'step'
+                    and (a.deadline is None or time.monotonic() < a.deadline)):
                 fence = call(source, vm, 'serial', name='demote', command_timeout=a.command_timeout)
                 record('demote', vm=vm, host=source, cause='prime', **fence['demote'])
                 if fence['rc']:
                     raise RuntimeError('guest demotion after working set initialization failed')
-            record('boot',vm=vm,host=source,tier=tier,start=a.start if tier=='pool' else 'boot')
         def boot_pair(item):
-            vm,source=item
+            vm,source,decision=item
             with vm_step(vm,'boot'):
-                boot_owner(vm,source)
+                boot_owner(vm,source,decision)
         creation_slots = threading.BoundedSemaphore(a.boot_jobs)
         def warm_pair(vm, source):
             if hops and a.receiver == 'standby':
@@ -2135,11 +2244,12 @@ def fc_experiment(argv):
                               if fc_tier(a.profiles[vm], a.memory) == 'pool'],
                              a.profiles,a.warm_pool,a.boot_jobs,warm_pair)
         if not a.create_at_arrival:
+            items = [(v,h,time.monotonic_ns()) for v,h in owner.items()]
             if a.boot_jobs==1:
-                for item in owner.items(): boot_pair(item)
+                for item in items: boot_pair(item)
             else:
                 with ThreadPoolExecutor(max_workers=a.boot_jobs) as boots:
-                    for _ in boots.map(boot_pair,owner.items()): pass
+                    for _ in boots.map(boot_pair,items): pass
         if monitor:
             monitor.finish()
             monitor = None
@@ -2168,8 +2278,36 @@ def fc_experiment(argv):
             with creation_slots:
                 boot_owner(vm, owner[vm])
 
+        def destroy_session(vm, generation):
+            source = owner[vm]
+            tier = fc_tier(a.profiles[vm], a.memory)
+            if source is None:
+                raise RuntimeError(f'VM {vm} ownership is ambiguous')
+            pool = tier == 'pool'
+            peer = 'B' if source=='A' else 'A'
+            if pool:
+                call(peer, vm, 'end_worker', active=False, generation=generation)
+            pid = call(source, vm, 'end_worker', active=True, generation=generation)
+            if pool:
+                slot = a.profiles[vm]['meta_slot']
+                call(peer, vm, 'metadata', slot=slot, operation='invalidate')
+                call(source, vm, 'metadata', slot=slot, operation='clear')
+            epochs.pop(vm, None)
+            if pid is not None:
+                record('vm_destroyed', vm=vm, generation=generation, host=source, tier=tier, pid=pid)
+
+        def restore_session(vm, source, decision):
+            try:
+                boot_owner(vm, source, decision)
+            except RuntimeError as err:
+                if str(err) != 'session duration elapsed':
+                    raise
+
+        if a.sessions == 'steady' and failures:
+            raise RuntimeError('initial steady slots failed to start')
         fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_error,
-                  create_session if a.create_at_arrival else None)
+                  restore_session if a.sessions=='steady' else create_session if a.create_at_arrival else None,
+                  destroy_session)
         if monitor: monitor.finish()
         replay_wall_s=time.monotonic()-replay_start
         after={p:hosts[p].call('stats') for p in physical}
@@ -2181,7 +2319,7 @@ def fc_experiment(argv):
         cpu={p:{k:after[p][k]-before[p][k] for k in ('fc_cpu_s','daemon_cpu_s','host_runner_cpu_s','allocated_core_busy_s')} for p in physical}
         cpu['A']['controller_cpu_s']=controller_cpu
         counters={'copy_bytes':0,'discard_bytes':0,'errors':0}
-        arrivals = {(f"{h['vm']}-{h['dest']}", h['epoch']): h for h in transfers}
+        arrivals = {(f"{h['vm']}-{h['dest']}", h['epoch'], h['session_generation']): h for h in transfers}
         for p in physical:
             intervals=list(last_intervals[p].values())
             for name,detail in receipts[p].get('serial_errors',{}).items():
@@ -2194,12 +2332,12 @@ def fc_experiment(argv):
                     if event['event'] == 'E2_DAEMON' and data['op'] == 'unregister':
                         intervals.append(data['reply']['stats'])
                     elif event['event'] == 'E2_HOST_PHASE' and data['name'] == 'refill_receiver':
-                        hop = arrivals.get((name, data['epoch']))
+                        hop = arrivals.get((name, data['epoch'], data.get('session_generation',0)))
                         if hop is not None:
                             hop['refill_receiver_cpu_ns'] = data['cpu_ns']
                             hop['receiver_total_cpu_ns'] = hop['prepare_receiver_cpu_ns'] + data['cpu_ns']
                     elif event['event'] == 'E2_IMPORT' and 'resumed_ns' in data:
-                        hop = arrivals.get((name, data['epoch']))
+                        hop = arrivals.get((name, data['epoch'], data.get('session_generation',0)))
                         if hop is not None and 'dest_offset_low_ns' in hop:
                             elapsed = data['resumed_ns']-hop['decision_ns']
                             low = elapsed-hop['dest_offset_high_ns']
@@ -2217,7 +2355,7 @@ def fc_experiment(argv):
                 process_events[p] = final['process_events']
             else:
                 final_free[p] = final
-        report=dict(receiver=a.receiver,handoffs=transfers,fc_process_events=process_events,start=a.start,tiering=a.tiering,warm_pool=a.warm_pool,boot_jobs=a.boot_jobs,create_at_arrival=a.create_at_arrival,bundle_plan=a.bundle_plan,memory=a.memory,admitted_vms=a.admitted,skipped_vms=a.skipped,dram_budget_gib=a.dram_budget_gib,
+        report=dict(sessions=a.sessions,duration=a.duration,receiver=a.receiver,handoffs=transfers,fc_process_events=process_events,start=a.start,tiering=a.tiering,warm_pool=a.warm_pool,boot_jobs=a.boot_jobs,create_at_arrival=a.create_at_arrival,bundle_plan=a.bundle_plan,memory=a.memory,admitted_vms=a.admitted,skipped_vms=a.skipped,dram_budget_gib=a.dram_budget_gib,
                     dram_overcommit=a.dram_overcommit, pool_overcommit=a.pool_overcommit,
                     method=a.method,stage=a.stage,generation=generation,owners=owner,profiles=a.profiles,admission=a.limits,before=before,after=after,
                     core_seconds=cpu,replay_wall_s=replay_wall_s,pv=counters,engine=a.engine if a.memory=='e2' else None,engine_copy_bytes=engine_bytes,

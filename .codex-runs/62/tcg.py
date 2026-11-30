@@ -35,6 +35,12 @@ class Guest(e2_host.Worker):
         self.sock = self.short/'qmp'
         self.snapshot_dir = Path(os.environ['TCG_OUTPUT'])
 
+    def track_threads(self):
+        super().track_threads()
+        if self.host.steady:
+            for cpu in self.qmp('query-cpus-fast'):
+                self.vcpu_wait_ns[Path(f"/proc/{self.proc.pid}/task/{cpu['thread-id']}/schedstat")] = 0
+
     def transfer_template(self, root, restore):
         # Multiple guests may restore one immutable template concurrently.
         path = shlex.quote(str(root/'template.mig'))
@@ -84,12 +90,12 @@ class Guest(e2_host.Worker):
             args += ['-object', 'memory-backend-ram,id=n0,size=256M', '-object', 'memory-backend-ram,id=n1,size=512M',
                      '-numa', f'node,nodeid=0,memdev=n0,cpus=0-{self.vcpus-1}', '-numa', 'node,nodeid=1,memdev=n1',
                      '-device', 'vmgenid,guid=auto']
-            if template or clone:
-                cmdline += ' e2_template=1'
         else:
             args += ['-object', 'memory-backend-memfd,id=n0,size=768M,prealloc=off']
             machine += ',memory-backend=n0'
             cmdline += ' fc_dram=1'
+        if template or clone:
+            cmdline += ' e2_template=1'
         if has_disk:
             cmdline += ' fc_rootfs=1'
             image = self.host.bundle/self.rootfs if ident is not None else self.host.blank
@@ -182,8 +188,9 @@ class Starts(e2_start.Starts):
         worker.qmp('cont')
         if worker.serial('mount', worker.vm):
             raise RuntimeError('guest mount')
-        ready = worker.wait('E2_READY ', 180)
-        worker.cpu_copy()
+        ready = worker.wait('FC_DRAM ' if worker.tier=='dram' else 'E2_READY ', 180)
+        if worker.tier == 'pool':
+            worker.cpu_copy()
         return ready
 
 
@@ -191,9 +198,10 @@ class Host(e2_host.Host):
     def __init__(self, args, short):
         # Use the host's normal registry, pool, stats, receipts and retirement.
         # Exclude the native daemon, EPT, mapper and host realtime scheduling.
+        memory = args.memory
         args.memory, args.sparse = 'dram', False
         super().__init__(args, short)
-        self.memory = 'e2'
+        self.memory = memory
         self.epochs = {}
         self.starts = Starts(self)
         self.starts.templates = Templates(self)
@@ -206,8 +214,11 @@ class Host(e2_host.Host):
         plan = json.loads(os.environ['TCG_GRANTS'])
         if op == 'free':
             return plan[self.out.name[-1]]*256
-        if op == 'sample':
-            return dict(cxl_free_mib=self.call('free')//256, cxl_reserved_mib=0)
+        if op in ('capacity','sample'):
+            row = dict(cxl_free_mib=self.call('free')//256, cxl_reserved_mib=0, dram_free_mib=65536)
+            if op=='sample' and self.steady:
+                row.update(self.session_sample())
+            return row
         if op == 'dram':
             return 65536
         if op == 'reserve':
@@ -241,12 +252,20 @@ if __name__ == '__main__':
             parser.add_argument('--'+field, type=Path, required=True)
         parser.add_argument('--receiver', required=True, type=e2_start.receiver_mode)
         parser.add_argument('--start', choices=('boot','restore'), default='restore')
+        parser.add_argument('--duration', type=float)
+        parser.add_argument('--boot-jobs', type=int, default=1)
         args = parser.parse_args()
+        manifest = json.loads(args.trace.read_text())
+        options = ['--memory',manifest['admission']['memory'],'--boot-jobs',str(args.boot_jobs)]
+        if manifest['admission']['memory']=='dram':
+            options += ['--dram-overcommit']
+        if args.duration is not None:
+            options += ['--sessions','steady','--duration',str(args.duration)]
         os.environ.update(TCG_KERNEL=str(args.kernel), TCG_OUTPUT=str(args.out),
                           TCG_GRANTS=json.dumps(json.loads(args.trace.read_text())['admission']['initial_pool_mib']))
         with patch.object(experiment, 'FCHost', Agent):
             experiment.fc_experiment(['--stage','two-host','--trace',str(args.trace),'--bundle',str(args.bundle),
                 '--peer-bundle',str(args.bundle),'--out',str(args.out),'--peer-out',str(args.out),'--engine','cpu',
-                '--policy','alternate','--pool-overcommit','--tiering','kernel','--idle-seconds','0',
+                '--policy','static' if args.duration or 'dram' in options else 'alternate','--pool-overcommit','--tiering','kernel','--idle-seconds','0',
                 '--templates',str(args.templates),'--start',args.start,'--receiver',args.receiver,
-                '--handoff-address-a','127.0.0.1','--handoff-address-b','127.0.0.1'])
+                '--handoff-address-a','127.0.0.1','--handoff-address-b','127.0.0.1',*options])

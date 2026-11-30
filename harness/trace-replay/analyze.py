@@ -880,7 +880,7 @@ def bundle_tables(runs, skew_mib, skew_cores):
         cpu=local=[None,None]; peak=joint=span=peak_cpu=peak_mem=beyond=None
         if len(samples)>=2:
             cpu=[samples[-1][h]['busy_s']-samples[0][h]['busy_s'] for h in hosts]
-            local=[max(s[h]['node0_used_mib'] for s in samples)/1024 for h in hosts]
+            local=[max(s[h].get('host_dram_used_mib', s[h].get('node0_used_mib')) for s in samples)/1024 for h in hosts]
             peak=max(sum(s[h]['cxl_used_mib'] for h in hosts) for s in samples)/1024
             beyond=max(0,max(s[h]['cxl_used_mib']-plan['data_mib']/2 for s in samples for h in hosts))/1024
             joint=span=peak_cpu=peak_mem=0
@@ -888,7 +888,7 @@ def bundle_tables(runs, skew_mib, skew_cores):
                 dt=[t[h]['midpoint_s']-s[h]['midpoint_s'] for h in hosts]
                 if min(dt)<=0: raise ValueError('non-monotonic host samples')
                 cores=[(t[h]['busy_s']-s[h]['busy_s'])/d for h,d in zip(hosts,dt)]
-                mem=[t[h]['node0_used_mib']+t[h]['cxl_used_mib'] for h in hosts]
+                mem=[t[h].get('host_dram_used_mib', t[h].get('node0_used_mib'))+t[h]['cxl_used_mib'] for h in hosts]
                 dm=abs(mem[0]-mem[1]); dc=abs(cores[0]-cores[1])
                 seconds=max(0,min(t[h]['midpoint_s'] for h in hosts)-max(s[h]['midpoint_s'] for h in hosts))
                 span+=seconds; peak_cpu=max(peak_cpu,dc); peak_mem=max(peak_mem,dm/1024)

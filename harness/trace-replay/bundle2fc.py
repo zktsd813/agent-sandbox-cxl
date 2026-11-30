@@ -15,7 +15,7 @@ import tempfile
 
 from trace2fc import session
 from experiment import (fc_admission, fc_dram_limit, fc_guest_command, fc_metadata_layout,
-                        fc_mixed_admission, fc_series_file)
+                        fc_mixed_admission, fc_series_file, HEAVY_RSS_MIB)
 
 ROOT = Path(__file__).resolve().parents[2]
 LATEST = Path('/home/ijkim/agent-sandbox-cxl-latest')
@@ -145,7 +145,7 @@ class Inputs:
             raise ValueError('no Terminal-Bench image metadata with a matching trajectory and measured run')
 
     @lru_cache(None)
-    def profile(self, kind, i):
+    def profile(self, kind, i, record=None):
         a = self.a
         group_index, sibling = divmod(i, 8)
         grouped = kind in ('rl','android')
@@ -153,7 +153,7 @@ class Inputs:
         p = dict(id=f'{kind}-{i}', kind=kind, vcpus=4, cwd='/', argv=['/bin/sh','-c'],
                  group=f'{kind}-{group_index}' if grouped else None, start_s=0, rootfs=None)
         if kind in ('coding','rl'):
-            name = pick.choice(self.names)
+            name = pick.choice(self.names) if record is None else str(self.lib['trace'][record])
             repo = name.rsplit('-',1)[0]
             siblings = sorted(n for n in self.swe if n.rsplit('-',1)[0]==repo)
             pos = siblings.index(name)
@@ -164,7 +164,7 @@ class Inputs:
             if kind=='rl':
                 p['start_s'] = round(rng(a.seed,'rl-start',i).uniform(0,120),3)
         elif kind=='terminal':
-            task,img,result,raw = pick.choice(self.tb)
+            task,img,result,raw = pick.choice(self.tb) if record is None else self.tb[record]
             original = json.loads(result.read_text())
             meta = json.loads(img.read_text())
             root = img.with_name('rootfs.ext4')
@@ -173,7 +173,9 @@ class Inputs:
                      image_meta=str(img), result=str(result), trajectory=str(raw), model=original['model'],
                      cwd=meta.get('working_dir') or '/app', mib=original['meta']['memory_mib'],vcpus=original['meta']['cpus'])
         else:
-            if kind=='android':
+            if record is not None:
+                index = record
+            elif kind=='android':
                 members = self.android[pick.choice(sorted(self.android))]
                 index = members[sibling]
             else:
@@ -219,6 +221,8 @@ class Inputs:
                     self.series_files[key] = Path(stream.name).name
             file = self.series_files[key]
             p.update(series_file=file, samples=n, original_samples=hi-lo)
+            if getattr(self.a, 'sessions', 'once') == 'steady':
+                p['prime_mib'] = round(float(self.lib['rss'][lo]))
             for start in range(0,n,self.a.record_block):
                 end=min(start+self.a.record_block,n)
                 yield dict(command=f'/e2-replay/load /e2-replay/{file} {start} {end}',source=file,source_index=start,
@@ -262,9 +266,16 @@ def selection_rule(value):
     if value in ('ratio', 'cold', 'bursty'):
         return value
     kind, sep, count = value.partition(':')
+    if kind == 'fixed' and sep:
+        try:
+            ratio = float(count)
+        except ValueError:
+            ratio = -1
+        if 0 <= ratio <= 1:
+            return f'fixed:{ratio:g}'
     if kind == 'reserve' and sep and count.isascii() and count.isdigit():
         return f'reserve:{int(count)}'
-    raise argparse.ArgumentTypeError('use ratio, cold, bursty or reserve:K (K >= 0)')
+    raise argparse.ArgumentTypeError('use fixed:R (0..1), ratio, cold, bursty or reserve:K (K >= 0)')
 
 
 def mixed_groups(inputs, total):
@@ -304,6 +315,10 @@ def mixed_groups(inputs, total):
             break
 
 
+def fixed_cap(kind, ratio):
+    return max(128, round(HEAVY_RSS_MIB[kind]*ratio/128)*128)
+
+
 class PoolSelection:
     """Select from creation-time profiles. Ranking never consults replay rows."""
     def __init__(self, inputs, fleet):
@@ -321,6 +336,17 @@ class PoolSelection:
         self.by_host = [[i for i in self.bursty if fleet[i]['owner'] == h] for h in 'AB']
 
     def choose(self, rule):
+        if rule.startswith('fixed:'):
+            ratio = float(rule.split(':')[1])
+            fleet = []
+            for v in self.fleet:
+                n0 = min(fixed_cap(v['kind'], ratio), v['mib'] - 128)
+                fleet.append(dict(v, fixed_ratio=True, n0=n0, n1=v['mib']-n0, node0_mean_mib=n0))
+            limits = fc_mixed_admission(fleet, self.inputs.a.boot_jobs)
+            lanes = fc_metadata_layout(fleet)[1]
+            if sum(l['pool_mib'] for l in limits) > self.capacity - LANE_MIB*len(lanes):
+                return None
+            return fleet, limits, lanes
         forced = []
         if rule.startswith('reserve:'):
             k = int(rule.split(':')[1])
@@ -400,7 +426,9 @@ def mixed_layout(inputs, total):
                 boot_jobs=a.boot_jobs, limits=dict(zip('AB', limits)), host_cores=32,
                 counts=dict(Counter(v['kind'] for v in vms)),
                 pool_counts=dict(Counter(v['kind'] for v in vms if v['tier']=='pool')),
-                tier_rss_p75_mib=inputs.rss75, node0_cap_mib=NODE0_MIB, material_mean_cpu=inputs.mean_cpu,
+                tier_rss_p75_mib=inputs.rss75, node0_cap_mib=(
+                    {k:fixed_cap(k, float(a.pool_select.split(':')[1])) for k in SHARES}
+                    if a.pool_select.startswith('fixed:') else NODE0_MIB), material_mean_cpu=inputs.mean_cpu,
                 active_fraction=inputs.active_fraction, recorded_hot_mib=inputs.recorded_hot_mib, cpu_std=inputs.cpu_std, heavy_cpu_share=HEAVY_SHARE,
                 expected_mib={h:round(sum(v['expected_mib'] for v in vms if v['owner']==h), 3) for h in 'AB'},
                 mean_cpu={h:sum(inputs.mean_cpu[v['kind']] for v in vms if v['owner']==h) for h in 'AB'})
@@ -477,12 +505,106 @@ def layout(inputs, total=None):
     return fleet, plan
 
 
+def pack_session(inputs, p, vm):
+    a = inputs.a
+    rows = []
+    commands=bytearray(); packed={}
+    for idx,row in enumerate(inputs.commands(p,a.payload)):
+        if p['kind'] in ('coding','rl'):
+            cmd=fc_guest_command(p,row).encode()
+            if len(cmd)>=131072: raise ValueError(f'command exceeds the Linux exec argument limit: {p["id"]}/{idx}')
+            if cmd not in packed:
+                packed[cmd]=(len(commands),len(cmd))
+                commands.extend(cmd)
+            row['packed']=packed[cmd]
+        if a.smoke_handoff:
+            heavy = p['id']=='coding-0' or p.get('tier')=='dram'
+            row.update(workload_heavy=row['heavy'], heavy=heavy, heavy_source='smoke_handoff')
+        rows.append(dict(row,vm=vm,index=idx))
+    if commands:
+        with tempfile.NamedTemporaryFile(dir=a.payload, prefix=f"commands-{p['id']}-", suffix=".bin", delete=False) as blob:
+            blob.write(commands)
+        p['shell_blob'] = Path(blob.name).name
+    return rows
+
+
+def steady_library(inputs, slots):
+    """Lease real recording groups. Materialize payloads once, then cycle on completion."""
+    a = inputs.a
+    families = defaultdict(list)
+    for vm, slot in enumerate(slots):
+        families[slot['group'] or slot['id']].append(vm)
+    pools = defaultdict(list)
+    for members in families.values():
+        slot = slots[members[0]]
+        pools[slot['kind'], slot['mib'], slot['vcpus'], len(members)].append(members)
+    extra, cycles, first_rows = {}, {}, []
+    assigned = set()
+    for (kind, mib, cpus, width), families in pools.items():
+        key = f'{kind}-{mib}-{cpus}-{width}'
+        if kind == 'terminal':
+            candidates = [[i] for i in range(len(inputs.tb))]
+        elif kind in ('android','rl'):
+            groups = defaultdict(list)
+            for i in inputs.ids[kind]:
+                groups[int(inputs.lib['group'][i])].append(i)
+            candidates = [g[:width] for g in groups.values() if len(g) >= width]
+        else:
+            candidates = [[i] for i in inputs.ids[kind]]
+        rng(a.seed, key, 0).shuffle(candidates)
+        # Prefer locally staged terminal images. Missing images use the regular pack path.
+        if kind == 'terminal':
+            candidates.sort(key=lambda g: not Path(inputs.profile(kind, 0, g[0])['image']).is_file())
+        extra[key] = []
+        covered = count = 0
+        for group in candidates:
+            if any((kind, i) in assigned for i in group):
+                continue
+            if kind in ('rl','coding') and str(inputs.lib['trace'][group[0]]) not in inputs.catalog:
+                continue
+            profiles = [dict(inputs.profile(kind, sibling, i)) for sibling,i in enumerate(group)]
+            if any((p['mib'],p['vcpus']) != (mib,cpus) for p in profiles):
+                continue
+            members = families[count] if count < len(families) else None
+            records, spans = [], []
+            for sibling,(i,p) in enumerate(zip(group, profiles)):
+                record = str(p['result']) if kind == 'terminal' else i
+                p.update(id=f'{kind}-record-{i}', record_id=record, start_s=0)
+                p.pop('group', None)
+                vm = members[sibling] if members else sibling
+                rows = pack_session(inputs, p, vm)
+                if kind == 'terminal':
+                    span = sum(r['gap_s'] for r in rows) + sum(c['wall_ns']/1e9 for c in json.loads(Path(p['result']).read_text())['commands'])
+                else:
+                    off = inputs.lib['offsets']
+                    span = int(off[i+1]-off[i])
+                spans.append(span)
+                if members:
+                    slots[vm].update(p, session_pool=key)
+                    first_rows.extend(rows)
+                else:
+                    records.append(dict(profile=p, commands=rows))
+                assigned.add((kind,i))
+            if records:
+                extra[key].append(records)
+            covered += max(spans)
+            count += 1
+            if count > len(families) and covered >= a.duration*len(families):
+                break
+        if count < len(families):
+            raise ValueError(f'{key} needs {len(families)} simultaneous recording groups, found {count}')
+        cycles[key] = max(1, math.ceil(a.duration*len(families)/max(covered, 1)))
+    return slots, first_rows, dict(steady=dict(duration_s=a.duration, planned_cycles=cycles, extra=extra))
+
+
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--out',type=Path,required=True); ap.add_argument('--payload',type=Path,required=True)
     ap.add_argument('--memory',choices=('e2','dram'),default='e2'); ap.add_argument('--dram-gib',type=float,default=128)
     ap.add_argument('--pool-gib',type=int,default=64); ap.add_argument('--seed',type=int,default=51)
     ap.add_argument('--boot-jobs',type=int,default=1); ap.add_argument('--record-block',type=int,default=30)
+    ap.add_argument('--sessions', choices=('once','steady'), default='once')
+    ap.add_argument('--duration', type=float)
     ap.add_argument('--pool-select', type=selection_rule, help='mix sparse DRAM and pool VMs using a material prior')
     ap.add_argument('--vms','--population',type=int); ap.add_argument('--smoke',action='store_true',help='8 guests, two RL siblings, short excerpts')
     ap.add_argument('--smoke-handoff',action='store_true',help='mark just both coding-0 excerpts for a 16 GiB out-and-back with --policy alternate')
@@ -500,31 +622,20 @@ def main():
         ap.error('invalid budget, group size, boot limit or recording block')
     if a.pool_select and a.memory != 'e2': ap.error('--pool-select requires --memory e2')
     if a.smoke_handoff and not a.smoke: ap.error('--smoke-handoff requires --smoke')
+    if a.sessions == 'steady' and not (a.duration and math.isfinite(a.duration) and a.duration > 0):
+        ap.error('steady sessions require a positive --duration in seconds')
     inputs=Inputs(a)
     chosen = layout(inputs, 8 if a.smoke else a.vms)
     if chosen is None: ap.error('no feasible fleet for the requested population, reservation and budgets')
     profiles,admission=chosen; rows=[]; a.payload.mkdir(parents=True,exist_ok=True)
-    for vm,p in enumerate(profiles):
-        # A session keeps the same file, offsets and command bytes in every fleet prefix.
-        commands=bytearray(); packed={}
-        for idx,row in enumerate(inputs.commands(p,a.payload)):
-            if p['kind'] in ('coding','rl'):
-                cmd=fc_guest_command(p,row).encode()
-                if len(cmd)>=131072: raise ValueError(f'command exceeds the Linux exec argument limit: {p["id"]}/{idx}')
-                if cmd not in packed:
-                    packed[cmd]=(len(commands),len(cmd))
-                    commands.extend(cmd)
-                row['packed']=packed[cmd]
-            if a.smoke_handoff:
-                heavy = p['id']=='coding-0' or p.get('tier')=='dram'
-                row.update(workload_heavy=row['heavy'], heavy=heavy, heavy_source='smoke_handoff')
-            rows.append(dict(row,vm=vm,index=idx))
-        if commands:
-            with tempfile.NamedTemporaryFile(dir=a.payload, prefix=f"commands-{p['id']}-", suffix=".bin", delete=False) as blob:
-                blob.write(commands)
-            p['shell_blob'] = Path(blob.name).name
+    extra = {}
+    if a.sessions == 'steady':
+        profiles, rows, extra = steady_library(inputs, profiles)
+    else:
+        for vm,p in enumerate(profiles):
+            rows.extend(pack_session(inputs, p, vm))
     manifest=dict(format='fc-e2-bundle-v3',seed=a.seed,smoke=a.smoke,library=str(a.library),
-                  admission=admission,vms=profiles,commands=rows)
+                  admission=admission,vms=profiles,commands=rows,**extra)
     if a.smoke_handoff: manifest['diagnostic']='16 GiB coding-0 out-and-back'
     a.out.parent.mkdir(parents=True,exist_ok=True); a.out.write_text(json.dumps(manifest,ensure_ascii=False)+'\n')
     print(json.dumps(dict(vms=len(profiles),commands=len(rows),**admission)))
@@ -536,7 +647,11 @@ def stage(bundle, payload, initrd, manifests):
     images,assets={},set()
     for filename in manifests:
         source=Path(filename).read_bytes()
-        for p in json.loads(source)['vms']:
+        manifest = json.loads(source)
+        profiles = list(manifest['vms'])
+        for groups in manifest.get('steady', {}).get('extra', {}).values():
+            profiles.extend(r['profile'] for group in groups for r in group)
+        for p in profiles:
             if p.get('shell_blob'):
                 assets.add(p['shell_blob'])
             elif series := fc_series_file(p):

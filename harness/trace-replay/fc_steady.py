@@ -1,0 +1,167 @@
+"""Fixed slot lifetimes. Only completion of the last sibling releases a recording group."""
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_EXCEPTION
+import threading
+import time
+
+
+class Admission:
+    def __init__(self, hosts, stop, deadline, record):
+        self.hosts = hosts
+        self.stop = stop
+        self.deadline = deadline
+        self.record = record
+        self.lock = threading.Lock()
+        self.pending = {h:[0, 0] for h in hosts}
+
+    def claim(self, members, dram, cxl):
+        began = time.monotonic()
+        waiting = False
+        while not self.stop.is_set() and time.monotonic() < self.deadline:
+            # Serialize admission decisions only. Restore RPCs run outside this lock.
+            with self.lock:
+                if self.stop.is_set() or time.monotonic() >= self.deadline:
+                    break
+                free = {}
+                for h, agent in self.hosts.items():
+                    sample = agent.call('capacity')
+                    reserved_dram, reserved_cxl = self.pending[h]
+                    free[h] = (sample['dram_free_mib']-reserved_dram,
+                               sample['cxl_free_mib']-sample['cxl_reserved_mib']-reserved_cxl)
+                fits = [h for h,(d,c) in free.items() if d >= dram and (not cxl or c >= cxl)]
+                if fits:
+                    h = max(fits, key=lambda h: free[h][0])
+                    self.pending[h][0] += dram
+                    self.pending[h][1] += cxl
+                    self.record('session_placement', slots=members, host=h, free_mib=free,
+                                required_mib=[dram,cxl], capacity_wait_s=time.monotonic()-began if waiting else 0)
+                    return h
+            if not waiting:
+                self.record('capacity_wait', slots=members, free_mib=free, required_mib=[dram,cxl])
+                waiting = True
+            self.stop.wait(min(.5, max(0, self.deadline-time.monotonic())))
+        if waiting:
+            self.record('capacity_wait_end', slots=members, wait_s=time.monotonic()-began)
+        return None
+
+    def release(self, host, dram, cxl):
+        with self.lock:
+            self.pending[host][0] -= dram
+            self.pending[host][1] -= cxl
+
+
+# Placement, template geometry and the private metadata extent belong to the slot.
+SLOT_FIELDS = ('kind','owner','tier','fixed_ratio','n0','n1','mib','vcpus','node0_mean_mib',
+               'expected_mib','meta_slot','group','session_pool')
+
+
+def replay(a, hosts, owner, start_clock, execute, create, destroy, reassign, record, median, vm_error):
+    start = deadline = None
+    stop = threading.Event()
+    families = defaultdict(list)
+    commands = defaultdict(list)
+    available = {key:deque(groups) for key,groups in a.steady['extra'].items()}
+    for row in a.commands:
+        commands[row['vm']].append(row)
+    for vm in owner:
+        profile = a.profiles[vm]
+        families[profile.get('group') or vm].append(vm)
+    allocation = Admission(hosts, stop, deadline, record)
+    def live():
+        return not stop.is_set() and time.monotonic() < deadline
+
+    def session(vm, rows, began):
+        ended = began
+        for row in rows:
+            due = ended+row['gap_s']
+            stop.wait(max(0, min(due, deadline)-time.monotonic()))
+            if not live():
+                return
+            try:
+                ended_s = execute(dict(row, vm=vm), due-start)
+            except Exception as err:
+                vm_error(vm, 'dispatch', err, index=row.get('index'), generation=a.profiles[vm].get('generation',0))
+                if owner[vm] is None:
+                    raise
+                return
+            if ended_s is None:
+                return
+            ended = start+ended_s
+
+    def complete(futures):
+        # Drain every sibling before reusing its slot, also on a partial failure.
+        wait(futures)
+        for future in futures:
+            future.result()
+
+    def release_initial_slots():
+        nonlocal start, deadline
+        start = start_clock()
+        deadline = allocation.deadline = a.deadline = start+a.duration
+        record('steady_start', duration_s=a.duration, slots=len(owner), start_monotonic_s=start)
+    barrier = threading.Barrier(len(families)+1, action=release_initial_slots)
+    def cycle(members):
+        barrier.wait()
+        first = a.profiles[members[0]]
+        key = first['session_pool']
+        slots = [{k:a.profiles[v][k] for k in SLOT_FIELDS if k in a.profiles[v]} for v in members]
+        group = [dict(profile={k:value for k,value in a.profiles[v].items() if k not in SLOT_FIELDS},
+                      commands=commands[v]) for v in members]
+        dram = 1.1*median[first['kind']]*len(members)
+        cxl = 1.1*median[first['kind']]*sum(p.get('tier', 'dram' if a.memory=='dram' else 'pool')=='pool' for p in slots)
+        generation = 0
+        while live():
+            began = time.monotonic() if generation else start
+            record('session_start', slots=members, generation=generation, start_s=began-start,
+                   records=[r['profile']['record_id'] for r in group], hosts=[owner[v] for v in members])
+            complete([workers.submit(session, vm, r['commands'], began) for vm,r in zip(members, group)])
+            if not live():
+                break
+            record('session_end', slots=members, generation=generation)
+            complete([builders.submit(destroy, v, generation) for v in members])
+            reassign(members, None)
+            # Groups waiting in the queue are disjoint from every live lease.
+            with allocation.lock:
+                available[key].append(group)
+                group = available[key].popleft()
+            h = allocation.claim(members, dram, cxl)
+            if h is None:
+                break
+            generation += 1
+            try:
+                for vm,slot,r in zip(members,slots,group):
+                    workload = {k:value for k,value in r['profile'].items() if k not in SLOT_FIELDS}
+                    a.profiles[vm] = workload | slot | dict(owner=h, generation=generation)
+                reassign(members, h)
+                decision = time.monotonic_ns()
+                complete([builders.submit(create, vm, h, decision) for vm in members])
+            finally:
+                allocation.release(h, dram, cxl)
+
+    try:
+        with ThreadPoolExecutor(max_workers=len(owner)) as workers, \
+             ThreadPoolExecutor(max_workers=a.boot_jobs) as builders, \
+             ThreadPoolExecutor(max_workers=len(families)) as coordinators:
+            try:
+                tasks = [coordinators.submit(cycle, members) for members in families.values()]
+                barrier.wait()
+            except BaseException:
+                barrier.abort()
+                raise
+            try:
+                done, _ = wait(tasks, timeout=max(0, deadline-time.monotonic()), return_when=FIRST_EXCEPTION)
+                for f in done:
+                    f.result()
+            finally:
+                stop.set()
+                record('session_cutoff', elapsed_s=time.monotonic()-start)
+                interrupts = [agent.submit('end_sessions') for agent in hosts.values()]
+                for f in interrupts:
+                    f.result(timeout=60)
+            complete(tasks)
+    finally:
+        # All command, hand-off and creation futures have drained. Owners may be
+        # between generations if the deadline fell during teardown or capacity wait.
+        with ThreadPoolExecutor(max_workers=a.boot_jobs) as cleanup:
+            complete([cleanup.submit(destroy, vm, a.profiles[vm].get('generation',0))
+                      for vm in owner if owner[vm] is not None])

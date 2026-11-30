@@ -33,7 +33,7 @@ def phase_table(run):
     # before taking medians. Host RPC envelopes and VMM details overlap.
     samples = defaultdict(lambda: defaultdict(lambda: [0, 0]))
     edges = defaultdict(dict)
-    completed={(h['vm'],h['epoch']) for h in run['hand'] if 'epoch' in h}
+    completed={(h['vm'],h.get('session_generation',0),h['epoch']) for h in run['hand'] if 'epoch' in h}
     epoch_receipts=bool(completed) or 'memory' in run['res']
     outside_fc = defaultdict(int)
     pages = defaultdict(list)
@@ -49,7 +49,7 @@ def phase_table(run):
             for event in events:
                 kind, d = event['event'], event['data']
                 if 'epoch' not in d: continue
-                hop = (vm, d['epoch'])
+                hop = (vm, d.get('session_generation',0), d['epoch'])
                 if epoch_receipts and hop not in completed: continue
                 if kind == 'E2_HOST_PHASE':
                     add('host RPC',d['side'],d['name'],hop,d['wall_ns'],d['cpu_ns'])
@@ -76,7 +76,7 @@ def phase_table(run):
     direct_stops=[]
     for h in run['hand']:
         if 'rpc_ns' not in h: continue
-        hop = h['vm'], h['epoch']
+        hop = h['vm'], h.get('session_generation',0), h['epoch']
         local = [samples['host RPC',side,name].get(hop) for side,name in
                  [('source','export'),('dest','import')]]
         if all(local) and 'direct_link' in h:

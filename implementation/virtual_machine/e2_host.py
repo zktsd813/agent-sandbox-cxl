@@ -24,14 +24,18 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from metal import api, exact
+from e2_cpus import host_node
 from e2_start import Starts, add_options, boot_args, phase
 
 def normal_priority():
     # Children of the high-priority agent run at the default priority.
-    os.setpriority(os.PRIO_PROCESS,0,0)
+    os.setpriority(os.PRIO_PROCESS, 0, int(os.environ.get('E2_NICE', '0')))
 
 @contextmanager
 def realtime(pid):
+    if 'E2_NICE' in os.environ:
+        yield
+        return
     boosted = []
     try:
         for tid in os.listdir(f'/proc/{pid}/task'):
@@ -140,8 +144,8 @@ def free_pages():
 
 
 
-def node0_meminfo():
-    lines=Path('/sys/devices/system/node/node0/meminfo').read_text().splitlines()
+def host_meminfo():
+    lines=Path(f'/sys/devices/system/node/node{host_node()}/meminfo').read_text().splitlines()
     return {l.split()[2].rstrip(':'):int(l.split()[3]) for l in lines}
 
 
@@ -185,6 +189,7 @@ def proc_seconds(proc):
 class Worker:
     def __init__(self, host, ident, role, shape, legacy=False):
         self.mib, self.n0, self.rootfs = shape["mib"], shape["n0"], shape.get("rootfs")
+        self.generation = shape.get('generation', 0)
         self.tier = shape.get('tier', 'dram' if host.memory == 'dram' else 'pool')
         self.sparse_dram = self.tier == 'dram' and (host.dram_overcommit or 'tier' in shape)
         self.vcpus = shape.get("vcpus", 2)
@@ -204,6 +209,10 @@ class Worker:
         self.identity_short = None
         (self.directory/'api.sock').symlink_to(self.api_sock)
         self.proc = None
+        self.serving = self.executing = self.in_command_rpc = False
+        self.vcpu_wait_ns = {}
+        self.sample_lock = threading.Lock()
+        self.dram_fd = None
         self.fd = None if legacy or self.tier == 'dram' else memory(self.mib*256, self.n0*256, host.method == 2, host.sparse)
         self.cid = ident + 30 if ident is not None else None
         self.resident = None
@@ -236,7 +245,7 @@ class Worker:
             ept = meta_devices[lane]
             ept_offset = offset_mib * MIB
             data_phys, ept_phys = h.geometry(ept)
-            env.update(FC_NONCOHERENT_NODE='1' if self.role == 'A' else '2',
+            env.update(FC_E2_GENERATION=str(h.generation+self.generation), FC_NONCOHERENT_NODE='1' if self.role == 'A' else '2',
                        FC_EPT_DEVICE=ept, FC_EPT_OFFSET=str(ept_offset),
                        FC_EPT_PHYS=str(ept_phys+ept_offset), FC_EPT_DATA_BASE=str(data_phys),
                        FC_E2_META_OFFSET=str(ept_offset+16*MIB))
@@ -246,6 +255,7 @@ class Worker:
         return env
 
     def bind_shell(self, ident, shape):
+        self.generation = shape.get('generation', 0)
         self.vm, self.cid = f'vm-{ident}', ident+30
         self.rootfs, self.meta_slot = shape.get('rootfs'), shape.get('meta_slot')
         # The shell keeps its API and resident sockets; clients keep the VM's UDS.
@@ -270,6 +280,23 @@ class Worker:
     def track_threads(self):
         self.schedstat = dict.fromkeys(Path(f"/proc/{self.proc.pid}/task").glob("*/schedstat"), 0)
 
+        if getattr(self.host, 'steady', False):
+            for path in self.schedstat:
+                try:
+                    thread = path.with_name('comm').read_text().strip()
+                except FileNotFoundError:
+                    continue
+                if thread.startswith(('fc_vcpu', 'CPU ')):
+                    self.vcpu_wait_ns[path] = 0
+
+    def queue_wait_ns(self):
+        for path in tuple(self.vcpu_wait_ns):
+            try:
+                self.vcpu_wait_ns[path] = int(path.read_text().split()[1])
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+        return sum(self.vcpu_wait_ns.values())
+
     def start(self, ident, standby, template=False):
         h = self.host
         fd = str(self.fd)
@@ -283,7 +310,11 @@ class Worker:
             env['FC_E2_TEMPLATE_OUT'] = str(h.template_out)
         if getattr(self, 'clone_template', None):
             env['FC_E2_CLONE_STATE'] = str(self.clone_template/'state.bin')
-        if self.sparse_dram:
+        if self.tier == 'dram' and (template or getattr(self, 'clone_template', None)):
+            if self.dram_fd is None:
+                self.dram_fd = memory(self.mib*256, 0, False, False)
+            env['FC_DRAM_RAM_FD'] = str(self.dram_fd)
+        if self.sparse_dram or self.dram_fd is not None:
             env['FC_DRAM_MEMFD'] = '1'
         if h.sparse and self.fd is not None:
             env.update(FC_RESIDENT_NATIVE='1', FC_RESIDENT_SOCK=str(self.short/'resident.sock'),
@@ -301,7 +332,7 @@ class Worker:
             with (self.directory/'serial.log').open('wb') as serial, (self.directory/'stderr').open('wb') as err:
                 self.proc = subprocess.Popen(['setpriv','--pdeathsig','TERM','--',h.bundle/'firecracker','--no-seccomp','--api-sock',self.api_sock,
                                              '--level','Info','--log-path',self.directory/'fc.log'], stdin=subprocess.PIPE,
-                                            stdout=serial,stderr=err,env=env,cwd=self.directory,pass_fds=() if self.fd is None else (self.fd,),
+                                            stdout=serial,stderr=err,env=env,cwd=self.directory,pass_fds=tuple(f for f in (self.fd, self.dram_fd) if f is not None),
                                             preexec_fn=normal_priority)
             if hasattr(h, 'processes'):
                 h.processes.started(self)
@@ -502,6 +533,7 @@ class Worker:
         if getattr(self, 'retirement', None):
             self.retirement.join()
         if self.proc and not getattr(self, 'stopped', False):
+            self.queue_wait_ns()
             cpu_s = proc_seconds(self.proc)
             stop(self.proc)
             self.stopped = True
@@ -509,12 +541,15 @@ class Worker:
                 self.host.processes.stopped(self, cpu_s)
 
     def close(self):
-        with ExitStack() as close:
+        with self.sample_lock, ExitStack() as close:
             if self.identity_short is not None:
                 close.callback(shutil.rmtree, self.identity_short)
                 self.identity_short = None
             if self.listener is not None: close.callback(self.listener.close)
             if self.resident is not None: close.callback(self.resident.close)
+            if self.dram_fd is not None:
+                close.callback(os.close, self.dram_fd)
+                self.dram_fd = None
             if self.fd is not None:
                 close.callback(os.close, self.fd)
                 self.fd = None
@@ -528,6 +563,7 @@ class Processes:
     def __init__(self):
         self.lock = threading.Lock()
         self.live = {}
+        self.exited_wait_ns = 0
         self.exited_cpu_s = 0
         self.events = []
 
@@ -543,6 +579,7 @@ class Processes:
     def stopped(self, worker, cpu_s):
         with self.lock:
             if self.live.pop(worker.proc.pid, None) is not None:
+                self.exited_wait_ns += sum(worker.vcpu_wait_ns.values())
                 self.exited_cpu_s += cpu_s
                 self.event(worker, 'exit')
 
@@ -582,6 +619,8 @@ class Host:
     def __init__(self, args, short):
         self.__dict__.update(vars(args))
         self.processes = Processes()
+        self.session_lock = threading.RLock()
+        self.ending = False
         self.retired = []
         self.last_export = {}
         self.load_lock = threading.Lock()
@@ -614,18 +653,91 @@ class Host:
             return int((Path('/sys/bus/dax/devices')/Path(path).name/'resource').read_text(),0)
         return resource(self.data), resource(ept)
 
+    def session_sample(self):
+        with self.processes.lock:
+            live = list(self.processes.live.values())
+            wait = self.processes.exited_wait_ns
+        rows = {}
+        for w in live:
+            wait += w.queue_wait_ns()
+            # A mapper operation can sleep. Only teardown of this same worker
+            # needs to wait for its sample to release the descriptor.
+            with w.sample_lock:
+                if not w.serving or w.proc.poll() is not None:
+                    continue
+                if self.sparse and w.fd is not None:
+                    dram = fcntl.ioctl(w.fd, 0x4518)/256
+                    cxl = sum(page_counts(w.fd)[:2])/256
+                else:
+                    try:
+                        fields = Path(f'/proc/{w.proc.pid}/status').read_text().splitlines()
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+                    dram = next((int(l.split()[1])/1024 for l in fields if l.startswith('RssShmem:')), 0)
+                    cxl = 0
+                rows[w.vm] = dict(dram_mib=dram, cxl_mib=cxl, executing=w.executing,
+                                  pid=w.proc.pid, generation=w.generation)
+        return dict(live_vms=len(rows), fc_processes=len(live), vcpu_wait_ns=wait, vms=rows)
+
+    def end_worker(self, key, active, generation):
+        with self.starts.key_lock(key):
+            self.last_export.pop(key, None)
+            w = self.workers.get(key)
+            if w is None:
+                return
+            with self.session_lock:
+                w.serving = False
+            w.stop_process()
+            if active and w.fd is not None and self.daemon:
+                stats = rpc(self.control, dict(op='unregister', vm=w.vm))['stats']
+                w.phases.append(dict(event='E2_DAEMON',data=dict(op='unregister',reply=dict(stats=stats))))
+            w.close()
+            shutil.rmtree(w.short)
+            archive = w.directory.with_name(f'{w.directory.name}-session-{generation}')
+            w.directory.rename(archive)
+            w.directory = archive
+            self.retired.append((key, w))
+            del self.workers[key]
+            return w.proc.pid
+
     def call(self, op, vm=0, role='A', **args):
-        if op in ('dram','sample'):
+        if op == 'end_sessions':
+            with self.session_lock:
+                self.ending = True
+                for w in list(self.workers.values()):
+                    if w.in_command_rpc and w.proc:
+                        w.queue_wait_ns()
+                        w.proc.terminate()
+            return
+        if op == 'end_worker':
+            return self.end_worker((vm, role), args['active'], args['generation'])
+        if op == 'metadata':
+            if not self.sparse:
+                return
+            lane, offset, size = args['slot']
+            operations = 'zero\nwb\nquit\n' if args['operation']=='clear' else 'inv\nquit\n'
+            for part in range(0, size, 64):
+                subprocess.run([self.bundle/'metal-probe', self.ept.split(',')[lane], str((offset+part)*MIB),
+                                str(min(size-part,64)*MIB)], input=operations, text=True,
+                               stdout=subprocess.DEVNULL, check=True)
+            return
+        if op in ('dram','capacity','sample'):
             # Free plus clean inactive page cache; memfd faults reclaim it.
-            info = node0_meminfo()
+            info = host_meminfo()
             free = info['MemFree'] + info['Inactive(file)']
             if op=='dram': return free // 1024
-            row = dict(busy_s=core_seconds(), node0_used_mib=(info['MemTotal']-free)/1024,
+            row = dict(busy_s=core_seconds(), host_dram_used_mib=(info['MemTotal']-free)/1024,
                        cxl_used_mib=0, cxl_free_mib=0, cxl_reserved_mib=0)
             if self.sparse:
                 with open('/dev/fc-e2pool','rb+',buffering=0) as ctl:
                     available,reserved,busy=struct.unpack('=3Q',fcntl.ioctl(ctl,0x80184533,bytes(24)))
                 row.update(cxl_used_mib=busy/256,cxl_free_mib=available/256,cxl_reserved_mib=reserved/256)
+            row['dram_free_mib'] = free/1024
+            row['host_dram_node'] = host_node()
+            if host_node() == 0:
+                row['node0_used_mib'] = row['host_dram_used_mib']
+            if op == 'sample' and getattr(self, 'steady', False):
+                row.update(self.session_sample())
             return row
         if op in ('lend_free','take_free'):
             with open('/dev/fc-e2pool','rb+',buffering=0) as ctl:
@@ -660,7 +772,8 @@ class Host:
                 worker.close()
                 # Release the identity's paths for the return trip; keep its receipts.
                 shutil.rmtree(worker.short)
-                path = worker.directory.with_name(worker.directory.name+'-'+op+'-'+str(args['epoch']))
+                suffix = f'-g{worker.generation}' if getattr(self,'steady',False) else ''
+                path = worker.directory.with_name(worker.directory.name+suffix+'-'+op+'-'+str(args['epoch']))
                 worker.directory.rename(path)
                 worker.directory = path
                 self.workers.pop(key)
@@ -673,8 +786,17 @@ class Host:
                 root = self.starts.templates.get(args['shape'], vm, role)
                 return json.loads((root/'image.json').read_text())
         if op in ('boot', 'warm'):
-            return self.starts.create(vm, role, args['shape'], args.get('standby',False),
-                                      warm=op=='warm', legacy=args.get('legacy',False))
+            begin_cpu = time.thread_time_ns()
+            ready = self.starts.create(vm, role, args['shape'], args.get('standby',False),
+                                       warm=op=='warm', legacy=args.get('legacy',False))
+            w = self.workers[key]
+            w.generation = args['shape'].get('generation', 0)
+            w.serving = op == 'boot' and not args.get('standby')
+            if args.get('metrics'):
+                cpu_ns = (time.thread_time_ns()-begin_cpu + w.scheduled_cpu_ns() +
+                          getattr(w, 'image', {}).get('daemon_cpu_ns', 0))
+                return dict(ready=ready, cpu_ns=cpu_ns)
+            return ready
         if op == 'seal':
             self.starts.close()
             for w in self.workers.values():
@@ -709,6 +831,9 @@ class Host:
                         if match:
                             rows.append(dict(event=match[1],data=json.loads(match[2])))
                 rows.extend(w.phases)
+                if getattr(self,'steady', False):
+                    for event in rows:
+                        event['data']['session_generation'] = w.generation
                 receipts.setdefault(f'{ident}-{r}', []).extend(rows)
             for (ident, r), rows in self.starts.refills.items():
                 receipts.setdefault(f'{ident}-{r}', []).extend(rows)
@@ -750,9 +875,11 @@ class Host:
                 anon += int(fields['RssAnon'].split()[0])
                 shmem += int(fields['RssShmem'].split()[0])
                 hwm += int(fields['VmHWM'].split()[0])
-            info = node0_meminfo()
+            info = host_meminfo()
             memory = dict(fc_rss_mib=rss/1024, fc_rss_by_tier_mib={t:kib/1024 for t,kib in tier_rss.items()},fc_anon_mib=anon/1024,fc_shmem_mib=shmem/1024,fc_sum_high_water_mib=hwm/1024,
-                          node0_used_mib=(info['MemTotal']-info['MemFree'])/1024)
+                          host_dram_used_mib=(info['MemTotal']-info['MemFree'])/1024, host_dram_node=host_node())
+            if host_node() == 0:
+                memory['node0_used_mib'] = memory['host_dram_used_mib']
             if self.sparse:
                 memory['guest_local_dram_mib']=sum(fcntl.ioctl(w.fd,0x4518) for _,w in workers if w.fd is not None)/256
             return dict(cpu, memory=memory, fc_processes=len(live), process_event_index=process_event_index, allocated_cpus=len(os.sched_getaffinity(0)), cpu_ids=sorted(os.sched_getaffinity(0)),allocated_core_busy_s=core_seconds(),
@@ -770,6 +897,13 @@ class Host:
         if op == 'action':
             return w.action(args['name'])
         if op == 'serial':
+            workload = getattr(self, 'steady', False) and args['name'] in ('run','exec','execfile','upload')
+            if workload:
+                with self.session_lock:
+                    if self.ending:
+                        raise RuntimeError('session duration elapsed')
+                    w.in_command_rpc = True
+                    w.executing = args['name'] != 'upload'
             urgent = w.fd is not None and self.daemon and self.tuned and args['name'] in ('run','exec','execfile')
             if urgent:
                 rpc(self.control, dict(op='deadline', vm=w.vm, at_ns=time.monotonic_ns()))
@@ -779,7 +913,13 @@ class Host:
                     result = w.serial(args['name'],args.get('command',''),args.get('command_timeout',300))
                     return dict(result=result, cpu_ns=w.scheduled_cpu_ns()-before)
                 return w.serial(args['name'],args.get('command',''),args.get('command_timeout',300))
+            except (RuntimeError, OSError) as err:
+                if workload and self.ending:
+                    raise RuntimeError('session duration elapsed') from err
+                raise
             finally:
+                if workload:
+                    w.in_command_rpc = w.executing = False
                 if urgent:
                     rpc(self.control, dict(op='deadline', vm=w.vm, at_ns=0))
         if op == 'pause':
@@ -800,11 +940,14 @@ class Host:
         if op == 'listen':
             return w.listen_for_packet(args['address'])
         if op == 'send_to_peer':
-            return w.send_to_peer(args['endpoint'])
+            result = w.send_to_peer(args['endpoint'])
+            w.serving = False
+            return result
         if op == 'send':
             with realtime(w.proc.pid):
                 data = w.export_packet()
             w.retire_async()
+            w.serving = False
             return base64.b64encode(data).decode()
         if op in ('receive', 'receive_from_peer'):
             if op == 'receive':
@@ -814,6 +957,7 @@ class Host:
                 result = dict(status=204)
             else:
                 result = w.receive_from_peer()
+            w.serving = True
             if self.tuned:
                 rpc(self.control, dict(op='headroom', vm=w.vm, node=1, pages=2048))
             return result
@@ -832,8 +976,9 @@ class Host:
 def serve():
     # The agent is mostly idle; when it acts it is on the hand-off or command
     # dispatch path, so it must not queue behind the VMs' vCPUs.
-    os.setpriority(os.PRIO_PROCESS,0,-20)
+    os.setpriority(os.PRIO_PROCESS, 0, int(os.environ.get('E2_NICE', '-20')))
     p=argparse.ArgumentParser()
+    p.add_argument('--steady', action='store_true')
     p.add_argument('--separate-daemon', action='store_true')
     add_options(p)
     p.add_argument('--boot-jobs', type=int, default=1)
@@ -857,7 +1002,7 @@ def serve():
     args=p.parse_args()
     if args.warm_pool and args.start != 'restore': p.error('warm pool requires restore')
     if args.boot_jobs < 1 or args.warm_pool < 0: p.error('creation counts must be nonnegative and boot jobs positive')
-    if args.start == 'restore' and (args.memory != 'e2' or not args.sparse):
+    if args.start == 'restore' and (args.memory == 'e2' and not args.sparse):
         p.error('restore requires E2 sparse workers')
     # One host agent keeps a RAM fd and stdin pipe per worker, with temporary
     # serial/inotify/pidfds per active command. The daemon inherits this limit.
@@ -899,7 +1044,7 @@ def serve():
         try:
             print('{"ready":true}',flush=True)
             # One extra worker for control while command readers sleep.
-            with ThreadPoolExecutor(max_workers=args.vms+1) as executor:
+            with ThreadPoolExecutor(max_workers=args.vms+args.boot_jobs+2) as executor:
                 for line in sys.stdin:
                     executor.submit(handle,json.loads(line))
         finally:

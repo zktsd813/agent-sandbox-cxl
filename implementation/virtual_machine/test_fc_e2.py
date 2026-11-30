@@ -32,6 +32,7 @@ class FakeHost:
         self.receipts={}
     def call(self,op,vm=0,role='A',**args):
         if op in ('free','finish'): return 1<<22
+        if op=='template': return dict(image_bytes=4096,node1_pages=0)
         if op=='dram': return 65536
         if op=='reserve': return True
         if op=='boot':
@@ -196,7 +197,7 @@ sys.stdin.read()
                 dict(vm=1,at_s=.03,heavy=True,command='move'),dict(vm=1,at_s=.031,heavy=False,command='next')]))
             replay.fc_experiment(['--stage','two-host','--bundle',tmp,'--out',tmp,'--peer-bundle',tmp,
                                   '--peer-out',tmp,'--vms','4','--idle-seconds','0','--trace',str(trace),'--engine','cpu',
-                                  '--handoff-link','controller'])
+                                  '--receiver','standby','--handoff-link','controller'])
             events=list(map(json.loads,(d/'events.jsonl').read_text().splitlines()))
             self.assertEqual(events[-1]['hops'],1)
             heavy=next(e for e in events if e['event']=='placement' and e['heavy'])
@@ -234,7 +235,7 @@ sys.stdin.read()
                 dict(vm=2,at_s=.07,heavy=True,command='sample')]))
             replay.fc_experiment(['--stage','two-host','--bundle',tmp,'--out',tmp,'--peer-bundle',tmp,
                                   '--peer-out',tmp,'--vms','4','--idle-seconds','0','--trace',str(trace),'--engine','cpu',
-                                  '--handoff-link','controller'])
+                                  '--receiver','standby','--handoff-link','controller'])
             rows=[json.loads(s) for s in (d/'events.jsonl').read_text().splitlines()]
             probe=next(e for e in rows if e['event']=='placement' and e['vm']==2)
             self.assertEqual(probe['active'],{'A':1,'B':0})

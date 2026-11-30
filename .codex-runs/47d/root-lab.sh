@@ -20,7 +20,7 @@ locks=/home/ijkim/agent-sandbox-cxl-latest/.codex-runs
 exec 9<"$locks/lab.lock"; flock -x 9
 exec 8<"$locks/quiet.lock"; flock -x 8
 N=(python3 -B "$bundle/e2_cpus.py")
-peer_bind=(env "E2_CPUS=${E2_CPUS:-}" python3 -B "$remote_bundle/e2_cpus.py")
+peer_bind=(env "E2_HOST_NODE=${E2_HOST_NODE:-0}" "E2_CPUS=${E2_CPUS:-}" python3 -B "$remote_bundle/e2_cpus.py")
 peer_shell() {
     local cmd
     printf -v cmd '%q ' sudo -n "${peer_bind[@]}" bash -se -- "$@"
@@ -66,6 +66,16 @@ if [[ $stage != guest && $stage != merge ]]; then
     peer_locked=1
     peer_lock_input=${PEER_LOCK[1]}
     peer_lock_pid=$PEER_LOCK_PID
+fi
+
+# Both experiment locks are held before evicting the previous run's file cache.
+if [[ ${E2_DROP_CACHES:-0} == 1 && $stage == two-host ]]; then
+    sync
+    echo 1 > /proc/sys/vm/drop_caches
+    peer_shell <<'CACHE'
+sync
+echo 1 > /proc/sys/vm/drop_caches
+CACHE
 fi
 
 lane_geometry() {

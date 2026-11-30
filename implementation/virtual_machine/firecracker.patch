@@ -4209,7 +4209,7 @@
 +pub(crate) fn file() -> io::Result<&'static File> {
 +    static FILE: OnceLock<File> = OnceLock::new();
 +    if let Some(f) = FILE.get() { return Ok(f); }
-+    let fd: i32 = env("FC_E2_RAM_FD")?.parse().map_err(invalid)?;
++    let fd: i32 = env(if enabled() { "FC_E2_RAM_FD" } else { "FC_DRAM_RAM_FD" })?.parse().map_err(invalid)?;
 +    if fd < 3 { return Err(invalid("E2 RAM descriptor")); }
 +    // The runner passes this open file description through exec. Reopening a
 +    // procfs path could lose the fault mapper's per-file operations.
@@ -4410,7 +4410,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/e2_clone.rs
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,220 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! E2 pre-mount templates. Memory records contain a dense offset and one nonzero page.
 +use std::fs::{self, File};
@@ -4473,14 +4473,16 @@
 +}
 +
 +pub(crate) fn save(vmm: &mut Vmm) -> io::Result<()> {
-+    if vmm.instance_info.state != VmState::Paused || !crate::e2::enabled() {
-+        return Err(invalid("template save requires a paused E2 guest"));
++    if vmm.instance_info.state != VmState::Paused || !template() {
++        return Err(invalid("template save requires a paused template guest"));
 +    }
 +    let root = std::env::var("FC_E2_TEMPLATE_OUT").map_err(invalid)?;
 +    let root = Path::new(&root);
-+    crate::e2::registration(false)?;
-+    if let crate::device_manager::VirtioDevices::Mmio(mmio) = &vmm.device_manager.virtio_devices {
-+        mmio.e2_transport_reset().map_err(invalid)?;
++    if crate::e2::enabled() {
++        crate::e2::registration(false)?;
++        if let crate::device_manager::VirtioDevices::Mmio(mmio) = &vmm.device_manager.virtio_devices {
++            mmio.e2_transport_reset().map_err(invalid)?;
++        }
 +    }
 +    let info = VmInfo::from(&*vmm);
 +    let state = vmm.save_state(&info).map_err(invalid)?;
@@ -4489,7 +4491,7 @@
 +    let mut output = BufWriter::new(File::create(root.join("memory.bin"))?);
 +    let ram = crate::e2::file()?;
 +    let total = ram.metadata()?.len();
-+    let n0 = crate::ept_adopt::number("FC_GUEST_NODE0_BYTES")?;
++    let n0 = if crate::e2::enabled() { crate::ept_adopt::number("FC_GUEST_NODE0_BYTES")? } else { total };
 +    // Allocated memfd extents include both vCPU and daemon writes. Holes stay
 +    // absent while the snapshot writer omits zero pages inside those extents.
 +    let counts = write_memory_image(ram, &mut output, n0, crate::e2::movable())?;
@@ -4559,7 +4561,7 @@
 +        }
 +    }
 +    // A second decode supplies the semantic state to the resident worker restore path.
-+    let semantic = if standby() { None } else {
++    let semantic = if standby() || !crate::e2::enabled() { None } else {
 +        Some(bitcode::deserialize(&bitcode::serialize(&state).map_err(invalid)?).map_err(invalid)?)
 +    };
 +    let vmm = crate::builder::finish_snapshot_machine(
@@ -4571,7 +4573,7 @@
 +        worker.prepare_worker().map_err(invalid)?;
 +        worker.restore_worker_state(semantic).map_err(invalid)?;
 +        worker.device_manager.acpi_devices.do_post_restore_vmgenid().map_err(invalid)?;
-+    } else {
++    } else if standby() {
 +        // No KVM_RUN and no RAM image. The regular first import installs the actual
 +        // owner's CPU/device state, page table and slot table into this prepared worker.
 +        worker.ept_prepare(events)?;
@@ -8317,7 +8319,20 @@ deleted file mode 100644
  /// Creates a GuestMemoryMmap with `size` in MiB backed by a memfd.
  pub fn memfd_backed(
      regions: &[(GuestAddress, usize)],
-@@ -944,12 +1023,63 @@
+@@ -933,7 +1012,11 @@
+         .iter()
+         .try_fold(0u64, |acc, &(_, size)| acc.checked_add(size as u64))
+         .ok_or(MemoryError::OffsetTooLarge)?;
+-    let memfd_file = create_memfd(size, huge_pages.into())?.into_file();
++    let memfd_file = if std::env::var_os("FC_DRAM_RAM_FD").is_some() {
++        crate::e2::file().and_then(File::try_clone).map_err(MemoryError::FileMetadata)?
++    } else {
++        create_memfd(size, huge_pages.into())?.into_file()
++    };
+ 
+     create(
+         regions.iter().copied(),
+@@ -944,12 +1027,63 @@
      )
  }
  
@@ -8381,7 +8396,7 @@ deleted file mode 100644
      create(
          regions,
          libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | huge_pages.mmap_flags(),
-@@ -1286,6 +1416,44 @@
+@@ -1286,6 +1420,44 @@
      use crate::utils::mib_to_bytes;
      use crate::vstate::memory::test_utils::into_region_ext;
  
@@ -8426,7 +8441,7 @@ deleted file mode 100644
      #[test]
      fn test_anonymous() {
          for dirty_page_tracking in [true, false] {
-@@ -1428,7 +1596,7 @@
+@@ -1428,7 +1600,7 @@
  
          // Test with Snapshot wrapper
          let snapshot_data = bitcode::serialize(&Snapshot::new(original_state.clone())).unwrap();
@@ -8435,7 +8450,7 @@ deleted file mode 100644
          assert_eq!(original_state, restored_snapshot.data);
      }
  
-@@ -2308,6 +2476,44 @@
+@@ -2308,6 +2480,44 @@
          ));
      }
  
