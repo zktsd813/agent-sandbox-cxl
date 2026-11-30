@@ -164,9 +164,12 @@ def vmstat(ev):
     tot = defaultdict(int)
     for k in last:
         a, b = first[k]["data"]["vmstat"], last[k]["data"]["vmstat"]
-        for x in ("pgpromote_success", "pgdemote_kswapd", "workingset_refault_file"):
+        for x in ("pgpromote_success", "pgdemote_kswapd", "workingset_refault_file", "numa_miss", "pgpromote_candidate",
+                  "numa_hint_faults", "allocstall_normal", "allocstall_movable", "pgdemote_direct"):
             tot[x] += b.get(x, 0) - a.get(x, 0)
-    return {k: v * 4 / 1024 / 1024 for k, v in tot.items()}
+    # page counts to GiB; hint faults and allocation stalls stay counts
+    return {k: (v if k in ("numa_hint_faults", "allocstall_normal", "allocstall_movable") else v * 4 / 1024 / 1024)
+            for k, v in tot.items()}
 
 
 def main():
@@ -209,10 +212,23 @@ def main():
               f"demoted {c['demoted_gib']:6.2f} GiB  returned {c['returned_gib']:7.2f} GiB  "
               f"VM cores busy {c['fc_cpu_s']:8.1f}  commands {c['n_cmds']} (guest CPU {c['cmd_cpu_s']:.1f})  daemon CPU {c['daemon_cpu_s']:6.1f} core-s  cold share {c['cold_share']}  "
               f"reported {c['report_gib']:6.2f} GiB in {c['report_calls']} calls, guest {c['report_s']:6.2f} s, host {c['report_host_s']:6.2f} s, failed {c['report_bad']}")
-    print("\n## guest page moves (GiB): promoted / kswapd demoted / file refault")
+    print("\n## guest page moves (GiB): promoted / promotion candidates / kswapd demoted / direct demoted / file refault")
     for label, p, ev, mem, peak in data:
         v = vmstat(ev)
-        print(f"  {label:14} {v.get('pgpromote_success', 0):7.2f} {v.get('pgdemote_kswapd', 0):7.2f} {v.get('workingset_refault_file', 0):7.2f}")
+        print(f"  {label:14} {v.get('pgpromote_success', 0):7.2f} {v.get('pgpromote_candidate', 0):7.2f} {v.get('pgdemote_kswapd', 0):7.2f} "
+              f"{v.get('pgdemote_direct', 0):7.2f} {v.get('workingset_refault_file', 0):7.2f}")
+    print("\n## new allocations that missed node 0 (GiB, guest numa_miss) / hint faults / allocation stalls")
+    for label, p, ev, mem, peak in data:
+        v = vmstat(ev)
+        print(f"  {label:14} {v.get('numa_miss', 0):7.2f} {v.get('numa_hint_faults', 0):9.0f} {v.get('allocstall_normal', 0) + v.get('allocstall_movable', 0):7.0f}")
+    print("\n## node-0 pages not accessed since the previous count, at 2 s into a wait (count runs): share / mean GiB per counted VM / counts")
+    for label, p, ev, mem, peak in data:
+        idle = [e.get("idle") or {} for e in ev if e["event"] == "boundary" and e.get("action") == "count"]
+        idle = [x for x in idle if int(x.get("scanned", 0))]
+        if idle:
+            sc = sum(int(x["scanned"]) for x in idle)
+            il = sum(int(x["idle"]) for x in idle)
+            print(f"  {label:14} {il / sc:6.3f} {il / len(idle) * 4 / 1024 / 1024:7.3f} {len(idle)}")
 
 
 if __name__ == "__main__":
