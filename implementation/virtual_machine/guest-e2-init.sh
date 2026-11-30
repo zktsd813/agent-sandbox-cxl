@@ -191,6 +191,15 @@ return_node0() {
     pages_returned=$((returned > previous_returned ? returned - previous_returned : 0))
     return_wait_ns=$((now - began))
 }
+report_on() {
+    [ -w "$b/reporting" ] || boundary_error 'missing pv_balloon reporting'
+    [ "$(cat "$b/reporting")" = 1 ] || echo 1 > "$b/reporting"
+}
+report_row() {
+    [ -r "$b/report_stats" ] || return 0
+    set -- $(cat "$b/report_stats")
+    printf ' report_calls=%s report_pages=%s report_ns=%s report_host_ns=%s report_rejects=%s report_retries=%s report_errors=%s' "$@"
+}
 deflate_node0() {
     [ "$n0_target" -gt 0 ] || return 0
     began=$(clock_ns)
@@ -237,13 +246,14 @@ demote() {
     pages_returned=0 return_wait_ns=0
     case "$do_return" in
         1) return_node0 ;;
+        2) report_on ;;
         0) ;;
         *) boundary_error "invalid return flag $do_return" ;;
     esac
     balloon_state
     delta=$(balloon_delta "$before" "$balloon_row")
     wall_ns=$(($(clock_ns) - began_boundary))
-    echo "E2_BOUNDARY $seq guest_wall_ns=$wall_ns pages_returned=$pages_returned return_wait_ns=$return_wait_ns node0_held_pages=$held $timing$delta"
+    echo "E2_BOUNDARY $seq guest_wall_ns=$wall_ns pages_returned=$pages_returned return_wait_ns=$return_wait_ns node0_held_pages=$held $timing$delta$(report_row)"
 }
 while read -r seq op payload; do
     rc=0

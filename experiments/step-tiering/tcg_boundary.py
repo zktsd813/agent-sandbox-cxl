@@ -61,7 +61,7 @@ def run(out, bundle, kernel, policy):
         worker.wait('E2_READY ', 120)
         rows = [dict(vm=0, command='test -r /proc/meminfo', gap_s=gap, heavy=False, index=i)
                 for i, gap in enumerate((0, .85, .05, 1.1))]
-        profiles = [dict(n0=256, n1=512, mib=768, kind='coding', tier='pool', start_s=0)]
+        profiles = [dict(n0=256, n1=512, mib=768, kind='coding', tier='pool', start_s=0, cwd='/', argv=['sh', '-c'])]
         a = SimpleNamespace(commands=rows, profiles=profiles, memory='e2', mixed=False, tiering='kernel',
                             boundary=policy, boundary_t=.1, boundary_t2=.4, policy='static', vms=1,
                             swe=True, command_timeout=10, allow_diverged=False, heavy_cpu_s=1)
@@ -86,13 +86,25 @@ def run(out, bundle, kernel, policy):
         boundaries = [e for e in events if e['event'] == 'boundary']
         commands = [e for e in events if e['event'] == 'command']
         assert len(commands) == 4
-        assert sum(e['pages_returned'] for e in boundaries) > 0, boundaries
-        assert len([e for e in boundaries if e['cause'] == 'wait-T']) == 2, boundaries
-        assert all(e['wait_so_far_s'] >= a.boundary_t for e in boundaries)
-        assert sum(e.get('deflate_pages', 0) for e in commands) > 0, commands
+        report = policy.endswith('-report')
+        if report:
+            # Page reporting runs 2 s after it is enabled; read its counters after that.
+            time.sleep(4)
+            last = worker.serial('demote', 'none 2', 30)['boundary']
+            assert last['report_pages'] > 0 and last['report_errors'] == 0, last
+            assert sum(e['pages_returned'] for e in boundaries) == 0, boundaries
+            assert sum(e.get('deflate_pages', 0) for e in commands) == 0, commands
+        else:
+            last = {}
+            assert sum(e['pages_returned'] for e in boundaries) > 0, boundaries
+            assert sum(e.get('deflate_pages', 0) for e in commands) > 0, commands
+        if not policy.startswith('step'):
+            assert len([e for e in boundaries if e['cause'] == 'wait-T']) == 2, boundaries
+            assert all(e['wait_so_far_s'] >= a.boundary_t for e in boundaries)
         stats = rpc(ctl, dict(op='stats', vm='vm-0'))['stats']
         assert stats['discard_bytes'] > 0 and stats['errors'] == 0, stats
-        print(json.dumps(dict(pages_returned=[e['pages_returned'] for e in boundaries],
+        print(json.dumps(dict(report={k: v for k, v in last.items() if k.startswith('report_')},
+                              pages_returned=[e['pages_returned'] for e in boundaries],
                               causes=[e['cause'] for e in boundaries],
                               pages_demoted=[e['pages_demoted'] for e in boundaries],
                               pages_kept=[e['pages_kept'] for e in boundaries],
@@ -105,6 +117,7 @@ if __name__ == '__main__':
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--kernel', type=Path, required=True)
     parser.add_argument('--bundle', type=Path, default=STEP/'bundle')
-    parser.add_argument('--policy', choices=('kernel-return', 'idle-return'), default='kernel-return')
+    parser.add_argument('--policy', choices=('kernel-return', 'idle-return', 'kernel-report', 'idle-report', 'step-report'),
+                        default='kernel-return')
     args = parser.parse_args()
     run(args.out, args.bundle, args.kernel, args.policy)

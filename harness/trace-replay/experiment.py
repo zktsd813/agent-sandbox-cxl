@@ -1470,7 +1470,8 @@ def fc_options(argv):
     p.add_argument('--dst-busy-frac',type=float,default=0.8,help='adaptive: destination busy cores + the VM vCPUs must stay below this share of cores')
     p.add_argument('--move-cooldown-s',type=float,default=60.0,help='adaptive: do not move the same VM again within this many seconds')
     p.add_argument('--tiering', choices=('step','kernel'), help='Legacy spelling for --boundary step or kernel')
-    p.add_argument('--boundary', choices=('kernel','kernel-count','kernel-return','step','step-return','idle-return'),
+    p.add_argument('--boundary', choices=('kernel','kernel-count','kernel-return','kernel-report','step','step-return','step-report',
+                                                 'idle-return','idle-report'),
                    help='Pool VM policy at command end and during waits (default step)')
     p.add_argument('--boundary-t', type=float, default=2, metavar='SECONDS')
     p.add_argument('--boundary-t2', type=float, default=30, metavar='SECONDS', help='Idle-return full demotion timer; inf disables it')
@@ -1482,10 +1483,10 @@ def fc_options(argv):
     if a.tiering and a.boundary and a.tiering != a.boundary:
         p.error('--tiering and --boundary specify different policies')
     a.boundary = a.boundary or a.tiering or 'step'
-    a.tiering = a.tiering or ('step' if a.boundary in ('step', 'step-return') else 'kernel')
+    a.tiering = a.tiering or ('step' if a.boundary in ('step', 'step-return', 'step-report') else 'kernel')
     if not math.isfinite(a.boundary_t) or a.boundary_t < 0 or not a.boundary_t2 >= a.boundary_t:
         p.error('boundary timers require 0 <= T <= T2 and finite T')
-    if a.boundary.endswith('-return') and a.guest_balloon == 'off':
+    if a.boundary.endswith(('-return', '-report')) and a.guest_balloon == 'off':
         p.error('return policies require --guest-balloon on')
     if a.templates is None:
         a.templates = fc_start.start_module().DEFAULT_TEMPLATES
@@ -1702,15 +1703,18 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
     def boundaries(vm, ended, due, wait, tail=False):
         if fc_tier(a.profiles[vm], a.memory) != 'pool':
             return
-        if boundary in ('step','step-return') and not tail:
-            ops = [(0, 'command-end', 'all', boundary == 'step-return')]
-        elif boundary == 'kernel-return':
-            ops = [(a.boundary_t, 'wait-T', 'none', True)]
+        # return mode sent to the guest: 0 keep, 1 balloon return of all free node-0 pages,
+        # 2 free page reporting (only blocks not reported since their last allocation)
+        give = 2 if boundary.endswith('-report') else int(boundary.endswith('-return'))
+        if boundary in ('step','step-return','step-report') and not tail:
+            ops = [(0, 'command-end', 'all', give)]
+        elif boundary in ('kernel-return', 'kernel-report'):
+            ops = [(a.boundary_t, 'wait-T', 'none', give)]
         elif boundary == 'kernel-count':  # traditional tiering; only count node-0 pages unused since the last count
             ops = [(a.boundary_t, 'wait-T', 'count', False)]
-        elif boundary == 'idle-return':
-            ops = [(a.boundary_t, 'wait-T', 'idle', True),
-                   (a.boundary_t2, 'wait-T2', 'all', True)]
+        elif boundary in ('idle-return', 'idle-report'):
+            ops = [(a.boundary_t, 'wait-T', 'idle', give),
+                   (a.boundary_t2, 'wait-T2', 'all', give)]
         else:
             return
         for delay, cause, action, give_back in ops:
