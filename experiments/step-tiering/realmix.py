@@ -3,6 +3,9 @@
 pool: node 0 = 78% of the material's heavy-second RSS median (63 fixed78 shapes), rest on CXL.
 dram: node 0 = whole guest, 128 MiB CXL node (DRAM baseline on the same path).
 cxlN (--node0-mib N): node 0 = N MiB for every VM, the rest on CXL (near all-CXL pool VM).
+wssP (--wss FILE --wss-frac P): node 0 = 256 MiB (guest kernel, measured 207-241 MiB) + P x the VM's working
+set from wss.py (VMs on the same trace list share the largest), rounded up to 64 MiB; node0_per_vm lets VMs of
+one kind differ.
 Materials only supply a spread of VM characteristics; results are analysed per section.
 """
 import argparse
@@ -42,6 +45,8 @@ def main():
     p.add_argument('fixed78', type=Path)
     p.add_argument('out', type=Path)
     p.add_argument('--vcpus', type=int, help='set every VM to this many vCPUs [assumption]')
+    p.add_argument('--wss', type=Path, help='wss.py output of a DRAM-only run (per-VM working set)')
+    p.add_argument('--wss-frac', type=float, action='append', default=[], help='e.g. 0.3 and 0.7')
     p.add_argument('--node0-mib', type=int, action='append', default=[],
                    help='also write realmix-cxlN.json with node 0 = N MiB for every VM')
     a = p.parse_args()
@@ -52,7 +57,16 @@ def main():
     counts = {}
     for old in keep:
         counts[src['vms'][old]['kind']] = counts.get(src['vms'][old]['kind'], 0) + 1
-    for name in ('pool', 'dram', *(f'cxl{n}' for n in a.node0_mib)):
+    wss = {r['vm']: r['wss_mib'] for r in json.loads(a.wss.read_text())['vms']} if a.wss else {}
+    # VMs replaying the same trace list (e.g. RL siblings) share their largest working set: one shape, one template
+    same = {}
+    for new, old in enumerate(keep):
+        same.setdefault(tuple(src['vms'][old].get('traces') or [new]), []).append(new)
+    for group in same.values():
+        if all(v in wss for v in group):
+            top = max(wss[v] for v in group)
+            wss.update({v: top for v in group})
+    for name in ('pool', 'dram', *(f'cxl{n}' for n in a.node0_mib), *(f'wss{round(f * 100)}' for f in a.wss_frac)):
         profiles = []
         for new, old in enumerate(keep):
             vm = dict(src['vms'][old], session_pool=f'realmix-{new}')
@@ -64,14 +78,20 @@ def main():
             elif name.startswith('cxl'):
                 n0 = int(name[3:])
                 vm.update(n0=n0, n1=vm['mib'] - n0, node0_mean_mib=min(n0, vm['expected_mib']))
+            elif name.startswith('wss'):
+                n0 = -(-int(256 + int(name[3:]) / 100 * wss[new]) // 64) * 64
+                vm.update(n0=n0, n1=vm['mib'] - n0, node0_mean_mib=n0)
             profiles.append(vm)
         caps = {k: v for k, v in src['admission']['node0_cap_mib'].items() if k in counts}
         if name == 'dram':
             caps = {k: 16384 for k in caps}
         elif name.startswith('cxl'):
             caps = {k: int(name[3:]) for k in caps}
+        elif name.startswith('wss'):
+            caps = {k: max(v['n0'] for v in profiles if v['kind'] == k) for k in caps}
         _, used = fc_metadata_layout(profiles)
         plan = dict(src['admission'], pool_select=('fixed:0.78' if name == 'pool' else 'fixed:1.00'),
+                    **({'node0_per_vm': True} if name.startswith('wss') else {}),
                     node0_cap_mib=caps, counts=counts, pool_counts=counts,
                     data_mib=DATA_MIB, pool_mib=DATA_MIB + 2048*len(used),
                     initial_pool_mib=dict(A=DATA_MIB//2, B=DATA_MIB//2),
