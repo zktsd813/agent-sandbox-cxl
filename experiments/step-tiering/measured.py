@@ -5,6 +5,7 @@ usage: measured.py DRAM_RUN LABEL=RUN [LABEL=RUN ...]
 RUN is a run directory (or its parent with one run inside). Steady window = steady_start + 10 s .. session_cutoff.
 Tables:
   host DRAM held by all VMs (GiB, time mean and max), and relative to the first labelled run
+  host DRAM if node 0 were never returned (each VM life keeps its highest host DRAM; a lower bound)
   host DRAM held by working / waiting VMs (waiting split by wait so far <2 s, 2-10 s, >=10 s)
   CXL share of working VMs' memory (host view)
   heavy-command time ratio vs the DRAM run (commands >= 1 s there; plain sum and DRAM-CPU-weighted)
@@ -12,6 +13,7 @@ Tables:
   boundary cost: guest wall core-s, pages demoted / returned, daemon and Firecracker CPU
   cold share (kernel-count runs): node-0 pages idle since the previous count / pages scanned
   guest promotions (pgpromote_success) and demotions (pgdemote_kswapd)
+  guest node 0 per VM: kernel / anon / page cache
 """
 import json
 import sys
@@ -55,8 +57,15 @@ def memory(ev):
     acc = defaultdict(float)
     n = 0
     peak = 0.0
+    hwm = {}  # highest host DRAM of each VM life so far (what a VMM that never returns node 0 would hold)
     for e in ev:
-        if e["event"] != "resource" or not t0 <= e["s"] <= cut:
+        if e["event"] != "resource":
+            continue
+        for h, row in e["hosts"].items():
+            for name, r in (row.get("vms") or {}).items():
+                k = (h, name, r.get("pid"))
+                hwm[k] = max(hwm.get(k, 0.0), r.get("dram_mib", 0) / GIB)
+        if not t0 <= e["s"] <= cut:
             continue
         n += 1
         tot = 0.0
@@ -64,6 +73,7 @@ def memory(ev):
             for name, r in (row.get("vms") or {}).items():
                 vm = int(str(name).removeprefix("vm-"))
                 d, c = r.get("dram_mib", 0) / GIB, r.get("cxl_mib", 0) / GIB
+                acc["never_returned"] += hwm[(h, name, r.get("pid"))]
                 tot += d
                 if r.get("executing"):
                     k = "work"
@@ -153,6 +163,24 @@ def costs(ev):
                 cold_share=(idle_p / scanned if scanned else None), fc_cpu_s=fc, daemon_cpu_s=daemon)
 
 
+def node0_split(ev):
+    """Guest view of node 0 per VM (MiB, mean over guest_mem samples in the steady window): kernel / anon / page cache."""
+    t0, cut = window(ev)
+    acc, n = defaultdict(float), 0
+    for e in ev:
+        if e["event"] != "guest_mem" or not t0 <= e["s"] <= cut:
+            continue
+        z = e["data"]["nodes_kib"].get("0")
+        if not z:
+            continue
+        a, f = z.get("AnonPages", 0), z.get("FilePages", 0)
+        acc["kernel"] += z.get("MemUsed", 0) - a - f
+        acc["anon"] += a
+        acc["file"] += f
+        n += 1
+    return {k: v / n / 1024 for k, v in acc.items()} if n else {}
+
+
 def vmstat(ev):
     first, last = {}, {}
     for e in ev:
@@ -188,6 +216,9 @@ def main():
     print("\n## host DRAM held by all VMs (GiB): time mean / max / mean relative to", data[1][0] if len(data) > 1 else "DRAM")
     for label, p, ev, mem, peak in data:
         print(f"  {label:14} {mem['total']:7.2f} {peak:7.2f} {mem['total'] / ref:6.2f}")
+    print("\n## host DRAM if node 0 were never returned (GiB, time mean of each VM life's highest host DRAM so far; a lower bound)")
+    for label, p, ev, mem, peak in data:
+        print(f"  {label:14} {mem.get('never_returned', 0):7.2f}")
     print("\n## host DRAM held by working / waiting VMs (GiB, time mean); VM count in brackets")
     for label, p, ev, mem, peak in data:
         cells = [f"{k}: {mem.get(k + '_dram', 0):6.2f} ({mem.get(k + '_n', 0):4.1f})" for k in ("work", "wait<2", "wait2-10", "wait>=10")]
@@ -221,6 +252,11 @@ def main():
     for label, p, ev, mem, peak in data:
         v = vmstat(ev)
         print(f"  {label:14} {v.get('numa_miss', 0):7.2f} {v.get('numa_hint_faults', 0):9.0f} {v.get('allocstall_normal', 0) + v.get('allocstall_movable', 0):7.0f}")
+    print("\n## guest node 0 per VM (MiB, time mean): kernel (used - anon - page cache) / anon / page cache")
+    for label, p, ev, mem, peak in data:
+        z = node0_split(ev)
+        if z:
+            print(f"  {label:14} {z['kernel']:6.0f} {z['anon']:6.0f} {z['file']:6.0f}")
     print("\n## node-0 pages not accessed since the previous count, at 2 s into a wait (count runs): share / mean GiB per counted VM / counts")
     for label, p, ev, mem, peak in data:
         idle = [e.get("idle") or {} for e in ev if e["event"] == "boundary" and e.get("action") == "count"]
