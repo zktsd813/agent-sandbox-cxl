@@ -2098,6 +2098,8 @@ def fc_experiment(argv):
                 argv.extend(['--guest-memlog', a.guest_memlog])
             if a.guest_hmat == 'on':
                 argv.extend(['--guest-hmat', 'on'])
+            if a.guest_balloon == 'off':
+                argv.extend(['--guest-balloon', 'off'])
             if a.sessions == 'steady':
                 argv.append('--steady')
             if hops and len(physical)==2:
@@ -2367,7 +2369,7 @@ def fc_experiment(argv):
             else:
                 final_free[p] = final
         report=dict(sessions=a.sessions,duration=a.duration,receiver=a.receiver,
-                    guest_memlog=a.guest_memlog,guest_hmat=a.guest_hmat,handoffs=transfers,fc_process_events=process_events,start=a.start,tiering=a.tiering,warm_pool=a.warm_pool,boot_jobs=a.boot_jobs,create_at_arrival=a.create_at_arrival,bundle_plan=a.bundle_plan,memory=a.memory,admitted_vms=a.admitted,skipped_vms=a.skipped,dram_budget_gib=a.dram_budget_gib,
+                    guest_memlog=a.guest_memlog,guest_hmat=a.guest_hmat,guest_balloon=a.guest_balloon,handoffs=transfers,fc_process_events=process_events,start=a.start,tiering=a.tiering,warm_pool=a.warm_pool,boot_jobs=a.boot_jobs,create_at_arrival=a.create_at_arrival,bundle_plan=a.bundle_plan,memory=a.memory,admitted_vms=a.admitted,skipped_vms=a.skipped,dram_budget_gib=a.dram_budget_gib,
                     dram_overcommit=a.dram_overcommit, pool_overcommit=a.pool_overcommit,
                     method=a.method,stage=a.stage,generation=generation,owners=owner,profiles=a.profiles,admission=a.limits,before=before,after=after,
                     core_seconds=cpu,replay_wall_s=replay_wall_s,pv=counters,engine=a.engine if a.memory=='e2' else None,engine_copy_bytes=engine_bytes,

@@ -43,6 +43,8 @@ def add_options(parser):
                         help='sample guest memory every SECONDS (0 disables sampling)')
     parser.add_argument('--guest-hmat', choices=('on', 'off'), default='off',
                         help='describe the pool guest CXL node as a lower memory tier')
+    parser.add_argument('--guest-balloon', choices=('on', 'off'), default='on',
+                        help='off keeps free guest pages instead of returning them to the host')
     parser.add_argument('--receiver', default='lazy', type=receiver_mode)
     parser.add_argument('--start', choices=('boot', 'restore'), default='boot')
     parser.add_argument('--templates', type=Path, default=DEFAULT_TEMPLATES)
@@ -64,6 +66,8 @@ def boot_args(worker, template=False):
         args += ' movable_node'
     if getattr(h, 'guest_memlog', 0):
         args += f' e2_memlog={h.guest_memlog}'
+    if getattr(h, 'guest_balloon', 'on') == 'off':
+        args += ' e2_balloon=0'
     if template: args += ' e2_template=1'
     return args
 

@@ -93,7 +93,7 @@ else
     echo guest > "$b/mode_node1"
     echo 0 > "$b/target_node0"
     echo -1 > "$b/node0_after_demote_floor"
-    echo 1 > "$b/enabled"
+    if grep -qw e2_balloon=0 /proc/cmdline; then echo 0 > "$b/enabled"; else echo 1 > "$b/enabled"; fi
     test "$(cat /sys/devices/system/node/online)" = 0-1
     test -z "$(cat /sys/devices/system/node/node1/cpulist)"
     test "$(cat /sys/devices/system/node/node0/cpulist)" = "$(cat /sys/devices/system/cpu/online)"
