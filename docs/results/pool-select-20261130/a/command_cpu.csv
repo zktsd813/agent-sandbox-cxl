@@ -1,0 +1,71 @@
+source,material,command_class,commands,cpu_core_s,cpu_share
+code-v4,rl,build/compile,138,1680.94589,0.175410451
+code-v4,rl,edit,348,34.9378144,0.00364583883
+code-v4,rl,git,1742,62.7546296,0.00654858552
+code-v4,rl,other,1534,1880.32668,0.196216281
+code-v4,rl,package install,25,72.5741795,0.00757327744
+code-v4,rl,python script,345,341.251861,0.0356103926
+code-v4,rl,search/read,5376,61.5826995,0.006426292
+code-v4,rl,test runner,961,5448.55519,0.568568881
+code-v4-chain,coding,build/compile,645,4994.97382,0.187684014
+code-v4-chain,coding,edit,1402,46.0018516,0.00172849998
+code-v4-chain,coding,git,4565,32.6999498,0.00122868669
+code-v4-chain,coding,other,4219,1536.56321,0.0577357081
+code-v4-chain,coding,package install,15,49.8152654,0.00187178738
+code-v4-chain,coding,python script,1063,592.187423,0.0222511902
+code-v4-chain,coding,search/read,15805,229.296016,0.00861570015
+code-v4-chain,coding,test runner,2421,19132.2039,0.718884414
+code-v4-rl,rl,build/compile,24,369.133489,0.0652312435
+code-v4-rl,rl,edit,96,0.115672442,2.04409989e-05
+code-v4-rl,rl,git,412,31.6132282,0.00558651612
+code-v4-rl,rl,other,144,64.756606,0.0114434319
+code-v4-rl,rl,python script,168,0.31204934,5.51436461e-05
+code-v4-rl,rl,search/read,1888,8.41695589,0.00148739823
+code-v4-rl,rl,test runner,376,5184.49689,0.916175826
+pricecard-dram,coding,build/compile,9,138.008548,0.257475379
+pricecard-dram,coding,edit,15,0.182296101,0.000340100365
+pricecard-dram,coding,git,35,1.3952788,0.00260309917
+pricecard-dram,coding,other,7,0.054293165,0.000101291937
+pricecard-dram,coding,python script,14,92.5657315,0.172695077
+pricecard-dram,coding,search/read,128,3.12556969,0.00583121299
+pricecard-dram,coding,test runner,27,300.67506,0.56095384
+pricecard-dram,rl,build/compile,16,7.70309796,0.8113818
+pricecard-dram,rl,other,8,0.048829961,0.00514335166
+pricecard-dram,rl,package install,8,0.881016998,0.0927991779
+pricecard-dram,rl,python script,8,0.221087946,0.0232876093
+pricecard-dram,rl,search/read,72,0.639768895,0.0673880613
+pricecard-dram,tb,edit,69,1.19096811,0.0649781647
+pricecard-dram,tb,other,38,0.343676552,0.018750688
+pricecard-dram,tb,python script,133,16.2126383,0.884547176
+pricecard-dram,tb,search/read,97,0.581460526,0.0317239709
+pricecard-pool,coding,build/compile,9,138.955613,0.264918353
+pricecard-pool,coding,edit,15,0.238582202,0.000454856069
+pricecard-pool,coding,git,35,1.51241803,0.00288341926
+pricecard-pool,coding,other,7,0.078152979,0.00014899836
+pricecard-pool,coding,python script,14,63.4151284,0.120900703
+pricecard-pool,coding,search/read,128,3.71520398,0.00708302239
+pricecard-pool,coding,test runner,27,316.607313,0.603610648
+pricecard-pool,rl,build/compile,16,8.00998492,0.764048618
+pricecard-pool,rl,other,8,0.06029684,0.00575153608
+pricecard-pool,rl,package install,8,0.967248927,0.0922629959
+pricecard-pool,rl,python script,8,0.274398078,0.0261740159
+pricecard-pool,rl,search/read,72,1.17167755,0.111762834
+pricecard-pool,tb,edit,64,3.18600213,0.157416866
+pricecard-pool,tb,other,38,0.438538701,0.0216677156
+pricecard-pool,tb,python script,119,15.4467752,0.763208195
+pricecard-pool,tb,search/read,92,1.16795196,0.0577072234
+tb2-1125,tb,build/compile,168,707.36,0.0463406261
+tb2-1125,tb,edit,937,278.3,0.0182320123
+tb2-1125,tb,git,125,14.17,0.000928306198
+tb2-1125,tb,other,1487,4900.86,0.321065541
+tb2-1125,tb,package install,210,1015.9,0.0665537238
+tb2-1125,tb,python script,953,7215.85,0.472725355
+tb2-1125,tb,search/read,2066,1087.78,0.0712627323
+tb2-1125,tb,test runner,18,44.14,0.00289170329
+tb2-1128-native,tb,build/compile,26,5.28,0.00235169407
+tb2-1128-native,tb,edit,86,1.09,0.000485482298
+tb2-1128-native,tb,git,24,0.14,6.23555245e-05
+tb2-1128-native,tb,other,112,37.23,0.0165821155
+tb2-1128-native,tb,package install,39,114.33,0.0509221937
+tb2-1128-native,tb,python script,181,2085.56,0.92890134
+tb2-1128-native,tb,search/read,237,1.56,0.000694818701
