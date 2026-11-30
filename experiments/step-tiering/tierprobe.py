@@ -266,7 +266,8 @@ def file_phase(name, files, access, seconds=20):
     elif access == 'procs':
         code = ('import mmap,sys,time\n'
                 't=time.monotonic()\n'
-                'ms=[mmap.mmap(open(p,"rb").fileno(),0,access=mmap.ACCESS_COPY) for p in sys.argv[1:]]\n'
+                'fs=[open(p,"rb") for p in sys.argv[1:]]\n'
+                'ms=[mmap.mmap(f.fileno(),0,access=mmap.ACCESS_COPY) for f in fs]\n'
                 'while time.monotonic()-t<0.5:\n'
                 '    for m in ms:\n'
                 '        for i in range(0,len(m),4096): m[i]\n')
