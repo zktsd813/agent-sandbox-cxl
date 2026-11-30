@@ -2,6 +2,7 @@
 
 pool: node 0 = 78% of the material's heavy-second RSS median (63 fixed78 shapes), rest on CXL.
 dram: node 0 = whole guest, 128 MiB CXL node (DRAM baseline on the same path).
+cxlN (--node0-mib N): node 0 = N MiB for every VM, the rest on CXL (near all-CXL pool VM).
 Materials only supply a spread of VM characteristics; results are analysed per section.
 """
 import argparse
@@ -40,6 +41,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('fixed78', type=Path)
     p.add_argument('out', type=Path)
+    p.add_argument('--node0-mib', type=int, action='append', default=[],
+                   help='also write realmix-cxlN.json with node 0 = N MiB for every VM')
     a = p.parse_args()
     src = json.loads(a.fixed78.read_text())
     keep = pick(src)
@@ -48,17 +51,22 @@ def main():
     counts = {}
     for old in keep:
         counts[src['vms'][old]['kind']] = counts.get(src['vms'][old]['kind'], 0) + 1
-    for name in ('pool', 'dram'):
+    for name in ('pool', 'dram', *(f'cxl{n}' for n in a.node0_mib)):
         profiles = []
         for new, old in enumerate(keep):
-            vm = dict(src['vms'][old], session_pool=f'pc-{new}')
+            vm = dict(src['vms'][old], session_pool=f'realmix-{new}')
             if name == 'dram':
                 n0 = vm['mib'] - 128
                 vm.update(n0=n0, n1=128, node0_mean_mib=min(n0, vm['expected_mib']))
+            elif name.startswith('cxl'):
+                n0 = int(name[3:])
+                vm.update(n0=n0, n1=vm['mib'] - n0, node0_mean_mib=min(n0, vm['expected_mib']))
             profiles.append(vm)
-        caps = dict(src['admission']['node0_cap_mib'])
+        caps = {k: v for k, v in src['admission']['node0_cap_mib'].items() if k in counts}
         if name == 'dram':
             caps = {k: 16384 for k in caps}
+        elif name.startswith('cxl'):
+            caps = {k: int(name[3:]) for k in caps}
         _, used = fc_metadata_layout(profiles)
         plan = dict(src['admission'], pool_select=('fixed:0.78' if name == 'pool' else 'fixed:1.00'),
                     node0_cap_mib=caps, counts=counts, pool_counts=counts,
