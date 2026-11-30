@@ -41,6 +41,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('fixed78', type=Path)
     p.add_argument('out', type=Path)
+    p.add_argument('--vcpus', type=int, help='set every VM to this many vCPUs [assumption]')
     p.add_argument('--node0-mib', type=int, action='append', default=[],
                    help='also write realmix-cxlN.json with node 0 = N MiB for every VM')
     a = p.parse_args()
@@ -55,6 +56,8 @@ def main():
         profiles = []
         for new, old in enumerate(keep):
             vm = dict(src['vms'][old], session_pool=f'realmix-{new}')
+            if a.vcpus:
+                vm['vcpus'] = a.vcpus
             if name == 'dram':
                 n0 = vm['mib'] - 128
                 vm.update(n0=n0, n1=128, node0_mean_mib=min(n0, vm['expected_mib']))
