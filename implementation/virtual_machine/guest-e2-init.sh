@@ -99,8 +99,10 @@ else
     echo 2 > /proc/sys/kernel/numa_balancing
     if grep -qw e2_numa_fast=1 /proc/cmdline; then
         # Scan sooner and more often so short-lived processes still get hint faults.
+        # Needs CONFIG_SCHED_DEBUG for the debugfs knobs; the 11-30 guest kernel has it off.
         mount -t debugfs none /sys/kernel/debug
         nb=/sys/kernel/debug/sched/numa_balancing
+        [ -d "$nb" ] || { echo 'E2_NUMA_FAST unavailable: no sched debugfs (CONFIG_SCHED_DEBUG)'; exit 1; }
         echo 100 > "$nb/scan_delay_ms"
         echo 100 > "$nb/scan_period_min_ms"
         echo 2000 > "$nb/scan_period_max_ms"
