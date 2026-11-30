@@ -117,7 +117,7 @@ if __name__ == '__main__':
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--kernel', type=Path, required=True)
     parser.add_argument('--bundle', type=Path, default=STEP/'bundle')
-    parser.add_argument('--policy', choices=('kernel-return', 'idle-return', 'kernel-report', 'idle-report', 'step-report'),
+    parser.add_argument('--policy', choices=('kernel-return', 'idle-return', 'kernel-report', 'idle-report', 'step-report', 'kernel-count-report'),
                         default='kernel-return')
     args = parser.parse_args()
     run(args.out, args.bundle, args.kernel, args.policy)

@@ -1470,7 +1470,7 @@ def fc_options(argv):
     p.add_argument('--dst-busy-frac',type=float,default=0.8,help='adaptive: destination busy cores + the VM vCPUs must stay below this share of cores')
     p.add_argument('--move-cooldown-s',type=float,default=60.0,help='adaptive: do not move the same VM again within this many seconds')
     p.add_argument('--tiering', choices=('step','kernel'), help='Legacy spelling for --boundary step or kernel')
-    p.add_argument('--boundary', choices=('kernel','kernel-count','kernel-return','kernel-report','step','step-return','step-report',
+    p.add_argument('--boundary', choices=('kernel','kernel-count','kernel-count-report','kernel-return','kernel-report','step','step-return','step-report',
                                                  'idle-return','idle-report'),
                    help='Pool VM policy at command end and during waits (default step)')
     p.add_argument('--boundary-t', type=float, default=2, metavar='SECONDS')
@@ -1590,7 +1590,8 @@ def fc_options(argv):
                 u != plan['tier_rss_p75_mib'].get(v['kind']) or v['n1'] != mib - n0):
                 p.error('invalid material RSS prior or guest NUMA shape')
             cap = plan['node0_cap_mib'][v['kind']]
-            if n0 != (mib if tier=='dram' else min(cap, mib-128)):
+            # node0_per_vm: node 0 sized per VM (e.g. from its working set); the kind cap is the largest
+            if n0 != (mib if tier=='dram' else min(cap, mib-128)) and not (plan.get('node0_per_vm') and tier=='pool' and n0 <= cap):
                 p.error('guest node 0 differs from the material cap')
         recorded = a.main_bundle and v['kind'] in ('desktop','browser','android')
         if a.swe and ((not v.get('rootfs') and not recorded) or not v.get('argv') or not Path(v['cwd']).is_absolute()):
@@ -1710,8 +1711,8 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
             ops = [(0, 'command-end', 'all', give)]
         elif boundary in ('kernel-return', 'kernel-report'):
             ops = [(a.boundary_t, 'wait-T', 'none', give)]
-        elif boundary == 'kernel-count':  # traditional tiering; only count node-0 pages unused since the last count
-            ops = [(a.boundary_t, 'wait-T', 'count', False)]
+        elif boundary in ('kernel-count', 'kernel-count-report'):  # traditional tiering; only count node-0 pages unused since the last count
+            ops = [(a.boundary_t, 'wait-T', 'count', give)]
         elif boundary in ('idle-return', 'idle-report'):
             ops = [(a.boundary_t, 'wait-T', 'idle', give),
                    (a.boundary_t2, 'wait-T2', 'all', give)]

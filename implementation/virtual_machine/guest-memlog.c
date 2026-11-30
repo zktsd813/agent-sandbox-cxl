@@ -177,6 +177,8 @@ static void sample(FILE *out, struct timespec stamp)
         {.name = "pgsteal_direct"}, {.name = "pgsteal_file"}, {.name = "pgscan_file"},
         {.name = "workingset_refault_file"}, {.name = "pgpromote_success"},
         {.name = "numa_hint_faults"}, {.name = "numa_pages_migrated"}, {.name = "pgmigrate_success"},
+        {.name = "pgpromote_candidate"}, {.name = "numa_miss"}, {.name = "numa_foreign"},
+        {.name = "allocstall_normal"}, {.name = "allocstall_movable"},
     };
     FILE *file = fopen("/proc/vmstat", "r");
     if (file) {
