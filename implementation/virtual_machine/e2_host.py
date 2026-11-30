@@ -1055,7 +1055,7 @@ def serve():
     p.add_argument('--data',default='/dev/dax62.0')
     p.add_argument('--ept',default='/dev/dax63.0')
     p.add_argument('--engine',choices=['cpu','dsa'],default='dsa')
-    for name in ('noscan','batch-promotion','remote-memmap','tuned'):
+    for name in ('noscan','batch-promotion','remote-memmap','tuned','numa-fast'):
         p.add_argument('--'+name,action='store_true')
     p.add_argument('--sparse',action='store_true')
     args=p.parse_args()

@@ -97,6 +97,16 @@ else
     echo "$batch" > /sys/kernel/mm/pv_promote/enabled
     echo "E2_OPTIONS scan=$(cat /sys/module/page_idle/parameters/demote_lru) batch=$(cat /sys/kernel/mm/pv_promote/enabled)"
     echo 2 > /proc/sys/kernel/numa_balancing
+    if grep -qw e2_numa_fast=1 /proc/cmdline; then
+        # Scan sooner and more often so short-lived processes still get hint faults.
+        mount -t debugfs none /sys/kernel/debug
+        nb=/sys/kernel/debug/sched/numa_balancing
+        echo 100 > "$nb/scan_delay_ms"
+        echo 100 > "$nb/scan_period_min_ms"
+        echo 2000 > "$nb/scan_period_max_ms"
+        echo 1024 > "$nb/scan_size_mb"
+        echo "E2_NUMA_FAST $(cat "$nb/scan_delay_ms") $(cat "$nb/scan_period_min_ms")"
+    fi
     echo 1 > /sys/kernel/mm/numa/demotion_enabled
     echo guest > "$b/mode_node0"
     # A stable idle target stays in force. Re-enter host mode at command

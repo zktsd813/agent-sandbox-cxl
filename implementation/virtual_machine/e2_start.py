@@ -57,8 +57,8 @@ def boot_args(worker, template=False):
     if worker.fd is not None:
         args += ' swiotlb=noforce'
         for flag, argument in (('noscan', 'e2_noscan=1'), ('batch_promotion', 'e2_batch_promotion=1'),
-                               ('remote_memmap', 'pv_remote_memmap=1')):
-            if getattr(h, flag): args += ' ' + argument
+                               ('remote_memmap', 'pv_remote_memmap=1'), ('numa_fast', 'e2_numa_fast=1')):
+            if getattr(h, flag, False): args += ' ' + argument
     if worker.rootfs: args += ' fc_rootfs=1'
     if worker.fd is None:
         args += ' fc_dram=1 swiotlb=noforce' if worker.tier == 'dram' else ' fc_legacy=1'

@@ -1448,6 +1448,7 @@ def fc_options(argv):
     p.add_argument('--engine',choices=('cpu','dsa'),default='dsa')
     for name in ('noscan','batch-promotion','remote-memmap','tuned'):
         p.add_argument('--'+name,action='store_true')
+    p.add_argument('--numa-fast',action='store_true',help='guest NUMA balancing scans sooner and more often (scan delay and minimum period 100 ms)')
     p.add_argument('--trace',type=Path)
     p.add_argument('--command-timeout',type=int,default=300,help='Seconds allowed for one guest command and its demote')
     p.add_argument('--policy',choices=('least-active','static','overload','alternate','adaptive'),default=None,
@@ -2190,7 +2191,7 @@ def fc_experiment(argv):
                 argv.append('--dram-overcommit')
             if a.memory=='e2' and a.stage not in ('merge','guest'):
                 argv.append('--sparse')
-            for flag in ('noscan','batch_promotion','remote_memmap','tuned','promote_after_handoff'):
+            for flag in ('noscan','batch_promotion','remote_memmap','tuned','promote_after_handoff','numa_fast'):
                 if getattr(a, flag): argv.append('--'+flag.replace('_','-'))
             if a.memory=='e2':
                 prefix='E2_PEER_' if role=='B' else 'E2_'
