@@ -1,0 +1,42 @@
+run,status,vms
+1-rl,VM overlaps pressure or low headroom,59
+1-rl,guest mapping had swapped pages,1
+1-rl,in external5s,5
+1-rl,incomplete command timing,1
+1-rl,loader kept,18
+1-rl,missing driver VM,11
+1-rl,no measurable interval,13
+1-rl,usable prefix before pressure,5
+1-rl,usable scans,5
+1-swe,in external5s,330
+1-swe,incomplete command timing,8
+1-swe,loader kept,403
+1-swe,usable scans,403
+2-rl-100,VM overlaps pressure or low headroom,40
+2-rl-100,in external5s,23
+2-rl-100,incomplete command timing,2
+2-rl-100,loader kept,37
+2-rl-100,no measurable interval,14
+2-rl-100,usable prefix before pressure,23
+2-rl-100,usable scans,23
+2-rl-65,run cgroup swapped or OOM-killed,42
+2-rl-80,run cgroup swapped or OOM-killed,42
+3-swe-38,VM overlaps pressure or low headroom,195
+3-swe-38,guest mapping had swapped pages,10
+3-swe-38,in external5s,26
+3-swe-38,incomplete command timing,8
+3-swe-38,loader kept,39
+3-swe-38,usable scans,39
+chain,in holdout,6
+chain,in train,6
+chain,loader kept,12
+chain,usable scans,12
+swe4x4,guest mapping had swapped pages,8
+swe4x4,in train,8
+swe4x4,loader kept,8
+swe4x4,usable scans,8
+tb2rec,in holdout,11
+tb2rec,in train,11
+tb2rec,loader kept,22
+tb2rec,scan cadence overrun,2
+tb2rec,usable scans,22
