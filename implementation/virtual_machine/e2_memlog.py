@@ -45,6 +45,8 @@ class GuestMemlog:
         self.change(listener, None)
 
     def close(self):
+        if self.notify.fileno() < 0:  # already closed by an earlier exit path
+            return
         self.change(None, None)
         self.thread.join()
         self.wake.close()
