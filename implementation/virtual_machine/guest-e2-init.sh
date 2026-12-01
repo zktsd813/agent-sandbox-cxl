@@ -287,6 +287,7 @@ demote() {
 while read -r seq op payload; do
     rc=0
     case "$op" in
+        ping) ;;
         first) printf '%s' "$payload" > /tmp/e2-cmd.b64 ;;
         part) printf '%s' "$payload" >> /tmp/e2-cmd.b64 ;;
         run|runfile|exec|execfile)

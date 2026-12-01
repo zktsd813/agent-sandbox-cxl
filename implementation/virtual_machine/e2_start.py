@@ -4,6 +4,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import base64
 from contextlib import contextmanager
+import ctypes
 import fcntl
 import json
 import mmap
@@ -20,6 +21,8 @@ from types import SimpleNamespace
 DEFAULT_TEMPLATES = Path(os.environ.get('E2_BUILD_ROOT', '/Serverless/agent-sandbox-cxl/wt48/63'))/'templates'
 RECORD = 4104
 PAGE = 4096
+SNAPSHOT_FILES = ('memory.bin', 'state.bin', 'image.json')
+MINCORE = ctypes.CDLL(None, use_errno=True).mincore
 
 
 def receiver_mode(value):
@@ -160,6 +163,69 @@ def fill_image(worker, template):
         fcntl.ioctl(worker.fd, 0x4512, dirty)  # HOST_DIRTY, existing mapper bookkeeping
     return dict(image_bytes=meta['image_bytes'], filled_pages=copied, dsa_pages=dsa_pages,
                 daemon_cpu_ns=daemon_cpu)
+
+
+def snapshot_residency(root):
+    """Return cached and mapped bytes without faulting image pages into memory."""
+    cached = mapped = 0
+    for name in SNAPSHOT_FILES:
+        try:
+            image = (root/name).open('rb')
+        except FileNotFoundError:
+            continue
+        with image:
+            size = os.fstat(image.fileno()).st_size
+            if not size:
+                continue
+            pages = (size + PAGE - 1) // PAGE
+            resident = bytearray(pages)
+            with mmap.mmap(image.fileno(), size, access=mmap.ACCESS_COPY) as view:
+                address = ctypes.addressof(ctypes.c_char.from_buffer(view))
+                vector = (ctypes.c_ubyte * pages).from_buffer(resident)
+                if MINCORE(ctypes.c_void_p(address), ctypes.c_size_t(size), vector):
+                    error = ctypes.get_errno()
+                    raise OSError(error, os.strerror(error), image.name)
+            cached += resident.count(1) * PAGE
+            mapped += pages * PAGE
+    return cached, mapped
+
+
+def drop_snapshot_cache(root, sync):
+    for name in SNAPSHOT_FILES:
+        with (root/name).open('rb') as image:
+            if sync:
+                os.fdatasync(image.fileno())
+            os.posix_fadvise(image.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
+def fill_snapshot(ram_fd, root, direct):
+    """Read all packed extents with the CPU into the fresh guest memfd."""
+    cached, mapped = snapshot_residency(root)
+    meta = json.loads((root/'image.json').read_text())
+    ram_bytes = os.fstat(ram_fd).st_size
+    if meta['ram_bytes'] != ram_bytes:
+        raise ValueError('snapshot and guest RAM sizes differ')
+    offset = end = 0
+    flags = os.O_RDONLY | (os.O_DIRECT if direct else 0)
+    image_fd = os.open(root/'memory.bin', flags)
+    try:
+        with mmap.mmap(ram_fd, ram_bytes) as ram, memoryview(ram) as target:
+            for start, count in meta['extents']:
+                if start < end or count <= 0 or (start | count) % PAGE or start + count > ram_bytes:
+                    raise ValueError('invalid snapshot RAM extent')
+                end = start + count
+                while start < end:
+                    read = os.preadv(image_fd, [target[start:min(end, start + (8 << 20))]], offset)
+                    if not read:
+                        raise EOFError('incomplete snapshot memory image')
+                    start += read
+                    offset += read
+            if offset != meta['image_bytes'] or offset != os.fstat(image_fd).st_size:
+                raise ValueError('snapshot memory image length differs from extents')
+    finally:
+        os.close(image_fd)
+    bytes_read = offset + (root/'image.json').stat().st_size + (root/'state.bin').stat().st_size
+    return dict(bytes_read=bytes_read, cache_share=cached/mapped if mapped else 0)
 
 
 class Templates:

@@ -21,11 +21,15 @@ import sys
 import tempfile
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from metal import api, exact
 from e2_cpus import host_node
-from e2_start import Starts, add_options, boot_args, phase
+from e2_start import (SNAPSHOT_FILES, Starts, add_options, boot_args, drop_snapshot_cache,
+                      fill_snapshot, phase, snapshot_residency)
+
+CLOCK_GETCPUCLOCKID = ctypes.CDLL(None).clock_getcpuclockid
 
 def normal_priority():
     # Children of the high-priority agent run at the default priority.
@@ -102,7 +106,24 @@ def wait_socket(proc, path):
             until(end)
 
 
-def stop(proc):
+def stop(proc, measure_cpu=False):
+    if measure_cpu and proc.returncode is None:
+        pidfd = os.pidfd_open(proc.pid)
+        try:
+            poll = select.poll()
+            poll.register(pidfd, select.POLLIN)
+            try:
+                if not poll.poll(0):
+                    signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+                if not poll.poll(10_000):
+                    signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            _, status, usage = os.wait4(proc.pid, 0)
+            proc.returncode = os.waitstatus_to_exitcode(status)
+            return usage.ru_utime + usage.ru_stime
+        finally:
+            os.close(pidfd)
     if proc.poll() is None:
         proc.terminate()
     try:
@@ -110,6 +131,14 @@ def stop(proc):
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
+
+
+def process_cpu_ns(proc):
+    clock = ctypes.c_int()
+    error = CLOCK_GETCPUCLOCKID(proc.pid, ctypes.byref(clock))
+    if error:
+        raise OSError(error, os.strerror(error))
+    return time.clock_gettime_ns(clock.value)
 
 
 def rpc(path, request):
@@ -200,6 +229,15 @@ def proc_seconds(proc):
         # A serial reader may already have reaped a failed FC worker.
         return 0.
     return (int(data[11]) + int(data[12])) / os.sysconf('SC_CLK_TCK')
+
+
+def nvme_stats():
+    for line in Path('/proc/diskstats').read_text().splitlines():
+        fields = line.split()
+        if fields[2] == 'nvme0n1':
+            return dict(nvme_read_bytes=int(fields[5])*512, nvme_write_bytes=int(fields[9])*512,
+                        nvme_busy_ms=int(fields[12]))
+    return dict(nvme_read_bytes=None, nvme_write_bytes=None, nvme_busy_ms=None)
 
 
 class Worker:
@@ -319,8 +357,9 @@ class Worker:
                 pass
         return sum(self.vcpu_wait_ns.values())
 
-    def start(self, ident, standby, template=False):
+    def start(self, ident, standby, template=False, snapshot=None):
         h = self.host
+        clone = snapshot or getattr(self, 'clone_template', None)
         fd = str(self.fd)
         env = {k:v for k,v in os.environ.items() if not k.startswith('FC_') or
                k in ('FC_E2_FULL_INVALIDATE', 'FC_E2_SYNC_RETIRE')}
@@ -333,9 +372,13 @@ class Worker:
         memlog = getattr(h, 'guest_memlog', 0)
         if template:
             env['FC_E2_TEMPLATE_OUT'] = str(h.template_out)
-        if getattr(self, 'clone_template', None):
-            env['FC_E2_CLONE_STATE'] = str(self.clone_template/'state.bin')
-        if self.tier == 'dram' and (template or getattr(self, 'clone_template', None)):
+        room = getattr(h, 'snapshots', None)
+        if room and not template:
+            env.update(FC_E2_SNAPSHOT_OUT=str(room.path(self)),
+                       FC_E2_SNAPSHOT_DIRECT=str(int(room.direct)))
+        if clone:
+            env['FC_E2_CLONE_STATE'] = str(clone/'state.bin')
+        if self.tier == 'dram' and (template or clone or room):
             if self.dram_fd is None:
                 self.dram_fd = memory(self.mib*256, 0, False, False)
             env['FC_DRAM_RAM_FD'] = str(self.dram_fd)
@@ -353,10 +396,15 @@ class Worker:
                 env.update(self.identity(ident))
             elif memlog:
                 env.update(FC_E2_CID=str(self.cid), FC_E2_VSOCK=str(self.vsock))
-            self.attach_rootfs(ident)
+            if snapshot is None:
+                self.attach_rootfs(ident)
         (self.directory/'fc.log').touch()
+        log_mode = 'ab' if snapshot else 'wb'
+        self.stopped = False
+        self.vcpu_wait_ns.clear()
         with phase(self, 'process_start'):
-            with (self.directory/'serial.log').open('wb') as serial, (self.directory/'stderr').open('wb') as err:
+            with (self.directory/'serial.log').open(log_mode) as serial, (self.directory/'stderr').open(log_mode) as err:
+                self.pos = serial.tell()
                 self.proc = subprocess.Popen(['setpriv','--pdeathsig','TERM','--',h.bundle/'firecracker','--no-seccomp','--api-sock',self.api_sock,
                                              '--level','Info','--log-path',self.directory/'fc.log'], stdin=subprocess.PIPE,
                                             stdout=serial,stderr=err,env=env,cwd=self.directory,pass_fds=tuple(f for f in (self.fd, self.dram_fd) if f is not None),
@@ -372,7 +420,10 @@ class Worker:
             return
         if memlog and not template:
             self.listen_memlog()
-        if not getattr(self, 'clone_template', None):
+        if snapshot:
+            with phase(self, 'snapshot_read') as detail:
+                detail.update(fill_snapshot(self.dram_fd, snapshot, room.direct))
+        if not clone:
             api(self.directory,'/boot-source','PUT',dict(kernel_image_path=str(h.bundle/'vmlinux'),
                 initrd_path=str(h.bundle/'initramfs.cpio'),boot_args=args))
             if self.rootfs:
@@ -381,8 +432,10 @@ class Worker:
             if self.fd is not None or memlog:
                 api(self.directory,'/vsock','PUT',dict(guest_cid=self.cid,uds_path=str(self.vsock)))
         with phase(self, 'state_load'):
-            self.action('E2CloneStart' if getattr(self, 'clone_template', None) else 'InstanceStart')
-        if getattr(self, 'clone_template', None):
+            self.action('E2CloneStart' if clone else 'InstanceStart')
+            if snapshot and room.direct:
+                drop_snapshot_cache(snapshot, sync=False)
+        if clone:
             ready = 'E2_STANDBY_READY' if standby else 'E2_CLONE_PAUSED'
         else:
             with phase(self, 'guest_initialization'):
@@ -394,6 +447,47 @@ class Worker:
         with phase(self, 'prepared' if standby else 'template_ready' if template else 'guest_start'):
             pass
         return ready
+
+    def suspend_snapshot(self, root, direct):
+        root.mkdir(parents=True, exist_ok=True)
+        cpu = process_cpu_ns(self.proc)
+        began = time.monotonic_ns()
+        api(self.directory, '/vm', 'PATCH', dict(state='Paused'))
+        paused = time.monotonic_ns()
+        self.action('E2SnapshotSave')
+        with (root/'image.json').open('rb') as metadata:
+            meta = json.load(metadata)
+            sync = time.monotonic_ns()
+            os.fdatasync(metadata.fileno())
+        bytes_written = sum((root/name).stat().st_size for name in SNAPSHOT_FILES)
+        if direct:
+            drop_snapshot_cache(root, sync=False)
+        stopping = time.monotonic_ns()
+        self.close(measure_exit=True)
+        self.serving = False
+        self.api_sock.unlink(missing_ok=True)
+        self.vsock.unlink(missing_ok=True)
+        return dict(bytes_written=bytes_written, pause_ns=paused-began,
+                    state_ns=meta['state_ns'], memory_write_ns=meta['memory_write_ns'],
+                    sync_ns=meta['sync_ns']+stopping-sync, process_exit_ns=time.monotonic_ns()-stopping,
+                    fc_cpu_ns=max(0, round(self.exit_cpu_s*1e9)-cpu))
+
+    def restore_snapshot(self, ident, root):
+        first = len(self.phases)
+        try:
+            self.start(ident, False, snapshot=root)
+            with phase(self, 'snapshot_resume'):
+                api(self.directory, '/vm', 'PATCH', dict(state='Resumed'))
+                if self.serial('ping', timeout=30):
+                    raise RuntimeError('restored guest did not answer')
+        except BaseException:
+            self.close()
+            raise
+        stages = {row['data']['name']: row['data'] for row in self.phases[first:]}
+        read = stages['snapshot_read']
+        return dict(process_start_ns=stages['process_start']['wall_ns'], image_read_ns=read['wall_ns'],
+                    state_load_ns=stages['state_load']['wall_ns'], resume_ns=stages['snapshot_resume']['wall_ns'],
+                    bytes_read=read['bytes_read'], cache_share=read['cache_share'], fc_cpu_ns=process_cpu_ns(self.proc))
 
     def wait(self, marker, timeout, observe=None):
         end = time.monotonic() + timeout
@@ -573,18 +667,19 @@ class Worker:
         # Bounds on destination CLOCK_MONOTONIC minus source CLOCK_MONOTONIC.
         return dict(export_begin_ns=export_begin, sending_ns=sending, offset_low_ns=ready-ack, offset_high_ns=arrived-sent)
 
-    def stop_process(self):
+    def stop_process(self, measure_cpu=False):
         if getattr(self, 'retirement', None):
             self.retirement.join()
         if self.proc and not getattr(self, 'stopped', False):
             self.queue_wait_ns()
             cpu_s = proc_seconds(self.proc)
-            stop(self.proc)
+            exited_cpu = stop(self.proc, measure_cpu)
+            self.exit_cpu_s = cpu_s if exited_cpu is None else exited_cpu
             self.stopped = True
             if hasattr(self.host, 'processes'):
-                self.host.processes.stopped(self, cpu_s)
+                self.host.processes.stopped(self, self.exit_cpu_s)
 
-    def close(self):
+    def close(self, measure_exit=False):
         with self.sample_lock, ExitStack() as close:
             if self.memlog_listener is not None:
                 self.host.memlog.remove(self.memlog_listener)
@@ -602,7 +697,7 @@ class Worker:
                 self.fd = None
             if self.proc:
                 close.callback(self.proc.stdin.close)
-                close.callback(self.stop_process)
+                close.callback(self.stop_process, measure_exit)
 
 
 class Processes:
@@ -629,6 +724,95 @@ class Processes:
                 self.exited_wait_ns += sum(worker.vcpu_wait_ns.values())
                 self.exited_cpu_s += cpu_s
                 self.event(worker, 'exit')
+
+
+class SnapshotRoom:
+    def __init__(self, host, cap_bytes, direct):
+        self.host = host
+        self.root = host.out.parent/'snap'
+        self.cap = cap_bytes
+        self.direct = direct
+        self.changed = threading.Condition()
+        self.waiters = deque()
+        self.suspended = {}  # Insertion order is least recently suspended first.
+        self.restoring = {}
+
+    def path(self, worker):
+        return self.root/worker.vm
+
+    def cache(self):
+        return {path: snapshot_residency(path)[0] for path in self.root.glob('vm-*')}
+
+    def dram(self, sample):
+        return sum(row['dram_bytes'] for row in sample['vms'].values())
+
+    def sample(self):
+        with self.changed:
+            row = self.host.session_sample()
+            cached = sum(self.cache().values())
+            charged = self.dram(row) + (0 if self.direct else cached)
+            return dict(row, snapshot_cache_bytes=cached, running_vms=row['live_vms'],
+                        suspended_vms=len(self.suspended), restoring_vms=len(self.restoring),
+                        charged_dram_bytes=charged, dram_cap_bytes=self.cap,
+                        dram_overshoot_bytes=max(0, charged-self.cap))
+
+    def suspend(self, worker, bytes_written):
+        with self.changed:
+            self.suspended[worker] = bytes_written
+            self.changed.notify_all()
+
+    def release(self, worker):
+        with self.changed:
+            self.suspended.pop(worker, None)
+            path = self.path(worker)
+            if path.exists():
+                shutil.rmtree(path)
+            self.changed.notify_all()
+
+    def fits(self, worker, need):
+        charged = self.dram(self.host.session_sample(queue_wait=False)) + sum(self.restoring.values())
+        if self.direct:
+            return charged + need <= self.cap
+        cached = self.cache()
+        charged += sum(cached.values())
+        for other in self.suspended:
+            if charged + need <= self.cap:
+                break
+            path = self.path(other)
+            if other is not worker and other not in self.restoring and cached.get(path):
+                drop_snapshot_cache(path, sync=True)
+                charged -= cached[path] - snapshot_residency(path)[0]
+        return charged + need <= self.cap
+
+    @contextmanager
+    def reserve(self, worker):
+        with self.changed:
+            need = self.suspended[worker]
+            self.waiters.append(worker)
+            backoff = .05
+            try:
+                while not self.host.ending:
+                    if self.waiters[0] is worker and self.fits(worker, need):
+                        self.restoring[worker] = need
+                        break
+                    self.changed.wait(backoff)
+                    backoff = min(1, backoff*2)
+                else:
+                    raise RuntimeError('session duration elapsed')
+            finally:
+                self.waiters.remove(worker)
+                self.changed.notify_all()
+        resumed = False
+        try:
+            yield
+            resumed = True
+        finally:
+            with self.changed:
+                del self.restoring[worker]
+                if resumed:
+                    del self.suspended[worker]
+                    worker.serving = True
+                self.changed.notify_all()
 
 
 class Host:
@@ -681,6 +865,8 @@ class Host:
         self.starts = Starts(self)
         self.daemon = None
         self.out.mkdir(parents=True,exist_ok=False)
+        cap_mib = getattr(self, 'snapshot_cap_mib', 0)
+        self.snapshots = SnapshotRoom(self, cap_mib*MIB, self.snapshot_direct) if cap_mib else None
         if self.memory=='dram': return
         cmd = [self.bundle/'pvcopyd-fleet','--control',self.control,'--engine',self.engine,
                '--log',self.out/'pv.jsonl']
@@ -704,22 +890,30 @@ class Host:
             return int((Path('/sys/bus/dax/devices')/Path(path).name/'resource').read_text(),0)
         return resource(self.data), resource(ept)
 
-    def session_sample(self):
+    def session_sample(self, queue_wait=True):
         with self.processes.lock:
             live = list(self.processes.live.values())
             wait = self.processes.exited_wait_ns
         rows = {}
         for w in live:
-            wait += w.queue_wait_ns()
             # A mapper operation can sleep. Only teardown of this same worker
             # needs to wait for its sample to release the descriptor.
             with w.sample_lock:
+                if queue_wait:
+                    wait += w.queue_wait_ns()
                 if not w.serving or w.proc.poll() is not None:
                     continue
                 if self.sparse and w.fd is not None:
                     dram = fcntl.ioctl(w.fd, 0x4518)/256
                     stats = mapper_stats(w.fd)
                     cxl = (stats['node0_homes'] + stats['node1_homes'])/256
+                elif self.snapshots:
+                    # Account for memfd pages populated by the eager read even
+                    # before the new VMM has faulted them into its page tables.
+                    dram_bytes = os.fstat(w.dram_fd).st_blocks*512
+                    dram = dram_bytes/MIB
+                    cxl = 0
+                    stats = dict(dram_bytes=dram_bytes)
                 else:
                     stats = {}
                     try:
@@ -746,6 +940,8 @@ class Host:
                 w.phases.append(dict(event='E2_DAEMON',data=dict(op='unregister',reply=dict(stats=stats))))
             counts = mapper_stats(w.fd) if report_mapper and self.sparse and w.fd is not None else {}
             w.close()
+            if self.snapshots:
+                self.snapshots.release(w)
             shutil.rmtree(w.short)
             archive = w.directory.with_name(f'{w.directory.name}-session-{generation}')
             w.directory.rename(archive)
@@ -762,6 +958,9 @@ class Host:
                     if w.in_command_rpc and w.proc:
                         w.queue_wait_ns()
                         w.proc.terminate()
+            if self.snapshots:
+                with self.snapshots.changed:
+                    self.snapshots.changed.notify_all()
             return
         if op == 'end_worker':
             return self.end_worker((vm, role), args['active'], args['generation'], args.get('mapper_stats', False))
@@ -791,8 +990,17 @@ class Host:
             if host_node() == 0:
                 row['node0_used_mib'] = row['host_dram_used_mib']
             if op == 'sample':
+                row.update(nvme_stats())
                 if getattr(self, 'steady', False):
-                    row.update(self.session_sample())
+                    if self.snapshots:
+                        row.update(self.snapshots.sample())
+                    else:
+                        state = self.session_sample()
+                        charged = round(sum(vm['dram_mib'] for vm in state['vms'].values())*MIB)
+                        cap = self.dram_budget_mib*MIB if self.dram_budget_mib else None
+                        row.update(state, snapshot_cache_bytes=0, running_vms=state['live_vms'], suspended_vms=0,
+                                   charged_dram_bytes=charged, dram_cap_bytes=cap,
+                                   dram_overshoot_bytes=max(0, charged-cap) if cap is not None else None)
                 if getattr(self, 'guest_memlog', 0):
                     row['host_node_kib'] = {name: info[name] for name in
                         ('MemUsed', 'MemFree', 'FilePages', 'AnonPages', 'Active(file)',
@@ -947,6 +1155,22 @@ class Host:
                         pages={f'{n}-{r}':page_counts(w.fd) for (n,r),w in workers if w.fd is not None} if self.sparse else {},
                         mapper={f'{n}-{r}':mapper_stats(w.fd) for (n,r),w in workers if w.fd is not None} if self.sparse else {})
         w = self.workers[key]
+        if op in ('snapshot_suspend', 'snapshot_restore'):
+            begin, cpu = time.monotonic_ns(), time.thread_time_ns()
+            with self.starts.key_lock(key):
+                room = self.snapshots
+                root = room.path(w)
+                if op == 'snapshot_suspend':
+                    result = w.suspend_snapshot(root, room.direct)
+                    room.suspend(w, result['bytes_written'])
+                else:
+                    with room.reserve(w):
+                        waited = time.monotonic_ns()-begin
+                        result = w.restore_snapshot(vm, root)
+                    result['room_wait_ns'] = waited
+            result.update(runner_cpu_ns=time.thread_time_ns()-cpu, daemon_cpu_ns=0)
+            result['cpu_ns'] = result['runner_cpu_ns'] + result['fc_cpu_ns']
+            return result
         if op == 'reserve':
             try:
                 fcntl.ioctl(w.fd,0x450b)
@@ -1027,6 +1251,8 @@ class Host:
     def close(self):
         self.load_stop.set()
         with ExitStack() as close:
+            if self.snapshots and self.snapshots.root.exists():
+                close.callback(shutil.rmtree, self.snapshots.root)
             if self.memlog: close.callback(self.memlog.close)
             if self.daemon: close.callback(stop,self.daemon)
             for w in self.workers.values(): close.callback(w.close)
@@ -1047,6 +1273,8 @@ def serve():
     p.add_argument('--dram-overcommit',action='store_true')
     p.add_argument('--guest-budget',action='store_true')
     p.add_argument('--dram-budget-mib',type=int)
+    p.add_argument('--snapshot-cap-mib',type=int,default=0)
+    p.add_argument('--snapshot-direct',action='store_true')
     p.add_argument('--memory',choices=('dram','e2'),default='e2')
     p.add_argument('--promote-after-handoff',action='store_true',
                    help='copy node 0 residual homes back to destination DRAM after arrival (default: keep them on CXL)')

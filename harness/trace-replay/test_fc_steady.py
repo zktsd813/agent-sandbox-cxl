@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import unittest
 
 import fc_steady
+from experiment import fc_replay
 
 
 class Host:
@@ -26,6 +27,66 @@ class Host:
 
 
 class Steady(unittest.TestCase):
+    def test_snapshot_waits_and_command_lateness(self):
+        host = Host(0, 0)
+        profile = dict(id='coding', kind='coding', record_id=1, tier='dram', n0=128,
+                       session_pool='coding', cwd='/', argv=['sh', '-c'])
+        commands = [dict(vm=0, index=i, gap_s=gap, command='true', heavy=False)
+                    for i, gap in enumerate((0, .001, .06))]
+        args = SimpleNamespace(memory='dram', sessions='steady', duration=.5, profiles=[profile],
+                               boot_jobs=1, commands=commands, steady=dict(extra=dict(coding=[])),
+                               mixed=False, tiering='kernel', boundary='snapshot-cache', snapshot=True,
+                               swe=True, heavy_cpu_s=5, policy='static', command_timeout=1, allow_diverged=False)
+        events = []
+        ops = []
+        running = True
+
+        def call(role, vm, op, **kw):
+            nonlocal running
+            ops.append(op)
+            if op == 'snapshot_suspend':
+                self.assertTrue(running)
+                time.sleep(.02)
+                running = False
+                return dict(bytes_written=4096, pause_ns=1, state_ns=2, memory_write_ns=3, sync_ns=4,
+                            process_exit_ns=5, runner_cpu_ns=1, fc_cpu_ns=2, daemon_cpu_ns=0, cpu_ns=3)
+            if op == 'snapshot_restore':
+                self.assertFalse(running)
+                time.sleep(.01)
+                running = True
+                return dict(bytes_read=4096, cache_share=1, room_wait_ns=1, process_start_ns=2,
+                            image_read_ns=3, state_load_ns=4, resume_ns=5,
+                            runner_cpu_ns=1, fc_cpu_ns=2, daemon_cpu_ns=0, cpu_ns=3)
+            self.assertEqual(op, 'serial')
+            self.assertTrue(running)
+            return 0
+
+        def destroy(vm, generation):
+            nonlocal running
+            if running:
+                ops.append('destroy')
+                running = False
+
+        fc_replay(args, {'A': host}, {0: 'A'}, {'A': 576}, {}, call, self.fail,
+                  lambda kind, **fields: events.append((kind, fields)), self.fail, self.fail, destroy)
+        self.assertEqual(ops, ['serial', 'snapshot_suspend', 'snapshot_restore',
+                               'serial', 'snapshot_suspend', 'snapshot_restore', 'serial', 'destroy'])
+        boundaries = [row for kind, row in events if kind == 'boundary']
+        measured = [row for kind, row in events if kind == 'command']
+        self.assertGreater(boundaries[0]['late_start_s'], 0)
+        for cmd, (suspend, restore) in zip(measured[1:], zip(boundaries[::2], boundaries[1::2])):
+            self.assertEqual((suspend['action'], suspend['cause']), ('suspend', 'command-end'))
+            self.assertEqual((restore['action'], restore['cause']), ('restore', 'next-command'))
+            self.assertEqual(restore['next_due_s'], cmd['due_s'])
+            self.assertEqual(restore['issued_s'], restore['started_s'])
+            self.assertEqual(suspend['bytes_written'], restore['bytes_read'])
+            self.assertEqual(restore['cache_share'], 1)
+            for row in (suspend, restore):
+                self.assertAlmostEqual(row['late_start_s'],
+                                       max(0, row['finished_s']-max(row['issued_s'], cmd['due_s'])))
+            self.assertAlmostEqual(cmd['late_start_s']+suspend['late_start_s']+restore['late_start_s'],
+                                   cmd['started_s']-cmd['due_s'])
+
     def test_group_claim_uses_current_free_dram_and_unreserved_cxl(self):
         hosts = dict(A=Host(100,80), B=Host(80,80))
         admission = fc_steady.Admission(hosts,threading.Event(),time.monotonic()+2,lambda *a,**kw:None)

@@ -1475,8 +1475,8 @@ def fc_options(argv):
     p.add_argument('--move-cooldown-s',type=float,default=60.0,help='adaptive: do not move the same VM again within this many seconds')
     p.add_argument('--tiering', choices=('step','kernel'), help='Legacy spelling for --boundary step or kernel')
     p.add_argument('--boundary', choices=('kernel','kernel-count','kernel-count-report','kernel-return','kernel-report','step','step-return','step-report',
-                                                 'step-budget','idle-return','idle-report','idle-budget'),
-                   help='Pool VM policy at command end and during waits (default step)')
+                                                 'step-budget','idle-return','idle-report','idle-budget','snapshot-cache','snapshot-direct'),
+                   help='VM policy at command end and during waits (default step)')
     p.add_argument('--boundary-t', type=float, default=2, metavar='SECONDS')
     p.add_argument('--boundary-t2', type=float, default=30, metavar='SECONDS', help='Idle-return full demotion timer; inf disables it')
     p.add_argument('--promote-after-handoff',action='store_true',
@@ -1491,6 +1491,7 @@ def fc_options(argv):
     if a.tiering and a.boundary and a.tiering != a.boundary:
         p.error('--tiering and --boundary specify different policies')
     a.boundary = a.boundary or a.tiering or 'step'
+    a.snapshot = a.boundary in ('snapshot-cache', 'snapshot-direct')
     a.tiering = a.tiering or ('step' if a.boundary in ('step', 'step-return', 'step-report', 'step-budget') else 'kernel')
     if not math.isfinite(a.boundary_t) or a.boundary_t < 0 or not a.boundary_t2 >= a.boundary_t:
         p.error('boundary timers require 0 <= T <= T2 and finite T')
@@ -1498,7 +1499,15 @@ def fc_options(argv):
         p.error('return policies require --guest-balloon on')
     if a.dram_budget_per_vm_mib < 0:
         p.error('--dram-budget-per-vm-mib must be nonnegative')
-    a.guest_budget = a.dram_budget_per_vm_mib > 0
+    if a.snapshot:
+        if not a.one_host or a.sessions != 'steady' or not a.dram_budget_per_vm_mib:
+            p.error('snapshot boundaries require one host, steady sessions and a positive DRAM cap')
+        # The E2 DRAM reference reserves a minimal node 1 for the pool mapper.
+        # Use the same workload and RAM sizes on single-node memfd workers.
+        a.memory = 'dram'
+        a.dram_overcommit = True
+        a.guest_balloon = 'off'  # pv_balloon reporting requires the E2 mapper.
+    a.guest_budget = a.dram_budget_per_vm_mib > 0 and not a.snapshot
     if a.boundary.endswith('-budget') and not a.guest_budget:
         p.error('budget policies require --dram-budget-per-vm-mib greater than 0')
     if a.guest_budget and (a.guest_balloon != 'on' or a.memory != 'e2' or a.stage == 'merge'):
@@ -1554,6 +1563,9 @@ def fc_options(argv):
     if a.dram_overcommit and (a.memory != 'dram' or not a.expected_bundle):
         p.error('--dram-overcommit requires a DRAM manifest with material RSS priors')
     plan = data['admission'] if a.main_bundle else {}
+    if a.snapshot and (not a.expected_bundle or
+                       (plan['memory'] == 'e2' and plan.get('pool_select') != 'fixed:1.00')):
+        p.error('snapshot boundaries require the DRAM reference manifest')
     # For the local DRAM reference, reuse the fleet workload and RAM sizes with one NUMA node per guest.
     dram_reference = a.one_host and a.expected_bundle and a.memory == 'dram' and plan['memory'] == 'e2'
     a.mixed = 'pool_select' in plan and not dram_reference
@@ -1727,12 +1739,21 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
     start=time.monotonic()
     messages=Queue()
     boundary = getattr(a, 'boundary', a.tiering)
+    snapshot = getattr(a, 'snapshot', False)
+    suspended_late = {}
 
     def wait_until(when):
         time.sleep(max(0, when-time.monotonic()))
         return True
 
     def boundaries(vm, ended, due, wait, tail=False):
+        if snapshot:
+            if due is None:
+                if not tail:
+                    destroy_session(vm, a.profiles[vm].get('generation', 0))
+            elif not expired():
+                suspended_late[vm] = snapshot_boundary(vm, 'suspend', 'command-end', due)
+            return
         if fc_tier(a.profiles[vm], a.memory) != 'pool':
             return
         # Give modes: 0 keep, 1 guest balloon return, 2 free page reporting, 3 host budget return.
@@ -1782,6 +1803,17 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
             if boundary == 'step':
                 record('demote', vm=vm, host=host, cause='command', **all_stats)
 
+    def snapshot_boundary(vm, action, cause, due):
+        source = owner[vm]
+        issued = time.monotonic()-start
+        stats = call(source, vm, 'snapshot_'+action)
+        finished = time.monotonic()-start
+        late = max(0, finished-max(issued, due))
+        record('boundary', vm=vm, host=source, generation=a.profiles[vm].get('generation', 0),
+               action=action, cause=cause, policy=boundary, issued_s=issued, started_s=issued,
+               finished_s=finished, next_due_s=due, late_start_s=late, **stats)
+        return late
+
     def release_demand(ticket):
         with capacity_lock:
             if ticket:
@@ -1793,7 +1825,11 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
         try:
             if expired():
                 return
-            ended = dispatch(row,due,ticket)
+            vm = row['vm']
+            late = 0
+            if vm in suspended_late:
+                late = suspended_late.pop(vm) + snapshot_boundary(vm, 'restore', 'next-command', due)
+            ended = dispatch(row,due,ticket,late)
             if ended is not None and not steady:
                 next_due = None
                 if following is not None:
@@ -1806,7 +1842,7 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
         finally:
             release_demand(ticket)
 
-    def dispatch(row,due,ticket):
+    def dispatch(row,due,ticket,boundary_late=0):
         vm=row['vm']
         spec=a.profiles[vm]
         n0=spec['n0']
@@ -1937,7 +1973,7 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
         record('command',vm=vm,host=dest,tier=tier,command=row['command'],index=row.get('index'),
                session_id=spec.get('id'),source=row.get('source'),source_index=row.get('source_index'),
                generation=spec.get('generation', 0), due_s=due, started_s=exec_start, finished_s=ended,
-               late_start_s=max(0, exec_start-due), exec_s=ended-exec_start, rc=rc, expected_rc=row.get('expected_rc',0),
+               late_start_s=max(0, exec_start-due-boundary_late), exec_s=ended-exec_start, rc=rc, expected_rc=row.get('expected_rc',0),
                **deflate,
                cpu_s=cmd_cpu_s,predicted_cpu_s=predicted,predicted_from=predicted_from)
         expected=row.get('expected_rc',0)
@@ -2049,6 +2085,9 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
 
 
 def fc_budget_args(a, role):
+    if a.snapshot:
+        direct = ['--snapshot-direct'] if a.boundary == 'snapshot-direct' else []
+        return ['--snapshot-cap-mib', str(a.dram_budget_mib[role]), *direct]
     return ['--guest-budget', '--dram-budget-mib', str(a.dram_budget_mib[role])] if a.guest_budget else []
 
 
@@ -2059,6 +2098,8 @@ def fc_experiment(argv):
         if a.one_host:
             meta_used = a.bundle_plan.get('metadata_used_mib', []) if a.pool_mib else []
             host_plan = dict(dram_mib=a.limits[0]['dram_mib'], host_agent_args=fc_budget_args(a, 'A'))
+            if a.snapshot:
+                host_plan.update(dram_cap_mib=a.dram_budget_mib['A'], free_page_reporting=False)
             print(json.dumps(dict(vms=a.vms, memory=a.memory, boundary=a.boundary, pool_mib=a.pool_mib,
                                   metadata_used_mib=meta_used, hosts={'A': host_plan})))
             return
@@ -2078,6 +2119,7 @@ def fc_experiment(argv):
     failures = {}
     hosts = {}
     hop_count = 0
+    snapshot_cpu_ns = 0
     decisions = {}
     transfers = []
     mutex = threading.Lock()
@@ -2085,7 +2127,7 @@ def fc_experiment(argv):
     monitor=None
     journal = (a.out/'events.jsonl').open('x')
     def record(kind, **fields):
-        nonlocal hop_count
+        nonlocal hop_count, snapshot_cpu_ns
         row = dict(event=kind,s=time.monotonic()-origin,**fields)
         with mutex:
             journal.write(json.dumps(row)+'\n')
@@ -2095,12 +2137,17 @@ def fc_experiment(argv):
             if kind=='handoff':
                 hop_count += 1
                 transfers.append(fields)
+            if kind == 'boundary' and fields['action'] in ('suspend', 'restore'):
+                snapshot_cpu_ns += fields['cpu_ns']
     def host(role):
         return hosts[role if a.one_host or role in physical else 'A']
     def call(role, vm, op, **args):
         if a.deadline is not None and time.monotonic() >= a.deadline:
-            if op=='boot' or (op=='serial' and args.get('name') in ('exec','execfile','run','upload','demote')):
+            if op in ('boot','snapshot_suspend','snapshot_restore') or (op=='serial' and args.get('name') in ('exec','execfile','run','upload','demote')):
                 raise RuntimeError('session duration elapsed')
+        if op == 'snapshot_restore':
+            # The room queue can legitimately wait until the steady cutoff.
+            args['command_timeout'] = math.ceil(max(0, a.deadline-time.monotonic()))
         return host(role).call(op,role=role,vm=vm,**args)
     def vm_error(vm, phase, err, **fields):
         failure = dict(phase=phase,host=owner[vm],error=str(err),**fields)
@@ -2457,6 +2504,8 @@ def fc_experiment(argv):
         receipts={p:hosts[p].call('evidence') for p in physical}
         cpu={p:{k:after[p][k]-before[p][k] for k in ('fc_cpu_s','daemon_cpu_s','host_runner_cpu_s','allocated_core_busy_s')} for p in physical}
         cpu['A']['controller_cpu_s']=controller_cpu
+        if a.snapshot:
+            cpu['A']['snapshot_cpu_s'] = snapshot_cpu_ns/1e9
         counters={'copy_bytes':0,'discard_bytes':0,'errors':0}
         arrivals = {(f"{h['vm']}-{h['dest']}", h['epoch'], h['session_generation']): h for h in transfers}
         for p in physical:
