@@ -6,13 +6,15 @@ import time
 
 
 class Admission:
-    def __init__(self, hosts, stop, deadline, record):
+    def __init__(self, hosts, stop, deadline, record, reserve_mib=0):
         self.hosts = hosts
         self.stop = stop
         self.deadline = deadline
         self.record = record
         self.lock = threading.Lock()
         self.pending = {h:[0, 0] for h in hosts}
+        # DRAM kept free on every host for the growth of guests already running.
+        self.reserve_mib = reserve_mib
 
     def claim(self, members, dram, cxl):
         began = time.monotonic()
@@ -28,7 +30,7 @@ class Admission:
                     reserved_dram, reserved_cxl = self.pending[h]
                     free[h] = (sample['dram_free_mib']-reserved_dram,
                                sample['cxl_free_mib']-sample['cxl_reserved_mib']-reserved_cxl)
-                fits = [h for h,(d,c) in free.items() if d >= dram and (not cxl or c >= cxl)]
+                fits = [h for h,(d,c) in free.items() if d >= dram+self.reserve_mib and (not cxl or c >= cxl)]
                 if fits:
                     h = max(fits, key=lambda h: free[h][0])
                     self.pending[h][0] += dram
@@ -61,13 +63,21 @@ def replay(a, hosts, owner, start_clock, execute, create, destroy, reassign, rec
     stop = threading.Event()
     families = defaultdict(list)
     commands = defaultdict(list)
-    available = {key:deque(groups) for key,groups in a.steady['extra'].items()}
+    queue = bool(a.steady.get('queue'))
+    if queue:
+        # Pools are FIFO in release order; slots of a pool share one queue.
+        available = {key:deque(sorted(groups, key=lambda g: g[0].get('release_s', 0)))
+                     for key,groups in a.steady['extra'].items()}
+        for vm in owner:
+            available.setdefault(a.profiles[vm]['session_pool'], deque())
+    else:
+        available = {key:deque(groups) for key,groups in a.steady['extra'].items()}
     for row in a.commands:
         commands[row['vm']].append(row)
     for vm in owner:
         profile = a.profiles[vm]
         families[profile.get('group') or vm].append(vm)
-    allocation = Admission(hosts, stop, deadline, record)
+    allocation = Admission(hosts, stop, deadline, record, reserve_mib=a.steady.get('dram_reserve_mib', 0) if queue else 0)
     def live():
         return not stop.is_set() and time.monotonic() < deadline
 
@@ -118,6 +128,45 @@ def replay(a, hosts, owner, start_clock, execute, create, destroy, reassign, rec
         deadline = allocation.deadline = a.deadline = start+a.duration
         record('steady_start', duration_s=a.duration, slots=len(owner), start_monotonic_s=start)
     barrier = threading.Barrier(len(families)+1, action=release_initial_slots)
+    def queued(members, key, slots, dram, cxl):
+        """Finite workload: every session runs once, no earlier than its release time.
+        A slot starts without a VM, takes the next session of its pool, waits for the release
+        time and for memory, runs it on a new VM and destroys the VM. An empty pool ends the slot."""
+        generation = -1
+        while live():
+            with allocation.lock:
+                if not available[key]:
+                    return
+                group = available[key].popleft()
+            release = group[0].get('release_s', 0)
+            stop.wait(max(0, min(start+release, deadline)-time.monotonic()))
+            if not live():
+                return
+            waited = time.monotonic()
+            h = allocation.claim(members, dram, cxl)
+            if h is None:
+                return
+            generation += 1
+            try:
+                for vm,slot,r in zip(members,slots,group):
+                    workload = {k:value for k,value in r['profile'].items() if k not in SLOT_FIELDS}
+                    a.profiles[vm] = workload | slot | dict(owner=h, generation=generation)
+                reassign(members, h)
+                decision = time.monotonic_ns()
+                complete([builders.submit(create, vm, h, decision) for vm in members])
+            finally:
+                allocation.release(h, dram, cxl)
+            began = time.monotonic()
+            record('session_start', slots=members, generation=generation, start_s=began-start, release_s=release,
+                   capacity_wait_s=began-waited, queue_wait_s=began-start-release,
+                   records=[r['profile']['record_id'] for r in group], hosts=[owner[v] for v in members])
+            complete([workers.submit(session, vm, r['commands'], began) for vm,r in zip(members, group)])
+            if not live():
+                return
+            record('session_end', slots=members, generation=generation, end_s=time.monotonic()-start, release_s=release)
+            complete([builders.submit(destroy, v, generation) for v in members])
+            reassign(members, None)
+
     def cycle(members):
         barrier.wait()
         first = a.profiles[members[0]]
@@ -127,6 +176,8 @@ def replay(a, hosts, owner, start_clock, execute, create, destroy, reassign, rec
                       commands=commands[v]) for v in members]
         dram = 1.1*median[first['kind']]*len(members)
         cxl = 1.1*median[first['kind']]*sum(p.get('tier', 'dram' if a.memory=='dram' else 'pool')=='pool' for p in slots)
+        if queue:
+            return queued(members, key, slots, dram, cxl)
         generation = 0
         while live():
             began = time.monotonic() if generation else start

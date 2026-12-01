@@ -32,7 +32,9 @@ if ((describe)); then
     exec python3 -B "$repo/harness/trace-replay/experiment.py" fc-e2 "${args[@]}" "$@"
 fi
 test "$(id -u)" = 0
-[[ $(hostname -s) == bud05 || " $(hostname -I) " == *" 143.248.188.122 "* ]]
+# Two-host runs start on bud05 (host A) with bud04 as the peer; a one-host DRAM run may also start on bud04.
+if ((one_host)); then [[ $(hostname -s) == bud0[45] || " $(hostname -I) " == *" 143.248.188."@(22|122)" "* ]]; else
+    [[ $(hostname -s) == bud05 || " $(hostname -I) " == *" 143.248.188.122 "* ]]; fi
 locks=/home/ijkim/agent-sandbox-cxl-latest/.codex-runs
 exec 9<"$locks/lab.lock"; flock -x 9
 exec 8<"$locks/quiet.lock"; flock -x 8

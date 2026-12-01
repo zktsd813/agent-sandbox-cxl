@@ -1556,6 +1556,8 @@ def fc_options(argv):
     a.steady = data.get('steady') if isinstance(data,dict) else None
     if a.sessions=='steady' and not a.steady:
         p.error('generate the session library with bundle2fc.py --sessions steady')
+    # Finite workload: slots start empty and take released sessions while memory allows.
+    a.queue = bool(a.sessions=='steady' and a.steady.get('queue'))
     a.deadline = None
     a.swe = isinstance(data,dict)
     a.expected_bundle = a.swe and data.get('format') == 'fc-e2-bundle-v3'
@@ -1656,11 +1658,11 @@ def fc_options(argv):
     for name in images:
         if Path(name).name != name or not (a.bundle/name).is_file():
             p.error(f'rootfs missing from bundle: {name}')
-    a.commands=fc_trace(data['commands'] if a.swe else data,a.vms,a.swe)
+    a.commands=[] if a.queue and not data['commands'] else fc_trace(data['commands'] if a.swe else data,a.vms,a.swe)
     if a.memory=='dram':
         a.limits=[fc_dram_limit(guest_mib[i], counts[i]) for i in range(len(physical))]
         budget_field = 'guest_mib' if a.expected_bundle else 'dram_mib'
-        if a.main_bundle and (a.skipped or any(l[budget_field]>plan['dram_mib_per_host'] for l in a.limits)):
+        if a.main_bundle and not a.queue and (a.skipped or any(l[budget_field]>plan['dram_mib_per_host'] for l in a.limits)):
             p.error('complete mixed fleet exceeds DRAM budget (use --dram-overcommit for material RSS p75)')
         a.pool_mib=a.pool_need_mib=0
         return a
@@ -1694,8 +1696,8 @@ def fc_options(argv):
                 window_mib>65536 or a.pool_mib%2048 or not valid_grants):
             p.error('invalid data or metadata lane geometry')
         budget_field = 'guest_mib' if a.expected_bundle and not a.mixed else 'dram_mib'
-        if sum(grants.values())!=a.pool_mib or any(l[budget_field]>plan['dram_mib_per_host'] or
-                (a.start=='boot' and l['boot_pool_mib']>grants[h]) for h,l in zip(physical,a.limits)):
+        if sum(grants.values())!=a.pool_mib or any(not a.queue and l[budget_field]>plan['dram_mib_per_host'] or
+                (a.start=='boot' and l['boot_pool_mib']>grants[h]) for h,l in zip(a.physical,a.limits)):
             p.error('bundle exceeds startup budget')
         if a.expected_bundle:
             need = sum(l['pool_mib'] for l in strict)
@@ -1895,7 +1897,7 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
                     dest=peer
                 else:
                     dest=fc_place(source,True,running,free,reserved,n0*256)
-                if dest!=source and committed[dest]+n0>dram_budget[dest]:
+                if dest!=source and not a.queue and committed[dest]+n0>dram_budget[dest]:
                     dest=source
             if row['heavy'] and a.policy=='overload':
                 heavy_active[dest]+=vcpus
@@ -1907,7 +1909,8 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
                 last_move[vm]=time.monotonic()
         claimed_dest=dest
         try:
-            if dest!=source and (hosts[dest].call('dram')<n0 or not call(source,vm,'reserve')):
+            reserve_mib = a.steady.get('dram_reserve_mib', 0) if a.queue else 0
+            if dest!=source and (hosts[dest].call('dram')<n0+reserve_mib or not call(source,vm,'reserve')):
                 if ticket:
                     with capacity_lock:
                         heavy_active[dest]-=vcpus
@@ -2354,7 +2357,7 @@ def fc_experiment(argv):
             record('admission',host=role,free_dram_mib=free_mib,**limit)
             if a.main_bundle and initial_free and initial_free[role]!=a.bundle_plan['initial_pool_mib'][role]*256:
                 raise RuntimeError(f'{role} initial slot grant differs from bundle manifest')
-            if free_mib<limit['dram_mib'] or (initial_free and not a.pool_overcommit and initial_free[role]<limit['pool_mib']*256):
+            if not a.queue and (free_mib<limit['dram_mib'] or (initial_free and not a.pool_overcommit and initial_free[role]<limit['pool_mib']*256)):
                 raise RuntimeError(f'{role} lacks local DRAM or free pool for startup')
             guest_budget = a.bundle_plan.get('dram_mib_per_host', free_mib)
             if a.expected_bundle and not a.mixed:
@@ -2427,7 +2430,10 @@ def fc_experiment(argv):
             fc_start.prewarm([(vm, role) for vm, role in owner.items()
                               if fc_tier(a.profiles[vm], a.memory) == 'pool'],
                              a.profiles,a.warm_pool,a.boot_jobs,warm_pair)
-        if not a.create_at_arrival:
+        if a.queue:
+            # Templates exist on both hosts; every session creates its VM after admission.
+            owner.update({vm: None for vm in owner})
+        elif not a.create_at_arrival:
             items = [(v,h,time.monotonic_ns()) for v,h in owner.items()]
             if a.boot_jobs==1:
                 for item in items: boot_pair(item)
