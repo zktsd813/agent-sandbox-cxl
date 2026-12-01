@@ -47,6 +47,7 @@ def main():
     p.add_argument('--vcpus', type=int, help='set every VM to this many vCPUs [assumption]')
     p.add_argument('--data-mib', type=int, default=DATA_MIB, help='CXL pool data size over both hosts')
     p.add_argument('--pool-a-mib', type=int, help='initial pool share of host A (default half)')
+    p.add_argument('--replicate', type=int, default=1, help='repeat the picked VM set this many times (same images, WSS and commands)')
     p.add_argument('--one-host', action='store_true', help='place every VM on host A (bud05 only) with the whole pool')
     p.add_argument('--wss', type=Path, help='wss.py output of a DRAM-only run (per-VM working set)')
     p.add_argument('--wss-frac', type=float, action='append', default=[], help='e.g. 0.3 and 0.7')
@@ -54,13 +55,15 @@ def main():
                    help='also write realmix-cxlN.json with node 0 = N MiB for every VM')
     a = p.parse_args()
     src = json.loads(a.fixed78.read_text())
-    keep = pick(src)
-    ids = {old: new for new, old in enumerate(keep)}
-    commands = [dict(r, vm=ids[r['vm']]) for r in src['commands'] if r['vm'] in ids]
+    base = pick(src)
+    keep = base * a.replicate
+    commands = [dict(r, vm=new) for new, old in enumerate(keep) for r in src['commands'] if r['vm'] == old]
     counts = {}
     for old in keep:
         counts[src['vms'][old]['kind']] = counts.get(src['vms'][old]['kind'], 0) + 1
     wss = {r['vm']: r['wss_mib'] for r in json.loads(a.wss.read_text())['vms']} if a.wss else {}
+    if wss:
+        wss = {new: wss[new % len(base)] for new in range(len(keep)) if new % len(base) in wss}
     # VMs replaying the same trace list (e.g. RL siblings) share their largest working set: one shape, one template
     same = {}
     for new, old in enumerate(keep):
