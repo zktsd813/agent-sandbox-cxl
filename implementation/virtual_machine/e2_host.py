@@ -732,15 +732,23 @@ class Processes:
 
 
 class SnapshotRoom:
+    """Substrate-style booking: O(1) accounting, independent retries, eviction off the request path.
+
+    charged = running VM memfd pages (1 s sample, provisional deltas between samples)
+            + snapshot image page cache (cache mode; 1 s sample + provisional deltas)
+            + bytes reserved by restores in flight.
+    """
     def __init__(self, host, cap_bytes, direct):
         self.host = host
         self.root = host.out.parent/'snap'
         self.cap = cap_bytes
         self.direct = direct
         self.changed = threading.Condition()
-        self.waiters = deque()
         self.suspended = {}  # Insertion order is least recently suspended first.
         self.restoring = {}
+        self.running_bytes = 0
+        self.cache_bytes = 0
+        self.evicting = False
 
     def path(self, worker):
         return self.root/worker.vm
@@ -751,12 +759,18 @@ class SnapshotRoom:
     def dram(self, sample):
         return sum(row['dram_bytes'] for row in sample['vms'].values())
 
+    def charged(self):  # caller holds the lock
+        return self.running_bytes + self.cache_bytes + sum(self.restoring.values())
+
     def sample(self):
         # Scan outside the room lock; suspends and restores must not queue behind the sampler.
         row = self.host.session_sample()
-        cached = sum(self.cache().values())
-        charged = self.dram(row) + (0 if self.direct else cached)
+        cached = 0 if self.direct else sum(self.cache().values())
+        running = self.dram(row)
         with self.changed:
+            self.running_bytes, self.cache_bytes = running, cached
+            charged = running + cached
+            self.changed.notify_all()
             return dict(row, snapshot_cache_bytes=cached, running_vms=row['live_vms'],
                         suspended_vms=len(self.suspended), restoring_vms=len(self.restoring),
                         charged_dram_bytes=charged, dram_cap_bytes=self.cap,
@@ -765,6 +779,8 @@ class SnapshotRoom:
     def suspend(self, worker, bytes_written):
         with self.changed:
             self.suspended[worker] = bytes_written
+            if not self.direct:
+                self.cache_bytes += bytes_written  # provisional until the next sample
             self.changed.notify_all()
 
     def release(self, worker):
@@ -775,50 +791,46 @@ class SnapshotRoom:
                 shutil.rmtree(path)
             self.changed.notify_all()
 
-    def fits(self, worker, need):
-        """Called WITHOUT the room lock: sampling and fadvise can block on a saturated disk."""
-        with self.changed:
-            restoring = sum(self.restoring.values())
-            suspended = [w for w in self.suspended if w is not worker and w not in self.restoring]
-        charged = self.dram(self.host.session_sample(queue_wait=False)) + restoring
-        if self.direct:
-            return charged + need <= self.cap
-        cached = self.cache()
-        charged += sum(cached.values())
-        for other in suspended:  # least recently suspended first
-            if charged + need <= self.cap:
-                break
-            path = self.path(other)
-            # Substrate EvictFiles: skip images with dirty or writeback pages, so fadvise
-            # never starts synchronous writeback on a busy disk; they stay charged until clean.
-            if cached.get(path) and not snapshot_unclean(path):
-                drop_snapshot_cache(path, sync=False)
-                charged -= cached[path] - snapshot_residency(path)[0]
-        return charged + need <= self.cap
+    def evict(self, want):
+        """Substrate EvictFiles, least recently suspended first: clean images only, no lock held during I/O."""
+        freed = 0
+        try:
+            with self.changed:
+                order = [w for w in self.suspended if w not in self.restoring]
+            for other in order:
+                if freed >= want:
+                    break
+                path = self.path(other)
+                try:
+                    before = snapshot_residency(path)[0]
+                    if before and not snapshot_unclean(path):
+                        drop_snapshot_cache(path, sync=False)
+                        freed += before - snapshot_residency(path)[0]
+                except FileNotFoundError:
+                    continue
+        finally:
+            with self.changed:
+                self.cache_bytes = max(0, self.cache_bytes - freed)
+                self.evicting = False
+                self.changed.notify_all()
 
     @contextmanager
     def reserve(self, worker):
         with self.changed:
             need = self.suspended[worker]
-            self.waiters.append(worker)
-        backoff = .05
-        try:
+            backoff = .05
             while True:
                 if self.host.ending:
                     raise RuntimeError('session duration elapsed')
-                with self.changed:
-                    head = self.waiters[0] is worker
-                if head and self.fits(worker, need):
-                    with self.changed:
-                        self.restoring[worker] = need
+                over = self.charged() + need - self.cap
+                if over <= 0:
+                    self.restoring[worker] = need
                     break
-                with self.changed:
-                    self.changed.wait(backoff)
+                if not self.direct and not self.evicting:
+                    self.evicting = True
+                    threading.Thread(target=self.evict, args=(over,), daemon=True, name='snap-room-evict').start()
+                self.changed.wait(backoff)  # Substrate resume retry: 50 ms backoff up to 1 s
                 backoff = min(1, backoff*2)
-        finally:
-            with self.changed:
-                self.waiters.remove(worker)
-                self.changed.notify_all()
         resumed = False
         try:
             yield
@@ -828,6 +840,7 @@ class SnapshotRoom:
                 del self.restoring[worker]
                 if resumed:
                     del self.suspended[worker]
+                    self.running_bytes += need  # provisional until the next sample
                     worker.serving = True
                 self.changed.notify_all()
 
