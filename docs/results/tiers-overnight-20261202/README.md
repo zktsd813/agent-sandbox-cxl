@@ -9,7 +9,10 @@ bud05 한 대(NUMA 0, 32 core, DRAM 128 GB) + CXL(DCD 64 GiB, 데이터 lane 약
 - I2 pool이 찼을 때: CXL 몫 8 GiB에서 보호를 켜면 VM이 죽지 않았다. 끄면 14대가 멈추거나 죽었다.
 - I3 자동 예산·수용: VM 70·84대를 받아들였다.
 - I4 같은 큰 node 0: VM당 guest 관리 비용은 63 MiB다(지금 방식 39 MiB).
-- 밤에 문제 둘을 더 찾아 고쳤다. 데몬 CPU 우선순위와, 디스크 내리기와 다음 명령의 경합이다.
+- 밤에 문제 셋을 더 찾아 고쳤다.
+  - 데몬 CPU 우선순위
+  - 디스크 내리기와 다음 명령의 경합
+  - keep-alive snapshot의 같은 종류 경합
 - 남은 문제: 디스크 복원 뒤 serial 무응답(3,621번 중 1번), guest init 산술 오류(VM 1대), 너무 큰 수용 계획.
 
 **정책: DRAM 31.5 GiB 상한, VM 56대가 기준이다.** 느려짐은 명령 시간과 시작 지연의 합을 DRAM만 실행과 비교한 값이다.
@@ -24,7 +27,7 @@ bud05 한 대(NUMA 0, 32 core, DRAM 128 GB) + CXL(DCD 64 GiB, 데이터 lane 약
    - 곧 쓸 VM까지 내려야 해서, 복원이 자리를 기다리는 시간이 대부분이다.
 3. **VM 수를 늘리면 메모리보다 CPU가 먼저 찬다.**
    - 84대까지 CXL은 58 GiB 중 34 GiB만 찼다.
-   - 70·84대는 56대보다 명령을 29%·47~49% 더 끝냈다(데몬 -10 기준). 느려짐은 1.31·2.0~2.15다.
+   - 70·84대는 56대보다 명령을 29%·47~49% 더 끝냈다(데몬 -10 기준, 각 2회). 느려짐은 1.31~1.33·2.0~2.15다.
    - CPU가 꽉 차면 데몬 우선순위를 vCPU보다 높여야 한다. 70대에서 1.67이 1.31로 줄었다.
 4. **데몬 우선순위를 올리면 VM 크기를 미리 재지 않아도 된다.**
    - 모두 2 GiB node 0: 1.183. 작업 크기 기준은 1.095~1.148이다.
@@ -93,7 +96,8 @@ bud05 한 대(NUMA 0, 32 core, DRAM 128 GB) + CXL(DCD 64 GiB, 데이터 lane 약
 
 ### 오늘 밤 추가로 고친 것
 - **데몬 CPU 우선순위** (`5fe2419`): `PVCP_NICE`(데몬 전체), `PVCP_DISCARD_NICE`(반납 thread의 추가 nice, 기본 +5). 기본 동작은 그대로다. CPU가 꽉 찰 때 반납 thread가 CPU를 못 받아 VM의 2초 내리기가 수 초씩 늦던 문제를 이것으로 풀었다(P3, P4).
-- **디스크 내리기와 다음 명령의 경합** (`e48ed4b`): 대기 타이머가 내리기를 결정한 직후 다음 명령이 VM을 깨우면, 늦게 도착한 내리기가 막 명령을 받은 VM을 닫았다(내리기 578번 중 2번, `Connection refused`). harness가 결정 시각을 보내고, host는 그 뒤에 깨어난 VM이면 건너뛴다. 이후 디스크 층 실행(내리기 760번, batch 4까지)에서 실패는 0이었다.
+- **디스크 내리기와 다음 명령의 경합** (`e48ed4b`): 대기 타이머가 내리기를 결정한 직후 다음 명령이 VM을 깨우면, 늦게 도착한 내리기가 막 명령을 받은 VM을 닫았다(내리기 578번 중 2번, `Connection refused`). harness가 결정 시각을 보내고, host는 그 뒤에 깨어난 VM이면 건너뛴다. 이후 디스크 층 실행 6번(내리기 818번)에서 실패는 0이었다.
+- **keep-alive snapshot의 같은 종류 경합** (`07593c0`): 압력 감시나 10초 타이머가 내릴 VM을 고른 뒤 "내리는 중"으로 표시하기 전에 다음 명령이 시작되면, 내리기가 그 VM을 닫았다(T 10초 반복에서 VM 1대, `Connection refused`). 이제 VM이 아직 쉬는 중일 때만 내리기가 VM을 가져간다. 고친 뒤 180초 확인 실행(VM 56대, T 10초)에서 내리기 174번, 복원 140번, 실패 0이었다.
 - **분석 도구** `experiments/step-tiering/tierreport.py` (`643a75e`): 실행마다 디스크 내리기·복원 수, 시작 지연, 이미지 크기, DRAM·CXL 사용, 디스크 위 VM 수.
 
 ## 3. 정책 기초 실험
@@ -176,6 +180,7 @@ bud05 한 대(NUMA 0, 32 core, DRAM 128 GB) + CXL(DCD 64 GiB, 데이터 lane 약
 | 층, T_disk = 30초 | 1.298 | 1.366 |
 | 층, T_disk = 10초 | 1.846 | 1.803 |
 | keep-alive, T = 60초 | 2.515 | 2.631 |
+| keep-alive, T = 10초 | 4.386 | 4.431 |
 
 - 반복 사이 차이는 새 방식 1%, 디스크 층 2~5%, keep-alive 5%다. 위의 순서는 바뀌지 않는다.
 - T_disk 10초 2회째에서 VM 2대가 실패했다(`Connection refused`). 원인은 harness와 host 사이의 경합이었다.
@@ -282,14 +287,14 @@ bud05 한 대(NUMA 0, 32 core, DRAM 128 GB) + CXL(DCD 64 GiB, 데이터 lane 약
 
 | VM 수 | 기본 (데몬 0, 반납 +5) | -10 |
 |---:|---:|---:|
-| 70 | 1.669 | 1.313 |
+| 70 | 1.669 | 1.313 / 1.331 (2회) |
 | 84 | 2.609 | 2.153 / 1.997 (2회) |
 
 600초 동안 끝낸 명령
 
 | VM 수 | 기본 | -10 |
 |---:|---:|---:|
-| 70 | 7,390 | 7,741 |
+| 70 | 7,390 | 7,741 / 7,740 (2회) |
 | 84 | 8,070 | 8,819 / 8,956 (2회) |
 
 - 시작 지연 합: 70대 1,879 → 169초, 84대 6,501 → 1,232초. 1초 넘게 늦은 2초 내리기: 70대 193 → 55번, 84대 801 → 341번.
@@ -300,6 +305,7 @@ bud05 한 대(NUMA 0, 32 core, DRAM 128 GB) + CXL(DCD 64 GiB, 데이터 lane 약
 - 70대에서는 우선순위를 올리면 손해 없이 시작 지연이 거의 사라진다. 56대 대비 명령을 29% 더 끝내고 느려짐은 1.31이다.
 - 84대에서는 CPU가 한계다. 우선순위를 올리면 경계 대기가 CPU 대기로 옮겨 가고, 전체로는 명령을 9% 더 끝낸다.
 - 56대에서는 이득이 없다. -10으로 돌린 56대 실행은 1.148이고, 기본 설정 두 번은 1.095와 1.109다. 데몬 CPU는 70초로 같아 1회 측정의 잡음일 수도 있다. 시작 지연은 50초로 같다.
+- 56대 step 방식도 -10에서 1.141로, 12-01 수정판(기본 우선순위, `fix-build`)의 1.146과 같다. 56대 디스크 층 T_disk 60초도 같다(P2).
 - 정리: 데몬이 VM의 경계 처리를 막고 있으므로 CPU가 꽉 찰 때는 vCPU보다 낮은 우선순위로 두면 안 된다. CPU가 남을 때는 차이가 없거나 작다. 기본값을 바꿀지는 아직 정하지 않았다.
 
 **디스크 층을 켜면** [실측, 데몬 -10, T_disk 60초, CXL로 복원]
@@ -352,7 +358,33 @@ bud05 한 대(NUMA 0, 32 core, DRAM 128 GB) + CXL(DCD 64 GiB, 데이터 lane 약
 - **디스크 복원 뒤 serial 무응답** (I2, 오늘 밤 디스크 복원 3,621번 중 1번): 원인을 찾지 못했다. 다음에는 복원 직후 UART 상태(IER, LSR)를 기록하고, 무응답이면 serial 인터럽트를 다시 넣어 본다.
 - **guest init 산술 오류** (P1 T_disk 120초, vm-16): `return_budget_node0`의 `$((returned > previous_returned ...))`에서 값이 비었다. balloon `stats`를 읽은 줄이 잘렸을 가능성이 있다. init을 고치면 image를 다시 만들어야 해서 오늘 밤에는 손대지 않았다.
 - **복원 위치:** `--tier-restore dram`은 이미 "예산에 자리가 있는 chunk만 DRAM, 나머지는 CXL"로 동작한다(`PoolGuard.claim`의 `disk_restore_dram` 예약). P2의 DRAM 복원은 이 규칙의 결과다.
-- **데몬 우선순위의 기본값:** CPU가 꽉 찰 때(70·84대, 같은 2 GiB node 0)는 -10이 크게 낫고, 56대에서는 차이가 없거나 4% 나쁘다(1회). 기본값을 바꿀지, 또는 CPU 사용률을 보고 바꿀지는 정하지 않았다.
+- **데몬 우선순위의 기본값:** CPU가 꽉 찰 때(70·84대, 같은 2 GiB node 0)는 -10이 크게 낫다. 56대 네 조건(새 방식 1.148 vs 1.095~1.109, 층 CXL 복원 1.167 vs 1.158, 층 DRAM 복원 1.100 vs 1.115, step 1.141 vs 1.146)에서는 -1~+4%로 차이가 없다. 기본값을 바꿀지는 정하지 않았다.
 - **수용 계획이 크다:** 70·84대에서 디스크 이미지 몫을 44·82 GB 잡았지만 쓰지 않았다. 예상 크기(재료 RSS p75 + 부팅 몫)를 실제 사용에 맞게 줄여야 한다.
-- **실행 중단 1건:** VM 70대, 데몬 -10 반복 실행(22:13 시작)이 262초에 harness와 host agent 사이 연결이 끊겨(`Broken pipe`) 멈췄다. agent 로그·kernel 로그·OOM 기록에 흔적이 없어 원인을 모른다. 디스크 층을 쓰지 않는 실행이라 오늘 고친 코드(`e48ed4b`)는 거치지 않는다. 이 실행의 값은 쓰지 않았다. 오늘 밤 약 40번 실행 중 1번이다.
+- **실행 중단 1건:** VM 70대, 데몬 -10 반복 실행(22:13 시작)이 262초에 harness와 host agent 사이 연결이 끊겨(`Broken pipe`) 멈췄다. agent 로그·kernel 로그·OOM 기록에 흔적이 없어 원인을 모른다. 디스크 층을 쓰지 않는 실행이라 오늘 고친 코드(`e48ed4b`)는 거치지 않는다. 이 실행의 값은 쓰지 않았고, 23:06에 다시 돌렸다(1.331, 명령 7,740개). 오늘 밤 약 40번 실행 중 1번이다.
 - **84대보다 많은 VM:** 이 host(32 core)에서는 CPU가 먼저 차서, 메모리가 모자라는 지점(디스크 층이 일하는 지점)까지 VM을 늘려 보지 못했다.
+
+## 5. 코드와 파일
+- **branch** `tiers-base` (worktree `~/agent-sandbox-cxl-wt/tiers`, push 안 함). 오늘 밤 commit:
+  - `643a75e`: `tierreport.py`
+  - `5fe2419`: 데몬 nice 설정
+  - `e48ed4b`: 디스크 내리기 경합
+  - `07593c0`: keep-alive 경합
+- **실행 묶음** `/Serverless/agent-sandbox-cxl/wt48/step/tiers-build`
+  - `bundle`: 기본
+  - `bundle-nice`: 새 데몬. 나머지는 `bundle` 링크다.
+  - `physical/<시각>/<조건>`: 원시 결과
+  - `batch1.sh`~`batch7.sh`, `batch*.log`: 실행 순서와 종료 코드
+- **실행 스크립트** `.codex-runs/tiers/run-tiers.sh`(idle, tiers, step, tiers-small), `.codex-runs/tiers/run-b.sh`(idle70·84, idle-u2048, 자동 예산), `/Serverless/agent-sandbox-cxl/wt48/step/physical/run-budget.sh`(keep-alive, snapshot)
+  - 데몬 -10은 `E2_BUNDLE=.../bundle-nice PVCP_NICE=-10 PVCP_DISCARD_NICE=0`이다.
+- **manifest** `/Serverless/agent-sandbox-cxl/wt48/step/v8h/realmix-{wss100,u2048,70f,84f}.json`
+- **기준 실행**
+  - pool VM DRAM만: `/Serverless/agent-sandbox-cxl/wt48/step/physical/20261201T085912Z/dram`
+  - 일반 DRAM VM DRAM만: `/Serverless/agent-sandbox-cxl/wt48/step/snap-build/physical/20261201T132415Z/dram`
+- **재현**
+
+  ```
+  python3 experiments/step-tiering/wslow.py [--trace-identity] DRAM_RUN LABEL=RUN ...
+  python3 experiments/step-tiering/tierreport.py LABEL=RUN ...
+  python3 experiments/step-tiering/snapreport.py LABEL=RUN_TWO_HOST_DIR ...
+  ```
+- **원값** (이 폴더): `wslow-p1p3.txt`, `tierreport-p1p3.txt`, `wslow-keepalive.txt`, `snapreport-keepalive.txt`, `wslow-p4.txt`, `tierreport-p4.txt`, `wslow-p5.txt`, `tierreport-p5.txt`, `wslow-nice56.txt` (56대 데몬 -10 비교와 같은 2 GiB node 0)

@@ -3,9 +3,11 @@ runs:
   idle56     /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T165209Z/idle-576/20261201T165210Z-3140318-two-host
   idle70     /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T183930Z/idle70/20261201T183930Z-3909619-two-host
   nice70     /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T202101Z/idle70/20261201T202101Z-3985077-two-host
+  nice70r    /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T230626Z/idle70/20261201T230626Z-473681-two-host
   tiers70    /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T203400Z/idle70/20261201T203400Z-3992760-two-host
   idle84     /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T185229Z/idle84/20261201T185229Z-3917609-two-host
   nice84     /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T200654Z/idle84/20261201T200654Z-3976854-two-host
+  nice84r    /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T214821Z/idle84/20261201T214821Z-174606-two-host
   tiers84    /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T204707Z/idle84/20261201T204707Z-4000971-two-host
 
 ## weighted slowdown (sum of command time / DRAM-only), all VMs
@@ -13,36 +15,44 @@ runs:
   idle56      1.061   coverage  0.98  VMs 56  failures 0
   idle70      1.296   coverage  0.87  VMs 70  failures 0
   nice70      1.281   coverage  0.93  VMs 70  failures 0
+  nice70r     1.299   coverage  0.91  VMs 70  failures 0
   tiers70     1.292   coverage  0.92  VMs 70  failures 0
   idle84      1.453   coverage  0.81  VMs 84  failures 0
   nice84      1.930   coverage  0.80  VMs 84  failures 0
+  nice84r     1.873   coverage  0.81  VMs 84  failures 0
   tiers84     1.956   coverage  0.81  VMs 84  failures 0
 
 ## weighted slowdown including next-command start delay (boundary work not finished when the command was due)
   idle56      1.076   start delay    60.8 s
   idle70      1.669   start delay  1879.0 s
   nice70      1.313   start delay   169.1 s
+  nice70r     1.331   start delay   166.7 s
   tiers70     1.334   start delay   218.9 s
   idle84      2.609   start delay  6500.7 s
   nice84      2.153   start delay  1232.3 s
+  nice84r     1.997   start delay   689.7 s
   tiers84     2.156   start delay  1113.9 s
 
 ## mean of per-VM slowdowns (every VM slot equal)
   idle56      1.104
   idle70      1.392
   nice70      1.361
+  nice70r     1.365
   tiers70     1.391
   idle84      1.622
   nice84      2.274
+  nice84r     2.148
   tiers84     2.381
 
 ## host DRAM held by all VMs (GiB): time mean / max
   idle56      12.08  29.66
   idle70      18.49  27.87
   nice70      17.91  27.96
+  nice70r     17.94  27.61
   tiers70     17.35  26.99
   idle84      20.81  27.07
   nice84      23.05  28.22
+  nice84r     22.83  28.11
   tiers84     22.52  27.27
 
 ## CPU: busy host cores (mean / p90 of 1 s samples), vCPUs waiting for a core (mean cores, share of time > 1 core)
@@ -50,9 +60,11 @@ runs:
   idle56     busy  12.0 /  31.6   waiting  5.86 / 0.20
   idle70     busy  17.1 /  31.8   waiting  9.85 / 0.41
   nice70     busy  18.1 /  31.9   waiting 12.58 / 0.42
+  nice70r    busy  18.2 /  31.9   waiting 12.89 / 0.44
   tiers70    busy  18.8 /  32.0   waiting 12.94 / 0.48
   idle84     busy  21.8 /  32.2   waiting 12.88 / 0.56
   nice84     busy  24.6 /  32.4   waiting 35.98 / 0.69
+  nice84r    busy  24.4 /  32.4   waiting 33.62 / 0.67
   tiers84    busy  24.9 /  32.3   waiting 39.19 / 0.71
 
 ## CPU core-seconds over the run: VMs (Firecracker) / host memory daemon / harness runner / guest CPU in boundary ops
@@ -60,16 +72,20 @@ runs:
   idle56         6603    69.1   49.0    6.6
   idle70         9586    93.9   62.5   13.3
   nice70         9968   108.1   64.4   14.4
+  nice70r       10432   106.0   64.4   14.6
   tiers70       10081    95.8   70.1   15.6
   idle84         9831   150.7   85.4   16.7
   nice84        12119   164.7   87.7   19.7
+  nice84r       11142   152.6   88.4   21.3
   tiers84       11870   148.4   92.7   21.4
 
 ## weighted slowdown by VM kind
   idle56     coding 1.073  rl 1.103  terminal 1.011
   idle70     coding 1.315  rl 1.623  terminal 1.012
   nice70     coding 1.270  rl 1.674  terminal 1.019
+  nice70r    coding 1.290  rl 1.707  terminal 1.022
   tiers70    coding 1.237  rl 1.846  terminal 1.021
   idle84     coding 1.554  rl 1.653  terminal 1.025
   nice84     coding 2.041  rl 2.705  terminal 1.072
+  nice84r    coding 2.045  rl 2.301  terminal 1.065
   tiers84    coding 1.983  rl 3.122  terminal 1.072
