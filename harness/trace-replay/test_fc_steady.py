@@ -27,6 +27,60 @@ class Host:
 
 
 class Steady(unittest.TestCase):
+    def test_tiers_walk_the_wait_and_charge_restore_once(self):
+        host = Host(0, 0)
+        profile = dict(id='coding', kind='coding', record_id=1, tier='pool', n0=128,
+                       session_pool='coding', cwd='/', argv=['sh', '-c'])
+        commands = [dict(vm=0, index=i, gap_s=gap, command='true', heavy=False)
+                    for i, gap in enumerate((0, .12, .005))]
+        args = SimpleNamespace(memory='e2', sessions='steady', queue=False, duration=.45,
+                               boot_jobs=1, profiles=[profile], commands=commands,
+                               steady=dict(extra=dict(coding=[])), mixed=False, tiering='kernel',
+                               boundary='tiers', boundary_t=.02, boundary_t2=.04, tier_disk_s=.06,
+                               swe=True, heavy_cpu_s=5, policy='static', command_timeout=1, allow_diverged=False)
+        events, ops = [], []
+        on_disk = False
+
+        def call(role, vm, op, **kw):
+            nonlocal on_disk
+            ops.append(kw.get('command', op) if kw.get('name') == 'demote' else kw.get('name', op))
+            if op == 'pool_suspend':
+                time.sleep(.08)  # finish after the next command was due
+                on_disk = True
+                return dict(bytes_written=4096, released_node0_pages=0, released_node1_pages=1)
+            if op == 'pool_activate':
+                if on_disk:
+                    time.sleep(.01)
+                    on_disk = False
+                    return dict(bytes_read=4096, placement='cxl', pool_wait_ns=10,
+                                reallocated_node0_pages=0, reallocated_node1_pages=1)
+                return
+            if op == 'pool_idle':
+                return
+            self.assertFalse(on_disk)
+            if kw.get('name') == 'demote':
+                return dict(rc=0, idle=dict(demoted=1, kept=2), boundary=dict(pages_returned=1))
+            return 0
+
+        fc_replay(args, {'A': host}, {0: 'A'}, {'A': 576}, {}, call, self.fail,
+                  lambda kind, **fields: events.append((kind, fields)), self.fail, self.fail, lambda *_: None)
+        self.assertEqual(ops, ['pool_activate', 'exec', 'pool_idle', 'idle 3', 'all 3', 'pool_suspend',
+                               'pool_activate', 'exec', 'pool_idle', 'pool_activate', 'exec', 'pool_idle'])
+        idle, all_pages, suspend, restore = [row for kind, row in events if kind == 'boundary']
+        self.assertEqual([row['action'] for row in (idle, all_pages, suspend, restore)],
+                         ['idle', 'all', 'disk-suspend', 'disk-restore'])
+        self.assertGreaterEqual(idle['wait_so_far_s'], args.boundary_t)
+        self.assertGreaterEqual(all_pages['wait_so_far_s'], args.boundary_t2)
+        self.assertGreaterEqual(suspend['wait_so_far_s'], args.tier_disk_s)
+        self.assertGreater(suspend['finished_s'], suspend['next_due_s'])
+        self.assertEqual(suspend['late_start_s'], 0)
+        self.assertEqual(restore['bytes_read'], suspend['bytes_written'])
+        self.assertEqual(restore['placement'], 'cxl')
+        self.assertEqual(restore['reallocated_node1_pages'], suspend['released_node1_pages'])
+        measured = [row for kind, row in events if kind == 'command'][1]
+        self.assertAlmostEqual(restore['late_start_s'], restore['finished_s']-measured['due_s'])
+        self.assertAlmostEqual(restore['late_start_s']+measured['late_start_s'], measured['started_s']-measured['due_s'])
+
     def test_snapshot_waits_and_command_lateness(self):
         host = Host(0, 0)
         profile = dict(id='coding', kind='coding', record_id=1, tier='dram', n0=128,

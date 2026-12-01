@@ -37,6 +37,49 @@ def read_bytes(sock, n):
 
 
 class FleetTest(unittest.TestCase):
+    def test_snapshot_drain_reports_dense_residency_after_copy_and_discard(self):
+        with contextlib.ExitStack() as stack:
+            root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            sock = root/'ctl'
+            binary = Path(os.environ.get("PVCOPYD_FLEET", HERE/".local/pvcopyd-fleet")).resolve()
+            daemon = subprocess.Popen([binary, '--control', sock, '--log', root/'pv.jsonl',
+                                       '--dram-budget-mib', '1'], stderr=subprocess.PIPE)
+            stack.callback(daemon.stderr.close)
+            stack.callback(daemon.wait, 15)
+            stack.callback(daemon.terminate)
+            self.assertTrue(select.select([daemon.stderr], [], [], 4)[0])
+            self.assertEqual(daemon.stderr.readline(), b'pvcopyd-fleet: ready\n')
+            fd = os.memfd_create('snapshot-drain')
+            stack.callback(os.close, fd)
+            os.ftruncate(fd, 8*PAGE)
+            os.pwrite(fd, bytes(PAGE), 0)
+            os.pwrite(fd, b'x'*PAGE, 2*PAGE)
+            uds = root/'vm'
+            high = 1 << 32
+            control(sock, dict(op='register', vm='vm', guest=dict(transport='firecracker', uds_path=str(uds), port=9407),
+                               regions=[dict(gpa=gpa, size=4*PAGE, fd=0, fd_offset=node*4*PAGE,
+                                             node=node, backing='memfd') for node, gpa in enumerate((0, high))]), [fd])
+            stream = stack.enter_context(socket.socket(socket.AF_UNIX))
+            stream.settimeout(5)
+            stream.connect(str(uds)+'_9407')
+            for op, seq, entry in [(1, 1, (2*PAGE, high+2*PAGE, PAGE)), (2, 2, (2*PAGE, 0, PAGE))]:
+                stream.sendall(frame(op, seq, [entry]))
+                self.assertEqual(REPLY.unpack(read_bytes(stream, REPLY.size))[2:5], (0, seq, 1))
+            receipt = control(sock, dict(op='unregister', vm='vm', snapshot_residency=True))
+            self.assertEqual(receipt['resident'], '14')
+            self.assertGreater(receipt['control_cpu_ns'], 0)
+            self.assertEqual(os.pread(fd, PAGE, 6*PAGE), b'x'*PAGE)
+            self.assertFalse((root/'vm_9407').exists())
+            self.assertEqual(control(sock, dict(op='stats'))['vms'], {})
+            def book(vm, pages):
+                return control(sock, dict(op='disk_restore_dram', vm=vm, pages=pages))['pages']
+            self.assertEqual(book('vm', 200), 200)
+            self.assertEqual(book('other', 100), 56)
+            book('vm', 0)
+            self.assertEqual(book('vm', 250), 200)
+            book('other', 0)
+            book('vm', 0)
+
     def test_copy_and_populate_have_independent_byte_totals(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "pvcopyd.jsonl"

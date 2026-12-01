@@ -3,7 +3,7 @@ from array import array
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import base64
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ctypes
 import fcntl
 import json
@@ -486,20 +486,27 @@ class Starts:
         worker.receiver_phase = data
         return data
 
-    def create(self, vm, role, shape, standby=False, warm=False, legacy=False, receiver=False):
+    def create(self, vm, role, shape, standby=False, warm=False, legacy=False, receiver=False, guard_timeout=300):
         from e2_host import Worker, memory, rpc
         key = vm, role
-        with self.key_lock(key), self.slots:
+        with self.key_lock(key), self.slots, ExitStack() as allocation:
             if not receiver and getattr(self.host, 'ending', False):
                 raise RuntimeError('session duration elapsed')
+            guard = getattr(self.host, 'pool_guard', None)
             worker = self.host.workers.get(key)
             if worker is not None:
                 if key in self.warm and not warm:
+                    if guard and not standby and worker.fd is not None:
+                        allocation.enter_context(guard.claim(key, 'start', 0, guard_timeout))
                     self.warm.remove(key)
                     if not standby: worker.ready = self.mount(worker)
                 return worker.ready
             restore = (receiver or self.host.start == 'restore') and not legacy
             template = self.templates.get(shape, vm, role) if restore else None
+            meta = json.loads((template/'image.json').read_text()) if template is not None else {}
+            tier = shape.get('tier', 'dram' if getattr(self.host, 'memory', 'e2') == 'dram' else 'pool')
+            if guard and tier == 'pool' and not (standby or legacy):
+                allocation.enter_context(guard.claim(key, 'start', meta.get('node1_pages', 0), guard_timeout))
             try:
                 worker = Worker(self.host, vm, role, shape, legacy)
             except BaseException:
@@ -513,13 +520,17 @@ class Starts:
                 with phase(worker, 'create_total', warm=warm, standby=standby) as total:
                     if template is not None:
                         worker.clone_template = template
-                        meta = json.loads((template/'image.json').read_text())
                         with phase(worker, 'memory_fill', standby=standby) as detail:
                             worker.image = dict(image_bytes=meta['image_bytes'], filled_pages=0, dsa_pages=0, daemon_cpu_ns=0)
                             if not standby:
                                 if worker.tier == 'dram':
                                     worker.dram_fd = memory(worker.mib*256, 0, False, False)
-                                worker.image = fill_image(worker, template)
+                                if worker.tier == 'pool' and getattr(self.host, 'disk_root', None):
+                                    # Fill in the VMM's guest alias. Snapshot residency
+                                    # then covers initial pages as well as later faults.
+                                    worker.image['filled_pages'] = meta['pages']
+                                else:
+                                    worker.image = fill_image(worker, template)
                             detail.update(worker.image)
                     worker.ready = worker.start(vm, standby)
                     if template is not None and not standby and not warm:

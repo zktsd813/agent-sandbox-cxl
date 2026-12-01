@@ -84,39 +84,168 @@ class Snapshots(unittest.TestCase):
                 for worker in (recent, target):
                     self.assertEqual(room.cache()[room.path(worker)], cache[room.path(worker)])
 
-    def test_restore_room_waits_for_room_and_reserves_in_flight_bytes(self):
+    def test_restore_room_allows_a_smaller_image_to_fit_while_one_waits(self):
         with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(2) as workers:
-            room = self.room(tmp, 100, True, running=60)
-            room.sample()
+            room = self.room(tmp, 100, True)
             first, second = Mock(), Mock()
+            room.running_bytes = 80
             room.suspend(first, 70)
             room.suspend(second, 40)
             entered = [threading.Event(), threading.Event()]
-            release = threading.Event()
+            release = [threading.Event(), threading.Event()]
 
             def restore(worker, index):
                 with room.reserve(worker):
                     entered[index].set()
-                    release.wait(2)
+                    release[index].wait(2)
 
             f1 = workers.submit(restore, first, 0)
+            f2 = workers.submit(restore, second, 1)
             try:
-                self.assertFalse(entered[0].wait(.2))        # 60 running + 70 > 100
-                room.host.running = 0
-                room.sample()
+                with room.changed:
+                    room.running_bytes = 31
+                    room.changed.notify_all()
+                self.assertTrue(entered[1].wait(1))
+                with room.changed:
+                    room.running_bytes = 0
+                    room.changed.notify_all()
+                self.assertFalse(entered[0].is_set())
+                release[1].set()
+                f2.result(1)
+                with room.changed:
+                    room.running_bytes = 0
+                    room.changed.notify_all()
                 self.assertTrue(entered[0].wait(1))
-                f2 = workers.submit(restore, second, 1)
-                self.assertFalse(entered[1].wait(.3))        # 70 reserved in flight + 40 > 100
-                release.set()
+                release[0].set()
                 f1.result(1)
-                room.sample()                                # the restored VM's pages are counted by the sample
-                self.assertTrue(entered[1].wait(2))
-                f2.result(2)
             finally:
-                release.set()
+                for event in release:
+                    event.set()
                 with room.changed:
                     room.host.ending = True
                     room.changed.notify_all()
+
+
+class PoolGuard(unittest.TestCase):
+    def test_spills_longest_idle_and_releases_the_waiting_restore(self):
+        keys = [(i, 'A') for i in range(4)]
+        host = SimpleNamespace(ending=False, workers=dict(zip(keys, [
+            SimpleNamespace(idle_since=None, serving=False), SimpleNamespace(idle_since=20, serving=True),
+            SimpleNamespace(idle_since=10, serving=True), SimpleNamespace(idle_since=30, serving=True),
+        ])))
+        host.starts = SimpleNamespace(key_lock=dict((key, threading.RLock()) for key in keys).__getitem__)
+        events, suspended = [], []
+        held = threading.Event()
+        free = 128
+
+        def record(kind, **row):
+            events.append((kind, row))
+            if row['action'] == 'hold':
+                held.set()
+
+        def suspend(key, worker, pressure):
+            nonlocal free
+            self.assertTrue(pressure)
+            suspended.append(key)
+            worker.serving = False
+            worker.idle_since = None
+            free += 256
+
+        host.emit = record
+        host.disk_suspend = suspend
+        guard = e2_host.PoolGuard(host, reserve_mib=1)
+
+        def restore():
+            with guard.claim(keys[0], 'restore', 256, timeout=2):
+                self.assertEqual(guard.booked_cxl, 256)
+
+        with patch.object(e2_host, 'free_pages', side_effect=lambda: free), ThreadPoolExecutor(1) as pool:
+            future = pool.submit(restore)
+            self.assertTrue(held.wait(1))
+            self.assertFalse(future.done())
+            self.assertTrue(guard.spill())
+            self.assertFalse(future.done())
+            self.assertTrue(guard.spill())
+            guard.notify()
+            future.result(1)
+            self.assertFalse(guard.spill())
+        self.assertEqual(suspended, [keys[2], keys[1]])
+        self.assertEqual([row['action'] for _, row in events], ['hold', 'suspend', 'suspended', 'suspend', 'suspended', 'release'])
+        self.assertEqual(guard.booked_cxl, 0)
+
+    def test_restore_books_dram_and_start_waits_for_unreserved_pool(self):
+        host = SimpleNamespace(ending=False, emit=Mock(), control='fake')
+        guard = e2_host.PoolGuard(host, reserve_mib=1)
+        free = 280
+        replies = [dict(pages=8, control_cpu_ns=2), dict(pages=0, control_cpu_ns=3)]
+        with (patch.object(e2_host, 'free_pages', side_effect=lambda: free),
+              patch.object(e2_host, 'rpc', side_effect=replies) as rpc):
+            with guard.claim((0, 'A'), 'restore', 20, 1, [(0, 8), (1, 4), (2, 0)]) as (chunks, cost):
+                self.assertEqual(chunks, [0, 2])
+                self.assertEqual(guard.booked_cxl, 12)
+                with guard.claim((1, 'A'), 'demote', 13, 0) as (allowed, _):
+                    self.assertIsNone(allowed)
+                with self.assertRaisesRegex(RuntimeError, 'waiting for start'):
+                    with guard.claim((1, 'A'), 'start', 13, .01):
+                        self.fail('start entered below the reserve')
+            self.assertEqual(cost['daemon_cpu_ns'], 5)
+            self.assertEqual([call.args[1]['pages'] for call in rpc.call_args_list], [12, 0])
+            with guard.claim((1, 'A'), 'start', 13, 1):
+                self.assertEqual(guard.booked_cxl, 13)
+        self.assertEqual([call.kwargs['action'] for call in host.emit.call_args_list], ['skip', 'hold'])
+        self.assertEqual(host.emit.call_args.kwargs['free_pages'], 280)
+
+
+class PoolWorker(unittest.TestCase):
+    def test_disk_round_trip_reuses_the_vm_identity_and_rootfs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ('out','short','bundle'):
+                (root/name).mkdir()
+            (root/'bundle/root.ext4').touch()
+            host = SimpleNamespace(out=root/'out', short=root/'short', bundle=root/'bundle', memory='e2',
+                                   method=1, sparse=False, control=root/'copy.sock', disk_root=root/'snap',
+                                   dram_overcommit=False, tuned=False)
+            worker = e2_host.Worker(host, 4, 'A', dict(mib=8, n0=4, rootfs='root.ext4'))
+            worker.attach_rootfs(4)
+            image = host.disk_root/worker.vm
+            saved_fd = worker.fd
+
+            def api(directory, path, verb, body):
+                action = body.get('action_type')
+                if action == 'E2DiskSave':
+                    (image/'memory.bin').write_bytes(bytes(4096))
+                    (image/'state.bin').write_bytes(b'state')
+                    (image/'image.json').write_text(json.dumps(dict(dram_pages=1, cxl_node0_pages=0,
+                        cxl_node1_pages=0, pause_ns=10, state_ns=10, daemon_cpu_ns=5)))
+                elif action == 'E2CloneStart':
+                    (directory/'disk-restore.json').write_text('{"image_read_ns":500,"daemon_cpu_ns":4}')
+
+            with patch.object(e2_host, 'process_cpu_ns', return_value=100), patch.object(e2_host, 'api', side_effect=api), \
+                 patch.object(e2_host, 'start_snapshot_writeback') as writeback, patch.object(e2_host, 'evict_snapshot_async') as evict:
+                worker.exit_cpu_s = 1e-6
+                suspended = worker.suspend_disk(image)
+                self.assertIsNone(worker.fd)
+                with self.assertRaises(OSError):
+                    os.fstat(saved_fd)
+                writeback.assert_called_once_with(image)
+                worker.fd = e2_host.memory(2048, 1024, False, False)
+                try:
+                    with patch.object(e2_host, 'wait_socket'), patch.object(worker, 'serial', return_value=0) as serial, \
+                         patch.object(e2_host.subprocess, 'Popen', return_value=SimpleNamespace(pid=os.getpid())) as spawn, \
+                         patch.object(e2_host, 'mapper_stats', return_value=dict(node0_homes=1, node1_homes=0)), \
+                         patch.object(e2_host.fcntl, 'ioctl', return_value=0):
+                        restored = worker.restore_snapshot(4, image, ())
+                    env = spawn.call_args.kwargs['env']
+                    self.assertEqual((env['FC_E2_CID'], env['FC_E2_DISK_DRAM_CHUNKS']), ('34', ''))
+                    self.assertEqual(env['FC_E2_CLONE_STATE'], str(image/'state.bin'))
+                    self.assertEqual((worker.directory/'data.raw').resolve(), root/'bundle/root.ext4')
+                    self.assertEqual(restored['bytes_read'], suspended['bytes_written'])
+                    self.assertEqual((restored['reallocated_node0_pages'], restored['reallocated_node1_pages']), (0, 1))
+                    serial.assert_called_once_with('ping', timeout=30)
+                    evict.assert_called_once_with(image)
+                finally:
+                    os.close(worker.fd)
 
 
 class Images(unittest.TestCase):
