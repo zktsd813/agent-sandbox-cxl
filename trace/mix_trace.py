@@ -25,7 +25,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent/'harness/trace-replay'))
 sys.path.insert(0, str(HERE))
-from experiment import fc_metadata_layout, fc_mixed_admission
+from experiment import fc_metadata_plan, fc_mixed_admission
 import long_trace as lt
 import wide_mix
 
@@ -285,17 +285,15 @@ def main():
                              group=f'{kind}-g{gid}' if size > 1 else None, start_s=0)
                     profiles.append(p)
                 gid += 1
-        _, used = fc_metadata_layout(profiles)
+        meta = fc_metadata_plan(profiles)
         counts = dict(collections.Counter(p['kind'] for p in profiles))
-        data_mib = 65536 - 2048*len(used)
+        data_mib = meta['data_mib']
         hosts = ('A', 'B') if a.hosts == 2 else ('A',)
         plan = dict(src['admission'], pool_select=f'fixed-cap:{a.cap_scale:g}' if shape == 'pool' else 'fixed:1.00',
                     node0_cap_mib=dict({kk: 16384 for kk in src['admission']['node0_cap_mib']}, **(caps if shape == 'pool' else {})),
                     counts=counts, pool_counts=counts,
                     tier_rss_p75_mib=dict(src['admission']['tier_rss_p75_mib'], **{kk: min(v, CODING_MIB-128) for kk, v in lt.CHARGE.items()}),
-                    data_mib=data_mib, pool_mib=data_mib + 2048*len(used),
-                    initial_pool_mib=dict(A=data_mib//2, B=data_mib - data_mib//2) if a.hosts == 2 else dict(A=data_mib, B=0),
-                    metadata_lanes=len(used), metadata_used_mib=used,
+                    **meta, initial_pool_mib=dict(A=data_mib//2, B=data_mib - data_mib//2) if a.hosts == 2 else dict(A=data_mib, B=0),
                     limits=dict(zip(hosts, fc_mixed_admission(profiles, 1, receiver='lazy'))))
         steady = dict(queue=True, duration_s=4*3600, dram_reserve_mib=int(a.reserve_gib*1024), planned_cycles={kk: 1 for kk in extra}, extra=extra)
         manifest = dict(format=src['format'], seed=a.seed, admission=plan, vms=profiles, commands=[], steady=steady,
@@ -303,7 +301,7 @@ def main():
                                       sessions=dict(count), rl_groups=k, tb_sessions=n_tb,
                                       nominal_finish_min=dict(dram=round(fin_d/60, 1), pool=round(fin_p/60, 1))))
         (a.out/f'mix-{shape}.json').write_text(json.dumps(manifest)+'\n')
-        print(shape, 'VM slots', len(profiles), counts, 'metadata lanes', len(used), 'CXL data GiB', data_mib/1024)
+        print(shape, 'VM slots', len(profiles), counts, 'metadata extents need lanes', meta['metadata_need_lanes'], 'of', meta['metadata_lanes'], 'CXL data GiB', data_mib/1024)
 
 
 if __name__ == '__main__':

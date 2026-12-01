@@ -1228,6 +1228,21 @@ def fc_prime_command(profile):
         return shlex.join(['/e2-replay/load', '/e2-replay/' + name, '-1', '0'])
 
 
+# Non-coherent CXL: 64 GiB as 32 DAX lanes of 2 GiB. Exactly one lane holds every VM's EPT and tables;
+# the other 31 lanes (62 GiB) hold guest data. A fleet whose per-VM extents need more than this does not run.
+CXL_POOL_MIB = 65536
+METADATA_LANES = 1
+CXL_DATA_MIB = CXL_POOL_MIB - 2048*METADATA_LANES
+
+
+def fc_metadata_plan(profiles):
+    """Plan fields for the CXL geometry; metadata_used_mib is None when the extents need more than one lane."""
+    _, used = fc_metadata_layout(profiles)
+    fits = len(used) <= METADATA_LANES
+    return dict(data_mib=CXL_DATA_MIB, pool_mib=CXL_POOL_MIB, metadata_lanes=METADATA_LANES,
+                metadata_used_mib=used if fits else None, metadata_need_lanes=len(used))
+
+
 def fc_metadata_layout(profiles):
     """Private 16 MiB-aligned EPT/table extents, each wholly inside a 2 GiB lane."""
     slots, used = [], []
@@ -1645,6 +1660,9 @@ def fc_options(argv):
         grants=plan['initial_pool_mib']
         if a.expected_bundle:
             slots, used = fc_metadata_layout(pool_profiles)
+            if len(used) > METADATA_LANES:
+                p.error(f'{len(pool_profiles)} pool VMs need {len(used)} metadata lanes; only {METADATA_LANES} lane '
+                        f'holds metadata (per-VM extents of 32/80 MiB fit {2048//32} VMs per lane)')
             if used != plan['metadata_used_mib']:
                 p.error('metadata extents differ from guest shapes')
             for v, slot in zip(pool_profiles, slots):

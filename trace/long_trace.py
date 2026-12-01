@@ -29,7 +29,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent/'harness/trace-replay'))
 sys.path.insert(0, str(HERE))
-from experiment import fc_metadata_layout, fc_mixed_admission
+from experiment import fc_metadata_plan, fc_mixed_admission
 import wide_mix
 
 CODING_MIB = 6144
@@ -214,14 +214,13 @@ def main():
                              group=f'{kind}-g{gid}' if size > 1 else None, start_s=0)
                     profiles.append(p)
                 gid += 1
-        _, used = fc_metadata_layout(profiles)
+        meta = fc_metadata_plan(profiles)
         counts = dict(collections.Counter(p['kind'] for p in profiles))
-        data_mib = 65536 - 2048*len(used)
+        data_mib = meta['data_mib']
         plan = dict(src['admission'], pool_select=f'fixed-cap:{a.cap_scale:g}' if shape == 'pool' else 'fixed:1.00',
                     node0_cap_mib=dict({k: 16384 for k in src['admission']['node0_cap_mib']}, **(caps if shape == 'pool' else {})),
                     counts=counts, pool_counts=counts, tier_rss_p75_mib=dict(src['admission']['tier_rss_p75_mib'], **{k: min(v, CODING_MIB-128) for k, v in CHARGE.items()}),
-                    data_mib=data_mib, pool_mib=data_mib + 2048*len(used),
-                    initial_pool_mib=dict(A=data_mib//2, B=data_mib - data_mib//2), metadata_lanes=len(used), metadata_used_mib=used,
+                    **meta, initial_pool_mib=dict(A=data_mib//2, B=data_mib - data_mib//2),
                     limits=dict(zip('AB', fc_mixed_admission(profiles, 1, receiver='lazy'))))
         steady = dict(queue=True, duration_s=T, dram_reserve_mib=int(a.reserve_gib*1024), planned_cycles={k: 1 for k in extra}, extra=extra)
         manifest = dict(format=src['format'], seed=a.seed, admission=plan, vms=profiles, commands=[], steady=steady,
@@ -229,7 +228,7 @@ def main():
                                       coding_sessions=len(arrivals), rl_groups=k, tb_sessions=n, coding_stream_wraps=reused,
                                       rl_groups_reused=rl_reused))
         (a.out/f'long-{shape}.json').write_text(json.dumps(manifest)+'\n')
-        print(shape, 'slots', len(profiles), counts, 'lanes', len(used), 'CXL data GiB', data_mib/1024)
+        print(shape, 'slots', len(profiles), counts, 'metadata extents need lanes', meta['metadata_need_lanes'], 'of', meta['metadata_lanes'], 'CXL data GiB', data_mib/1024)
     print('coding sessions', len(arrivals), f'rate {rate*60:.2f}/min', 'stream wraps', reused, '| RL groups', k, 'reused', rl_reused, '| TB', n)
     lens = collections.Counter()
     for (kind, c, mib, size), gs in groups.items():
