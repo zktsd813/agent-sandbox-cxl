@@ -1,4 +1,4 @@
-"""Observe both hosts during the workload and grant free CXL slots under pressure."""
+"""Sample host resources and grant free CXL slots between hosts under pressure."""
 import math
 import threading
 import time
@@ -25,7 +25,7 @@ class BundleMonitor:
         return snapshot
 
     def balance(self, snapshot):
-        if not self.low_mib: return
+        if len(self.hosts) < 2 or not self.low_mib: return
         free = {h:v['cxl_free_mib']-v['cxl_reserved_mib'] for h,v in snapshot.items()}
         receiver,donor = sorted(free,key=free.get)
         # Hysteresis preserves donor headroom and avoids loans near equilibrium.

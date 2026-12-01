@@ -1286,13 +1286,13 @@ def fc_worker_overhead(profiles, live, receiver):
     return total
 
 
-def fc_mixed_admission(profiles, boot_jobs, template_images=None, receiver='standby'):
+def fc_mixed_admission(profiles, boot_jobs, template_images=None, receiver='standby', hosts=('A', 'B')):
     """Budget startup on each physical host for its owners and receiver mode."""
     pool = [v for v in profiles if v['tier'] == 'pool']
     images = {id(v): template_images[i] for i, v in enumerate(profiles)
               if template_images is not None and i in template_images}
     limits = []
-    for host in 'AB':
+    for host in hosts:
         live = [v for v in profiles if v['owner'] == host]
         local_pool = [v for v in live if v['tier'] == 'pool']
         guest = math.fsum(fc_resident_charge(v) for v in live)
@@ -1313,7 +1313,7 @@ def fc_mixed_admission(profiles, boot_jobs, template_images=None, receiver='stan
         mapper_fc = fc_worker_overhead(pool, local_pool, receiver)
         overhead = 64 * (len(live) - len(local_pool)) + mapper_fc + sum(startup[:boot_jobs])
         # Keep space for a full node 0 transfer.
-        staging = max((v['n0'] for v in pool), default=0)
+        staging = max((v['n0'] for v in pool), default=0) if len(hosts) > 1 else 0
         headroom = max(boot_pool, staging)
         need = math.ceil(resident + headroom)
         limits.append(dict(guest_mib=round(guest, 3), overhead_mib=overhead, dram_mib=math.ceil(guest)+overhead,
@@ -1360,7 +1360,7 @@ def fc_admission(profiles, stage, boot_jobs=1, *, expected=False, template_image
         pool = math.ceil(slow) + max(staging,transient)
         dram = overhead + sum(v['n0'] for v in live) + sum(sorted((v['n0'] for v in standby),reverse=True)[:boot_jobs])
         limits.append(dict(pool_mib=pool,dram_mib=dram,overhead_mib=overhead))
-        if two and any('owner' in v for v in profiles):
+        if (two or expected) and any('owner' in v for v in profiles):
             limits[-1]['boot_pool_mib'] = math.ceil(slow + transient)
         if expected:
             limits[-1].update(guest_mib=sum(v['n0'] for v in live), spill_mib=slow, boot_extra_mib=transient)
@@ -1429,6 +1429,7 @@ def fc_options(argv):
     p.add_argument('--duration', type=float)
     p.add_argument('--templates-only', action='store_true')
     p.add_argument('--stage',choices=['merge','guest','pool','method1','method2','two-host'],required=True)
+    p.add_argument('--one-host',action='store_true',help='Run the fleet stage on host A alone')
     p.add_argument('--bundle',type=Path,required=True)
     p.add_argument('--out',type=Path,required=True)
     p.add_argument('--peer-bundle',type=Path)
@@ -1440,6 +1441,8 @@ def fc_options(argv):
     p.add_argument('--pool-mib',type=int)
     p.add_argument('--memory',choices=('e2','dram'),default='e2')
     p.add_argument('--dram-budget-gib',type=float,help='Maximum guest RAM per host in DRAM mode')
+    p.add_argument('--dram-budget-per-vm-mib',type=int,default=0,
+                   help='Shared node-0 DRAM budget in MiB per VM slot (0 disables budgeting)')
     p.add_argument('--dram-overcommit', action='store_true',
                    help='use the main bundle material RSS p75 for DRAM admission and first-touch memfd RAM')
     p.add_argument('--idle-seconds',type=float,default=5)
@@ -1472,7 +1475,7 @@ def fc_options(argv):
     p.add_argument('--move-cooldown-s',type=float,default=60.0,help='adaptive: do not move the same VM again within this many seconds')
     p.add_argument('--tiering', choices=('step','kernel'), help='Legacy spelling for --boundary step or kernel')
     p.add_argument('--boundary', choices=('kernel','kernel-count','kernel-count-report','kernel-return','kernel-report','step','step-return','step-report',
-                                                 'idle-return','idle-report'),
+                                                 'step-budget','idle-return','idle-report','idle-budget'),
                    help='Pool VM policy at command end and during waits (default step)')
     p.add_argument('--boundary-t', type=float, default=2, metavar='SECONDS')
     p.add_argument('--boundary-t2', type=float, default=30, metavar='SECONDS', help='Idle-return full demotion timer; inf disables it')
@@ -1481,14 +1484,25 @@ def fc_options(argv):
     p.add_argument('--rootfs',help='ext4 filename in each bundle, e.g. swe-{vm}.raw')
     p.add_argument('--describe',action='store_true')
     a = p.parse_args(argv)
+    if a.one_host and (a.stage != 'two-host' or a.peer_bundle or a.peer_out):
+        p.error('--one-host requires the fleet stage and local paths only')
+    a.physical = ('A', 'B') if a.stage == 'two-host' and not a.one_host else ('A',)
+    a.admission_stage = 'pool' if a.one_host else a.stage
     if a.tiering and a.boundary and a.tiering != a.boundary:
         p.error('--tiering and --boundary specify different policies')
     a.boundary = a.boundary or a.tiering or 'step'
-    a.tiering = a.tiering or ('step' if a.boundary in ('step', 'step-return', 'step-report') else 'kernel')
+    a.tiering = a.tiering or ('step' if a.boundary in ('step', 'step-return', 'step-report', 'step-budget') else 'kernel')
     if not math.isfinite(a.boundary_t) or a.boundary_t < 0 or not a.boundary_t2 >= a.boundary_t:
         p.error('boundary timers require 0 <= T <= T2 and finite T')
     if a.boundary.endswith(('-return', '-report')) and a.guest_balloon == 'off':
         p.error('return policies require --guest-balloon on')
+    if a.dram_budget_per_vm_mib < 0:
+        p.error('--dram-budget-per-vm-mib must be nonnegative')
+    a.guest_budget = a.dram_budget_per_vm_mib > 0
+    if a.boundary.endswith('-budget') and not a.guest_budget:
+        p.error('budget policies require --dram-budget-per-vm-mib greater than 0')
+    if a.guest_budget and (a.guest_balloon != 'on' or a.memory != 'e2' or a.stage == 'merge'):
+        p.error('DRAM budgeting requires pool guests with --guest-balloon on')
     if a.templates is None:
         a.templates = fc_start.start_module().DEFAULT_TEMPLATES
         release = a.bundle/'template-release'
@@ -1496,7 +1510,7 @@ def fc_options(argv):
             a.templates = a.templates/release.read_text().strip()
     if a.sessions == 'steady':
         if not a.trace or a.stage != 'two-host' or not a.duration or not math.isfinite(a.duration) or a.duration <= 0:
-            p.error('steady sessions need a two-host trace and positive --duration')
+            p.error('steady sessions need a fleet trace and positive --duration')
         if a.create_at_arrival:
             p.error('all steady slots start together')
         a.start = 'restore'
@@ -1504,7 +1518,7 @@ def fc_options(argv):
         p.error('--duration applies to steady sessions')
     if a.templates_only:
         a.start = 'restore'
-    if a.memory == 'dram' or a.stage not in ('method1','method2','two-host'):
+    if a.one_host or a.memory == 'dram' or a.stage not in ('method1','method2','two-host'):
         if a.receiver.startswith('pool:'):
             p.error('receiver pools need hand-off workers')
         if a.stage != 'two-host':
@@ -1515,9 +1529,11 @@ def fc_options(argv):
         p.error('restore needs a hand-off or two-host stage')
     if a.create_at_arrival and (a.start != 'restore' or a.stage != 'two-host' or not a.trace):
         p.error('arrival creation needs a two-host restore trace')
-    a.policy = a.policy or ('static' if a.memory=='dram' else 'least-active')
+    a.policy = a.policy or ('static' if a.one_host or a.memory=='dram' else 'least-active')
+    if a.one_host and a.policy != 'static':
+        p.error('--one-host uses static placement')
     if a.memory=='dram' and (a.stage!='two-host' or a.policy!='static'):
-        p.error('DRAM requires a static two-host run')
+        p.error('DRAM requires static placement in the fleet stage')
     if a.dram_budget_gib is not None and (a.memory!='dram' or not math.isfinite(a.dram_budget_gib) or a.dram_budget_gib<0):
         p.error('DRAM budget must be a finite nonnegative number in DRAM mode')
     if a.stage in ('merge','guest'):
@@ -1538,7 +1554,9 @@ def fc_options(argv):
     if a.dram_overcommit and (a.memory != 'dram' or not a.expected_bundle):
         p.error('--dram-overcommit requires a DRAM manifest with material RSS priors')
     plan = data['admission'] if a.main_bundle else {}
-    a.mixed = 'pool_select' in plan
+    # For the local DRAM reference, reuse the fleet workload and RAM sizes with one NUMA node per guest.
+    dram_reference = a.one_host and a.expected_bundle and a.memory == 'dram' and plan['memory'] == 'e2'
+    a.mixed = 'pool_select' in plan and not dram_reference
     a.bundle_plan=plan
     if a.main_bundle:
         plan.update(seed=data['seed'], manifest=a.trace.name)
@@ -1547,7 +1565,7 @@ def fc_options(argv):
     if a.boot_jobs is None: a.boot_jobs=plan.get('boot_jobs',1)
     if not 1<=a.boot_jobs<=32 or (a.start=='boot' and a.boot_jobs>plan.get('boot_jobs',32)):
         p.error('boot limit exceeds planned headroom')
-    if a.main_bundle and plan['memory']!=getattr(a,'memory','e2'):
+    if a.main_bundle and plan['memory'] != a.memory and not dram_reference:
         p.error('manifest and runner memory mode differ')
     if a.create_at_arrival and not a.swe:
         p.error('arrival creation requires session start_s in a session trace')
@@ -1559,7 +1577,7 @@ def fc_options(argv):
         a.vms = len(data['vms'])
     if a.vms is None:
         a.vms = {'pool':2,'two-host':16}.get(a.stage,1)
-    if not 1 <= a.vms <= (512 if a.main_bundle else 64) or (a.stage=='two-host' and (a.vms<2 or not a.peer_bundle or not a.peer_out)):
+    if not 1 <= a.vms <= (512 if a.main_bundle else 64) or (len(a.physical)==2 and (a.vms<2 or not a.peer_bundle or not a.peer_out)):
         p.error('two hosts require peer paths and at least two VMs')
     if a.stage in ('merge','guest') and a.vms!=1:
         p.error('standalone smoke uses one VM')
@@ -1572,6 +1590,10 @@ def fc_options(argv):
     a.profiles = data['vms'] if a.swe else [
         dict(mib=a.mib,n0=a.n0,rootfs=a.rootfs.format(vm=i) if a.rootfs else None)
         for i in range(a.vms)]
+    if a.one_host and any(v.get('owner', 'A') != 'A' for v in a.profiles):
+        p.error('--one-host requires all VM slots on host A')
+    if dram_reference:
+        a.profiles = [dict(v, n0=v['mib'], n1=0, tier='dram') for v in a.profiles]
     for v in a.profiles:
         mib,n0 = v['mib'],v['n0']
         tier = fc_tier(v, a.memory)
@@ -1600,26 +1622,31 @@ def fc_options(argv):
     split=(a.vms+1)//2
     a.skipped={}
     a.admitted=[]
+    a.initial_owner={}
     guest_mib=[0,0]
     counts=[0,0]
+    physical = a.physical
     for vm,profile in enumerate(a.profiles):
-        side='AB'.index(profile.get('owner','B' if vm>=split else 'A'))
+        role = profile.get('owner', 'B' if vm >= split else 'A') if len(physical) == 2 else 'A'
+        side = physical.index(role)
         charge = profile['expected_mib'] if a.dram_overcommit else profile['mib']
         if a.dram_budget_gib is not None and guest_mib[side]+charge > a.dram_budget_gib*1024:
             if a.sessions == 'steady':
-                p.error(f'steady requires all {a.vms} slots; host {"AB"[side]} exceeds --dram-budget-gib at slot {vm}')
-            a.skipped[vm]=dict(host='AB'[side],mib=profile['mib'],admitted_mib=guest_mib[side],reason='dram_budget')
+                p.error(f'steady requires all {a.vms} slots; host {role} exceeds --dram-budget-gib at slot {vm}')
+            a.skipped[vm]=dict(host=role,mib=profile['mib'],admitted_mib=guest_mib[side],reason='dram_budget')
         else:
             a.admitted.append(vm)
+            a.initial_owner[vm] = role
             guest_mib[side]=round(guest_mib[side]+charge, 3)
             counts[side]+=1
+    a.dram_budget_mib = {role: a.dram_budget_per_vm_mib * counts[i] for i, role in enumerate(physical)}
     images={a.profiles[v]['rootfs'] for v in a.admitted if a.profiles[v].get('rootfs')}
     for name in images:
         if Path(name).name != name or not (a.bundle/name).is_file():
             p.error(f'rootfs missing from bundle: {name}')
     a.commands=fc_trace(data['commands'] if a.swe else data,a.vms,a.swe)
     if a.memory=='dram':
-        a.limits=[fc_dram_limit(mib, n) for mib,n in zip(guest_mib, counts)]
+        a.limits=[fc_dram_limit(guest_mib[i], counts[i]) for i in range(len(physical))]
         budget_field = 'guest_mib' if a.expected_bundle else 'dram_mib'
         if a.main_bundle and (a.skipped or any(l[budget_field]>plan['dram_mib_per_host'] for l in a.limits)):
             p.error('complete mixed fleet exceeds DRAM budget (use --dram-overcommit for material RSS p75)')
@@ -1629,11 +1656,11 @@ def fc_options(argv):
     pool_ids = [vm for vm, v in enumerate(a.profiles) if fc_tier(v, a.memory) == 'pool']
     pool_profiles = [a.profiles[vm] for vm in pool_ids]
     if a.mixed:
-        a.limits = fc_mixed_admission(a.profiles, a.boot_jobs, template_images, a.receiver)
+        a.limits = fc_mixed_admission(a.profiles, a.boot_jobs, template_images, a.receiver, physical)
     else:
-        a.limits = fc_admission(a.profiles,a.stage,a.boot_jobs,expected=a.expected_bundle,template_images=template_images,receiver=a.receiver)
+        a.limits = fc_admission(a.profiles,a.admission_stage,a.boot_jobs,expected=a.expected_bundle,template_images=template_images,receiver=a.receiver)
     pool_images = {i: template_images[vm] for i, vm in enumerate(pool_ids)} if template_images is not None else None
-    strict = fc_admission(pool_profiles, a.stage, a.boot_jobs, template_images=pool_images, receiver=a.receiver) if a.expected_bundle else a.limits
+    strict = fc_admission(pool_profiles, a.admission_stage, a.boot_jobs, template_images=pool_images, receiver=a.receiver) if a.expected_bundle else a.limits
     need = max(l['pool_mib'] for l in strict) * len(strict)
     if a.main_bundle and plan['memory']=='e2':
         if a.pool_mib not in (None,plan['data_mib']): p.error('pool size differs from the planned data lanes')
@@ -1648,16 +1675,19 @@ def fc_options(argv):
             lanes = len(used)
         else:
             lanes = (a.vms+24)//25
+        window_mib = a.pool_mib if a.one_host else plan['pool_mib']
+        valid_grants = (grants.get('A') == a.pool_mib and grants.get('B', 0) == 0
+                        if a.one_host else set(grants) == {'A', 'B'})
         if (plan['metadata_lanes']!=lanes or plan['pool_mib']!=a.pool_mib+2048*lanes or
-                plan['pool_mib']>65536 or a.pool_mib%2048 or set(grants)!={'A','B'}):
+                window_mib>65536 or a.pool_mib%2048 or not valid_grants):
             p.error('invalid data or metadata lane geometry')
         budget_field = 'guest_mib' if a.expected_bundle and not a.mixed else 'dram_mib'
         if sum(grants.values())!=a.pool_mib or any(l[budget_field]>plan['dram_mib_per_host'] or
-                (a.start=='boot' and l['boot_pool_mib']>grants[h]) for h,l in zip(('A','B'),a.limits)):
+                (a.start=='boot' and l['boot_pool_mib']>grants[h]) for h,l in zip(physical,a.limits)):
             p.error('bundle exceeds startup budget')
         if a.expected_bundle:
             need = sum(l['pool_mib'] for l in strict)
-            if not a.pool_overcommit and any(l['pool_mib'] > grants[h] for h,l in zip('AB', strict)):
+            if not a.pool_overcommit and any(l['pool_mib'] > grants[h] for h,l in zip(physical, strict)):
                 p.error('nominal node 1 and staging exceed a host pool grant; use --pool-overcommit for first touch')
         else:
             a.pool_overcommit=True  # v2 bundles implicitly opted in
@@ -1705,16 +1735,15 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
     def boundaries(vm, ended, due, wait, tail=False):
         if fc_tier(a.profiles[vm], a.memory) != 'pool':
             return
-        # return mode sent to the guest: 0 keep, 1 balloon return of all free node-0 pages,
-        # 2 free page reporting (only blocks not reported since their last allocation)
-        give = 2 if boundary.endswith('-report') else int(boundary.endswith('-return'))
-        if boundary in ('step','step-return','step-report') and not tail:
+        # Give modes: 0 keep, 1 guest balloon return, 2 free page reporting, 3 host budget return.
+        give = {'return': 1, 'report': 2, 'budget': 3}.get(boundary.rpartition('-')[2], 0)
+        if boundary in ('step','step-return','step-report','step-budget') and not tail:
             ops = [(0, 'command-end', 'all', give)]
         elif boundary in ('kernel-return', 'kernel-report'):
             ops = [(a.boundary_t, 'wait-T', 'none', give)]
         elif boundary in ('kernel-count', 'kernel-count-report'):  # traditional tiering; only count node-0 pages unused since the last count
             ops = [(a.boundary_t, 'wait-T', 'count', give)]
-        elif boundary in ('idle-return', 'idle-report'):
+        elif boundary in ('idle-return', 'idle-report', 'idle-budget'):
             ops = [(a.boundary_t, 'wait-T', 'idle', give),
                    (a.boundary_t2, 'wait-T2', 'all', give)]
         else:
@@ -2019,23 +2048,33 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
                     heapq.heapify(timed)
 
 
+def fc_budget_args(a, role):
+    return ['--guest-budget', '--dram-budget-mib', str(a.dram_budget_mib[role])] if a.guest_budget else []
+
+
 def fc_experiment(argv):
     a = fc_options(argv)
-    if os.geteuid()==0:
-        os.setpriority(os.PRIO_PROCESS, 0, int(os.environ.get('E2_NICE', '-20')))
     if a.describe:
         # Consumed by root-lab before it touches either host. Trace is validated above.
+        if a.one_host:
+            meta_used = a.bundle_plan.get('metadata_used_mib', []) if a.pool_mib else []
+            host_plan = dict(dram_mib=a.limits[0]['dram_mib'], host_agent_args=fc_budget_args(a, 'A'))
+            print(json.dumps(dict(vms=a.vms, memory=a.memory, boundary=a.boundary, pool_mib=a.pool_mib,
+                                  metadata_used_mib=meta_used, hosts={'A': host_plan})))
+            return
         split = [a.bundle_plan["initial_pool_mib"]["A"]] if a.main_bundle else []
         if a.expected_bundle and a.memory == 'e2':
             split.append(','.join(map(str, a.bundle_plan['metadata_used_mib'])))
         print(a.vms,a.pool_mib,*(v["dram_mib"] for v in a.limits),*split)
         return
+    if os.geteuid()==0:
+        os.setpriority(os.PRIO_PROCESS, 0, int(os.environ.get('E2_NICE', '-20')))
     a.out.mkdir(parents=True,exist_ok=True)
     generation = time.time_ns()
-    physical = ['A','B'] if a.stage=='two-host' else ['A']
-    hops = a.memory=='e2' and a.stage in ('method1','method2','two-host')
-    owner = {i:a.profiles[i].get('owner','B' if len(physical)==2 and i >= (a.vms+1)//2 else 'A')
-             for i in a.admitted}
+    physical = a.physical
+    hops = not a.one_host and a.memory=='e2' and a.stage in ('method1','method2','two-host')
+    owner = a.initial_owner.copy()
+    budget = dict(dram_budget_per_vm_mib=a.dram_budget_per_vm_mib, dram_budget_mib=a.dram_budget_mib)
     failures = {}
     hosts = {}
     hop_count = 0
@@ -2057,7 +2096,7 @@ def fc_experiment(argv):
                 hop_count += 1
                 transfers.append(fields)
     def host(role):
-        return hosts[role if role in physical else 'A']
+        return hosts[role if a.one_host or role in physical else 'A']
     def call(role, vm, op, **args):
         if a.deadline is not None and time.monotonic() >= a.deadline:
             if op=='boot' or (op=='serial' and args.get('name') in ('exec','execfile','run','upload','demote')):
@@ -2167,6 +2206,7 @@ def fc_experiment(argv):
             call(source,vm,'release_receiver',epoch=epoch)
 
     try:
+        (a.out/'run.json').write_text(json.dumps(budget,indent=2)+'\n')
         for vm,reason in a.skipped.items(): record('not_admitted',vm=vm,**reason)
         for role in physical:
             bundle = a.bundle.resolve() if role=='A' else a.peer_bundle
@@ -2183,6 +2223,7 @@ def fc_experiment(argv):
                 argv.extend(['--guest-hmat', 'on'])
             if a.guest_balloon == 'off':
                 argv.extend(['--guest-balloon', 'off'])
+            argv.extend(fc_budget_args(a, role))
             if a.sessions == 'steady':
                 argv.append('--steady')
             if hops and len(physical)==2:
@@ -2212,7 +2253,7 @@ def fc_experiment(argv):
             ready=call('A',0,'boot',standby=False,legacy=True,shape=a.profiles[0])
             if ready!='FC_LEGACY 6.12.119 nodes=1 srat=0' or call('A',0,'serial',name='baseline'):
                 raise RuntimeError(f'legacy FC boot failed {ready}')
-            result=dict(stage=a.stage,guest=ready,stats=hosts['A'].call('stats'))
+            result=dict(stage=a.stage,guest=ready,stats=hosts['A'].call('stats'),**budget)
             (a.out/'results.json').write_text(json.dumps(result,indent=2)+'\n')
             record('pass',vm_count=1,hops=0,guest=ready)
             print(ready)
@@ -2236,7 +2277,7 @@ def fc_experiment(argv):
                 if tier == 'dram' and a.start != 'restore':
                     continue
                 images[vm] = template(vm, source)
-                if (hops and tier=='pool') or a.sessions=='steady':
+                if (hops and tier=='pool') or (len(physical) == 2 and a.sessions=='steady'):
                     peer = 'B' if source=='A' else 'A'
                     template(vm, peer)
                 if tier=='pool' and a.receiver.startswith('pool:'):
@@ -2247,9 +2288,9 @@ def fc_experiment(argv):
             return
         if a.start == 'restore' and a.memory != 'dram':
             if a.mixed:
-                a.limits = fc_mixed_admission(a.profiles, a.boot_jobs, images, a.receiver)
+                a.limits = fc_mixed_admission(a.profiles, a.boot_jobs, images, a.receiver, physical)
             else:
-                a.limits = fc_admission(a.profiles,a.stage,a.boot_jobs,expected=a.expected_bundle,
+                a.limits = fc_admission(a.profiles,a.admission_stage,a.boot_jobs,expected=a.expected_bundle,
                                         template_images=images, receiver=a.receiver)
         if a.sessions == 'steady' and a.dram_overcommit:
             # Owners first touch the sparse image and the recorded prime before t=0.
@@ -2309,7 +2350,7 @@ def fc_experiment(argv):
                 raise RuntimeError(f'unexpected guest {ready}')
             record('boot',vm=vm,host=source,tier=tier,start=a.start, generation=a.profiles[vm].get('generation',0),
                    decision_to_ready_ns=ready_ns-decision, decision_ns=decision, create_cpu_ns=create_cpu_ns)
-            if hops and tier == 'pool' and a.start == 'boot':
+            if (hops or a.one_host) and tier == 'pool' and a.start == 'boot':
                 call(source,vm,'pause')
                 call(source,vm,'action',name='MemoryTier')
                 call(source,vm,'resume')
@@ -2368,7 +2409,7 @@ def fc_experiment(argv):
                         handoff(vm,'A','B')
                         handoff(vm,'B','A')
         if a.main_bundle:
-            monitor=BundleMonitor(hosts,origin,a.bundle_plan['data_mib'],record)
+            monitor=BundleMonitor(hosts,origin,a.pool_mib,record)
             monitor.start()
         def create_session(vm):
             with creation_slots:
@@ -2381,12 +2422,13 @@ def fc_experiment(argv):
                 raise RuntimeError(f'VM {vm} ownership is ambiguous')
             pool = tier == 'pool'
             peer = 'B' if source=='A' else 'A'
-            if pool:
+            if pool and hops:
                 call(peer, vm, 'end_worker', active=False, generation=generation)
             worker = call(source, vm, 'end_worker', active=True, generation=generation, mapper_stats=True)
             if pool:
                 slot = a.profiles[vm]['meta_slot']
-                call(peer, vm, 'metadata', slot=slot, operation='invalidate')
+                if hops:
+                    call(peer, vm, 'metadata', slot=slot, operation='invalidate')
                 call(source, vm, 'metadata', slot=slot, operation='clear')
             epochs.pop(vm, None)
             if worker is not None:
@@ -2452,14 +2494,14 @@ def fc_experiment(argv):
                 process_events[p] = final['process_events']
             else:
                 final_free[p] = final
-        report=dict(sessions=a.sessions,duration=a.duration,receiver=a.receiver,
+        report=dict(sessions=a.sessions,duration=a.duration,receiver=a.receiver,one_host=a.one_host,
                     boundary=a.boundary,boundary_t=a.boundary_t,boundary_t2=a.boundary_t2 if math.isfinite(a.boundary_t2) else 'inf',
                     guest_memlog=a.guest_memlog,guest_hmat=a.guest_hmat,guest_balloon=a.guest_balloon,handoffs=transfers,fc_process_events=process_events,start=a.start,tiering=a.tiering,warm_pool=a.warm_pool,boot_jobs=a.boot_jobs,create_at_arrival=a.create_at_arrival,bundle_plan=a.bundle_plan,memory=a.memory,admitted_vms=a.admitted,skipped_vms=a.skipped,dram_budget_gib=a.dram_budget_gib,
                     dram_overcommit=a.dram_overcommit, pool_overcommit=a.pool_overcommit,
                     method=a.method,stage=a.stage,generation=generation,owners=owner,profiles=a.profiles,admission=a.limits,before=before,after=after,
                     core_seconds=cpu,replay_wall_s=replay_wall_s,pv=counters,engine=a.engine if a.memory=='e2' else None,engine_copy_bytes=engine_bytes,
                     receipts=receipts,initial_free=initial_free,final_free=final_free,
-                    failed_vms=sorted(failures),vm_errors=failures,policy=a.policy,keep_going=a.keep_going)
+                    failed_vms=sorted(failures),vm_errors=failures,policy=a.policy,keep_going=a.keep_going,**budget)
         (a.out/'results.json').write_text(json.dumps(report,indent=2)+'\n')
         if failures:
             raise RuntimeError(f'failed VMs {sorted(failures)}; see results.json vm_errors')
