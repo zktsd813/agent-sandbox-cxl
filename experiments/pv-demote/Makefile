@@ -34,5 +34,6 @@ $(OUT)/pvcopyd-fleet: pvcopyd-fleet.cpp e2-clone-copy.h $(OUT)/pvcopy-core.o Mak
 	$(CXX) $(CXXFLAGS) -std=c++17 -Wall -Wextra -Werror -Wl,--gc-sections $(LDFLAGS) -static -pthread -o $@ $< $(OUT)/pvcopy-core.o
 fleet: $(OUT)/pvcopyd-fleet $(OUT)/pvcopyd $(OUT)/trx3
 check-fleet: fleet
-	python3 -m unittest -v test_fleet.py
+	PVCOPYD_FLEET="$(OUT)/pvcopyd-fleet" python3 -m unittest -v test_fleet.py
+	PVCP_BUDGET_ACCOUNT=guest python3 test_budget.py "$(OUT)/pvcopyd-fleet"
 .PHONY: fleet check-fleet

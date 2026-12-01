@@ -4,11 +4,11 @@ import json
 import mmap
 import os
 from pathlib import Path
+import select
 import socket
 import struct
 import subprocess
 import tempfile
-import time
 import unittest
 
 from fleetvm import HERE, control
@@ -78,15 +78,15 @@ class FleetTest(unittest.TestCase):
             root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
             log = root / "requests.jsonl"
             sock = root / "ctl"
-            daemon = subprocess.Popen([HERE/".local/pvcopyd-fleet","--control",sock,"--log",log,
-                                       "--quantum-kib","4","--reuse-populated","--priority"])
+            binary = Path(os.environ.get("PVCOPYD_FLEET", HERE/".local/pvcopyd-fleet")).resolve()
+            daemon = subprocess.Popen([binary,"--control",sock,"--log",log,
+                                       "--quantum-kib","4","--reuse-populated","--priority"], stderr=subprocess.PIPE)
+            stack.callback(daemon.stderr.close)
             stack.callback(daemon.wait, 15)
             stack.callback(daemon.terminate)
-            for _ in range(100):
-                if sock.exists():
-                    break
-                time.sleep(.01)
-            self.assertEqual(len(list(Path(f"/proc/{daemon.pid}/task").iterdir())), 1)
+            self.assertTrue(select.select([daemon.stderr], [], [], 4)[0], "daemon readiness")
+            self.assertEqual(daemon.stderr.readline(), b"pvcopyd-fleet: ready\n")
+            self.assertEqual(len(list(Path(f"/proc/{daemon.pid}/task").iterdir())), 2)
             fd = os.memfd_create("fleet-pool")
             stack.callback(os.close, fd)
             os.ftruncate(fd, 6*SPAN)

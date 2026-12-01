@@ -4,7 +4,9 @@ import json
 import os
 from pathlib import Path
 import select
+import signal
 import socket
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -60,13 +62,14 @@ def sync(guest, seq, free, held, expected, flags=0):
 
 
 @contextlib.contextmanager
-def fleet(stack, binary):
+def fleet(stack, binary, account=None):
     root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
     ctl, log = root / "ctl", root / "fleet.log"
     daemon = subprocess.Popen([binary, "--control", ctl, "--log", log, "--account-ms", "50",
                                "--dram-budget-mib", "12", "--budget-low-mib", "2",
                                "--budget-chunk-mib", "2", "--budget-headroom-mib", "2"],
-                              stderr=subprocess.PIPE)
+                              stderr=subprocess.PIPE,
+                              env=None if account is None else dict(os.environ, PVCP_BUDGET_ACCOUNT=account))
     stack.callback(daemon.stderr.close)
 
     def rows(kind):
@@ -78,7 +81,7 @@ def fleet(stack, binary):
         assert select.select([daemon.stderr], [], [], 4)[0], "timed out waiting for daemon readiness"
         ready = daemon.stderr.readline()
         assert ready == b"pvcopyd-fleet: ready\n", ready
-        yield root, rows
+        yield root, rows, daemon
     finally:
         daemon.terminate()
         try:
@@ -92,7 +95,7 @@ def fleet(stack, binary):
 
 def run(binary):
     with contextlib.ExitStack() as stack:
-        with fleet(stack, binary) as (root, rows):
+        with fleet(stack, binary) as (root, rows, _):
             ctl = root / "ctl"
 
             def snapshot(**vms):
@@ -226,6 +229,9 @@ def large_discard(stack, root, rows):
         print(json.dumps(row))
 
     assert os.fstat(fd).st_blocks*512 == 256*MIB + 2*PAGE
+    guest.sendall(frame(PVCP_DISCARD, 3, [(first, 0, PAGE), (first, 0, PAGE)]))
+    assert REPLY.unpack(read_bytes(guest, REPLY.size))[:5] == (MAGIC, 1, 1, 3, 0)
+    assert os.pread(fd, PAGE, first) == guard
     discard(1, [(offset, 0, chunk) for offset in range(first, end, chunk)], 1)
     assert os.fstat(fd).st_blocks*512 == 2*PAGE and os.fstat(fd).st_size == size
     assert os.pread(fd, PAGE, first) == os.pread(fd, PAGE, end-PAGE) == bytes(PAGE)
@@ -241,9 +247,151 @@ def large_discard(stack, root, rows):
     assert os.pread(fd, 2*PAGE, gap) == guard + bytes(PAGE)
 
 
+def register_memory(stack, root, vm, node0, node1):
+    fd = os.memfd_create(vm)
+    stack.callback(os.close, fd)
+    os.ftruncate(fd, node0+node1)
+    regions = [dict(gpa=gpa, size=size, fd=0, fd_offset=gpa, node=node, backing="memfd")
+               for gpa, size, node in ((0, node0, 0), (node0, node1, 1))]
+    control(root / "ctl", dict(op="register", vm=vm, regions=regions,
+            guest=dict(transport="firecracker", uds_path=str(root / vm), port=9407)), [fd])
+    return fd
+
+
+@contextlib.contextmanager
+def stopped(daemon):
+    daemon.send_signal(signal.SIGSTOP)
+    try:
+        os.waitid(os.P_PID, daemon.pid, os.WSTOPPED)
+        yield
+    finally:
+        daemon.send_signal(signal.SIGCONT)
+
+
+def discard_burst(binary, measure_only=False):
+    with contextlib.ExitStack() as stack, fleet(stack, binary, account="guest") as (root, rows, daemon):
+        trials, depth, size = 12, 6, 4*MIB
+        guests = []
+        for i in range(5):
+            vm = f"burst{i}"
+            fd = register_memory(stack, root, vm, 12*MIB, depth*size)
+            guests.append((fd, open_guest(stack, root, vm)))
+        fd = register_memory(stack, root, "fast", 12*MIB, MIB)
+        copy = open_guest(stack, root, "fast")
+        report = open_guest(stack, root, "fast")
+        source = b"\xa4" * PAGE
+        populated = b"\xa5" * (depth*size)
+        os.pwrite(fd, source, 0)
+        control(root / "ctl", dict(op="set", vm="fast", node=1, pages=23))
+        sync(report, 1, 2, 8, 8)
+        resumed = []
+        for trial in range(1, trials+1):
+            extent = PAGE if trial % 2 else size
+            burst = b"".join(frame(PVCP_DISCARD, trial*depth+i,
+                                   [(12*MIB+i*size+j, 0, extent) for j in range(0, size, extent)])
+                             for i in range(depth))
+            for backing, _ in guests:
+                assert os.pwrite(backing, populated, 12*MIB) == len(populated)
+            # Put the full burst on the real sockets before the first epoll round.
+            with stopped(daemon):
+                for _, guest in guests:
+                    guest.sendall(burst)
+                copy.sendall(frame(1, trial, [(0, 12*MIB, PAGE)]))
+                report.sendall(frame(PVCP_SYNC, trial+1, [(2*PAGES, 8*PAGES, 12*PAGES), (50, 7, PAGES)]))
+                resumed.append(time.monotonic_ns())
+            for seq, guest, count in [(trial, copy, 1), (trial+1, report, 2)]:
+                reply = REPLY.unpack(read_bytes(guest, REPLY.size))
+                if guest is report:
+                    assert ENTRY.unpack(read_bytes(guest, ENTRY.size)) == (8*PAGES, 1, 8*PAGES)
+                    assert ENTRY.unpack(read_bytes(guest, ENTRY.size)) == (23, 1, 7)
+                assert reply[:5] == (MAGIC, 1, 0, seq, count), reply
+            assert os.pread(fd, PAGE, 12*MIB) == source
+            for _, guest in guests:
+                for i in range(depth):
+                    reply = REPLY.unpack(read_bytes(guest, REPLY.size))
+                    assert reply[:5] == (MAGIC, 1, 0, trial*depth+i, size//extent) and reply[-1] == size, reply
+
+        discards = rows("discard")
+        for kind in ("request", "sync"):
+            fast = [r for r in rows(kind) if kind == "request" or r["seq"] != 1]
+            waits = [row["queue_wait_ns"] for row in fast]
+            done = [row["t1_ns"]-start for row, start in zip(fast, resumed)]
+            ahead = sum(row["t1_ns"] < min(d["t1_ns"] for d in discards if d["seq"] == trial*depth)
+                        for trial, row in enumerate(fast, 1))
+            assert len(waits) == trials
+            print(f"{kind}: queue median {statistics.median(waits)/1e6:.3f} ms, max {max(waits)/1e6:.3f} ms; "
+                  f"host completion from burst median {statistics.median(done)/1e6:.3f} ms, "
+                  f"max {max(done)/1e6:.3f} ms; ahead of first DISCARD in {ahead}/{trials} bursts")
+            if not measure_only:
+                assert statistics.median(waits) < 5_000_000 and ahead >= trials-1
+
+
+def backed_budget(binary, account):
+    with contextlib.ExitStack() as stack, fleet(stack, binary, account=account) as (root, rows, daemon):
+        a_fd = register_memory(stack, root, "a", 12*MIB, 2*MIB)
+        b_fd = register_memory(stack, root, "b", 12*MIB, 2*MIB)
+        a, b = (open_guest(stack, root, vm) for vm in ("a", "b"))
+        for vm in ("a", "b"):
+            control(root / "ctl", dict(op="set", vm=vm, node=1, pages=23))
+        for fd, offset, length in [(a_fd, 0, 2*MIB), (a_fd, 8*MIB, 3*MIB), (b_fd, 0, 3*MIB),
+                                   (a_fd, 12*MIB, 2*MIB), (b_fd, 12*MIB, 2*MIB)]:
+            assert os.pwrite(fd, b"\xa5" * length, offset) == length
+        os.lseek(a_fd, PAGE, os.SEEK_SET)
+
+        def snapshot(backed, charge):
+            expected = (14*PAGES, backed*PAGES, charge*PAGES, 12*PAGES)
+            fields = ("granted_pages", "backed_pages", "charge_pages", "budget_pages")
+            row = wait_for(lambda: next((r for r in rows("budget") if tuple(r[k] for k in fields) == expected), None))
+            assert row["overshoot_pages"] == max(0, charge-12)*PAGES, row
+            assert row["backed_overshoot_pages"] == max(0, backed-12)*PAGES, row
+            print(json.dumps(row))
+
+        sync(a, 1, 3, 4, 5)
+        sync(b, 2, 1, 6, 6)
+        snapshot(8, 12 if account == "backed" else 14)
+        assert os.lseek(a_fd, 0, os.SEEK_CUR) == PAGE
+        sync(a, 3, 1, 4, 2 if account == "backed" else 5)
+        # The 10 MiB charge leaves exactly one chunk even with A's target pending.
+        sync(b, 4, 1, 6, 4 if account == "backed" else 6)
+        if account == "guest":
+            assert any(row["seq"] == 4 for row in rows("budget_deny"))
+            return
+        grant, = (row for row in rows("budget_grant") if row["seq"] == 4)
+        assert (grant["backed_pages"], grant["charge_pages"]) == (8*PAGES, 10*PAGES), grant
+
+        discard = open_guest(stack, root, "a")
+        with stopped(daemon):
+            discard.sendall(frame(PVCP_DISCARD, 5, [(0, 0, 4*MIB)]))
+            a.sendall(HEADER.pack(MAGIC, 1, PVCP_SYNC, 6, 2, PVCP_SYNC_F_RETURN)
+                      + ENTRY.pack(PAGES, 4*PAGES, 12*PAGES) + ENTRY.pack(50, 7, PAGES))
+        assert REPLY.unpack(read_bytes(a, REPLY.size))[:5] == (MAGIC, 1, 0, 6, 2)
+        assert ENTRY.unpack(read_bytes(a, ENTRY.size)) == (4*PAGES, 1, 4*PAGES)
+        read_bytes(a, ENTRY.size)
+        assert REPLY.unpack(read_bytes(discard, REPLY.size))[:5] == (MAGIC, 1, 0, 5, 1)
+        report, = (row for row in rows("sync") if row["seq"] == 6)
+        returned, = (row for row in rows("budget_return") if row["seq"] == 6)
+        punched, = rows("discard")
+        assert report["t1_ns"] < punched["t1_ns"]
+        assert (returned["backed_pages"], returned["charge_pages"]) == (8*PAGES, 10*PAGES), returned
+
+        # The 4 MiB punch removed only 2 MiB of backing. The next SYNC sees
+        # that measured delta and the latest free counts from both guests.
+        sync(b, 7, 1, 6, 4)
+        grant, = (row for row in rows("budget_grant") if row["seq"] == 7)
+        assert (grant["backed_pages"], grant["charge_pages"]) == (6*PAGES, 8*PAGES), grant
+        assert os.pwrite(a_fd, b"\xa5" * (12*MIB), 0) == 12*MIB
+        snapshot(15, 17)
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else HERE / ".local/pvcopyd-fleet"
-    run(binary)
-    with contextlib.ExitStack() as stack, fleet(stack, binary) as (root, rows):
-        sparse_sync(stack, root, rows)
-        large_discard(stack, root, rows)
+    if "--measure-burst" in sys.argv:
+        discard_burst(binary, measure_only=True)
+    else:
+        run(binary)
+        with contextlib.ExitStack() as stack, fleet(stack, binary) as (root, rows, _):
+            sparse_sync(stack, root, rows)
+            large_discard(stack, root, rows)
+        discard_burst(binary)
+        for account in ("guest", "backed"):
+            backed_budget(binary, account)
