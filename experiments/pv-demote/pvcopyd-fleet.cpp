@@ -119,7 +119,7 @@ struct Guest {
     struct vm memory{};
     std::vector<Region> regions;
     int listener = -1, drain_client = -1, gate = -1;
-    bool draining = false;
+    bool draining = false, snapshot_residency = false;
     u64 deadline = 0, drain_cpu = 0;
     std::deque<Stream *> queue;
     Stats stats;
@@ -319,6 +319,8 @@ class Server {
     u64 retired_queue{}, retired_copy_queue{}, retired_wait{}, max_waiting{}, mixed_rounds{}, mixed_dsa_batches{};
     u64 granted_pages{}, pending_pages{}, budget_grants{}, budget_denies{}, budget_returns{}, budget_over_max{};
     u64 backed_pages{}, reported_free_pages{}, backed_over_max{};
+    std::map<string, u64> disk_restores;
+    u64 disk_restore_pages{};
     u64 charge_pages() const { return budget_backed ? backed_pages+reported_free_pages : granted_pages; }
     void watch(int fd, int op, unsigned events) {
         epoll_event ev{};
@@ -504,9 +506,37 @@ class Server {
             release_listener(g.listener);
             // A partial DSA request can have modified its destinations even
             // when PVCP returns an error. Deliver the complete set before ACK.
+            const char *drain_error = "host write log";
             int ledger_error = 0;
             if (g.have_writes && ioctl(g.memory.maps[0].fd, _IO('E',18), g.written.data()) < 0)
                 ledger_error = errno;
+            // The VMM's alias misses pages first faulted by a daemon copy.
+            // Collect our PTEs after the last discard and before unmapping.
+            string resident;
+            if (g.snapshot_residency && !ledger_error) {
+                constexpr char hex[] = "0123456789abcdef";
+                size_t pages = 0;
+                for (unsigned i = 0; i < g.memory.nmap; ++i) {
+                    const auto &m = g.memory.maps[i];
+                    pages = std::max(pages, (m.offset + m.len) / PVCP_PAGE);
+                }
+                std::vector<unsigned char> bits(pages);
+                for (unsigned i = 0; i < g.memory.nmap; ++i) {
+                    const auto &m = g.memory.maps[i];
+                    if (mincore(m.ptr, m.len, bits.data() + m.offset / PVCP_PAGE)) {
+                        drain_error = "snapshot residency";
+                        ledger_error = errno;
+                        break;
+                    }
+                }
+                resident.resize((pages + 3) / 4);
+                for (size_t i = 0; i < pages; i += 4) {
+                    unsigned nibble = 0;
+                    for (size_t j = 0; j < 4 && i + j < pages; ++j)
+                        nibble |= (bits[i+j] & 1) << j;
+                    resident[i/4] = hex[nibble];
+                }
+            }
             auto drain_cpu = g.drain_cpu;
             granted_pages -= g.budget_grant;
             pending_pages -= g.budget_pending;
@@ -514,8 +544,13 @@ class Server {
             if (dram_budget) reported_free_pages -= g.memory.nodes[0].free_pages;
             guests.erase(current); // unmap and close BEFORE making ack writable
             if (fd >= 0) {
-                if (ledger_error) reply_control(fd, {{"ok",false},{"error","host write log"},{"errno",ledger_error}});
-                else reply_control(fd, {{"ok",true},{"control_cpu_ns",drain_cpu+cpu()-before},{"generation",generation},{"stats",std::move(result)}});
+                if (ledger_error) reply_control(fd, {{"ok",false},{"error",drain_error},{"errno",ledger_error}});
+                else {
+                    Object reply{{"ok",true},{"control_cpu_ns",drain_cpu+cpu()-before},
+                                 {"generation",generation},{"stats",std::move(result)}};
+                    if (!resident.empty()) reply["resident"] = std::move(resident);
+                    reply_control(fd,reply);
+                }
             }
         }
     }
@@ -575,7 +610,30 @@ class Server {
         if (op == "stats" && !o.contains("vm")) { reply_control(fd,stats()); return; }
         string id = field(o,"vm");
         Object reply{{"ok",true}};
-        if (op == "register") {
+        if (op == "disk_restore_dram") {
+            auto before = cpu();
+            u64 pages = integer(o,"pages");
+            // Charge boots and restored pages before committing or replacing
+            // a reservation. Sparse guests use the mapper's backed counter.
+            for (auto &[name, g] : guests) g->backed_dirty = true;
+            sample_budget(true);
+            if (pages) {
+                check(!disk_restores.count(id), "disk restore already booked");
+                u64 room = excess(dram_budget, std::max(charge_pages(), backed_pages));
+                pages = std::min(pages, excess(room, pending_pages + disk_restore_pages));
+                if (pages) {
+                    disk_restores[id] = pages;
+                    disk_restore_pages += pages;
+                }
+            } else {
+                auto it = disk_restores.find(id);
+                check(it != disk_restores.end(), "disk restore missing booking");
+                disk_restore_pages -= it->second;
+                disk_restores.erase(it);
+            }
+            reply["pages"] = pages;
+            reply["control_cpu_ns"] = cpu()-before;
+        } else if (op == "register") {
             check(!stopping, "daemon stopping", "EBUSY");
             auto before = cpu();
             register_guest(id,o,c);
@@ -590,6 +648,7 @@ class Server {
                 check(!g.draining,"VM draining","EBUSY");
                 if (op == "unregister") {
                     auto before = cpu();
+                    g.snapshot_residency = o.contains("snapshot_residency");
                     watch(fd,EPOLL_CTL_DEL,0); c.deferred = true;
                     begin_drain(g,fd); g.drain_cpu = cpu()-before; return;
                 } else if (op == "get") {
@@ -944,7 +1003,7 @@ class Server {
         } else if (n.free_pages < budget_low) {
             u64 room = excess(dram_budget,charge);
             // Grants issued but not yet deflated are in neither backed nor reported free pages.
-            u64 reserved = other_pending;
+            u64 reserved = other_pending + disk_restore_pages;
             if (charge <= dram_budget && reserved <= room && budget_chunk <= room-reserved) {
                 g.budget_target = excess(n.held_pages,budget_chunk);
                 ++budget_grants;

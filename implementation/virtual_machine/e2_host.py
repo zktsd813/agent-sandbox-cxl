@@ -271,6 +271,9 @@ class Worker:
         self.fd = None if legacy or self.tier == 'dram' else memory(self.mib*256, self.n0*256, host.method == 2, host.sparse)
         self.cid = ident + 30 if ident is not None else None
         self.resident = None
+        self.idle_since = None
+        self.on_disk = False
+        self.image_bytes = 0
         self.listener = None
         self.phases = []
         self.seq = 0
@@ -283,16 +286,17 @@ class Worker:
                 raise FileNotFoundError(image)
             (self.directory/'data.raw').symlink_to(image)
 
+    def metadata_slot(self, ident):
+        lanes = len(self.host.ept.split(','))
+        return self.meta_slot or (ident % lanes, (ident // lanes) * 80, 80)
+
     def identity(self, ident):
         h = self.host
         env = dict(FC_POOL_VM_ID=self.vm, FC_E2_CID=str(self.cid), FC_E2_VSOCK=str(self.vsock))
         if h.sparse:
             meta_devices=h.ept.split(',')
-            if self.meta_slot is None:
-                lane = ident % len(meta_devices)
-                offset_mib = (ident // len(meta_devices)) * 80
-            else:
-                lane, offset_mib, size = self.meta_slot
+            lane, offset_mib, size = self.metadata_slot(ident)
+            if self.meta_slot is not None:
                 if not (0 <= lane < len(meta_devices) and offset_mib >= 0 and offset_mib % 16 == 0
                         and size == (80 if self.mib > 8192 else 32) and offset_mib + size <= 2048):
                     raise ValueError(f'invalid private metadata extent: {self.meta_slot}')
@@ -357,7 +361,7 @@ class Worker:
                 pass
         return sum(self.vcpu_wait_ns.values())
 
-    def start(self, ident, standby, template=False, snapshot=None):
+    def start(self, ident, standby, template=False, snapshot=None, dram_chunks=()):
         h = self.host
         clone = snapshot or getattr(self, 'clone_template', None)
         fd = str(self.fd)
@@ -376,6 +380,13 @@ class Worker:
         if room and not template:
             env.update(FC_E2_SNAPSHOT_OUT=str(room.path(self)),
                        FC_E2_SNAPSHOT_DIRECT=str(int(room.direct)))
+        disk = getattr(h, 'disk_root', None)
+        if disk and self.tier == 'pool' and ident is not None and not template:
+            env['FC_E2_DISK_OUT'] = str(disk/self.vm)
+            if snapshot:
+                env.update(FC_E2_DISK_IN=str(snapshot), FC_E2_DISK_DRAM_CHUNKS=','.join(map(str, dram_chunks)))
+            elif clone and not standby:
+                env['FC_E2_DISK_SEED'] = str(clone)
         if clone:
             env['FC_E2_CLONE_STATE'] = str(clone/'state.bin')
         if self.tier == 'dram' and (template or clone or room):
@@ -420,7 +431,7 @@ class Worker:
             return
         if memlog and not template:
             self.listen_memlog()
-        if snapshot:
+        if snapshot and not disk:
             with phase(self, 'snapshot_read') as detail:
                 detail.update(fill_snapshot(self.dram_fd, snapshot, room.direct))
         if not clone:
@@ -433,7 +444,7 @@ class Worker:
                 api(self.directory,'/vsock','PUT',dict(guest_cid=self.cid,uds_path=str(self.vsock)))
         with phase(self, 'state_load'):
             self.action('E2CloneStart' if clone else 'InstanceStart')
-            if snapshot and room.direct:
+            if snapshot and room and room.direct:
                 drop_snapshot_cache(snapshot, sync=False)
             elif snapshot:
                 evict_snapshot_async(snapshot)  # Substrate evicts the image cache before Resume
@@ -477,10 +488,41 @@ class Worker:
                     sync_ns=meta['sync_ns']+stopping-sync, process_exit_ns=time.monotonic_ns()-stopping,
                     fc_cpu_ns=max(0, round(self.exit_cpu_s*1e9)-cpu))
 
-    def restore_snapshot(self, ident, root):
+    def suspend_disk(self, root):
+        root.mkdir(parents=True, exist_ok=True)
+        cpu = process_cpu_ns(self.proc)
+        self.action('E2DiskSave')
+        meta = json.loads((root/'image.json').read_text())
+        bytes_written = sum((root/name).stat().st_size for name in SNAPSHOT_FILES)
+        writeback = time.monotonic_ns()
+        start_snapshot_writeback(root)
+        stopping = time.monotonic_ns()
+        self.close(measure_exit=True)
+        self.serving = False
+        self.api_sock.unlink(missing_ok=True)
+        self.vsock.unlink(missing_ok=True)
+        (self.short/'resident.sock').unlink(missing_ok=True)
+        return dict(bytes_written=bytes_written, writeback_ns=stopping-writeback,
+                    process_exit_ns=time.monotonic_ns()-stopping,
+                    fc_cpu_ns=max(0, round(self.exit_cpu_s*1e9)-cpu),
+                    released_node0_pages=meta['dram_pages'], released_node1_pages=meta['cxl_node0_pages']+meta['cxl_node1_pages'],
+                    released_node0_cxl_pages=meta['cxl_node0_pages'],
+                    released_mapper_registrations=1, released_fc_processes=1,
+                    **{key: value for key, value in meta.items() if key.endswith('_ns')})
+
+    def restore_snapshot(self, ident, root, dram_chunks=()):
         first = len(self.phases)
+        disk = self.tier == 'pool'
+        if disk:
+            cached, mapped = snapshot_residency(root)
+            bytes_read = sum((root/name).stat().st_size for name in SNAPSHOT_FILES)
         try:
-            self.start(ident, False, snapshot=root)
+            self.start(ident, False, snapshot=root, dram_chunks=dram_chunks)
+            if disk:
+                usage = mapper_stats(self.fd)
+                backing = dict(reallocated_node0_pages=fcntl.ioctl(self.fd, 0x4518),
+                               reallocated_node1_pages=usage['node0_homes']+usage['node1_homes'],
+                               reallocated_node0_cxl_pages=usage['node0_homes'])
             with phase(self, 'snapshot_resume'):
                 api(self.directory, '/vm', 'PATCH', dict(state='Resumed'))
                 if self.serial('ping', timeout=30):
@@ -489,10 +531,16 @@ class Worker:
             self.close()
             raise
         stages = {row['data']['name']: row['data'] for row in self.phases[first:]}
-        read = stages['snapshot_read']
-        return dict(process_start_ns=stages['process_start']['wall_ns'], image_read_ns=read['wall_ns'],
-                    state_load_ns=stages['state_load']['wall_ns'], resume_ns=stages['snapshot_resume']['wall_ns'],
-                    bytes_read=read['bytes_read'], cache_share=read['cache_share'], fc_cpu_ns=process_cpu_ns(self.proc))
+        state_load = stages['state_load']['wall_ns']
+        if disk:
+            read = json.loads((self.directory/'disk-restore.json').read_text())
+            state_load = max(0, state_load - read['image_read_ns'])
+            read.update(bytes_read=bytes_read, cache_share=cached/mapped if mapped else 0, **backing)
+        else:
+            sample = stages['snapshot_read']
+            read = dict(image_read_ns=sample['wall_ns'], bytes_read=sample['bytes_read'], cache_share=sample['cache_share'])
+        return dict(process_start_ns=stages['process_start']['wall_ns'], state_load_ns=state_load,
+                    resume_ns=stages['snapshot_resume']['wall_ns'], fc_cpu_ns=process_cpu_ns(self.proc), **read)
 
     def wait(self, marker, timeout, observe=None):
         end = time.monotonic() + timeout
@@ -693,7 +741,9 @@ class Worker:
                 close.callback(shutil.rmtree, self.identity_short)
                 self.identity_short = None
             if self.listener is not None: close.callback(self.listener.close)
-            if self.resident is not None: close.callback(self.resident.close)
+            if self.resident is not None:
+                close.callback(self.resident.close)
+                self.resident = None
             if self.dram_fd is not None:
                 close.callback(os.close, self.dram_fd)
                 self.dram_fd = None
@@ -845,6 +895,132 @@ class SnapshotRoom:
                 self.changed.notify_all()
 
 
+class PoolGuard:
+    def __init__(self, host, reserve_mib):
+        self.host = host
+        self.reserve = reserve_mib * 256
+        self.changed = threading.Condition()
+        self.waiting = {}
+        self.booked_cxl = 0
+        self.stop = threading.Event()
+        self.thread = None
+
+    def notify(self):
+        with self.changed:
+            self.changed.notify_all()
+
+    @contextmanager
+    def claim(self, key, action, pages, timeout, node0_chunks=()):
+        receipt = dict(daemon_cpu_ns=0)
+        if not self.reserve and not node0_chunks:
+            yield (), receipt
+            return
+        vm, role = key
+        want = sum(count for _, count in node0_chunks)
+        booking = 0
+        cutoff = time.monotonic() + timeout
+
+        def reserve_dram(pages):
+            row = rpc(self.host.control, dict(op='disk_restore_dram', vm=f'vm-{vm}', pages=pages))
+            receipt['daemon_cpu_ns'] += row['control_cpu_ns']
+            return row['pages']
+
+        with self.changed:
+            try:
+                while not self.host.ending:
+                    free = free_pages() if self.reserve else 0
+                    available = free - self.booked_cxl
+                    can_book = not self.reserve or available >= self.reserve+pages-want
+                    if want and can_book:
+                        booking = reserve_dram(want)
+                    chunks = []
+                    dram = 0
+                    for chunk, count in node0_chunks:
+                        if dram + count <= booking:
+                            chunks.append(chunk)
+                            dram += count
+                    cxl = pages - dram
+                    if not self.reserve or available >= self.reserve + cxl:
+                        if key in self.waiting:
+                            self.host.emit('pool_guard', action='release', request=action, vm=vm, role=role, free_pages=free)
+                        self.booked_cxl += cxl
+                        break
+                    if booking:
+                        reserve_dram(0)
+                        booking = 0
+                    if action == 'demote':
+                        self.host.emit('pool_guard', action='skip', request=action, vm=vm, role=role,
+                                       free_pages=free, required_pages=self.reserve+self.booked_cxl+cxl)
+                        chunks, cxl = None, 0
+                        break
+                    needed = cxl if can_book else pages-want
+                    if key not in self.waiting:
+                        self.host.emit('pool_guard', action='hold', request=action, vm=vm, role=role,
+                                       free_pages=free, required_pages=self.reserve+self.booked_cxl+needed)
+                    self.waiting[key] = needed
+                    left = cutoff - time.monotonic()
+                    if left <= 0:
+                        raise RuntimeError(f'pool guard timed out waiting for {action} vm-{vm}')
+                    self.changed.wait(min(.05, left))
+                else:
+                    raise RuntimeError('session duration elapsed')
+            finally:
+                self.waiting.pop(key, None)
+        try:
+            yield chunks, receipt
+        finally:
+            with self.changed:
+                self.booked_cxl -= cxl
+                self.changed.notify_all()
+                if booking:
+                    reserve_dram(0)
+
+    def spill(self):
+        with self.changed:
+            target = self.reserve
+            if self.waiting:
+                target += min(self.waiting.values()) + self.booked_cxl
+        free = free_pages()
+        if free >= target:
+            return False
+        idle = sorted((w.idle_since, key) for key, w in list(self.host.workers.items()) if w.idle_since is not None)
+        for since, key in idle:
+            lock = self.host.starts.key_lock(key)
+            if not lock.acquire(blocking=False):
+                continue
+            try:
+                worker = self.host.workers.get(key)
+                if worker is None or worker.idle_since != since or not worker.serving:
+                    continue
+                free = free_pages()
+                if free >= target:
+                    return False
+                self.host.emit('pool_guard', action='suspend', vm=key[0], role=key[1],
+                               free_pages=free, required_pages=target)
+                try:
+                    self.host.disk_suspend(key, worker, pressure=True)
+                except Exception as error:
+                    worker.idle_since = None
+                    self.host.emit('pool_guard', action='suspend-error', vm=key[0], role=key[1],
+                                   free_pages=free_pages(), error=str(error))
+                    continue
+                self.host.emit('pool_guard', action='suspended', vm=key[0], role=key[1], free_pages=free_pages())
+                return True
+            finally:
+                lock.release()
+        return False
+
+    def run(self):
+        while not self.stop.is_set() and not self.host.ending:
+            if not self.spill():
+                self.stop.wait(.05)
+
+    def close(self):
+        self.stop.set()
+        if self.thread:
+            self.thread.join()
+
+
 class Host:
     LOAD_PERIOD_S = 1.0  # schedstat reads of every FC thread once per second
 
@@ -883,6 +1059,7 @@ class Host:
         self.memlog = None
         self.session_lock = threading.RLock()
         self.ending = False
+        self.emit = lambda *args, **fields: None
         self.retired = []
         self.last_export = {}
         self.load_lock = threading.Lock()
@@ -897,6 +1074,9 @@ class Host:
         self.out.mkdir(parents=True,exist_ok=False)
         cap_mib = getattr(self, 'snapshot_cap_mib', 0)
         self.snapshots = SnapshotRoom(self, cap_mib*MIB, self.snapshot_direct) if cap_mib else None
+        self.disk_root = self.out.resolve().parent/'snap' if getattr(self, 'disk_tiers', False) else None
+        reserve_mib = getattr(self, 'pool_reserve_mib', 0) if self.sparse else 0
+        self.pool_guard = PoolGuard(self, reserve_mib) if reserve_mib or self.disk_root else None
         if self.memory=='dram': return
         cmd = [self.bundle/'pvcopyd-fleet','--control',self.control,'--engine',self.engine,
                '--log',self.out/'pv.jsonl']
@@ -914,11 +1094,88 @@ class Host:
         except BaseException:
             stop(self.daemon)
             raise
+        if self.disk_root and reserve_mib:
+            self.pool_guard.thread = threading.Thread(target=self.pool_guard.run, name='pool_guard', daemon=True)
+            self.pool_guard.thread.start()
 
     def geometry(self, ept):
         def resource(path):
             return int((Path('/sys/bus/dax/devices')/Path(path).name/'resource').read_text(),0)
         return resource(self.data), resource(ept)
+
+    def disk_suspend(self, key, worker, pressure=False):
+        began, cpu = time.monotonic_ns(), time.thread_time_ns()
+        root = self.disk_root/worker.vm
+        idle = worker.idle_since
+        worker.idle_since = None
+        try:
+            result = worker.suspend_disk(root)
+        except BaseException:
+            shutil.rmtree(root, ignore_errors=True)
+            worker.image_bytes = 0
+            raise
+        worker.image_bytes = result['bytes_written']
+        worker.on_disk = True
+        cleared = time.monotonic_ns()
+        self.call('metadata', slot=worker.metadata_slot(key[0]), operation='clear')
+        result.update(released_ept_slots=1, released_metadata_slots=1,
+                      metadata_release_ns=time.monotonic_ns()-cleared, room_wait_ns=0, pool_wait_ns=0,
+                      wall_ns=time.monotonic_ns()-began, runner_cpu_ns=time.thread_time_ns()-cpu)
+        result['cpu_ns'] = result['runner_cpu_ns'] + result['fc_cpu_ns'] + result['daemon_cpu_ns']
+        if pressure:
+            self.emit('boundary', action='disk-suspend', cause='pool-pressure', policy='tiers',
+                      vm=key[0], role=key[1], generation=worker.generation, late_start_s=0,
+                      wait_so_far_s=began/1e9-idle, **result)
+        self.pool_guard.notify()
+        return result
+
+    def disk_restore(self, key, worker, timeout):
+        vm, role = key
+        began, cpu = time.monotonic_ns(), time.thread_time_ns()
+        root = self.disk_root/worker.vm
+        meta = json.loads((root/'image.json').read_text())
+        count = worker.n0 // 2
+        first = (worker.mib-worker.n0)//2 if self.method == 2 else 0
+        populated = [0] * count
+        chunk_bytes = 2*MIB
+        for start, size in meta['extents']:
+            end = min(start + size, (first + count)*chunk_bytes)
+            start = max(start, first*chunk_bytes)
+            while start < end:
+                chunk = start//chunk_bytes
+                edge = min(end, (chunk+1)*chunk_bytes)
+                populated[chunk-first] += (edge-start)//PAGE
+                start = edge
+        # Empty node-0 chunks can still accept future DRAM allocations.
+        plan = [(chunk, pages) for chunk, pages in enumerate(populated, first) if self.tier_restore == 'dram' or not pages]
+        pending = time.monotonic_ns()
+        with self.pool_guard.claim(key, 'restore', meta['image_bytes']//PAGE, timeout, plan) as (chunks, receipt):
+            waited = time.monotonic_ns()-pending
+            allocated = time.monotonic_ns()
+            worker.fd = memory(worker.mib*256, worker.n0*256, self.method == 2, self.sparse)
+            fd_ns = time.monotonic_ns()-allocated
+            try:
+                result = worker.restore_snapshot(vm, root, chunks)
+            except BaseException:
+                worker.close()
+                self.unregister_if_present(worker)
+                for path in (worker.api_sock, worker.vsock, worker.short/'resident.sock'):
+                    path.unlink(missing_ok=True)
+                self.call('metadata', slot=worker.metadata_slot(vm), operation='clear')
+                raise
+            worker.on_disk = False
+            worker.serving = True
+        result.update(placement=self.tier_restore, reallocated_ept_slots=1, reallocated_metadata_slots=1,
+                      reallocated_mapper_registrations=1,
+                      reallocated_fc_processes=1, ram_fd_ns=fd_ns, pool_wait_ns=waited, room_wait_ns=waited,
+                      wall_ns=time.monotonic_ns()-began, runner_cpu_ns=time.thread_time_ns()-cpu)
+        result['daemon_cpu_ns'] += receipt['daemon_cpu_ns']
+        result['cpu_ns'] = result['runner_cpu_ns'] + result['fc_cpu_ns'] + result['daemon_cpu_ns']
+        return result
+
+    def unregister_if_present(self, worker):
+        if self.daemon and worker.vm in rpc(self.control, dict(op='stats'))['vms']:
+            rpc(self.control, dict(op='unregister', vm=worker.vm))
 
     def session_sample(self, queue_wait=True):
         with self.processes.lock:
@@ -972,6 +1229,12 @@ class Host:
             w.close()
             if self.snapshots:
                 self.snapshots.release(w)
+            if self.disk_root and w.tier == 'pool':
+                root = self.disk_root/w.vm
+                if root.exists():
+                    shutil.rmtree(root)
+            if self.pool_guard:
+                self.pool_guard.notify()
             shutil.rmtree(w.short)
             archive = w.directory.with_name(f'{w.directory.name}-session-{generation}')
             w.directory.rename(archive)
@@ -991,6 +1254,8 @@ class Host:
             if self.snapshots:
                 with self.snapshots.changed:
                     self.snapshots.changed.notify_all()
+            if self.pool_guard:
+                self.pool_guard.notify()
             return
         if op == 'end_worker':
             return self.end_worker((vm, role), args['active'], args['generation'], args.get('mapper_stats', False))
@@ -1015,12 +1280,17 @@ class Host:
                 with open('/dev/fc-e2pool','rb+',buffering=0) as ctl:
                     available,reserved,busy=struct.unpack('=3Q',fcntl.ioctl(ctl,0x80184533,bytes(24)))
                 row.update(cxl_used_mib=busy/256,cxl_free_mib=available/256,cxl_reserved_mib=reserved/256)
+                row.update(pool_used_pages=busy, pool_free_pages=available-reserved)
             row['dram_free_mib'] = free/1024
             row['host_dram_node'] = host_node()
             if host_node() == 0:
                 row['node0_used_mib'] = row['host_dram_used_mib']
             if op == 'sample':
                 row.update(nvme_stats())
+                if self.disk_root:
+                    workers = list(self.workers.values())
+                    row.update(vms_on_disk=sum(w.on_disk for w in workers),
+                               image_bytes_on_disk=sum(w.image_bytes for w in workers))
                 if getattr(self, 'steady', False):
                     if self.snapshots:
                         row.update(self.snapshots.sample())
@@ -1085,7 +1355,8 @@ class Host:
         if op in ('boot', 'warm'):
             begin_cpu = time.thread_time_ns()
             ready = self.starts.create(vm, role, args['shape'], args.get('standby',False),
-                                       warm=op=='warm', legacy=args.get('legacy',False))
+                                       warm=op=='warm', legacy=args.get('legacy',False),
+                                       guard_timeout=args.get('command_timeout', 300))
             w = self.workers[key]
             w.generation = args['shape'].get('generation', 0)
             w.serving = op == 'boot' and not args.get('standby')
@@ -1095,6 +1366,8 @@ class Host:
                 return dict(ready=ready, cpu_ns=cpu_ns)
             return ready
         if op == 'seal':
+            if self.pool_guard:
+                self.pool_guard.close()
             self.starts.close()
             for w in self.workers.values():
                 w.stop_process()
@@ -1164,8 +1437,10 @@ class Host:
             rss = anon = shmem = hwm = 0
             tier_rss = dict(dram=0, pool=0)
             for w in live:
-                if not w.proc or w.proc.poll() is not None: continue
-                fields = dict(line.split(':',1) for line in Path(f'/proc/{w.proc.pid}/status').read_text().splitlines())
+                with w.sample_lock:
+                    if not w.proc or w.proc.poll() is not None:
+                        continue
+                    fields = dict(line.split(':',1) for line in Path(f'/proc/{w.proc.pid}/status').read_text().splitlines())
                 worker_rss = int(fields['VmRSS'].split()[0])
                 rss += worker_rss
                 tier_rss[w.tier] += worker_rss
@@ -1177,13 +1452,43 @@ class Host:
                           host_dram_used_mib=(info['MemTotal']-info['MemFree'])/1024, host_dram_node=host_node())
             if host_node() == 0:
                 memory['node0_used_mib'] = memory['host_dram_used_mib']
+            pool_lock, pages, mapper = {}, {}, {}
             if self.sparse:
-                memory['guest_local_dram_mib']=sum(fcntl.ioctl(w.fd,0x4518) for _,w in workers if w.fd is not None)/256
+                backed = 0
+                for (vm, role), w in workers:
+                    with w.sample_lock:
+                        if w.fd is None:
+                            continue
+                        name = f'{vm}-{role}'
+                        backed += fcntl.ioctl(w.fd, 0x4518)
+                        pool_lock[name] = lock_counts(w.fd)
+                        pages[name] = page_counts(w.fd)
+                        mapper[name] = mapper_stats(w.fd)
+                memory['guest_local_dram_mib'] = backed/256
             return dict(cpu, memory=memory, fc_processes=len(live), process_event_index=process_event_index, allocated_cpus=len(os.sched_getaffinity(0)), cpu_ids=sorted(os.sched_getaffinity(0)),allocated_core_busy_s=core_seconds(),
                         pvcopy=rpc(self.control,{'op':'stats'}) if self.daemon else {},
-                        pool_lock={f'{n}-{r}':lock_counts(w.fd) for (n,r),w in workers if w.fd is not None} if self.sparse else {},
-                        pages={f'{n}-{r}':page_counts(w.fd) for (n,r),w in workers if w.fd is not None} if self.sparse else {},
-                        mapper={f'{n}-{r}':mapper_stats(w.fd) for (n,r),w in workers if w.fd is not None} if self.sparse else {})
+                        pool_lock=pool_lock, pages=pages, mapper=mapper)
+        if op in ('pool_idle', 'pool_activate', 'pool_suspend'):
+            begin = time.monotonic_ns()
+            with self.starts.key_lock(key):
+                w = self.workers[key]
+                if self.ending:
+                    raise RuntimeError('session duration elapsed')
+                if op == 'pool_idle':
+                    if w.serving:
+                        w.idle_since = time.monotonic()
+                        self.pool_guard.notify()
+                elif op == 'pool_activate':
+                    w.idle_since = None
+                    if w.on_disk:
+                        waited = time.monotonic_ns()-begin
+                        result = self.disk_restore(key, w, args.get('command_timeout', 300))
+                        result['worker_wait_ns'] = waited
+                        result['wall_ns'] = time.monotonic_ns()-begin
+                        return result
+                elif not w.on_disk and w.serving:
+                    return self.disk_suspend(key, w)
+            return
         w = self.workers[key]
         if op in ('snapshot_suspend', 'snapshot_restore'):
             begin, cpu = time.monotonic_ns(), time.thread_time_ns()
@@ -1211,32 +1516,20 @@ class Host:
         if op == 'action':
             return w.action(args['name'])
         if op == 'serial':
-            workload = args['name'] in ('run','runfile','exec','execfile')
-            interruptible = getattr(self, 'steady', False) and (workload or args['name'] in ('upload','demote'))
-            if interruptible:
-                with self.session_lock:
-                    if self.ending:
-                        raise RuntimeError('session duration elapsed')
-                    w.in_command_rpc = True
-                    w.executing = workload
-            urgent = w.fd is not None and self.daemon and self.tuned and args['name'] in ('run','exec','execfile')
-            if urgent:
-                rpc(self.control, dict(op='deadline', vm=w.vm, at_ns=time.monotonic_ns()))
-            try:
-                if args.get('measure_cpu'):
-                    before = w.scheduled_cpu_ns()
-                    result = w.serial(args['name'],args.get('command',''),args.get('command_timeout',300))
-                    return dict(result=result, cpu_ns=w.scheduled_cpu_ns()-before)
-                return w.serial(args['name'],args.get('command',''),args.get('command_timeout',300))
-            except (RuntimeError, OSError) as err:
-                if interruptible and self.ending:
-                    raise RuntimeError('session duration elapsed') from err
-                raise
-            finally:
-                if interruptible:
-                    w.in_command_rpc = w.executing = False
-                if urgent:
-                    rpc(self.control, dict(op='deadline', vm=w.vm, at_ns=0))
+            if self.disk_root and args['name'] == 'demote':
+                with self.starts.key_lock(key):
+                    if w.on_disk:
+                        return
+                    if self.pool_guard.reserve:
+                        # A demotion can first-touch one new CXL page for each
+                        # resident node-0 page. Book the burst alongside restores.
+                        pages = fcntl.ioctl(w.fd, 0x4518) + mapper_stats(w.fd)['node0_homes']
+                        with self.pool_guard.claim(key, 'demote', pages, 0) as (allowed, _):
+                            if allowed is not None:
+                                return self.run_serial(w, args)
+                        return
+                    return self.run_serial(w, args)
+            return self.run_serial(w, args)
         if op == 'pause':
             return api(w.directory,'/vm','PATCH',dict(state='Paused'))
         if op == 'resume':
@@ -1278,11 +1571,45 @@ class Host:
             return result
         raise ValueError(op)
 
+    def run_serial(self, w, args):
+        workload = args['name'] in ('run','runfile','exec','execfile')
+        interruptible = getattr(self, 'steady', False) and (workload or args['name'] in ('upload','demote'))
+        if interruptible:
+            with self.session_lock:
+                if self.ending:
+                    raise RuntimeError('session duration elapsed')
+                w.in_command_rpc = True
+                w.executing = workload
+        urgent = w.fd is not None and self.daemon and self.tuned and args['name'] in ('run','exec','execfile')
+        if urgent:
+            rpc(self.control, dict(op='deadline', vm=w.vm, at_ns=time.monotonic_ns()))
+        try:
+            if args.get('measure_cpu'):
+                before = w.scheduled_cpu_ns()
+                result = w.serial(args['name'],args.get('command',''),args.get('command_timeout',300))
+                return dict(result=result, cpu_ns=w.scheduled_cpu_ns()-before)
+            return w.serial(args['name'],args.get('command',''),args.get('command_timeout',300))
+        except (RuntimeError, OSError) as err:
+            if interruptible and self.ending:
+                raise RuntimeError('session duration elapsed') from err
+            raise
+        finally:
+            if interruptible:
+                w.in_command_rpc = w.executing = False
+            if urgent:
+                rpc(self.control, dict(op='deadline', vm=w.vm, at_ns=0))
+
     def close(self):
         self.load_stop.set()
+        if self.pool_guard:
+            self.ending = True
+            self.pool_guard.notify()
+            self.pool_guard.close()
         with ExitStack() as close:
             if self.snapshots and self.snapshots.root.exists():
                 close.callback(shutil.rmtree, self.snapshots.root)
+            if self.disk_root and self.disk_root.exists():
+                close.callback(shutil.rmtree, self.disk_root)
             if self.memlog: close.callback(self.memlog.close)
             if self.daemon: close.callback(stop,self.daemon)
             for w in self.workers.values(): close.callback(w.close)
@@ -1305,6 +1632,9 @@ def serve():
     p.add_argument('--dram-budget-mib',type=int)
     p.add_argument('--snapshot-cap-mib',type=int,default=0)
     p.add_argument('--snapshot-direct',action='store_true')
+    p.add_argument('--disk-tiers',action='store_true')
+    p.add_argument('--tier-restore',choices=('cxl','dram'),default='cxl')
+    p.add_argument('--pool-reserve-mib',type=int,default=1024)
     p.add_argument('--memory',choices=('dram','e2'),default='e2')
     p.add_argument('--promote-after-handoff',action='store_true',
                    help='copy node 0 residual homes back to destination DRAM after arrival (default: keep them on CXL)')
@@ -1340,6 +1670,8 @@ def serve():
         def reply(message):
             with write_lock:
                 print(json.dumps(message), flush=True)
+
+        host.emit = lambda kind, **row: reply(dict(host_event=kind, fields=row))
 
         if args.guest_memlog:
             from e2_memlog import GuestMemlog

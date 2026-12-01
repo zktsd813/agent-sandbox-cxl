@@ -440,13 +440,14 @@
 +}
 --- a/src/firecracker/src/api_server/request/actions.rs
 +++ b/src/firecracker/src/api_server/request/actions.rs
-@@ -16,6 +16,19 @@
+@@ -16,6 +16,20 @@ use super::StatusCode;
  #[derive(Debug, Deserialize, Serialize)]
  enum ActionType {
      FlushMetrics,
 +    MemoryTier,
 +    E2TemplateSave,
 +    E2SnapshotSave,
++    E2DiskSave,
 +    E2CloneStart,
 +    E2PrepareShell,
 +    VcpuDiagnostics,
@@ -460,7 +461,7 @@
      InstanceStart,
      SendCtrlAltDel,
  }
-@@ -35,6 +48,19 @@
+@@ -35,6 +49,20 @@ pub(crate) fn parse_put_actions(body: &Body) -> Result<ParsedRequest, RequestErr
      })?;
  
      match action_body.action_type {
@@ -469,6 +470,7 @@
 +        ActionType::E2CloneStart => Ok(ParsedRequest::new_sync(VmmAction::E2CloneStart)),
 +        ActionType::E2TemplateSave => Ok(ParsedRequest::new_sync(VmmAction::E2TemplateSave)),
 +        ActionType::E2SnapshotSave => Ok(ParsedRequest::new_sync(VmmAction::E2SnapshotSave)),
++        ActionType::E2DiskSave => Ok(ParsedRequest::new_sync(VmmAction::E2DiskSave)),
 +        ActionType::MemoryTier => Ok(ParsedRequest::new_sync(VmmAction::MemoryTier)),
 +        ActionType::EptAdoptInit => Ok(ParsedRequest::new_sync(VmmAction::EptAdoptInit)),
 +        ActionType::EptAdoptExport => Ok(ParsedRequest::new_sync(VmmAction::EptAdoptExport)),
@@ -480,20 +482,22 @@
          ActionType::FlushMetrics => Ok(ParsedRequest::new_sync(VmmAction::FlushMetrics)),
          ActionType::InstanceStart => Ok(ParsedRequest::new_sync(VmmAction::StartMicroVm)),
          ActionType::SendCtrlAltDel => {
-@@ -56,7 +82,21 @@
+@@ -55,8 +83,23 @@ pub(crate) fn parse_put_actions(body: &Body) -> Result<ParsedRequest, RequestErr
+ mod tests {
      use super::*;
  
-     #[test]
++    #[test]
 +    fn test_e2_clone_start_action() {
 +        for (name, action) in [("E2PrepareShell", VmmAction::E2PrepareShell),
 +                               ("E2CloneStart", VmmAction::E2CloneStart),
-+                               ("E2SnapshotSave", VmmAction::E2SnapshotSave)] {
++                               ("E2SnapshotSave", VmmAction::E2SnapshotSave),
++                               ("E2DiskSave", VmmAction::E2DiskSave)] {
 +            let parsed = parse_put_actions(&Body::new(format!(r#"{{"action_type":"{name}"}}"#))).unwrap();
 +            assert_eq!(parsed, ParsedRequest::new_sync(action));
 +        }
 +    }
 +
-+    #[test]
+     #[test]
      fn test_parse_put_actions_request() {
 +        for action in ["VcpuDiagnostics", "EptAdoptInit", "EptAdoptExport", "EptAdoptImport", "EptAdoptClean", "EptAdoptRetire", "EptAdoptPreinvalidate"] {
 +            parse_put_actions(&Body::new(format!("{{\"action_type\":\"{action}\"}}"))).unwrap();
@@ -4359,7 +4363,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/e2.rs
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,230 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Stable per-VM RAM descriptor and pv-copy registration for the E2 runner.
 +use std::fs::File;
@@ -4452,35 +4456,39 @@
 +
 +pub(crate) fn stage_registration() -> io::Result<()> {
 +    if std::env::var("FC_E2_SEPARATE_DAEMON").as_deref() == Ok("1") {
-+        change_registration(true, true)?;
++        change_registration(true, true, false)?;
 +    }
 +    Ok(())
 +}
 +pub(crate) fn registration(register: bool) -> io::Result<()> {
-+    change_registration(register, false)
++    change_registration(register, false, false).map(|_| ())
 +}
-+fn change_registration(register: bool, park: bool) -> io::Result<()> {
++pub(crate) fn snapshot_residency() -> io::Result<String> {
++    change_registration(false, false, true)?.ok_or_else(|| invalid("missing daemon RAM residency"))
++}
++fn change_registration(register: bool, park: bool, snapshot: bool) -> io::Result<Option<String>> {
 +    let mut state = REGISTRATION.lock().unwrap();
 +    match (&*state, register) {
-+        (Registration::Offline, false) | (Registration::Live, true) => return Ok(()),
++        (Registration::Offline, false) | (Registration::Live, true) => return Ok(None),
 +        (Registration::Parked(gate), true) => {
 +            if !park {
 +                gate.write(1)?;
 +                *state = Registration::Live;
 +            }
-+            return Ok(());
++            return Ok(None);
 +        }
 +        _ => {}
 +    }
 +    if std::env::var("FC_E2_STANDALONE").as_deref() == Ok("1") {
 +        if !register { return Err(invalid("standalone daemon supports single-host boot")); }
 +        *state = Registration::Live;
-+        return Ok(());
++        return Ok(None);
 +    }
 +    let gate = if park { Some(EventFd::new(libc::EFD_NONBLOCK | libc::EFD_CLOEXEC)?) } else { None };
 +    let vm = env("FC_POOL_VM_ID")?;
 +    let op = if register { "register" } else { "unregister" };
 +    let mut req = json!({"op":op,"vm":vm});
++    if snapshot { req["snapshot_residency"] = json!(true); }
 +    let mut fds = Vec::new();
 +    if register {
 +        let f = file()?;
@@ -4496,16 +4504,18 @@
 +        }
 +    }
 +    let start = Instant::now();
-+    let reply = control(UnixStream::connect(env("FC_E2_CONTROL")?)?, req, &fds)?;
++    let mut reply = control(UnixStream::connect(env("FC_E2_CONTROL")?)?, req, &fds)?;
 +    DAEMON_CPU.fetch_add(reply["control_cpu_ns"].as_u64().unwrap_or(0),std::sync::atomic::Ordering::Relaxed);
 +    *state = match gate {
 +        Some(event) => Registration::Parked(event),
 +        None if register => Registration::Live,
 +        None => Registration::Offline,
 +    };
++    let resident = reply.as_object_mut().and_then(|fields| fields.remove("resident"))
++        .and_then(|field| match field { Value::String(bits) => Some(bits), _ => None });
 +    crate::logger::info_unrestricted!("E2_DAEMON_JSON {}", json!({
 +        "vm":vm,"op":op,"wall_ns":start.elapsed().as_nanos(),"reply":reply}));
-+    Ok(())
++    Ok(resident)
 +}
 +pub(crate) fn copy_homes(pages: usize, n0_pages: usize) -> io::Result<(u64,usize)> {
 +    let f = file()?;
@@ -4586,11 +4596,11 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/e2_clone.rs
-@@ -0,0 +1,337 @@
+@@ -0,0 +1,569 @@
 +// SPDX-License-Identifier: Apache-2.0
-+//! E2 pre-mount templates and running DRAM snapshots.
++//! E2 pre-mount templates and running DRAM and pool snapshots.
 +use std::fs::{self, File, OpenOptions};
-+use std::io::{self, BufWriter, Write};
++use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 +use std::path::Path;
 +use std::os::fd::AsRawFd;
 +use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -4598,6 +4608,7 @@
 +use std::time::Instant;
 +
 +use serde_json::json;
++use vm_memory::{GuestMemoryBackend, GuestMemoryRegion, MemoryRegionAddress};
 +
 +use crate::device_manager::VirtioDevicesState;
 +use crate::persist::{MicrovmState, VmInfo};
@@ -4762,6 +4773,171 @@
 +    Ok(())
 +}
 +
++// E2 pool RAM is not a regular shmem file. Take the union of populated
++// VMM and daemon mappings; reading a mapper hole would allocate a new page.
++const PAGE: usize = 4096;
++type RamRegion = (*mut u8, usize, usize); // HVA, dense byte offset, length
++
++fn raw_region<R: GuestMemoryRegion>(region: &R) -> io::Result<RamRegion> {
++    let addr = region.get_host_address(MemoryRegionAddress(0)).map_err(invalid)?;
++    let offset = crate::e2::offset(region.start_addr().0).ok_or_else(|| invalid("RAM offset"))?;
++    Ok((addr, offset as usize, region.len() as usize))
++}
++
++fn populated(regions: &[RamRegion], daemon: &str, pages: usize) -> io::Result<Vec<u8>> {
++    if daemon.len() != pages.div_ceil(4) {
++        return Err(invalid("daemon RAM residency length"));
++    }
++    let mut resident = vec![0; pages];
++    for &(addr, offset, len) in regions {
++        let bits = &mut resident[offset / PAGE..(offset + len) / PAGE];
++        if unsafe { libc::mincore(addr.cast(), len, bits.as_mut_ptr()) } < 0 {
++            return Err(io::Error::last_os_error());
++        }
++    }
++    for (bits, b) in resident.chunks_mut(4).zip(daemon.bytes()) {
++        let nibble = (b as char).to_digit(16).ok_or_else(|| invalid("daemon RAM residency"))?;
++        for (j, bit) in bits.iter_mut().enumerate() {
++            *bit = (*bit & 1) | ((nibble >> j) & 1) as u8;
++        }
++    }
++    Ok(resident)
++}
++
++fn write_pool_ram(regions: &[RamRegion], resident: &[u8], mut output: impl Write)
++    -> io::Result<Vec<(usize, usize)>>
++{
++    let mut extents = Vec::new();
++    for &(addr, offset, len) in regions {
++        let bits = &resident[offset / PAGE..(offset + len) / PAGE];
++        let mut end = 0;
++        while let Some(hole) = bits[end..].iter().position(|&page| page != 0) {
++            let first = end + hole;
++            end = bits[first..].iter().position(|&page| page == 0)
++                .map_or(bits.len(), |n| first + n);
++            let start = first * PAGE;
++            let bytes = (end - first) * PAGE;
++            // The paused guest and drained daemon cannot modify these pages.
++            output.write_all(unsafe { std::slice::from_raw_parts(addr.add(start), bytes) })?;
++            extents.push((offset + start, bytes));
++        }
++    }
++    output.flush()?;
++    Ok(extents)
++}
++
++pub(crate) fn save_disk(vmm: &mut Vmm) -> io::Result<()> {
++    if vmm.instance_info.state != VmState::Running || !crate::ept_adopt::sparse::initialized() {
++        return Err(invalid("disk save requires a running E2 pool owner"));
++    }
++    crate::ept_adopt::sparse::owner()?;
++    let root = std::env::var("FC_E2_DISK_OUT").map_err(invalid)?;
++    let root = Path::new(&root);
++    let begin = Instant::now();
++    vmm.pause_vm().map_err(invalid)?;
++    let pause_ns = begin.elapsed().as_nanos();
++    let result = (|| {
++        let daemon_cpu = crate::e2::daemon_cpu();
++        let begin = Instant::now();
++        let daemon = crate::e2::snapshot_residency()?;
++        let unregister_ns = begin.elapsed().as_nanos();
++        let daemon_cpu_ns = crate::e2::daemon_cpu() - daemon_cpu;
++        let begin = Instant::now();
++        if let crate::device_manager::VirtioDevices::Mmio(mmio) = &vmm.device_manager.virtio_devices {
++            mmio.e2_transport_reset().map_err(invalid)?;
++        }
++        let state = vmm.save_state(&VmInfo::from(&*vmm)).map_err(invalid)?;
++        vmm.check_block_snapshot_preparation().map_err(invalid)?;
++        fs::write(root.join("state.bin"), bitcode::serialize(&state).map_err(invalid)?)?;
++        let state_ns = begin.elapsed().as_nanos();
++
++        let begin = Instant::now();
++        let ram = crate::e2::file()?;
++        let ram_bytes = ram.metadata()?.len() as usize;
++        let mem = vmm.vm.as_kvm().unwrap().guest_memory();
++        let regions = mem.iter().map(raw_region).collect::<io::Result<Vec<_>>>()?;
++        let resident = populated(&regions, &daemon, ram_bytes / PAGE)?;
++        let mut usage = [0u64; 5];
++        // If the mapper has a home outside the observed aliases, stop
++        // before copying or retiring the guest.
++        let dram = unsafe { libc::ioctl(ram.as_raw_fd(), 0x4518) };
++        let homes = unsafe { libc::ioctl(ram.as_raw_fd(), 0x80284509u32 as _, usage.as_mut_ptr()) };
++        if dram < 0 || homes < 0 { return Err(io::Error::last_os_error()); }
++        let pages = resident.iter().map(|&bit| u64::from(bit)).sum::<u64>();
++        if pages != dram as u64 + usage[0] + usage[1] {
++            return Err(invalid(format!("RAM residency {pages} differs from mapper: DRAM {dram}, CXL {}, {}",
++                                       usage[0], usage[1])));
++        }
++        let residency_ns = begin.elapsed().as_nanos();
++        let begin = Instant::now();
++        let output = BufWriter::with_capacity(1 << 20, File::create(root.join("memory.bin"))?);
++        let extents = write_pool_ram(&regions, &resident, output)?;
++        let memory_write_ns = begin.elapsed().as_nanos();
++        fs::write(root.join("image.json"), serde_json::to_vec(&json!({
++            "ram_bytes":ram_bytes,"extents":extents,"image_bytes":pages * PAGE as u64,
++            "pause_ns":pause_ns,"unregister_ns":unregister_ns,"state_ns":state_ns,
++            "residency_ns":residency_ns,"memory_write_ns":memory_write_ns,"daemon_cpu_ns":daemon_cpu_ns,
++            "dram_pages":dram,"cxl_node0_pages":usage[0],"cxl_node1_pages":usage[1]
++        }))?)?;
++        Ok(())
++    })();
++    if result.is_err() {
++        crate::e2::registration(true)?;
++        vmm.resume_vm().map_err(invalid)?;
++    }
++    result
++}
++
++pub(crate) fn disk_dram_chunks() -> io::Result<Option<Vec<u64>>> {
++    std::env::var("FC_E2_DISK_DRAM_CHUNKS").ok().map(|raw| {
++        raw.split(',').filter(|s| !s.is_empty()).map(|s| s.parse().map_err(invalid)).collect()
++    }).transpose()
++}
++
++fn populate(addr: *mut u8, len: usize) -> io::Result<()> {
++    if unsafe { libc::madvise(addr.cast(), len, libc::MADV_POPULATE_WRITE) } < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(())
++}
++
++fn restore_pool_ram(regions: &[RamRegion], root: &Path) -> io::Result<()> {
++    let meta: serde_json::Value = serde_json::from_reader(File::open(root.join("image.json"))?)?;
++    let extents: Vec<(usize, usize)> = serde_json::from_value(meta["extents"].clone())?;
++    let mut image = BufReader::with_capacity(1 << 20, File::open(root.join("memory.bin"))?);
++    let mut end = 0;
++    for (offset, len) in extents {
++        let &(base, start, _) = regions.iter()
++            .find(|&&(_, start, size)| offset >= start && offset - start <= size && len <= size - (offset - start))
++            .ok_or_else(|| invalid("disk RAM extent outside memslot"))?;
++        if offset < end || len == 0 || (offset | len) % PAGE != 0 {
++            return Err(invalid("invalid disk RAM extents"));
++        }
++        let addr = unsafe { base.add(offset - start) };
++        populate(addr, len)?;
++        image.read_exact(unsafe { std::slice::from_raw_parts_mut(addr, len) })?;
++        end = offset + len;
++    }
++    if !image.fill_buf()?.is_empty() { return Err(invalid("excess disk RAM image bytes")); }
++    Ok(())
++}
++
++fn seed_pool_ram(regions: &[RamRegion], root: &Path) -> io::Result<()> {
++    let mut image = BufReader::with_capacity(1 << 20, File::open(root.join("memory.bin"))?);
++    let mut page = [0u8; PAGE + 8];
++    while !image.fill_buf()?.is_empty() {
++        image.read_exact(&mut page)?;
++        let offset = u64::from_le_bytes(page[..8].try_into().unwrap()) as usize;
++        let &(base, start, _) = regions.iter()
++            .find(|&&(_, start, size)| offset % PAGE == 0 && offset >= start && offset - start <= size - PAGE)
++            .ok_or_else(|| invalid("template RAM record outside memslot"))?;
++        let addr = unsafe { base.add(offset - start) };
++        populate(addr, PAGE)?;
++        unsafe { std::ptr::copy_nonoverlapping(page[8..].as_ptr(), addr, PAGE); }
++    }
++    Ok(())
++}
++
 +// The paused machine has the template's CPU state and empty private memslots.
 +// Restore of the block and vsock devices waits for the selected VM's identity.
 +pub(crate) struct Shell {
@@ -4777,7 +4953,25 @@
 +impl Shell {
 +    pub(crate) fn new(resources: &crate::resources::VmResources) -> io::Result<Self> {
 +        let state = template_state()?;
++        let daemon_cpu = crate::e2::daemon_cpu();
++        let placement = disk_dram_chunks()?;
++        if let Some(chunks) = &placement {
++            crate::ept_adopt::sparse::prepare_disk_ram(chunks)?;
++        }
 +        let memory = resources.allocate_guest_memory().map_err(invalid)?;
++        if placement.is_some() {
++            let root = std::env::var("FC_E2_DISK_IN").map_err(invalid)?;
++            let begin = Instant::now();
++            let regions = memory.iter().map(|r| raw_region(&**r)).collect::<io::Result<Vec<_>>>()?;
++            restore_pool_ram(&regions, Path::new(&root))?;
++            fs::write("disk-restore.json", serde_json::to_vec(&json!({
++                "image_read_ns":begin.elapsed().as_nanos(),
++                "daemon_cpu_ns":crate::e2::daemon_cpu() - daemon_cpu
++            }))?)?;
++        } else if let Ok(seed) = std::env::var("FC_E2_DISK_SEED") {
++            let regions = memory.iter().map(|r| raw_region(&**r)).collect::<io::Result<Vec<_>>>()?;
++            seed_pool_ram(&regions, Path::new(&seed))?;
++        }
 +        let machine = crate::builder::restore_snapshot_machine(
 +            &state, resources.machine_config.vcpu_count, memory, false,
 +        ).map_err(invalid)?;
@@ -4830,7 +5024,9 @@
 +        worker.memory_tier().map_err(invalid)?;
 +        worker.prepare_worker().map_err(invalid)?;
 +        worker.restore_worker_state(semantic).map_err(invalid)?;
-+        worker.device_manager.acpi_devices.do_post_restore_vmgenid().map_err(invalid)?;
++        if disk_dram_chunks()?.is_none() {
++            worker.device_manager.acpi_devices.do_post_restore_vmgenid().map_err(invalid)?;
++        }
 +    } else if standby() {
 +        // No KVM_RUN and no RAM image. The regular first import installs the actual
 +        // owner's CPU/device state, page table and slot table into this prepared worker.
@@ -4915,6 +5111,52 @@
 +    }
 +
 +    #[test]
++    fn pool_disk_image_round_trip_preserves_resident_zeroes_and_holes() {
++        use crate::vstate::memory::GuestRegionMmap;
++        use vm_memory::GuestAddress;
++
++        let make_region = || GuestRegionMmap::allocate_at(GuestAddress(0), 4 * PAGE,
++            libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++            None, false, None).unwrap();
++        let low = make_region();
++        let high = make_region();
++        let (lo, _, len) = raw_region(&*low).unwrap();
++        let (hi, _, _) = raw_region(&*high).unwrap();
++        unsafe {
++            lo.write(7);
++            hi.add(2 * PAGE).write(11);
++        }
++        let regions = [(lo, 0, len), (hi, len, len)];
++        // The daemon alone observed a populated zero page at offset PAGE.
++        let resident = populated(&regions, "20", 8).unwrap();
++        assert_eq!(resident, [1, 1, 0, 0, 0, 0, 1, 0]);
++        let mut image = Vec::new();
++        let extents = write_pool_ram(&regions, &resident, &mut image).unwrap();
++        assert_eq!(extents, [(0, 2 * PAGE), (6 * PAGE, PAGE)]);
++        assert_eq!(image.len(), 3 * PAGE);
++        assert_eq!(image[0], 7);
++        assert_eq!(image[PAGE..2 * PAGE], [0; PAGE]);
++        assert_eq!(image[2 * PAGE], 11);
++
++        let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
++        fs::write(dir.as_path().join("memory.bin"), image).unwrap();
++        fs::write(dir.as_path().join("image.json"),
++                  serde_json::to_vec(&json!({"extents":extents})).unwrap()).unwrap();
++        let low = make_region();
++        let high = make_region();
++        let (lo, _, _) = raw_region(&*low).unwrap();
++        let (hi, _, _) = raw_region(&*high).unwrap();
++        let target = [(lo, 0, len), (hi, len, len)];
++        restore_pool_ram(&target, dir.as_path()).unwrap();
++        assert_eq!(populated(&target, "00", 8).unwrap(), resident);
++        unsafe {
++            assert_eq!(lo.read(), 7);
++            assert_eq!(lo.add(PAGE).read(), 0);
++            assert_eq!(hi.add(2 * PAGE).read(), 11);
++        }
++    }
++
++    #[test]
 +    fn record_write_errors_propagate() {
 +        struct Broken;
 +        impl Write for Broken {
@@ -4926,7 +5168,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/e2_handoff.rs
-@@ -0,0 +1,811 @@
+@@ -0,0 +1,833 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! The sparse RAM file owns all guest and daemon aliases. Its slot table travels
 +//! in the VM's private metadata extent. The small semantic packet names the table.
@@ -5234,12 +5476,34 @@
 +        return Err(invalid("sparse boot requires an empty owner marker and retained EPT"));
 +    }
 +    init(vm,false)?;
-+    set_tier(vm,chunks()?,true)?;
++    if let Some(dram) = crate::e2_clone::disk_dram_chunks()? {
++        set_tier(vm, dram, true)?;
++    } else {
++        set_tier(vm, chunks()?, true)?;
++    }
 +    publish(words(1,number("FC_NONCOHERENT_NODE")?,1)?)?;
 +    EPOCH.store(1,Ordering::Release);
 +    Ok(())
 +}
 +pub(crate) fn standby() -> io::Result<()> { memop(STANDBY,0).map(|_| ()) }
++
++pub(crate) fn prepare_disk_ram(dram: &[u64]) -> io::Result<()> {
++    // Acquire a fresh empty CXL slot table. Only selected node-0 chunks
++    // use the mapper's DRAM fault path when the image is filled.
++    standby()?;
++    let pages = e2::file()?.metadata()?.len() as usize / 4096;
++    let slots = vec![NONE; pages];
++    let changed = vec![0u64; pages.div_ceil(64)];
++    let table = [slots.as_ptr() as u64, changed.as_ptr() as u64];
++    memop(IMPORT, table.as_ptr() as usize)?;
++    memop(ACQUIRE, 0)?;
++    let node0 = chunks()?;
++    for &chunk in dram {
++        if !node0.contains(&chunk) { return Err(invalid("disk restore DRAM chunk outside node 0")); }
++        memop(PROMOTE, chunk as usize)?;
++    }
++    Ok(())
++}
 +
 +#[derive(Deserialize)]
 +struct Snapshot {version:u64, #[serde(rename="gen")] generation:u64, bitmap_gpa:u64, base_pfn:u64, nbits:u64, bytes:u64, pages:u64}
@@ -7871,7 +8135,7 @@
                  self.machine_config.track_dirty_pages,
 --- a/src/vmm/src/rpc_interface.rs
 +++ b/src/vmm/src/rpc_interface.rs
-@@ -100,6 +100,36 @@
+@@ -100,6 +100,38 @@ pub enum VmmAction {
      PatchMMDS(Value),
      /// Pause the guest, by pausing the microVM VCPUs.
      Pause,
@@ -7881,6 +8145,8 @@
 +    E2TemplateSave,
 +    /// Save the state and populated RAM of a paused DRAM worker.
 +    E2SnapshotSave,
++    /// Suspend an idle E2 worker into a buffered disk image.
++    E2DiskSave,
 +    /// Restore a pre-mount E2 template into a paused worker.
 +    E2CloneStart,
 +    /// Allocate an identity-free KVM receiver from a template.
@@ -7908,7 +8174,7 @@
      /// Repopulate the MMDS contents.
      PutMMDS(Value),
      /// Configure the guest vCPU features.
-@@ -155,6 +185,23 @@
+@@ -155,6 +187,23 @@ pub enum VmmAction {
      HotUnplugDevice(VirtioDeviceId),
  }
  
@@ -7932,7 +8198,7 @@
  /// Wrapper for all errors associated with VMM actions.
  #[derive(Debug, thiserror::Error, displaydoc::Display)]
  pub enum VmmActionError {
-@@ -287,6 +334,7 @@
+@@ -287,6 +336,7 @@ pub struct PrebootApiController<'a> {
      event_manager: &'a mut EventManager,
      /// The [`Vmm`] object constructed through requests
      pub built_vmm: Option<Arc<Mutex<Vmm>>>,
@@ -7940,7 +8206,7 @@
      // Configuring boot specific resources will set this to true.
      // Loading from snapshot will not be allowed once this is true.
      boot_path: bool,
-@@ -353,6 +401,7 @@
+@@ -353,6 +403,7 @@ impl<'a> PrebootApiController<'a> {
              vm_resources,
              event_manager,
              built_vmm: None,
@@ -7948,7 +8214,7 @@
              boot_path: false,
              fatal_error: None,
          }
-@@ -495,7 +544,16 @@
+@@ -495,7 +546,16 @@ impl<'a> PrebootApiController<'a> {
              SetBalloonDevice(config) => self.set_balloon_device(config),
              SetVsockDevice(config) => self.set_vsock_device(config),
              SetMmdsConfiguration(config) => self.set_mmds_config(config),
@@ -7965,13 +8231,14 @@
              UpdateMachineConfiguration(config) => self.update_machine_config(config),
              SetEntropyDevice(config) => self.set_entropy_device(config),
              SetMemoryHotplugDevice(config) => self.set_memory_hotplug_device(config),
-@@ -503,6 +561,13 @@
+@@ -503,6 +563,14 @@ impl<'a> PrebootApiController<'a> {
              CreateSnapshot(_)
              | FlushMetrics
              | Pause
 +            | VcpuDiagnostics
 +            | E2TemplateSave
 +            | E2SnapshotSave
++            | E2DiskSave
 +            | MemoryTier
 +
 +
@@ -7979,7 +8246,7 @@
              | Resume
              | GetBalloonStats
              | GetMemoryHotplugStatus
-@@ -518,6 +583,8 @@
+@@ -518,6 +586,8 @@ impl<'a> PrebootApiController<'a> {
              | HotUnplugDevice(_) => Err(VmmActionError::OperationNotSupportedPreBoot),
              #[cfg(target_arch = "x86_64")]
              SendCtrlAltDel => Err(VmmActionError::OperationNotSupportedPreBoot),
@@ -7988,7 +8255,7 @@
          }
      }
  
-@@ -625,6 +692,9 @@
+@@ -625,6 +695,9 @@ impl<'a> PrebootApiController<'a> {
      // On success, this command will end the pre-boot stage and this controller
      // will be replaced by a runtime controller.
      fn start_microvm(&mut self) -> Result<VmmData, VmmActionError> {
@@ -7998,7 +8265,7 @@
          build_and_boot_microvm(
              &self.instance_info,
              self.vm_resources,
-@@ -638,6 +708,14 @@
+@@ -638,6 +711,14 @@ impl<'a> PrebootApiController<'a> {
          .map_err(VmmActionError::StartMicrovm)
      }
  
@@ -8013,7 +8280,7 @@
      // On success, this command will end the pre-boot stage and this controller
      // will be replaced by a runtime controller.
      fn load_snapshot(
-@@ -700,6 +778,12 @@
+@@ -700,6 +781,12 @@ impl RuntimeApiController {
          event_manager: &mut EventManager,
      ) -> Result<VmmData, VmmActionError> {
          use self::VmmAction::*;
@@ -8026,7 +8293,7 @@
          match request {
              // Supported operations allowed post-boot.
              CreateSnapshot(snapshot_create_cfg) => self.create_snapshot(&snapshot_create_cfg),
-@@ -786,6 +870,70 @@
+@@ -786,6 +873,75 @@ impl RuntimeApiController {
                  .hot_unplug_device(device_id, event_manager)
                  .map(|()| VmmData::Empty),
              Pause => self.pause(),
@@ -8041,6 +8308,11 @@
 +            }
 +            E2SnapshotSave => {
 +                crate::e2_clone::save_snapshot(&mut self.vmm.lock().expect("Poisoned lock"))
++                    .map_err(|error| VmmActionError::InternalVmm(VmmError::MemoryTier(error)))?;
++                Ok(VmmData::Empty)
++            }
++            E2DiskSave => {
++                crate::e2_clone::save_disk(&mut self.vmm.lock().expect("Poisoned lock"))
 +                    .map_err(|error| VmmActionError::InternalVmm(VmmError::MemoryTier(error)))?;
 +                Ok(VmmData::Empty)
 +            }
@@ -8097,7 +8369,7 @@
              PutMMDS(value) => mmds_put_data(
                  self.vmm
                      .lock()
-@@ -857,6 +1005,8 @@
+@@ -857,6 +1013,8 @@ impl RuntimeApiController {
              | SetEntropyDevice(_)
              | SetMemoryHotplugDevice(_)
              | StartMicroVm
@@ -8106,7 +8378,7 @@
              | UpdateMachineConfiguration(_) => Err(VmmActionError::OperationNotSupportedPostBoot),
          }
      }
-@@ -1041,6 +1191,49 @@
+@@ -1041,6 +1199,49 @@ mod tests {
          MemBackendConfig, MemBackendType, SnapshotLoadHugePageConfig,
      };
  
@@ -8156,10 +8428,11 @@
      fn default_preboot<'a>(
          vm_resources: &'a mut VmResources,
          event_manager: &'a mut EventManager,
-@@ -1074,6 +1267,15 @@
+@@ -1073,6 +1274,15 @@ mod tests {
+         preboot.handle_preboot_request(request)
      }
  
-     #[test]
++    #[test]
 +    fn test_e2_clone_start_loads_state_before_vm_construction() {
 +        // Run with FC_E2_CLONE_STATE unset. A cold start would return MissingKernelConfig.
 +        for action in [VmmAction::E2PrepareShell, VmmAction::E2CloneStart] {
@@ -8168,10 +8441,9 @@
 +        }
 +    }
 +
-+    #[test]
+     #[test]
      fn test_preboot_get_vm_config() {
          assert_eq!(
-             preboot_request(VmmAction::GetVmMachineConfig).unwrap(),
 --- a/src/vmm/src/snapshot/crc.rs
 +++ /dev/null
 @@ -1,92 +0,0 @@
