@@ -165,28 +165,40 @@ def fill_image(worker, template):
                 daemon_cpu_ns=daemon_cpu)
 
 
+class _CachestatRange(ctypes.Structure):
+    _fields_ = [('off', ctypes.c_uint64), ('len', ctypes.c_uint64)]
+
+
+class _Cachestat(ctypes.Structure):
+    _fields_ = [('cache', ctypes.c_uint64), ('dirty', ctypes.c_uint64), ('writeback', ctypes.c_uint64),
+                ('evicted', ctypes.c_uint64), ('recently_evicted', ctypes.c_uint64)]
+
+
+_SYSCALL = ctypes.CDLL(None, use_errno=True).syscall
+CACHESTAT = 451  # x86_64, Linux >= 6.5
+
+
 def snapshot_residency(root):
-    """Return cached and mapped bytes without faulting image pages into memory."""
+    """Return cached and file bytes with cachestat(2): O(1) per file, no mapping or page walk."""
     cached = mapped = 0
+    whole = _CachestatRange(0, 0)
     for name in SNAPSHOT_FILES:
         try:
-            image = (root/name).open('rb')
+            fd = os.open(root/name, os.O_RDONLY)
         except FileNotFoundError:
             continue
-        with image:
-            size = os.fstat(image.fileno()).st_size
+        try:
+            size = os.fstat(fd).st_size
             if not size:
                 continue
-            pages = (size + PAGE - 1) // PAGE
-            resident = bytearray(pages)
-            with mmap.mmap(image.fileno(), size, access=mmap.ACCESS_COPY) as view:
-                address = ctypes.addressof(ctypes.c_char.from_buffer(view))
-                vector = (ctypes.c_ubyte * pages).from_buffer(resident)
-                if MINCORE(ctypes.c_void_p(address), ctypes.c_size_t(size), vector):
-                    error = ctypes.get_errno()
-                    raise OSError(error, os.strerror(error), image.name)
-            cached += resident.count(1) * PAGE
-            mapped += pages * PAGE
+            stat = _Cachestat()
+            if _SYSCALL(CACHESTAT, fd, ctypes.byref(whole), ctypes.byref(stat), 0):
+                error = ctypes.get_errno()
+                raise OSError(error, os.strerror(error), str(root/name))
+            cached += stat.cache * PAGE
+            mapped += (size + PAGE - 1) // PAGE * PAGE
+        finally:
+            os.close(fd)
     return cached, mapped
 
 

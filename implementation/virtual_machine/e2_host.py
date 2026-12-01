@@ -752,10 +752,11 @@ class SnapshotRoom:
         return sum(row['dram_bytes'] for row in sample['vms'].values())
 
     def sample(self):
+        # Scan outside the room lock; suspends and restores must not queue behind the sampler.
+        row = self.host.session_sample()
+        cached = sum(self.cache().values())
+        charged = self.dram(row) + (0 if self.direct else cached)
         with self.changed:
-            row = self.host.session_sample()
-            cached = sum(self.cache().values())
-            charged = self.dram(row) + (0 if self.direct else cached)
             return dict(row, snapshot_cache_bytes=cached, running_vms=row['live_vms'],
                         suspended_vms=len(self.suspended), restoring_vms=len(self.restoring),
                         charged_dram_bytes=charged, dram_cap_bytes=self.cap,
