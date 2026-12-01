@@ -931,8 +931,7 @@ class Server {
         u64 overshoot = excess(charge,dram_budget);
         budget_over_max = std::max(budget_over_max,overshoot);
 
-        // Guest accounting reserves unreported growth until the next report
-        // or exit. Backed accounting grants from backing and reported free pages.
+        // A new target replaces this VM's reservation. Other VMs retain theirs.
         u64 other_pending = pending_pages - g.budget_pending;
         bool start = !g.budget_started;
         const char *kind = nullptr;
@@ -944,7 +943,8 @@ class Server {
             kind = "budget_return";
         } else if (n.free_pages < budget_low) {
             u64 room = excess(dram_budget,charge);
-            u64 reserved = budget_backed ? 0 : other_pending;
+            // Grants issued but not yet deflated are in neither backed nor reported free pages.
+            u64 reserved = other_pending;
             if (charge <= dram_budget && reserved <= room && budget_chunk <= room-reserved) {
                 g.budget_target = excess(n.held_pages,budget_chunk);
                 ++budget_grants;

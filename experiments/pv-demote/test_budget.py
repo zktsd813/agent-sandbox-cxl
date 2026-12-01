@@ -338,8 +338,8 @@ def backed_budget(binary, account):
             assert os.pwrite(fd, b"\xa5" * length, offset) == length
         os.lseek(a_fd, PAGE, os.SEEK_SET)
 
-        def snapshot(backed, charge):
-            expected = (14*PAGES, backed*PAGES, charge*PAGES, 12*PAGES)
+        def snapshot(granted, backed, charge):
+            expected = (granted*PAGES, backed*PAGES, charge*PAGES, 12*PAGES)
             fields = ("granted_pages", "backed_pages", "charge_pages", "budget_pages")
             row = wait_for(lambda: next((r for r in rows("budget") if tuple(r[k] for k in fields) == expected), None))
             assert row["overshoot_pages"] == max(0, charge-12)*PAGES, row
@@ -348,39 +348,43 @@ def backed_budget(binary, account):
 
         sync(a, 1, 3, 4, 5)
         sync(b, 2, 1, 6, 6)
-        snapshot(8, 12 if account == "backed" else 14)
+        snapshot(14, 8, 12 if account == "backed" else 14)
         assert os.lseek(a_fd, 0, os.SEEK_CUR) == PAGE
         sync(a, 3, 1, 4, 2 if account == "backed" else 5)
-        # The 10 MiB charge leaves exactly one chunk even with A's target pending.
-        sync(b, 4, 1, 6, 4 if account == "backed" else 6)
+        # A's pending chunk occupies the 2 MiB left by the 10 MiB charge.
+        sync(b, 4, 1, 6, 6)
+        denied, = (row for row in rows("budget_deny") if row["seq"] == 4)
         if account == "guest":
-            assert any(row["seq"] == 4 for row in rows("budget_deny"))
             return
-        grant, = (row for row in rows("budget_grant") if row["seq"] == 4)
-        assert (grant["backed_pages"], grant["charge_pages"]) == (8*PAGES, 10*PAGES), grant
+        assert (denied["backed_pages"], denied["charge_pages"]) == (8*PAGES, 10*PAGES), denied
+        assert control(root / "ctl", dict(op="stats"))["pending_pages"] == 2*PAGES
+
+        # A deflates to its target. The chunk moves from pending to reported free.
+        sync(a, 5, 3, 2, 2)
+        assert control(root / "ctl", dict(op="stats"))["pending_pages"] == 0
+        sync(b, 6, 1, 6, 6)  # The charge is now 12 MiB, leaving no room for growth.
 
         discard = open_guest(stack, root, "a")
         with stopped(daemon):
-            discard.sendall(frame(PVCP_DISCARD, 5, [(0, 0, 4*MIB)]))
-            a.sendall(HEADER.pack(MAGIC, 1, PVCP_SYNC, 6, 2, PVCP_SYNC_F_RETURN)
-                      + ENTRY.pack(PAGES, 4*PAGES, 12*PAGES) + ENTRY.pack(50, 7, PAGES))
-        assert REPLY.unpack(read_bytes(a, REPLY.size))[:5] == (MAGIC, 1, 0, 6, 2)
-        assert ENTRY.unpack(read_bytes(a, ENTRY.size)) == (4*PAGES, 1, 4*PAGES)
+            discard.sendall(frame(PVCP_DISCARD, 7, [(0, 0, 4*MIB)]))
+            a.sendall(HEADER.pack(MAGIC, 1, PVCP_SYNC, 8, 2, PVCP_SYNC_F_RETURN)
+                      + ENTRY.pack(3*PAGES, 2*PAGES, 12*PAGES) + ENTRY.pack(50, 7, PAGES))
+        assert REPLY.unpack(read_bytes(a, REPLY.size))[:5] == (MAGIC, 1, 0, 8, 2)
+        assert ENTRY.unpack(read_bytes(a, ENTRY.size)) == (3*PAGES, 1, 2*PAGES)
         read_bytes(a, ENTRY.size)
-        assert REPLY.unpack(read_bytes(discard, REPLY.size))[:5] == (MAGIC, 1, 0, 5, 1)
-        report, = (row for row in rows("sync") if row["seq"] == 6)
-        returned, = (row for row in rows("budget_return") if row["seq"] == 6)
+        assert REPLY.unpack(read_bytes(discard, REPLY.size))[:5] == (MAGIC, 1, 0, 7, 1)
+        report, = (row for row in rows("sync") if row["seq"] == 8)
+        returned, = (row for row in rows("budget_return") if row["seq"] == 8)
         punched, = rows("discard")
         assert report["t1_ns"] < punched["t1_ns"]
-        assert (returned["backed_pages"], returned["charge_pages"]) == (8*PAGES, 10*PAGES), returned
+        assert (returned["backed_pages"], returned["charge_pages"]) == (8*PAGES, 12*PAGES), returned
 
-        # The 4 MiB punch removed only 2 MiB of backing. The next SYNC sees
-        # that measured delta and the latest free counts from both guests.
-        sync(b, 7, 1, 6, 4)
-        grant, = (row for row in rows("budget_grant") if row["seq"] == 7)
-        assert (grant["backed_pages"], grant["charge_pages"]) == (6*PAGES, 8*PAGES), grant
+        # The 4 MiB punch removed 2 MiB of backing, leaving room for exactly one chunk.
+        sync(b, 9, 1, 6, 4)
+        grant, = (row for row in rows("budget_grant") if row["seq"] == 9)
+        assert (grant["backed_pages"], grant["charge_pages"]) == (6*PAGES, 10*PAGES), grant
         assert os.pwrite(a_fd, b"\xa5" * (12*MIB), 0) == 12*MIB
-        snapshot(15, 17)
+        snapshot(16, 15, 19)
 
 
 if __name__ == "__main__":
