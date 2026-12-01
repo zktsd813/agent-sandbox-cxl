@@ -81,5 +81,9 @@ if len(runs) > 1:
                   f"{sum(b for _, b in heavy)/max(1e-9, sum(a for a, _ in heavy)):.3f} |")
 print()
 for name, r in runs:
-    h = r['hand']; diverged = sum(1 for e in r['ev'] if e['event'] == 'diverged'); errs = sum(1 for e in r['ev'] if e['event'] == 'vm_failed')
-    print(f"{name}: hand-offs {len(h)}; commands {len(r['allcmd'])}; diverged {diverged}; vm errors {errs}")
+    h = r['hand']; diverged = sum(1 for e in r['ev'] if e['event'] == 'diverged')
+    fails = [e for e in r['ev'] if e['event'] == 'vm_failed']
+    timeout = sum('missed E2_DONE' in e.get('error', '') for e in fails)          # command ran past --command-timeout
+    cut = sum('session duration elapsed' in e.get('error', '') for e in fails)    # cut by the run cap
+    print(f"{name}: hand-offs {len(h)}; commands {len(r['allcmd'])}; diverged {diverged}; "
+          f"command timeouts {timeout}; cut at the cap {cut}; other VM errors {len(fails)-timeout-cut}")

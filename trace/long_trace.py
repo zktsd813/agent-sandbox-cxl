@@ -16,8 +16,9 @@ RL groups      : 2 groups (16 VMs) released together every 10 minutes (synchrono
 Terminal-Bench : network-free traces, Poisson, one per 3 minutes on average.
 vCPU [가정]    : 8 if the repo's commands reached >= 3 cores at vCPU 8 (width run), else 2; TB: 8 if a recorded
                  command used >= 30 s CPU, else the declared cpus. Coding guests are 6 GiB (measured peak 4.7 GiB).
-Memory shapes  : dram = guest node 0 is the whole guest; pool = node 0 capped at 2x the fixed-ratio cap
-                 (coding 3 GiB, RL 1.75 GiB, TB 1.25 GiB), the rest on the shared CXL node.
+Memory shapes  : dram = guest node 0 is the whole guest; pool = node 0 capped at --cap-scale x the fixed-ratio
+                 cap (coding 1.5 GiB, RL 0.875 GiB, TB 0.625 GiB at scale 1), the rest on the shared CXL node.
+                 Pick the scale with capacity.py on a DRAM-only run of the same workload.
 The harness runs it with steady.queue: slots start empty, a session starts after its release time once a
 host has free DRAM above steady.dram_reserve_mib, and the run ends when every session has finished.
 """
@@ -94,6 +95,7 @@ def main():
     ap.add_argument('--rl-step-s', type=float, default=600); ap.add_argument('--rl-groups-per-step', type=int, default=2)
     ap.add_argument('--tb-every-s', type=float, default=180); ap.add_argument('--seed', type=int, default=7)
     ap.add_argument('--reserve-gib', type=float, default=12)
+    ap.add_argument('--cap-scale', type=float, default=2, help='pool node-0 cap = scale x fixed-ratio cap')
     ap.add_argument('--slots', default='coding8=100,coding2=80,rl=4,tb8=4,tb1=8', help='slots per pool (RL: groups of 8)')
     a = ap.parse_args()
     rnd = random.Random(a.seed)
@@ -196,7 +198,7 @@ def main():
         slot_spec.append((kind, c, mib, size, int(want.get(tag, 4))))
     for shape in ('dram', 'pool'):
         profiles, extra = [], {}
-        caps = {k: round(2*v/128)*128 for k, v in BASE_CAP.items()}
+        caps = {k: round(a.cap_scale*v/128)*128 for k, v in BASE_CAP.items()}
         gid = 0
         for kind, c, mib, size, count in slot_spec:
             key = f'{kind}-{mib}-{c}-{size}'
@@ -215,7 +217,7 @@ def main():
         _, used = fc_metadata_layout(profiles)
         counts = dict(collections.Counter(p['kind'] for p in profiles))
         data_mib = 65536 - 2048*len(used)
-        plan = dict(src['admission'], pool_select='fixed-cap:2' if shape == 'pool' else 'fixed:1.00',
+        plan = dict(src['admission'], pool_select=f'fixed-cap:{a.cap_scale:g}' if shape == 'pool' else 'fixed:1.00',
                     node0_cap_mib=dict({k: 16384 for k in src['admission']['node0_cap_mib']}, **(caps if shape == 'pool' else {})),
                     counts=counts, pool_counts=counts, tier_rss_p75_mib=dict(src['admission']['tier_rss_p75_mib'], **{k: min(v, CODING_MIB-128) for k, v in CHARGE.items()}),
                     data_mib=data_mib, pool_mib=data_mib + 2048*len(used),

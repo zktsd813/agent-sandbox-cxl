@@ -29,9 +29,9 @@
 |---|---|---|
 | vCPU | coding·RL: 해당 저장소의 명령이 vCPU 8 실행에서 3코어 이상 퍼졌으면 8, 아니면 2. Terminal-Bench: 녹화에서 명령 하나가 CPU 30초 이상이면 8, 아니면 선언값(1) | 2026-11-30 1차 실행(85대, 모두 vCPU 8)의 저장소별 최대 명령 폭. 퍼지는 저장소 10곳, 그 밖 11곳 |
 | guest 크기 | coding 6 GiB(실측 최대 4.7 GiB), RL·Terminal-Bench 2 GiB | 2026-11-30 실측 |
-| CXL pool 모양 | guest node 0 = 고정 비율 pool 상한의 2배(coding 3 GiB, RL 1.75 GiB, Terminal-Bench 1.25 GiB). 나머지는 공유 CXL node | 149대 실측 기록으로 계산했을 때 가장 많이 들어가는 배율 |
+| CXL pool 모양 | guest node 0 = 고정 비율 pool 상한 × 배율(`--cap-scale`). 배율 1이면 coding 1.5 GiB, RL 0.875 GiB, Terminal-Bench 0.625 GiB. 나머지는 공유 CXL node | 같은 workload의 DRAM 전용 실행 기록으로 `capacity.py`를 돌려 가장 많이 들어가는 배율을 고른다. 11-30 고정 대수 실행(149대)은 2, Azure 모양 trace는 1 |
 | DRAM 전용 모양 | guest node 0 = guest 전체, CXL node는 128 MiB | 비교 기준 |
-| 수용 | 빈 DRAM ≥ VM 요구량 + host당 예비 12 GiB일 때만 만든다 | 실행 중인 VM이 커질 몫 |
+| 수용 | 빈 DRAM ≥ VM 요구량 + host당 예비(12 또는 16 GiB)일 때만 만든다 | 실행 중인 VM이 커질 몫 |
 
 ## 4. coding 세션 만드는 법 (`long_trace.py`)
 
@@ -43,7 +43,9 @@
 
 명령은 세션마다 하나의 묶음 파일(shell blob)에 담고, 각 행은 그 파일 안의 위치로 명령을 가리킨다.
 
-## 5. 2026-11-30 trace (`long-dram.json`, `long-pool.json`)
+## 5. trace 두 벌
+
+### 5.1 11-30 trace (`wt48/long`): 너무 가벼웠다
 
 | 항목 | 값 |
 |---|---|
@@ -58,6 +60,21 @@
 
 명목상 수치는 모든 세션이 도착하자마자 시작하고, 명령마다 녹화 대기 + 3초가 걸린다고 본 값이다(`nominal.py`).
 
+12-01 DRAM 전용으로 52분 돌리고 멈췄다 [실측]. host당 실행 중 VM 최대 100~124대, DRAM 최대 79~81 GiB(VM용 한도 약 113 GiB), 바쁜 코어 평균 3.1~3.6개, 메모리 대기 0건. Azure 모양 세션은 VM 시간의 75%가 사용자 쉼이라 VM당 DRAM이 약 0.6 GiB이고 CPU를 거의 안 쓴다. 이 부하에서는 DRAM만으로 충분해서 pool·hand-off가 줄일 것이 없다. 같은 기록으로 `capacity.py`를 돌리면 node 0 상한 배율 2에서 CXL 이득은 +1%, 배율 1에서 +15%다 [계산].
+
+### 5.2 12-01 trace (`wt48/long2`)
+
+| 항목 | 값 |
+|---|---|
+| 생성 | `long_trace.py ... --minutes 120 --arrive-minutes 105 --coding-concurrency 300 --rl-groups-per-step 4 --tb-every-s 100 --reserve-gib 16 --cap-scale 1 --slots coding8=200,coding2=200,rl=6,tb8=3,tb1=9` |
+| 세션 | coding 2,431개(분당 23.5개), RL 44 group(352대), Terminal-Bench 56개 |
+| 명목상 동시 VM [계산] | 45~75분에 392~462대, 최대 465대 |
+| 도착률 [가정] | DRAM 전용(약 360대 [계산])은 넘고 pool(약 410대 [계산])은 대체로 감당하도록 정했다 |
+| 슬롯 | 508개(coding 400, RL 96, Terminal-Bench 12) |
+| CXL | 64 GiB = guest 데이터 48 GiB + VM별 EPT·상태표 8 lane(16 GiB) |
+| 수용 예비 | host당 16 GiB |
+| 반복 | coding 명령은 서로 다른 7,279개가 평균 10.2번 반복된다. RL group은 13개를 돌려 쓴다 |
+
 ## 6. 실행
 
 실행기는 `harness/trace-replay`의 `--sessions steady`에 manifest의 `steady.queue: true`를 더한 "정해진 일감" 방식이다(branch `wide-queue`).
@@ -66,7 +83,7 @@
 - 메모리 수용이 되면 snapshot template으로 VM을 만들어 세션을 돌리고, 끝나면 지운다.
 - 줄이 비면 그 슬롯은 멈춘다. 모든 슬롯이 멈추면 실행이 끝난다. `--duration`은 상한이다.
 
-`physical/run.sh LABEL MANIFEST POLICY DURATION_S`로 실행한다. build root는 `/Serverless/agent-sandbox-cxl/wt48/long`(bud05)과 `/Serverless/agent-sandbox-cxl/metal-long`(bud04)이다.
+`physical/run.sh LABEL MANIFEST POLICY DURATION_S`로 실행하고, `physical/chain.sh`가 아래 세 실행을 차례로 돌린다(각 상한 3시간). build root는 `/Serverless/agent-sandbox-cxl/wt48/long2`(bud05)와 `/Serverless/agent-sandbox-cxl/metal-long2`(bud04)다(11-30 trace는 `long`, `metal-long`).
 
 | 실행 | manifest | 정책 |
 |---|---|---|
@@ -78,7 +95,7 @@
 
 | 스크립트 | 내용 |
 |---|---|
-| `long_analyze.py` | 실행끼리 비교: 끝나는 시간, 세션 줄 서기와 완료 시간, 같은 명령의 실행 시간 비율, host별 메모리·CPU·vCPU 대기, hand-off 횟수 |
+| `long_analyze.py` | 실행끼리 비교: 끝나는 시간, 세션 줄 서기와 완료 시간, 같은 명령의 실행 시간 비율, host별 메모리·CPU·vCPU 대기, hand-off 횟수, 명령 시간 초과(240초) |
 | `wide_analyze.py`, `wide_overflow.py` | host별 수요 코어, 32코어 초과 시간, VM별 burst 크기, 명령 폭 |
 | `capacity.py` | DRAM 전용 실행의 VM별 DRAM 기록으로, DRAM만 쓸 때와 CXL을 더했을 때 들어가는 VM 수 [계산] |
 | `tax.py` | 같은 명령의 CPU 시간 비율(pool ÷ DRAM) |
