@@ -26,6 +26,7 @@
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -938,7 +939,9 @@ class Server {
         s.done = s.h.n;
     }
     void discard_loop() {
-        [[maybe_unused]] int worker_nice = nice(5);
+        // Relative to the daemon. PVCP_DISCARD_NICE overrides the default +5.
+        const char *step = std::getenv("PVCP_DISCARD_NICE");
+        [[maybe_unused]] int worker_nice = nice(step ? atoi(step) : 5);
         std::unique_lock<std::mutex> lock(discard_lock);
         for (;;) {
             discard_wake.wait(lock,[&]{ return discard_stop || discard_job; });
@@ -1340,6 +1343,9 @@ int main(int argc,char **argv) {
         {"budget-chunk-mib",1,nullptr,'C'},{"budget-headroom-mib",1,nullptr,'H'},
         {"help",0,nullptr,'h'},{nullptr,0,nullptr,0}};
     try {
+        // Linux nice is per thread; set it before the discard worker starts so it inherits.
+        if (const char *n = std::getenv("PVCP_NICE"))
+            syscheck(setpriority(PRIO_PROCESS,0,atoi(n)) == 0,"setpriority PVCP_NICE");
         if (const char *account = std::getenv("PVCP_BUDGET_ACCOUNT")) {
             budget_backed = !strcmp(account,"backed");
             check(budget_backed || !strcmp(account,"guest"),"PVCP_BUDGET_ACCOUNT must be guest or backed");

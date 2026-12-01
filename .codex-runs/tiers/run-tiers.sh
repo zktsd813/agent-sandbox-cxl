@@ -24,7 +24,7 @@ run() {
     local label=$1 manifest=$2 boundary=$3 boot_jobs rc=0 results
     shift 3
     boot_jobs=$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["admission"]["boot_jobs"])' "$manifest")
-    local -a launch=(env PVCP_BUDGET_ACCOUNT="${PVCP_BUDGET_ACCOUNT:-backed}" E2_DROP_CACHES=1 FC_E2_FULL_INVALIDATE=0 FC_E2_SYNC_RETIRE=0
+    local -a launch=(env PVCP_BUDGET_ACCOUNT="${PVCP_BUDGET_ACCOUNT:-backed}" E2_DROP_CACHES=1 ${PVCP_NICE:+PVCP_NICE=$PVCP_NICE} ${PVCP_DISCARD_NICE:+PVCP_DISCARD_NICE=$PVCP_DISCARD_NICE} FC_E2_FULL_INVALIDATE=0 FC_E2_SYNC_RETIRE=0
         E2_BUILD_ROOT="$D" E2_HOST_NODE=0 E2_CPUS=0-31 E2_LANE_BASE=0x3880000000 E2_SCRUB_ENGINE=dsa
         E2_BUNDLE="$bundle" E2_RUNS_ROOT="$L/$batch/$label"
         bash .codex-runs/48/root-run.sh "${common[@]}" --boot-jobs "$boot_jobs" --trace "$manifest"

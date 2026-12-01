@@ -19,7 +19,7 @@ common=(two-host --one-host --sessions steady --duration "${E2_DURATION:-600}" -
 run() {
     local label=$1 manifest=$2 boundary=$3 cap=$4 rc=0
     shift 4
-    local -a launch=(env PVCP_BUDGET_ACCOUNT="${PVCP_BUDGET_ACCOUNT:-backed}" E2_DROP_CACHES=1
+    local -a launch=(env PVCP_BUDGET_ACCOUNT="${PVCP_BUDGET_ACCOUNT:-backed}" E2_DROP_CACHES=1 ${PVCP_NICE:+PVCP_NICE=$PVCP_NICE} ${PVCP_DISCARD_NICE:+PVCP_DISCARD_NICE=$PVCP_DISCARD_NICE}
         FC_E2_FULL_INVALIDATE=0 FC_E2_SYNC_RETIRE=0 E2_BUILD_ROOT="$D" E2_HOST_NODE=0 E2_CPUS=0-31
         E2_LANE_BASE=0x3880000000 E2_SCRUB_ENGINE=dsa E2_BUNDLE="$bundle" E2_RUNS_ROOT="$L/$label"
         bash .codex-runs/48/root-run.sh "${common[@]}" --trace "$M/$manifest" --boundary "$boundary"
