@@ -19,6 +19,7 @@ import json
 import sys
 from collections import defaultdict
 from pathlib import Path
+from statistics import mean
 
 GIB = 1024
 
@@ -200,14 +201,32 @@ def vmstat(ev):
             for k, v in tot.items()}
 
 
+def management(ev, res):
+    boots, nodes, reserved = {}, defaultdict(list), []
+    for e in ev:
+        if e["event"] == "guest_mem" and (boot := e["data"].get("boot_memory")):
+            boots.setdefault((e["vm"], e.get("generation")), boot)
+    for boot in boots.values():
+        if "kernel_reserved_kib" in boot:
+            reserved.append(boot["kernel_reserved_kib"] / 1024)
+        for node, zone in boot["zones_pages"].items():
+            present, managed = zone["present"], zone["managed"]
+            nodes[node].append((present, managed, (present-managed)*boot["page_bytes"]/(1<<20),
+                                present*64/(1<<20)))
+    slots = [p["meta_slot"][2] for p in res.get("profiles", []) if p.get("meta_slot")]
+    return nodes, reserved, slots
+
+
 def main():
     dpath, *rest = sys.argv[1:]
     runs = [("DRAM", dpath)] + [tuple(x.split("=", 1)) for x in rest]
     data = []
+    overhead = {}
     for label, path in runs:
         p, ev, res = load(path)
         mem, peak = memory(ev)
         data.append((label, p, ev, mem, peak))
+        overhead[label] = management(ev, res)
     dram_cmds = commands(data[0][2])
     ref = data[1][3]["total"] if len(data) > 1 else data[0][3]["total"]
     print("runs:")
@@ -257,6 +276,18 @@ def main():
         z = node0_split(ev)
         if z:
             print(f"  {label:14} {z['kernel']:6.0f} {z['anon']:6.0f} {z['file']:6.0f}")
+    print("\n## guest boot memory, mean per VM")
+    print(f"  {'Run':14} {'Node':>4} {'VMs':>4} {'Present pages':>14} {'Managed pages':>14} {'Unmanaged MiB':>14} {'Memmap est. MiB':>15}")
+    for label, (nodes, reserved, slots) in overhead.items():
+        for node, samples in sorted(nodes.items()):
+            present, managed, unmanaged, memmap = map(mean, zip(*samples))
+            print(f"  {label:14} {node:>4} {len(samples):4d} {present:14.0f} {managed:14.0f} {unmanaged:14.2f} {memmap:15.2f}")
+        if reserved:
+            print(f"  {label:14} kernel boot reserved {mean(reserved):.2f} MiB per VM ({len(reserved)} samples)")
+    print("\n## host CXL lane extents, mean reserved MiB per VM")
+    for label, (nodes, reserved, slots) in overhead.items():
+        if slots:
+            print(f"  {label:14} EPT 16.00  metadata {mean(slots)-16:.2f}  total {sum(slots)} MiB across {len(slots)} VMs")
     print("\n## node-0 pages not accessed since the previous count, at 2 s into a wait (count runs): share / mean GiB per counted VM / counts")
     for label, p, ev, mem, peak in data:
         idle = [e.get("idle") or {} for e in ev if e["event"] == "boundary" and e.get("action") == "count"]
