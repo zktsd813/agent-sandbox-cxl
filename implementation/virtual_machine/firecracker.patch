@@ -1818,13 +1818,13 @@
  
 -        let kvm_cpuid = CpuId::try_from(cpuid)?;
 +        let mut kvm_cpuid = CpuId::try_from(cpuid)?;
-+        if crate::ept_adopt::enabled() || crate::e2_clone::template() {
++        if crate::ept_adopt::enabled() || (crate::e2_clone::template() && crate::e2::enabled()) {
 +            for leaf in kvm_cpuid.as_mut_slice() {
 +                if leaf.function == 1 { leaf.ecx &= !(1 << 5); }
 +                if leaf.function == 0x80000001 { leaf.ecx &= !(1 << 2); }
 +            }
 +        }
-+        if crate::ept_adopt::enabled() || crate::e2_clone::template() {
++        if crate::ept_adopt::enabled() || (crate::e2_clone::template() && crate::e2::enabled()) {
 +            // The EPT worker supports PV clock and excludes APF/steal/PV EOI,
 +            // PMU perf_event bindings and hardware TSC-deadline timers.
 +            for leaf in kvm_cpuid.as_mut_slice() {
@@ -1900,8 +1900,8 @@
              if nmsrs < msrs.as_fam_struct_ref().nmsrs as usize {
                  return Err(KvmVcpuError::VcpuSetMsrsIncomplete);
              }
-+            // Prepared EPT workers can return within KVM's near-TSC write window.
-+            if crate::ept_adopt::enabled() {
++            // Prepared EPT workers and DRAM clone/snapshot restores can land within KVM's near-TSC write window.
++            if crate::ept_adopt::enabled() || crate::e2_clone::requested() {
 +                if let Some(tsc) = msrs.as_slice().iter().find(|msr| msr.index == MSR_IA32_TSC) {
 +                    // KVM_SET_MSRS can coalesce a near-zero TSC with vCPU creation's
 +                    // zero write. Restore the exact offset before the deadline chunk.
