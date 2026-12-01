@@ -1,0 +1,6 @@
+idle70     cmds  7390  disk-suspend    0 (pressure   0)  restore    0  late mean  0.00s sum    0.0s  read 0.00s  image    0 MiB  DRAM 24.64  CXL 24.14 GiB  on disk  0.0 VMs  0.00 GiB  NVMe w/r   0.2/  5.1 GiB  disk CPU      0 s
+nice70     cmds  7741  disk-suspend    0 (pressure   0)  restore    0  late mean  0.00s sum    0.0s  read 0.00s  image    0 MiB  DRAM 24.22  CXL 23.90 GiB  on disk  0.0 VMs  0.00 GiB  NVMe w/r   0.3/  5.2 GiB  disk CPU      0 s
+tiers70    cmds  7778  disk-suspend   27 (pressure   0)  restore   27  late mean  0.88s sum   23.8s  read 0.73s  image  181 MiB  DRAM 23.38  CXL 24.40 GiB  on disk  2.2 VMs  2.09 GiB  NVMe w/r   5.0/  5.2 GiB  disk CPU     17 s
+idle84     cmds  8070  disk-suspend    0 (pressure   0)  restore    0  late mean  0.00s sum    0.0s  read 0.00s  image    0 MiB  DRAM 26.80  CXL 33.05 GiB  on disk  0.0 VMs  0.00 GiB  NVMe w/r   0.3/  5.1 GiB  disk CPU      0 s
+nice84     cmds  8819  disk-suspend    0 (pressure   0)  restore    0  late mean  0.00s sum    0.0s  read 0.00s  image    0 MiB  DRAM 28.72  CXL 33.28 GiB  on disk  0.0 VMs  0.00 GiB  NVMe w/r   0.5/  5.1 GiB  disk CPU      0 s
+tiers84    cmds  8922  disk-suspend   28 (pressure   0)  restore   27  late mean  0.59s sum   15.9s  read 0.43s  image  186 MiB  DRAM 27.73  CXL 33.61 GiB  on disk  2.0 VMs  2.17 GiB  NVMe w/r   5.6/  5.1 GiB  disk CPU     14 s
