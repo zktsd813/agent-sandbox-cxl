@@ -27,6 +27,27 @@ def kinds(res):
     return out
 
 
+def cpu(ev, res):
+    """Host CPU over the steady window (1 s resource samples on host A) and core-seconds from results.json."""
+    t0 = next(e['s'] for e in ev if e['event'] == 'steady_start') + 10
+    cut = next((e['s'] for e in ev if e['event'] == 'session_cutoff'), max(e['s'] for e in ev))
+    rs = [e for e in ev if e['event'] == 'resource' and t0 <= e['s'] <= cut]
+    busy, wait = [], []
+    for a, b in zip(rs, rs[1:]):
+        ha, hb, dt = a['hosts']['A'], b['hosts']['A'], b['s'] - a['s']
+        if dt > 0:
+            busy.append((hb['busy_s'] - ha['busy_s']) / dt)
+            wait.append((hb['vcpu_wait_ns'] - ha['vcpu_wait_ns']) / 1e9 / dt)
+    cs = (res.get('core_seconds') or {}).get('A', {})
+    sys_cpu = sum(e.get('guest_system_cpu_ns') or 0 for e in ev if e['event'] == 'boundary') / 1e9
+    p90 = lambda x: sorted(x)[int(0.9 * (len(x) - 1))] if x else float('nan')
+    return dict(busy_mean=sum(busy) / len(busy) if busy else float('nan'), busy_p90=p90(busy),
+                wait_mean=sum(wait) / len(wait) if wait else float('nan'),
+                wait_share=sum(w > 1 for w in wait) / len(wait) if wait else float('nan'),
+                vm_core_s=cs.get('fc_cpu_s', float('nan')), daemon_core_s=cs.get('daemon_cpu_s', float('nan')),
+                runner_core_s=cs.get('host_runner_cpu_s', float('nan')), boundary_guest_sys_s=sys_cpu)
+
+
 def slowdown(dram, run):
     per_vm = defaultdict(lambda: [0.0, 0.0])
     for k, c in run.items():
@@ -45,7 +66,7 @@ def main():
     total_dram = sum(c['exec_s'] for c in dram.values() if c.get('exec_s'))
     kind = kinds(dres)
     dmem, _ = memory(dev)
-    rows = []
+    rows, cpus = [], [('DRAM', cpu(dev, dres))]
     for item in rest:
         label, path = item.split('=', 1)
         p, ev, res = load(path)
@@ -60,6 +81,7 @@ def main():
         mem, peak = memory(ev)
         fails = [e for e in ev if e['event'] in ('vm_failed', 'failed')]
         late = sum(e.get('late_start_s') or 0 for e in ev if e['event'] == 'boundary')
+        cpus.append((label, cpu(ev, res)))
         rows.append((label, p, num / den if den else float('nan'), sum(vms) / len(vms) if vms else float('nan'),
                      den / total_dram if total_dram else float('nan'), len(per_vm), mem['total'], peak,
                      {k: a / b for k, (a, b) in by_kind.items() if b}, len(fails), (num + late) / den if den else float('nan'), late))
@@ -79,6 +101,12 @@ def main():
     print('\n## host DRAM held by all VMs (GiB): time mean / max')
     for r in rows:
         print(f'  {r[0]:10} {r[6]:6.2f} {r[7]:6.2f}')
+    print('\n## CPU: busy host cores (mean / p90 of 1 s samples), vCPUs waiting for a core (mean cores, share of time > 1 core)')
+    for label, c in cpus:
+        print(f"  {label:10} busy {c['busy_mean']:5.1f} / {c['busy_p90']:5.1f}   waiting {c['wait_mean']:5.2f} / {c['wait_share']:4.2f}")
+    print('\n## CPU core-seconds over the run: VMs (Firecracker) / host memory daemon / harness runner / guest CPU in boundary ops')
+    for label, c in cpus:
+        print(f"  {label:10} {c['vm_core_s']:8.0f} {c['daemon_core_s']:7.1f} {c['runner_core_s']:6.1f} {c['boundary_guest_sys_s']:6.1f}")
     print('\n## weighted slowdown by VM kind')
     for r in rows:
         print(f'  {r[0]:10} ' + '  '.join(f'{k} {v:.3f}' for k, v in sorted(r[8].items(), key=lambda x: str(x[0]))))

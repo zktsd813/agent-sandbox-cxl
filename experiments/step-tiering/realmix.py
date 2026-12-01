@@ -40,6 +40,35 @@ def pick(source):
     return chosen
 
 
+def pick_diverse(source, want):
+    """As many different traces as possible: one VM per image for coding and terminal, an equal share of every
+    RL group (a group = rollouts of one task)."""
+    chosen = []
+    for kind, need in want.items():
+        vms = [(i, v) for i, v in enumerate(source['vms']) if v['kind'] == kind]
+        groups = {}
+        for i, v in vms:
+            if v.get('group') is not None:
+                groups.setdefault(v['group'], []).append(i)
+        if groups:
+            per = need // len(groups)
+            for g in sorted(groups):
+                chosen.extend(groups[g][:per])
+            continue
+        seen, extra = set(), []
+        for i, v in vms:
+            if v.get('rootfs') in seen:
+                extra.append(i)
+                continue
+            seen.add(v.get('rootfs'))
+            chosen.append(i)
+            need -= 1
+            if not need:
+                break
+        chosen.extend(extra[:max(0, need)])
+    return chosen
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('fixed78', type=Path)
@@ -47,6 +76,7 @@ def main():
     p.add_argument('--vcpus', type=int, help='set every VM to this many vCPUs [assumption]')
     p.add_argument('--data-mib', type=int, default=DATA_MIB, help='CXL pool data size over both hosts')
     p.add_argument('--pool-a-mib', type=int, help='initial pool share of host A (default half)')
+    p.add_argument('--diverse', help='e.g. coding=14,rl=12,terminal=6: pick different traces (see pick_diverse)')
     p.add_argument('--replicate', type=int, default=1, help='repeat the picked VM set this many times (same images, WSS and commands)')
     p.add_argument('--one-host', action='store_true', help='place every VM on host A (bud05 only) with the whole pool')
     p.add_argument('--wss', type=Path, help='wss.py output of a DRAM-only run (per-VM working set)')
@@ -55,7 +85,7 @@ def main():
                    help='also write realmix-cxlN.json with node 0 = N MiB for every VM')
     a = p.parse_args()
     src = json.loads(a.fixed78.read_text())
-    base = pick(src)
+    base = pick_diverse(src, {k: int(n) for k, n in (x.split('=') for x in a.diverse.split(','))}) if a.diverse else pick(src)
     keep = base * a.replicate
     commands = [dict(r, vm=new) for new, old in enumerate(keep) for r in src['commands'] if r['vm'] == old]
     counts = {}
