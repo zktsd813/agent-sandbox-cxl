@@ -74,6 +74,9 @@ class Snapshots(unittest.TestCase):
             oldest, recent, target = [Mock(vm=f'vm-{i}') for i in range(3)]
             for worker in (oldest, recent, target):
                 room.suspend(worker, self.image(room.path(worker)))
+                for name in e2_start.SNAPSHOT_FILES:  # clean pages only are evictable (Substrate EvictFiles)
+                    fd = os.open(room.path(worker)/name, os.O_RDONLY); os.fsync(fd); os.close(fd)
+            room.sample()
             cache = room.cache()
             room.cap = sum(cache.values()) - cache[room.path(oldest)] + room.suspended[target]
             with room.reserve(target):
@@ -81,9 +84,10 @@ class Snapshots(unittest.TestCase):
                 for worker in (recent, target):
                     self.assertEqual(room.cache()[room.path(worker)], cache[room.path(worker)])
 
-    def test_restore_room_waits_fifo_and_reserves_in_flight_bytes(self):
+    def test_restore_room_waits_for_room_and_reserves_in_flight_bytes(self):
         with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(2) as workers:
             room = self.room(tmp, 100, True, running=60)
+            room.sample()
             first, second = Mock(), Mock()
             room.suspend(first, 70)
             room.suspend(second, 40)
@@ -97,20 +101,17 @@ class Snapshots(unittest.TestCase):
 
             f1 = workers.submit(restore, first, 0)
             try:
-                with room.changed:
-                    self.assertTrue(room.changed.wait_for(lambda: list(room.waiters) == [first], .2))
-                f2 = workers.submit(restore, second, 1)
-                with room.changed:
-                    self.assertTrue(room.changed.wait_for(lambda: list(room.waiters) == [first, second], .2))
-                    self.assertFalse(entered[1].is_set())
-                    room.host.running = 0
-                    room.changed.notify_all()
+                self.assertFalse(entered[0].wait(.2))        # 60 running + 70 > 100
+                room.host.running = 0
+                room.sample()
                 self.assertTrue(entered[0].wait(1))
-                self.assertFalse(entered[1].is_set())
+                f2 = workers.submit(restore, second, 1)
+                self.assertFalse(entered[1].wait(.3))        # 70 reserved in flight + 40 > 100
                 release.set()
-                self.assertTrue(entered[1].wait(1))
                 f1.result(1)
-                f2.result(1)
+                room.sample()                                # the restored VM's pages are counted by the sample
+                self.assertTrue(entered[1].wait(2))
+                f2.result(2)
             finally:
                 release.set()
                 with room.changed:

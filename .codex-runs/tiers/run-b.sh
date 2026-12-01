@@ -49,7 +49,7 @@ for c in "$@"; do
     case "$c" in
         stepauto|idleauto) run "$c" realmix-wss100.json "${c%auto}-budget" "$cap" || status=$? ;;
         idle-u2048) run "$c" realmix-u2048.json idle-budget "${E2_UNIFORM_BUDGET_MIB:-32256}" || status=$? ;;
-        idle70|idle84) run "$c" "realmix-${c#idle}.json" "${E2_P4_BOUNDARY:-idle-budget}" "$cap" --admission capacity || status=$? ;;
+        idle70|idle84) run "$c" "realmix-${c#idle}${E2_P4_SUFFIX:-}.json" "${E2_P4_BOUNDARY:-idle-budget}" "$cap" --admission capacity || status=$? ;;
     esac
 done
 exit "$status"
