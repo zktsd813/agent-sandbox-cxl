@@ -776,16 +776,20 @@ class SnapshotRoom:
             self.changed.notify_all()
 
     def fits(self, worker, need):
-        charged = self.dram(self.host.session_sample(queue_wait=False)) + sum(self.restoring.values())
+        """Called WITHOUT the room lock: sampling and fadvise can block on a saturated disk."""
+        with self.changed:
+            restoring = sum(self.restoring.values())
+            suspended = [w for w in self.suspended if w is not worker and w not in self.restoring]
+        charged = self.dram(self.host.session_sample(queue_wait=False)) + restoring
         if self.direct:
             return charged + need <= self.cap
         cached = self.cache()
         charged += sum(cached.values())
-        for other in self.suspended:
+        for other in suspended:  # least recently suspended first
             if charged + need <= self.cap:
                 break
             path = self.path(other)
-            if other is not worker and other not in self.restoring and cached.get(path):
+            if cached.get(path):
                 drop_snapshot_cache(path, sync=False)  # clean pages only; dirty ones stay charged until writeback
                 charged -= cached[path] - snapshot_residency(path)[0]
         return charged + need <= self.cap
@@ -795,17 +799,22 @@ class SnapshotRoom:
         with self.changed:
             need = self.suspended[worker]
             self.waiters.append(worker)
-            backoff = .05
-            try:
-                while not self.host.ending:
-                    if self.waiters[0] is worker and self.fits(worker, need):
-                        self.restoring[worker] = need
-                        break
-                    self.changed.wait(backoff)
-                    backoff = min(1, backoff*2)
-                else:
+        backoff = .05
+        try:
+            while True:
+                if self.host.ending:
                     raise RuntimeError('session duration elapsed')
-            finally:
+                with self.changed:
+                    head = self.waiters[0] is worker
+                if head and self.fits(worker, need):
+                    with self.changed:
+                        self.restoring[worker] = need
+                    break
+                with self.changed:
+                    self.changed.wait(backoff)
+                backoff = min(1, backoff*2)
+        finally:
+            with self.changed:
                 self.waiters.remove(worker)
                 self.changed.notify_all()
         resumed = False
