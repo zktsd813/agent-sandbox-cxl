@@ -45,6 +45,8 @@ def main():
     p.add_argument('fixed78', type=Path)
     p.add_argument('out', type=Path)
     p.add_argument('--vcpus', type=int, help='set every VM to this many vCPUs [assumption]')
+    p.add_argument('--data-mib', type=int, default=DATA_MIB, help='CXL pool data size over both hosts')
+    p.add_argument('--pool-a-mib', type=int, help='initial pool share of host A (default half)')
     p.add_argument('--wss', type=Path, help='wss.py output of a DRAM-only run (per-VM working set)')
     p.add_argument('--wss-frac', type=float, action='append', default=[], help='e.g. 0.3 and 0.7')
     p.add_argument('--node0-mib', type=int, action='append', default=[],
@@ -93,8 +95,8 @@ def main():
         plan = dict(src['admission'], pool_select=('fixed:0.78' if name == 'pool' else 'fixed:1.00'),
                     **({'node0_per_vm': True} if name.startswith('wss') else {}),
                     node0_cap_mib=caps, counts=counts, pool_counts=counts,
-                    data_mib=DATA_MIB, pool_mib=DATA_MIB + 2048*len(used),
-                    initial_pool_mib=dict(A=DATA_MIB//2, B=DATA_MIB//2),
+                    data_mib=a.data_mib, pool_mib=a.data_mib + 2048*len(used),
+                    initial_pool_mib=dict(A=a.pool_a_mib or a.data_mib//2, B=a.data_mib-(a.pool_a_mib or a.data_mib//2)),
                     metadata_lanes=len(used), metadata_used_mib=used,
                     limits=dict(zip('AB', fc_mixed_admission(profiles, 1, receiver='lazy'))))
         steady = dict(src.get('steady', {}), extra={vm['session_pool']: [] for vm in profiles})
