@@ -440,12 +440,13 @@
 +}
 --- a/src/firecracker/src/api_server/request/actions.rs
 +++ b/src/firecracker/src/api_server/request/actions.rs
-@@ -16,6 +16,18 @@
+@@ -16,6 +16,19 @@
  #[derive(Debug, Deserialize, Serialize)]
  enum ActionType {
      FlushMetrics,
 +    MemoryTier,
 +    E2TemplateSave,
++    E2SnapshotSave,
 +    E2CloneStart,
 +    E2PrepareShell,
 +    VcpuDiagnostics,
@@ -459,7 +460,7 @@
      InstanceStart,
      SendCtrlAltDel,
  }
-@@ -35,6 +47,18 @@
+@@ -35,6 +48,19 @@
      })?;
  
      match action_body.action_type {
@@ -467,6 +468,7 @@
 +        ActionType::E2PrepareShell => Ok(ParsedRequest::new_sync(VmmAction::E2PrepareShell)),
 +        ActionType::E2CloneStart => Ok(ParsedRequest::new_sync(VmmAction::E2CloneStart)),
 +        ActionType::E2TemplateSave => Ok(ParsedRequest::new_sync(VmmAction::E2TemplateSave)),
++        ActionType::E2SnapshotSave => Ok(ParsedRequest::new_sync(VmmAction::E2SnapshotSave)),
 +        ActionType::MemoryTier => Ok(ParsedRequest::new_sync(VmmAction::MemoryTier)),
 +        ActionType::EptAdoptInit => Ok(ParsedRequest::new_sync(VmmAction::EptAdoptInit)),
 +        ActionType::EptAdoptExport => Ok(ParsedRequest::new_sync(VmmAction::EptAdoptExport)),
@@ -478,20 +480,20 @@
          ActionType::FlushMetrics => Ok(ParsedRequest::new_sync(VmmAction::FlushMetrics)),
          ActionType::InstanceStart => Ok(ParsedRequest::new_sync(VmmAction::StartMicroVm)),
          ActionType::SendCtrlAltDel => {
-@@ -55,8 +79,21 @@
- mod tests {
+@@ -56,7 +82,21 @@
      use super::*;
  
-+    #[test]
+     #[test]
 +    fn test_e2_clone_start_action() {
 +        for (name, action) in [("E2PrepareShell", VmmAction::E2PrepareShell),
-+                               ("E2CloneStart", VmmAction::E2CloneStart)] {
++                               ("E2CloneStart", VmmAction::E2CloneStart),
++                               ("E2SnapshotSave", VmmAction::E2SnapshotSave)] {
 +            let parsed = parse_put_actions(&Body::new(format!(r#"{{"action_type":"{name}"}}"#))).unwrap();
 +            assert_eq!(parsed, ParsedRequest::new_sync(action));
 +        }
 +    }
 +
-     #[test]
++    #[test]
      fn test_parse_put_actions_request() {
 +        for action in ["VcpuDiagnostics", "EptAdoptInit", "EptAdoptExport", "EptAdoptImport", "EptAdoptClean", "EptAdoptRetire", "EptAdoptPreinvalidate"] {
 +            parse_put_actions(&Body::new(format!("{{\"action_type\":\"{action}\"}}"))).unwrap();
@@ -1816,13 +1818,13 @@
  
 -        let kvm_cpuid = CpuId::try_from(cpuid)?;
 +        let mut kvm_cpuid = CpuId::try_from(cpuid)?;
-+        if crate::ept_adopt::enabled() || crate::e2_clone::template() {
++        if crate::ept_adopt::enabled() || (crate::e2_clone::template() && crate::e2::enabled()) {
 +            for leaf in kvm_cpuid.as_mut_slice() {
 +                if leaf.function == 1 { leaf.ecx &= !(1 << 5); }
 +                if leaf.function == 0x80000001 { leaf.ecx &= !(1 << 2); }
 +            }
 +        }
-+        if crate::ept_adopt::enabled() || crate::e2_clone::template() {
++        if crate::ept_adopt::enabled() || (crate::e2_clone::template() && crate::e2::enabled()) {
 +            // The EPT worker supports PV clock and excludes APF/steal/PV EOI,
 +            // PMU perf_event bindings and hardware TSC-deadline timers.
 +            for leaf in kvm_cpuid.as_mut_slice() {
@@ -1898,8 +1900,8 @@
              if nmsrs < msrs.as_fam_struct_ref().nmsrs as usize {
                  return Err(KvmVcpuError::VcpuSetMsrsIncomplete);
              }
-+            // Prepared EPT workers can return within KVM's near-TSC write window.
-+            if crate::ept_adopt::enabled() {
++            // Prepared EPT workers and DRAM clone/snapshot restores can land within KVM's near-TSC write window.
++            if crate::ept_adopt::enabled() || crate::e2_clone::requested() {
 +                if let Some(tsc) = msrs.as_slice().iter().find(|msr| msr.index == MSR_IA32_TSC) {
 +                    // KVM_SET_MSRS can coalesce a near-zero TSC with vCPU creation's
 +                    // zero write. Restore the exact offset before the deadline chunk.
@@ -4541,15 +4543,16 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/e2_clone.rs
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,337 @@
 +// SPDX-License-Identifier: Apache-2.0
-+//! E2 pre-mount templates. Memory records contain a dense offset and one nonzero page.
-+use std::fs::{self, File};
++//! E2 pre-mount templates and running DRAM snapshots.
++use std::fs::{self, File, OpenOptions};
 +use std::io::{self, BufWriter, Write};
 +use std::path::Path;
 +use std::os::fd::AsRawFd;
-+use std::os::unix::fs::FileExt;
++use std::os::unix::fs::{FileExt, OpenOptionsExt};
 +use std::sync::{Arc, Mutex};
++use std::time::Instant;
 +
 +use serde_json::json;
 +
@@ -4577,12 +4580,9 @@
 +    Ok(true)
 +}
 +
-+fn write_memory_image(ram: &File, output: &mut impl Write, n0: u64, high: bool) -> io::Result<[u64; 2]> {
-+    let total = ram.metadata()?.len();
-+    let boundary = if high { total-n0 } else { n0 };
-+    let mut counts = [0; 2];
++fn data_extents(ram: &File, total: u64) -> io::Result<Vec<(u64, u64)>> {
++    let mut extents = Vec::new();
 +    let mut next = 0;
-+    let mut page = [0; 4096];
 +    while next < total {
 +        let data = unsafe { libc::lseek(ram.as_raw_fd(), next as libc::off_t, libc::SEEK_DATA) };
 +        if data < 0 {
@@ -4592,13 +4592,24 @@
 +        }
 +        let hole = unsafe { libc::lseek(ram.as_raw_fd(), data, libc::SEEK_HOLE) };
 +        if hole < 0 { return Err(io::Error::last_os_error()); }
-+        for offset in (data as u64..(hole as u64).min(total)).step_by(4096) {
++        next = (hole as u64).min(total);
++        extents.push((data as u64, next - data as u64));
++    }
++    Ok(extents)
++}
++
++fn write_memory_image(ram: &File, output: &mut impl Write, n0: u64, high: bool) -> io::Result<[u64; 2]> {
++    let total = ram.metadata()?.len();
++    let boundary = if high { total-n0 } else { n0 };
++    let mut counts = [0; 2];
++    let mut page = [0; 4096];
++    for (start, len) in data_extents(ram, total)? {
++        for offset in (start..start + len).step_by(4096) {
 +            ram.read_exact_at(&mut page, offset)?;
 +            if write_record(output, offset, &page)? {
 +                counts[usize::from((offset < boundary) == high)] += 1;
 +            }
 +        }
-+        next = hole as u64;
 +    }
 +    Ok(counts)
 +}
@@ -4631,6 +4642,79 @@
 +        "version":1,"pages":counts.iter().sum::<u64>(),"node0_pages":counts[0],
 +        "node1_pages":counts[1],"image_bytes":counts.iter().sum::<u64>()*4104,
 +        "ram_bytes":total,"vmgenid":true
++    }))?)?;
++    Ok(())
++}
++
++// The extents are packed in memory.bin. Their guest offsets live in image.json
++// so every disk operation and guest RAM destination can be page aligned.
++fn write_snapshot_ram(
++    ram: &File,
++    path: &Path,
++    extents: &[(u64, u64)],
++    direct: bool,
++) -> io::Result<(File, u64)> {
++    const PAGE: usize = 4096;
++    const CHUNK: usize = 1 << 20;
++    let mut output = OpenOptions::new()
++        .create(true)
++        .truncate(true)
++        .write(true)
++        .custom_flags(if direct { libc::O_DIRECT } else { 0 })
++        .open(path)?;
++    let mut buffer = vec![0u8; CHUNK + PAGE];
++    let aligned = buffer.as_ptr().align_offset(PAGE);
++    let buffer = &mut buffer[aligned..aligned + CHUNK];
++    let mut bytes = 0;
++    let mut used = 0;
++    for &(mut offset, len) in extents {
++        let end = offset + len;
++        while offset < end {
++            let count = (end - offset).min((CHUNK - used) as u64) as usize;
++            ram.read_exact_at(&mut buffer[used..used + count], offset)?;
++            offset += count as u64;
++            used += count;
++            if used == CHUNK {
++                output.write_all(buffer)?;
++                used = 0;
++            }
++        }
++        bytes += len;
++    }
++    output.write_all(&buffer[..used])?;
++    Ok((output, bytes))
++}
++
++pub(crate) fn save_snapshot(vmm: &mut Vmm) -> io::Result<()> {
++    if vmm.instance_info.state != VmState::Paused || crate::e2::enabled() {
++        return Err(invalid("snapshot save requires a paused DRAM guest"));
++    }
++    let root = std::env::var("FC_E2_SNAPSHOT_OUT").map_err(invalid)?;
++    let root = Path::new(&root);
++    let direct = std::env::var("FC_E2_SNAPSHOT_DIRECT").as_deref() == Ok("1");
++
++    let begin = Instant::now();
++    let info = VmInfo::from(&*vmm);
++    let state = vmm.save_state(&info).map_err(invalid)?;
++    vmm.check_block_snapshot_preparation().map_err(invalid)?;
++    let mut state_file = File::create(root.join("state.bin"))?;
++    state_file.write_all(&bitcode::serialize(&state).map_err(invalid)?)?;
++    let state_ns = begin.elapsed().as_nanos();
++
++    let begin = Instant::now();
++    let ram = crate::e2::file()?;
++    let ram_bytes = ram.metadata()?.len();
++    let extents = data_extents(ram, ram_bytes)?;
++    let (image, image_bytes) = write_snapshot_ram(ram, &root.join("memory.bin"), &extents, direct)?;
++    let memory_write_ns = begin.elapsed().as_nanos();
++
++    let begin = Instant::now();
++    // Cache mode leaves writeback to the host agent, like Substrate (no fsync on suspend).
++    if direct { state_file.sync_data()?; image.sync_data()?; }
++    let sync_ns = begin.elapsed().as_nanos();
++    fs::write(root.join("image.json"), serde_json::to_vec(&json!({
++        "ram_bytes":ram_bytes,"extents":extents,"image_bytes":image_bytes,
++        "state_ns":state_ns,"memory_write_ns":memory_write_ns,"sync_ns":sync_ns
 +    }))?)?;
 +    Ok(())
 +}
@@ -4750,6 +4834,41 @@
 +        output.clear();
 +        assert_eq!(write_memory_image(&ram, &mut output, 4<<20, true).unwrap(), [1,2]);
 +        assert_eq!(output.len(), 3*4104);
++    }
++
++    #[test]
++    fn snapshot_packs_populated_memfd_extents() {
++        use vmm_sys_util::tempfile::TempFile;
++
++        let ram = memfd::MemfdOptions::default().create("snapshot-test").unwrap().into_file();
++        ram.set_len(4 << 20).unwrap();
++        let bytes = vec![7u8; (1 << 20) + 4096];
++        ram.write_all_at(&bytes, 4096).unwrap();
++        ram.write_all_at(&[0; 4096], 3 << 20).unwrap();
++        let extents = data_extents(&ram, 4 << 20).unwrap();
++        assert_eq!(extents, [(4096, bytes.len() as u64), (3 << 20, 4096)]);
++
++        let image = TempFile::new().unwrap();
++        image.as_file().set_len(4 << 20).unwrap();
++        let direct = std::env::var_os("FC_SNAPSHOT_TEST_DIRECT").is_some();
++        let (output, written) = write_snapshot_ram(&ram, image.as_path(), &extents, direct).unwrap();
++        output.sync_data().unwrap();
++        assert_eq!(written, (bytes.len() + 4096) as u64);
++
++        let length = written as usize;
++        let mut resident = vec![0u8; length / 4096];
++        let mapping = unsafe {
++            libc::mmap(std::ptr::null_mut(), length, libc::PROT_READ, libc::MAP_PRIVATE,
++                       image.as_file().as_raw_fd(), 0)
++        };
++        assert_ne!(mapping, libc::MAP_FAILED);
++        assert_eq!(unsafe { libc::mincore(mapping, length, resident.as_mut_ptr()) }, 0);
++        assert_eq!(unsafe { libc::munmap(mapping, length) }, 0);
++        assert!(resident.iter().all(|page| (page & 1 == 0) == direct));
++
++        let saved = fs::read(image.as_path()).unwrap();
++        assert_eq!(&saved[..bytes.len()], bytes);
++        assert_eq!(&saved[bytes.len()..], &[0; 4096]);
 +    }
 +
 +    #[test]
@@ -7709,7 +7828,7 @@
                  self.machine_config.track_dirty_pages,
 --- a/src/vmm/src/rpc_interface.rs
 +++ b/src/vmm/src/rpc_interface.rs
-@@ -100,6 +100,34 @@
+@@ -100,6 +100,36 @@
      PatchMMDS(Value),
      /// Pause the guest, by pausing the microVM VCPUs.
      Pause,
@@ -7717,6 +7836,8 @@
 +    MemoryTier,
 +    /// Save a paused E2 pre-mount template.
 +    E2TemplateSave,
++    /// Save the state and populated RAM of a paused DRAM worker.
++    E2SnapshotSave,
 +    /// Restore a pre-mount E2 template into a paused worker.
 +    E2CloneStart,
 +    /// Allocate an identity-free KVM receiver from a template.
@@ -7744,7 +7865,7 @@
      /// Repopulate the MMDS contents.
      PutMMDS(Value),
      /// Configure the guest vCPU features.
-@@ -155,6 +183,23 @@
+@@ -155,6 +185,23 @@
      HotUnplugDevice(VirtioDeviceId),
  }
  
@@ -7768,7 +7889,7 @@
  /// Wrapper for all errors associated with VMM actions.
  #[derive(Debug, thiserror::Error, displaydoc::Display)]
  pub enum VmmActionError {
-@@ -287,6 +332,7 @@
+@@ -287,6 +334,7 @@
      event_manager: &'a mut EventManager,
      /// The [`Vmm`] object constructed through requests
      pub built_vmm: Option<Arc<Mutex<Vmm>>>,
@@ -7776,7 +7897,7 @@
      // Configuring boot specific resources will set this to true.
      // Loading from snapshot will not be allowed once this is true.
      boot_path: bool,
-@@ -353,6 +399,7 @@
+@@ -353,6 +401,7 @@
              vm_resources,
              event_manager,
              built_vmm: None,
@@ -7784,7 +7905,7 @@
              boot_path: false,
              fatal_error: None,
          }
-@@ -495,7 +542,16 @@
+@@ -495,7 +544,16 @@
              SetBalloonDevice(config) => self.set_balloon_device(config),
              SetVsockDevice(config) => self.set_vsock_device(config),
              SetMmdsConfiguration(config) => self.set_mmds_config(config),
@@ -7801,12 +7922,13 @@
              UpdateMachineConfiguration(config) => self.update_machine_config(config),
              SetEntropyDevice(config) => self.set_entropy_device(config),
              SetMemoryHotplugDevice(config) => self.set_memory_hotplug_device(config),
-@@ -503,6 +559,12 @@
+@@ -503,6 +561,13 @@
              CreateSnapshot(_)
              | FlushMetrics
              | Pause
 +            | VcpuDiagnostics
 +            | E2TemplateSave
++            | E2SnapshotSave
 +            | MemoryTier
 +
 +
@@ -7814,7 +7936,7 @@
              | Resume
              | GetBalloonStats
              | GetMemoryHotplugStatus
-@@ -518,6 +580,8 @@
+@@ -518,6 +583,8 @@
              | HotUnplugDevice(_) => Err(VmmActionError::OperationNotSupportedPreBoot),
              #[cfg(target_arch = "x86_64")]
              SendCtrlAltDel => Err(VmmActionError::OperationNotSupportedPreBoot),
@@ -7823,7 +7945,7 @@
          }
      }
  
-@@ -625,6 +689,9 @@
+@@ -625,6 +692,9 @@
      // On success, this command will end the pre-boot stage and this controller
      // will be replaced by a runtime controller.
      fn start_microvm(&mut self) -> Result<VmmData, VmmActionError> {
@@ -7833,7 +7955,7 @@
          build_and_boot_microvm(
              &self.instance_info,
              self.vm_resources,
-@@ -638,6 +705,14 @@
+@@ -638,6 +708,14 @@
          .map_err(VmmActionError::StartMicrovm)
      }
  
@@ -7848,7 +7970,7 @@
      // On success, this command will end the pre-boot stage and this controller
      // will be replaced by a runtime controller.
      fn load_snapshot(
-@@ -700,6 +775,12 @@
+@@ -700,6 +778,12 @@
          event_manager: &mut EventManager,
      ) -> Result<VmmData, VmmActionError> {
          use self::VmmAction::*;
@@ -7861,7 +7983,7 @@
          match request {
              // Supported operations allowed post-boot.
              CreateSnapshot(snapshot_create_cfg) => self.create_snapshot(&snapshot_create_cfg),
-@@ -786,6 +867,65 @@
+@@ -786,6 +870,70 @@
                  .hot_unplug_device(device_id, event_manager)
                  .map(|()| VmmData::Empty),
              Pause => self.pause(),
@@ -7871,6 +7993,11 @@
 +            }
 +            E2TemplateSave => {
 +                crate::e2_clone::save(&mut self.vmm.lock().expect("Poisoned lock"))
++                    .map_err(|error| VmmActionError::InternalVmm(VmmError::MemoryTier(error)))?;
++                Ok(VmmData::Empty)
++            }
++            E2SnapshotSave => {
++                crate::e2_clone::save_snapshot(&mut self.vmm.lock().expect("Poisoned lock"))
 +                    .map_err(|error| VmmActionError::InternalVmm(VmmError::MemoryTier(error)))?;
 +                Ok(VmmData::Empty)
 +            }
@@ -7927,7 +8054,7 @@
              PutMMDS(value) => mmds_put_data(
                  self.vmm
                      .lock()
-@@ -857,6 +997,8 @@
+@@ -857,6 +1005,8 @@
              | SetEntropyDevice(_)
              | SetMemoryHotplugDevice(_)
              | StartMicroVm
@@ -7936,7 +8063,7 @@
              | UpdateMachineConfiguration(_) => Err(VmmActionError::OperationNotSupportedPostBoot),
          }
      }
-@@ -1041,6 +1183,49 @@
+@@ -1041,6 +1191,49 @@
          MemBackendConfig, MemBackendType, SnapshotLoadHugePageConfig,
      };
  
@@ -7986,11 +8113,10 @@
      fn default_preboot<'a>(
          vm_resources: &'a mut VmResources,
          event_manager: &'a mut EventManager,
-@@ -1073,6 +1258,15 @@
-         preboot.handle_preboot_request(request)
+@@ -1074,6 +1267,15 @@
      }
  
-+    #[test]
+     #[test]
 +    fn test_e2_clone_start_loads_state_before_vm_construction() {
 +        // Run with FC_E2_CLONE_STATE unset. A cold start would return MissingKernelConfig.
 +        for action in [VmmAction::E2PrepareShell, VmmAction::E2CloneStart] {
@@ -7999,10 +8125,10 @@
 +        }
 +    }
 +
-     #[test]
++    #[test]
      fn test_preboot_get_vm_config() {
          assert_eq!(
-deleted file mode 100644
+             preboot_request(VmmAction::GetVmMachineConfig).unwrap(),
 --- a/src/vmm/src/snapshot/crc.rs
 +++ /dev/null
 @@ -1,92 +0,0 @@

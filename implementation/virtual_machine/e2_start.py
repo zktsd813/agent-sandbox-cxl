@@ -4,6 +4,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import base64
 from contextlib import contextmanager
+import ctypes
 import fcntl
 import json
 import mmap
@@ -20,6 +21,8 @@ from types import SimpleNamespace
 DEFAULT_TEMPLATES = Path(os.environ.get('E2_BUILD_ROOT', '/Serverless/agent-sandbox-cxl/wt48/63'))/'templates'
 RECORD = 4104
 PAGE = 4096
+SNAPSHOT_FILES = ('memory.bin', 'state.bin', 'image.json')
+MINCORE = ctypes.CDLL(None, use_errno=True).mincore
 
 
 def receiver_mode(value):
@@ -160,6 +163,147 @@ def fill_image(worker, template):
         fcntl.ioctl(worker.fd, 0x4512, dirty)  # HOST_DIRTY, existing mapper bookkeeping
     return dict(image_bytes=meta['image_bytes'], filled_pages=copied, dsa_pages=dsa_pages,
                 daemon_cpu_ns=daemon_cpu)
+
+
+class _CachestatRange(ctypes.Structure):
+    _fields_ = [('off', ctypes.c_uint64), ('len', ctypes.c_uint64)]
+
+
+class _Cachestat(ctypes.Structure):
+    _fields_ = [('cache', ctypes.c_uint64), ('dirty', ctypes.c_uint64), ('writeback', ctypes.c_uint64),
+                ('evicted', ctypes.c_uint64), ('recently_evicted', ctypes.c_uint64)]
+
+
+_SYSCALL = ctypes.CDLL(None, use_errno=True).syscall
+CACHESTAT = 451  # x86_64, Linux >= 6.5
+
+
+def snapshot_residency(root):
+    """Return cached and file bytes with cachestat(2): O(1) per file, no mapping or page walk."""
+    cached = mapped = 0
+    whole = _CachestatRange(0, 0)
+    for name in SNAPSHOT_FILES:
+        try:
+            fd = os.open(root/name, os.O_RDONLY)
+        except FileNotFoundError:
+            continue
+        try:
+            size = os.fstat(fd).st_size
+            if not size:
+                continue
+            stat = _Cachestat()
+            if _SYSCALL(CACHESTAT, fd, ctypes.byref(whole), ctypes.byref(stat), 0):
+                error = ctypes.get_errno()
+                raise OSError(error, os.strerror(error), str(root/name))
+            cached += stat.cache * PAGE
+            mapped += (size + PAGE - 1) // PAGE * PAGE
+        finally:
+            os.close(fd)
+    return cached, mapped
+
+
+def snapshot_unclean(root):
+    """Dirty + writeback bytes of the image (cachestat). Substrate never fadvises such files."""
+    total = 0
+    whole = _CachestatRange(0, 0)
+    for name in SNAPSHOT_FILES:
+        try:
+            fd = os.open(root/name, os.O_RDONLY)
+        except FileNotFoundError:
+            continue
+        try:
+            stat = _Cachestat()
+            if _SYSCALL(CACHESTAT, fd, ctypes.byref(whole), ctypes.byref(stat), 0):
+                error = ctypes.get_errno()
+                raise OSError(error, os.strerror(error), str(root/name))
+            total += (stat.dirty + stat.writeback) * PAGE
+        finally:
+            os.close(fd)
+    return total
+
+
+SYNC_FILE_RANGE = ctypes.CDLL(None, use_errno=True).sync_file_range
+SYNC_FILE_RANGE.argtypes = [ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_uint]
+
+
+def start_snapshot_writeback(root):
+    """Substrate's StartWriteback: start write-out of the dirty image pages in the background, no fsync."""
+    def run():
+        for name in SNAPSHOT_FILES:
+            try:
+                fd = os.open(root/name, os.O_RDONLY)
+            except FileNotFoundError:
+                continue
+            try:
+                size = os.fstat(fd).st_size
+                for offset in range(0, size, 64 << 20):
+                    SYNC_FILE_RANGE(fd, offset, 64 << 20, 2)  # SYNC_FILE_RANGE_WRITE
+            finally:
+                os.close(fd)
+    threading.Thread(target=run, daemon=True, name='snap-writeback').start()
+
+
+def evict_snapshot_async(root):
+    """Substrate's EvictWithRetries after an eager restore: drop clean image pages, retry while dirty pages remain."""
+    def pinned():
+        return {name: (st.st_ino, st.st_size, st.st_mtime_ns) for name in SNAPSHOT_FILES
+                if (st := os.stat(root/name)) is not None}
+    try:
+        pin = pinned()
+    except FileNotFoundError:
+        return
+    def run():
+        for delay in (0, .5, 1.5, 3):
+            time.sleep(delay)
+            try:
+                if pinned() != pin:  # a newer suspend rewrote the image
+                    return
+                if snapshot_unclean(root):  # Substrate EvictFiles: retry once writeback has cleaned it
+                    continue
+                drop_snapshot_cache(root, sync=False)
+                if not snapshot_residency(root)[0]:
+                    return
+            except FileNotFoundError:
+                return
+    threading.Thread(target=run, daemon=True, name='snap-evict').start()
+
+
+def drop_snapshot_cache(root, sync):
+    for name in SNAPSHOT_FILES:
+        with (root/name).open('rb') as image:
+            if sync:
+                os.fdatasync(image.fileno())
+            os.posix_fadvise(image.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
+def fill_snapshot(ram_fd, root, direct):
+    """Read all packed extents with the CPU into the fresh guest memfd."""
+    cached, mapped = snapshot_residency(root)
+    meta = json.loads((root/'image.json').read_text())
+    ram_bytes = os.fstat(ram_fd).st_size
+    if meta['ram_bytes'] != ram_bytes:
+        raise ValueError('snapshot and guest RAM sizes differ')
+    offset = end = 0
+    flags = os.O_RDONLY | (os.O_DIRECT if direct else 0)
+    image_fd = os.open(root/'memory.bin', flags)
+    try:
+        with mmap.mmap(ram_fd, ram_bytes) as ram, memoryview(ram) as target:
+            for start, count in meta['extents']:
+                if start < end or count <= 0 or (start | count) % PAGE or start + count > ram_bytes:
+                    raise ValueError('invalid snapshot RAM extent')
+                end = start + count
+                while start < end:
+                    read = os.preadv(image_fd, [target[start:min(end, start + (8 << 20))]], offset)
+                    if not read:
+                        raise EOFError('incomplete snapshot memory image')
+                    start += read
+                    offset += read
+            if offset != meta['image_bytes'] or offset != os.fstat(image_fd).st_size:
+                raise ValueError('snapshot memory image length differs from extents')
+    finally:
+        os.close(image_fd)
+    bytes_read = offset + (root/'image.json').stat().st_size + (root/'state.bin').stat().st_size
+    return dict(bytes_read=bytes_read, cache_share=cached/mapped if mapped else 0)
 
 
 class Templates:

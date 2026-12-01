@@ -11,10 +11,11 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import e2_host
 import e2_start
@@ -24,6 +25,97 @@ spec = importlib.util.spec_from_file_location('e256_experiment',ROOT/'harness/tr
 experiment = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(experiment)
 fc_start = experiment.fc_start
+
+
+class Snapshots(unittest.TestCase):
+    def image(self, root):
+        root.mkdir(parents=True)
+        (root/'memory.bin').write_bytes(b'a' * 4096 + b'b' * (1 << 20))
+        (root/'state.bin').write_bytes(b'devices')
+        (root/'image.json').write_text(json.dumps(dict(ram_bytes=2<<20, image_bytes=(1<<20)+4096,
+            extents=[[4096, 4096], [1<<19, 1<<20]])))
+        return sum(p.stat().st_size for p in root.iterdir())
+
+    def fill(self, direct):
+        with tempfile.TemporaryDirectory(dir=os.environ.get('E2_SNAPSHOT_TEST_DIR')) as tmp:
+            root = Path(tmp)/'image'
+            size = self.image(root)
+            if direct:
+                e2_start.drop_snapshot_cache(root, sync=True)
+            cached, mapped = e2_start.snapshot_residency(root)
+            self.assertEqual(cached, 0 if direct else mapped)
+            fd = e2_host.memory(512, 0, False, False)
+            try:
+                measured = e2_start.fill_snapshot(fd, root, direct)
+                self.assertEqual(measured, dict(bytes_read=size, cache_share=0 if direct else 1))
+                self.assertEqual(os.pread(fd, 8192, 0), bytes(4096)+b'a'*4096)
+                self.assertEqual(os.pread(fd, 1<<20, 1<<19), b'b'*(1<<20))
+                if direct:
+                    e2_start.drop_snapshot_cache(root, sync=False)
+                self.assertEqual(e2_start.snapshot_residency(root)[0], 0 if direct else mapped)
+            finally:
+                os.close(fd)
+
+    def test_buffered_snapshot_read(self):
+        self.fill(False)
+
+    @unittest.skipUnless(os.environ.get('E2_SNAPSHOT_TEST_DIR'), 'use a direct-I/O-capable filesystem')
+    def test_direct_snapshot_read(self):
+        self.fill(True)
+
+    def room(self, tmp, cap, direct, running=0):
+        host = SimpleNamespace(out=Path(tmp)/'agent-A', ending=False, running=running)
+        host.session_sample = lambda **kw: dict(live_vms=1, vms={'live': dict(dram_bytes=host.running)})
+        return e2_host.SnapshotRoom(host, cap, direct)
+
+    def test_cache_evicts_oldest_other_suspended_image_first(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get('E2_SNAPSHOT_TEST_DIR')) as tmp:
+            room = self.room(tmp, 0, False)
+            oldest, recent, target = [Mock(vm=f'vm-{i}') for i in range(3)]
+            for worker in (oldest, recent, target):
+                room.suspend(worker, self.image(room.path(worker)))
+            cache = room.cache()
+            room.cap = sum(cache.values()) - cache[room.path(oldest)] + room.suspended[target]
+            with room.reserve(target):
+                self.assertEqual(room.cache()[room.path(oldest)], 0)
+                for worker in (recent, target):
+                    self.assertEqual(room.cache()[room.path(worker)], cache[room.path(worker)])
+
+    def test_restore_room_waits_fifo_and_reserves_in_flight_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(2) as workers:
+            room = self.room(tmp, 100, True, running=60)
+            first, second = Mock(), Mock()
+            room.suspend(first, 70)
+            room.suspend(second, 40)
+            entered = [threading.Event(), threading.Event()]
+            release = threading.Event()
+
+            def restore(worker, index):
+                with room.reserve(worker):
+                    entered[index].set()
+                    release.wait(2)
+
+            f1 = workers.submit(restore, first, 0)
+            try:
+                with room.changed:
+                    self.assertTrue(room.changed.wait_for(lambda: list(room.waiters) == [first], .2))
+                f2 = workers.submit(restore, second, 1)
+                with room.changed:
+                    self.assertTrue(room.changed.wait_for(lambda: list(room.waiters) == [first, second], .2))
+                    self.assertFalse(entered[1].is_set())
+                    room.host.running = 0
+                    room.changed.notify_all()
+                self.assertTrue(entered[0].wait(1))
+                self.assertFalse(entered[1].is_set())
+                release.set()
+                self.assertTrue(entered[1].wait(1))
+                f1.result(1)
+                f2.result(1)
+            finally:
+                release.set()
+                with room.changed:
+                    room.host.ending = True
+                    room.changed.notify_all()
 
 
 class Images(unittest.TestCase):
