@@ -1625,7 +1625,7 @@ def fc_options(argv):
     if a.memory=='dram':
         a.limits=[fc_dram_limit(guest_mib[i], counts[i]) for i in range(len(physical))]
         budget_field = 'guest_mib' if a.expected_bundle else 'dram_mib'
-        if a.main_bundle and (a.skipped or any(l[budget_field]>plan['dram_mib_per_host'] for l in a.limits)):
+        if a.main_bundle and not a.queue and (a.skipped or any(l[budget_field]>plan['dram_mib_per_host'] for l in a.limits)):
             p.error('complete mixed fleet exceeds DRAM budget (use --dram-overcommit for material RSS p75)')
         a.pool_mib=a.pool_need_mib=0
         return a
