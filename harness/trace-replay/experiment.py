@@ -1440,6 +1440,8 @@ def fc_options(argv):
     p.add_argument('--pool-mib',type=int)
     p.add_argument('--memory',choices=('e2','dram'),default='e2')
     p.add_argument('--dram-budget-gib',type=float,help='Maximum guest RAM per host in DRAM mode')
+    p.add_argument('--dram-budget-per-vm-mib',type=int,default=0,
+                   help='Shared node-0 DRAM budget in MiB per VM slot (0 disables budgeting)')
     p.add_argument('--dram-overcommit', action='store_true',
                    help='use the main bundle material RSS p75 for DRAM admission and first-touch memfd RAM')
     p.add_argument('--idle-seconds',type=float,default=5)
@@ -1472,7 +1474,7 @@ def fc_options(argv):
     p.add_argument('--move-cooldown-s',type=float,default=60.0,help='adaptive: do not move the same VM again within this many seconds')
     p.add_argument('--tiering', choices=('step','kernel'), help='Legacy spelling for --boundary step or kernel')
     p.add_argument('--boundary', choices=('kernel','kernel-count','kernel-count-report','kernel-return','kernel-report','step','step-return','step-report',
-                                                 'idle-return','idle-report'),
+                                                 'step-budget','idle-return','idle-report','idle-budget'),
                    help='Pool VM policy at command end and during waits (default step)')
     p.add_argument('--boundary-t', type=float, default=2, metavar='SECONDS')
     p.add_argument('--boundary-t2', type=float, default=30, metavar='SECONDS', help='Idle-return full demotion timer; inf disables it')
@@ -1484,11 +1486,18 @@ def fc_options(argv):
     if a.tiering and a.boundary and a.tiering != a.boundary:
         p.error('--tiering and --boundary specify different policies')
     a.boundary = a.boundary or a.tiering or 'step'
-    a.tiering = a.tiering or ('step' if a.boundary in ('step', 'step-return', 'step-report') else 'kernel')
+    a.tiering = a.tiering or ('step' if a.boundary in ('step', 'step-return', 'step-report', 'step-budget') else 'kernel')
     if not math.isfinite(a.boundary_t) or a.boundary_t < 0 or not a.boundary_t2 >= a.boundary_t:
         p.error('boundary timers require 0 <= T <= T2 and finite T')
     if a.boundary.endswith(('-return', '-report')) and a.guest_balloon == 'off':
         p.error('return policies require --guest-balloon on')
+    if a.dram_budget_per_vm_mib < 0:
+        p.error('--dram-budget-per-vm-mib must be nonnegative')
+    a.guest_budget = a.dram_budget_per_vm_mib > 0
+    if a.boundary.endswith('-budget') and not a.guest_budget:
+        p.error('budget policies require --dram-budget-per-vm-mib greater than 0')
+    if a.guest_budget and (a.guest_balloon != 'on' or a.memory != 'e2' or a.stage == 'merge'):
+        p.error('DRAM budgeting requires pool guests with --guest-balloon on')
     if a.templates is None:
         a.templates = fc_start.start_module().DEFAULT_TEMPLATES
         release = a.bundle/'template-release'
@@ -1600,19 +1609,24 @@ def fc_options(argv):
     split=(a.vms+1)//2
     a.skipped={}
     a.admitted=[]
+    a.initial_owner={}
     guest_mib=[0,0]
     counts=[0,0]
+    physical = ('A', 'B') if a.stage == 'two-host' else ('A',)
     for vm,profile in enumerate(a.profiles):
-        side='AB'.index(profile.get('owner','B' if vm>=split else 'A'))
+        role = profile.get('owner', 'B' if vm >= split else 'A') if len(physical) == 2 else 'A'
+        side = physical.index(role)
         charge = profile['expected_mib'] if a.dram_overcommit else profile['mib']
         if a.dram_budget_gib is not None and guest_mib[side]+charge > a.dram_budget_gib*1024:
             if a.sessions == 'steady':
-                p.error(f'steady requires all {a.vms} slots; host {"AB"[side]} exceeds --dram-budget-gib at slot {vm}')
-            a.skipped[vm]=dict(host='AB'[side],mib=profile['mib'],admitted_mib=guest_mib[side],reason='dram_budget')
+                p.error(f'steady requires all {a.vms} slots; host {role} exceeds --dram-budget-gib at slot {vm}')
+            a.skipped[vm]=dict(host=role,mib=profile['mib'],admitted_mib=guest_mib[side],reason='dram_budget')
         else:
             a.admitted.append(vm)
+            a.initial_owner[vm] = role
             guest_mib[side]=round(guest_mib[side]+charge, 3)
             counts[side]+=1
+    a.dram_budget_mib = {role: a.dram_budget_per_vm_mib * counts[i] for i, role in enumerate(physical)}
     images={a.profiles[v]['rootfs'] for v in a.admitted if a.profiles[v].get('rootfs')}
     for name in images:
         if Path(name).name != name or not (a.bundle/name).is_file():
@@ -1705,16 +1719,15 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
     def boundaries(vm, ended, due, wait, tail=False):
         if fc_tier(a.profiles[vm], a.memory) != 'pool':
             return
-        # return mode sent to the guest: 0 keep, 1 balloon return of all free node-0 pages,
-        # 2 free page reporting (only blocks not reported since their last allocation)
-        give = 2 if boundary.endswith('-report') else int(boundary.endswith('-return'))
-        if boundary in ('step','step-return','step-report') and not tail:
+        # Give modes: 0 keep, 1 guest balloon return, 2 free page reporting, 3 host budget return.
+        give = {'return': 1, 'report': 2, 'budget': 3}.get(boundary.rpartition('-')[2], 0)
+        if boundary in ('step','step-return','step-report','step-budget') and not tail:
             ops = [(0, 'command-end', 'all', give)]
         elif boundary in ('kernel-return', 'kernel-report'):
             ops = [(a.boundary_t, 'wait-T', 'none', give)]
         elif boundary in ('kernel-count', 'kernel-count-report'):  # traditional tiering; only count node-0 pages unused since the last count
             ops = [(a.boundary_t, 'wait-T', 'count', give)]
-        elif boundary in ('idle-return', 'idle-report'):
+        elif boundary in ('idle-return', 'idle-report', 'idle-budget'):
             ops = [(a.boundary_t, 'wait-T', 'idle', give),
                    (a.boundary_t2, 'wait-T2', 'all', give)]
         else:
@@ -2034,8 +2047,8 @@ def fc_experiment(argv):
     generation = time.time_ns()
     physical = ['A','B'] if a.stage=='two-host' else ['A']
     hops = a.memory=='e2' and a.stage in ('method1','method2','two-host')
-    owner = {i:a.profiles[i].get('owner','B' if len(physical)==2 and i >= (a.vms+1)//2 else 'A')
-             for i in a.admitted}
+    owner = a.initial_owner.copy()
+    budget = dict(dram_budget_per_vm_mib=a.dram_budget_per_vm_mib, dram_budget_mib=a.dram_budget_mib)
     failures = {}
     hosts = {}
     hop_count = 0
@@ -2167,6 +2180,7 @@ def fc_experiment(argv):
             call(source,vm,'release_receiver',epoch=epoch)
 
     try:
+        (a.out/'run.json').write_text(json.dumps(budget,indent=2)+'\n')
         for vm,reason in a.skipped.items(): record('not_admitted',vm=vm,**reason)
         for role in physical:
             bundle = a.bundle.resolve() if role=='A' else a.peer_bundle
@@ -2183,6 +2197,8 @@ def fc_experiment(argv):
                 argv.extend(['--guest-hmat', 'on'])
             if a.guest_balloon == 'off':
                 argv.extend(['--guest-balloon', 'off'])
+            if a.guest_budget:
+                argv.extend(['--guest-budget', '--dram-budget-mib', a.dram_budget_mib[role]])
             if a.sessions == 'steady':
                 argv.append('--steady')
             if hops and len(physical)==2:
@@ -2212,7 +2228,7 @@ def fc_experiment(argv):
             ready=call('A',0,'boot',standby=False,legacy=True,shape=a.profiles[0])
             if ready!='FC_LEGACY 6.12.119 nodes=1 srat=0' or call('A',0,'serial',name='baseline'):
                 raise RuntimeError(f'legacy FC boot failed {ready}')
-            result=dict(stage=a.stage,guest=ready,stats=hosts['A'].call('stats'))
+            result=dict(stage=a.stage,guest=ready,stats=hosts['A'].call('stats'),**budget)
             (a.out/'results.json').write_text(json.dumps(result,indent=2)+'\n')
             record('pass',vm_count=1,hops=0,guest=ready)
             print(ready)
@@ -2459,7 +2475,7 @@ def fc_experiment(argv):
                     method=a.method,stage=a.stage,generation=generation,owners=owner,profiles=a.profiles,admission=a.limits,before=before,after=after,
                     core_seconds=cpu,replay_wall_s=replay_wall_s,pv=counters,engine=a.engine if a.memory=='e2' else None,engine_copy_bytes=engine_bytes,
                     receipts=receipts,initial_free=initial_free,final_free=final_free,
-                    failed_vms=sorted(failures),vm_errors=failures,policy=a.policy,keep_going=a.keep_going)
+                    failed_vms=sorted(failures),vm_errors=failures,policy=a.policy,keep_going=a.keep_going,**budget)
         (a.out/'results.json').write_text(json.dumps(report,indent=2)+'\n')
         if failures:
             raise RuntimeError(f'failed VMs {sorted(failures)}; see results.json vm_errors')

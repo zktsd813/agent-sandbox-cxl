@@ -110,11 +110,14 @@ else
         echo "E2_NUMA_FAST $(cat "$nb/scan_delay_ms") $(cat "$nb/scan_period_min_ms")"
     fi
     echo 1 > /sys/kernel/mm/numa/demotion_enabled
-    echo guest > "$b/mode_node0"
-    # A stable idle target stays in force. Re-enter host mode at command
-    # dispatch; demote_all performs the final synchronous headroom update.
     echo guest > "$b/mode_node1"
-    echo 0 > "$b/target_node0"
+    if grep -qw e2_budget=1 /proc/cmdline; then
+        echo host > "$b/mode_node0"
+        echo 1 > "$b/budget"
+    else
+        echo guest > "$b/mode_node0"
+        echo 0 > "$b/target_node0"
+    fi
     echo -1 > "$b/node0_after_demote_floor"
     if grep -qw e2_balloon=0 /proc/cmdline; then echo 0 > "$b/enabled"; else echo 1 > "$b/enabled"; fi
     test "$(cat /sys/devices/system/node/online)" = 0-1
@@ -168,9 +171,12 @@ balloon_state() {
 balloon_delta() {
     awk -v before="$1" -v after="$2" 'BEGIN {
         split(before, a); count = split(after, b)
-        split("inflate_calls inflate_pages inflate_ns inflate_failures deflate_calls deflate_pages deflate_ns discard_requests discard_bytes discard_status1 discard_status2 discard_transport_errors discard_host_ns sync_requests sync_errors demote_pre_deflate_pages demote_post_inflate_pages promotion_nospace shrinker_deflate_pages oom_deflate_pages watermark_stops", keys)
-        for (i = 1; i <= count - 10; i++)
+        old = split("inflate_calls inflate_pages inflate_ns inflate_failures deflate_calls deflate_pages deflate_ns discard_requests discard_bytes discard_status1 discard_status2 discard_transport_errors discard_host_ns sync_requests sync_errors demote_pre_deflate_pages demote_post_inflate_pages promotion_nospace shrinker_deflate_pages oom_deflate_pages watermark_stops", keys)
+        extra = split("return_calls return_pages return_ns grant_pages shrinker_blocked", budget)
+        for (i = 1; i <= old && i <= count - 10; i++)
             printf " balloon_%s=%.0f", keys[i], b[i] - a[i]
+        for (i = 1; i <= extra && old + i <= count - 10; i++)
+            printf " budget_%s=%.0f", budget[i], b[old + i] - a[old + i]
     }'
 }
 return_node0() {
@@ -202,6 +208,16 @@ return_node0() {
     [ "$pending" = 0 ] || boundary_error 'node-0 DISCARD did not complete'
     pages_returned=$((returned > previous_returned ? returned - previous_returned : 0))
     return_wait_ns=$((now - began))
+}
+return_budget_node0() {
+    # The net change can include new grants. budget_return_pages counts pages inflated by the return.
+    balloon_state
+    previous_returned=$returned
+    began=$(clock_ns)
+    echo 1 > "$b/return_now" || boundary_error 'host budget return failed'
+    return_wait_ns=$(($(clock_ns) - began))
+    balloon_state
+    pages_returned=$((returned > previous_returned ? returned - previous_returned : 0))
 }
 report_on() {
     [ -w "$b/reporting" ] || boundary_error 'missing pv_balloon reporting'
@@ -259,6 +275,7 @@ demote() {
     case "$do_return" in
         1) return_node0 ;;
         2) report_on ;;
+        3) return_budget_node0 ;;
         0) ;;
         *) boundary_error "invalid return flag $do_return" ;;
     esac

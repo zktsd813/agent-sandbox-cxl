@@ -684,6 +684,9 @@ class Host:
         if self.memory=='dram': return
         cmd = [self.bundle/'pvcopyd-fleet','--control',self.control,'--engine',self.engine,
                '--log',self.out/'pv.jsonl']
+        budget = getattr(self, 'dram_budget_mib', None)
+        if budget is not None:
+            cmd += ['--dram-budget-mib', str(budget)]
         if self.tuned:
             cmd += ['--reuse-populated','--priority']
         if self.engine == 'dsa':
@@ -1042,6 +1045,8 @@ def serve():
     add_options(p)
     p.add_argument('--boot-jobs', type=int, default=1)
     p.add_argument('--dram-overcommit',action='store_true')
+    p.add_argument('--guest-budget',action='store_true')
+    p.add_argument('--dram-budget-mib',type=int)
     p.add_argument('--memory',choices=('dram','e2'),default='e2')
     p.add_argument('--promote-after-handoff',action='store_true',
                    help='copy node 0 residual homes back to destination DRAM after arrival (default: keep them on CXL)')
