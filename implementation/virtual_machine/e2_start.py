@@ -190,6 +190,50 @@ def snapshot_residency(root):
     return cached, mapped
 
 
+SYNC_FILE_RANGE = ctypes.CDLL(None, use_errno=True).sync_file_range
+SYNC_FILE_RANGE.argtypes = [ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_uint]
+
+
+def start_snapshot_writeback(root):
+    """Substrate's StartWriteback: start write-out of the dirty image pages in the background, no fsync."""
+    def run():
+        for name in SNAPSHOT_FILES:
+            try:
+                fd = os.open(root/name, os.O_RDONLY)
+            except FileNotFoundError:
+                continue
+            try:
+                size = os.fstat(fd).st_size
+                for offset in range(0, size, 64 << 20):
+                    SYNC_FILE_RANGE(fd, offset, 64 << 20, 2)  # SYNC_FILE_RANGE_WRITE
+            finally:
+                os.close(fd)
+    threading.Thread(target=run, daemon=True, name='snap-writeback').start()
+
+
+def evict_snapshot_async(root):
+    """Substrate's EvictWithRetries after an eager restore: drop clean image pages, retry while dirty pages remain."""
+    def pinned():
+        return {name: (st.st_ino, st.st_size, st.st_mtime_ns) for name in SNAPSHOT_FILES
+                if (st := os.stat(root/name)) is not None}
+    try:
+        pin = pinned()
+    except FileNotFoundError:
+        return
+    def run():
+        for delay in (0, .5, 1.5, 3):
+            time.sleep(delay)
+            try:
+                if pinned() != pin:  # a newer suspend rewrote the image
+                    return
+                drop_snapshot_cache(root, sync=False)
+                if not snapshot_residency(root)[0]:
+                    return
+            except FileNotFoundError:
+                return
+    threading.Thread(target=run, daemon=True, name='snap-evict').start()
+
+
 def drop_snapshot_cache(root, sync):
     for name in SNAPSHOT_FILES:
         with (root/name).open('rb') as image:

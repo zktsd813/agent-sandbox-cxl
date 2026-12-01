@@ -4709,8 +4709,8 @@
 +    let memory_write_ns = begin.elapsed().as_nanos();
 +
 +    let begin = Instant::now();
-+    state_file.sync_data()?;
-+    image.sync_data()?;
++    // Cache mode leaves writeback to the host agent, like Substrate (no fsync on suspend).
++    if direct { state_file.sync_data()?; image.sync_data()?; }
 +    let sync_ns = begin.elapsed().as_nanos();
 +    fs::write(root.join("image.json"), serde_json::to_vec(&json!({
 +        "ram_bytes":ram_bytes,"extents":extents,"image_bytes":image_bytes,

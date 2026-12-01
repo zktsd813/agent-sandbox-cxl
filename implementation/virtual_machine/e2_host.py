@@ -26,8 +26,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from metal import api, exact
 from e2_cpus import host_node
-from e2_start import (SNAPSHOT_FILES, Starts, add_options, boot_args, drop_snapshot_cache,
-                      fill_snapshot, phase, snapshot_residency)
+from e2_start import (SNAPSHOT_FILES, Starts, add_options, boot_args, drop_snapshot_cache, evict_snapshot_async,
+                      fill_snapshot, phase, snapshot_residency, start_snapshot_writeback)
 
 CLOCK_GETCPUCLOCKID = ctypes.CDLL(None).clock_getcpuclockid
 
@@ -435,6 +435,8 @@ class Worker:
             self.action('E2CloneStart' if clone else 'InstanceStart')
             if snapshot and room.direct:
                 drop_snapshot_cache(snapshot, sync=False)
+            elif snapshot:
+                evict_snapshot_async(snapshot)  # Substrate evicts the image cache before Resume
         if clone:
             ready = 'E2_STANDBY_READY' if standby else 'E2_CLONE_PAUSED'
         else:
@@ -458,10 +460,13 @@ class Worker:
         with (root/'image.json').open('rb') as metadata:
             meta = json.load(metadata)
             sync = time.monotonic_ns()
-            os.fdatasync(metadata.fileno())
+            if direct:
+                os.fdatasync(metadata.fileno())
         bytes_written = sum((root/name).stat().st_size for name in SNAPSHOT_FILES)
         if direct:
             drop_snapshot_cache(root, sync=False)
+        else:
+            start_snapshot_writeback(root)  # Substrate: write-behind, no fsync on suspend
         stopping = time.monotonic_ns()
         self.close(measure_exit=True)
         self.serving = False
@@ -780,7 +785,7 @@ class SnapshotRoom:
                 break
             path = self.path(other)
             if other is not worker and other not in self.restoring and cached.get(path):
-                drop_snapshot_cache(path, sync=True)
+                drop_snapshot_cache(path, sync=False)  # clean pages only; dirty ones stay charged until writeback
                 charged -= cached[path] - snapshot_residency(path)[0]
         return charged + need <= self.cap
 
