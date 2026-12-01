@@ -1368,6 +1368,108 @@ def fc_admission(profiles, stage, boot_jobs=1, *, expected=False, template_image
     return limits
 
 
+def fc_budget_spec(value):
+    if re.fullmatch(r'auto(?::[0-9]+)?', value):
+        return value
+    if re.fullmatch(r'[0-9]+', value) and int(value) > 0:
+        return int(value)
+    raise argparse.ArgumentTypeError('expected a positive MiB total or auto[:RESERVE_MIB]')
+
+
+def fc_host_memory(role, node):
+    path = f'/sys/devices/system/node/node{node}/meminfo'
+    if role == 'A':
+        info = Path(path).read_text()
+    else:
+        ssh = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', 'bud04', 'cat', path]
+        if os.geteuid() == 0:
+            ssh[:0] = ['runuser', '-u', 'ijkim', '--']
+        info = subprocess.check_output(ssh, text=True)
+    return {fields[2].rstrip(':'): int(fields[3]) for fields in map(str.split, info.splitlines())}
+
+
+def fc_budget_plan(spec, per_vm, count, overhead, node, meminfo):
+    row = dict(vm_count=count, overhead_mib=overhead)
+    if meminfo is not None:
+        total = meminfo['MemTotal'] // 1024
+        clean = max(0, meminfo['Inactive(file)'] - sum(meminfo.get(k, 0) for k in ('Dirty', 'Writeback', 'Shmem')))
+        available = (meminfo['MemFree'] + clean) // 1024
+        row.update(node=node, node_total_mib=total, node_free_kib=meminfo['MemFree'],
+                   clean_inactive_kib=clean, non_vm_used_mib=total-available, node_available_mib=available)
+    if isinstance(spec, str):
+        _, _, override = spec.partition(':')
+        reserve = int(override) if override else row['non_vm_used_mib'] + overhead
+        return dict(row, mode='auto', reserve_mib=reserve, reserve_override_mib=int(override) if override else None,
+                    budget_mib=total-reserve)
+    if spec is not None:
+        return dict(row, mode='total', budget_mib=spec)
+    return dict(row, mode='per-vm' if per_vm else 'off', per_vm_mib=per_vm, budget_mib=per_vm*count)
+
+
+def fc_existing_dir(path):
+    path = path.resolve()
+    while not path.is_dir():
+        path = path.parent
+    return path
+
+
+def fc_budget_startup(limit, profiles, images, boot_jobs, overhead):
+    # Shared-budget guests restore the populated image, not the entire virtual
+    # node 0. The clone buffer can coexist with the new DRAM homes.
+    node0 = math.ceil(math.fsum(image.get('node0_pages', min(profiles[i]['n0'] * 256,
+                                                            image['image_bytes'] / 4096)) / 256
+                               for i, image in images.items()))
+    node1 = math.ceil(math.fsum(image['node1_pages'] / 256 for image in images.values()))
+    buffers = sum(sorted((math.ceil(image['image_bytes'] / (1<<20)) for image in images.values()),
+                         reverse=True)[:boot_jobs])
+    node0 += math.ceil(math.fsum(v.get('prime_mib', 0) for v in profiles))
+    return dict(limit, virtual_dram_mib=limit['dram_mib'], startup_guest_mib=node0,
+                overhead_mib=overhead+buffers, template_image_mib=buffers, boot_pool_mib=node1,
+                dram_mib=node0+buffers+overhead)
+
+
+def fc_capacity_plan(profiles, images, dram_mib, cxl_mib, disk_mib, template_mib=0, pool_reserve_mib=0):
+    """Pack estimated live footprints into DRAM+CXL; spill whole VM images."""
+    expected = [math.ceil(max(v['expected_mib'] + FC_BOOT_MIB[v['kind']],
+                              images[i]['image_bytes'] / (1<<20))) for i, v in enumerate(profiles)]
+    memory_left = dram_mib + max(0, cxl_mib-pool_reserve_mib)
+    disk_slots = []
+    for vm, size in enumerate(expected):
+        if size <= memory_left:
+            memory_left -= size
+        else:
+            disk_slots.append(vm)
+    # Sparse snapshot records store a 4 KiB page and its 8 byte guest offset.
+    disk_need = sum(math.ceil(expected[vm] * 4104 / 4096) for vm in disk_slots)
+    return dict(vm_count=len(profiles), expected_mib_by_vm=expected, expected_mib=sum(expected), dram_mib=dram_mib,
+                cxl_mib=cxl_mib, pool_reserve_mib=pool_reserve_mib, disk_free_mib=disk_mib,
+                cold_template_mib=template_mib, disk_image_mib=disk_need, disk_vm_slots=disk_slots,
+                fits=disk_need+template_mib<=disk_mib)
+
+
+def fc_capacity_limits(a, images, cxl_mib):
+    disk = fc_existing_dir(a.out)
+    fs = os.statvfs(disk)
+    disk_mib = fs.f_bavail * fs.f_frsize // (1<<20)
+    template_mib = 0
+    if disk.stat().st_dev == fc_existing_dir(a.templates).stat().st_dev:
+        start = fc_start.start_module()
+        cold = {start.shape_key(a.profiles[vm], a): image['image_bytes'] for vm, image in images.items()
+                if image.get('estimated')}
+        template_mib = math.ceil(sum(cold.values()) / (1<<20))
+    budget = a.budget_plan['A']
+    dram = min(budget['budget_mib'], max(0, budget['node_available_mib']-budget['overhead_mib']))
+    return dict(fc_capacity_plan(a.profiles, images, dram, cxl_mib, disk_mib, template_mib,
+                                 getattr(a, 'pool_reserve_mib', 0)), image_dir=str(a.out/'snap'))
+
+
+def fc_capacity_error(plan):
+    needed = plan['disk_image_mib'] + plan['cold_template_mib']
+    return (f"{plan['vm_count']} VMs need {needed} MiB for images with "
+            f"{plan['dram_mib']} MiB DRAM and {plan['cxl_mib']} MiB CXL, "
+            f"only {plan['disk_free_mib']} MiB free at {plan['image_dir']}")
+
+
 HEAVY_RULE = re.compile(r'\b(?:go\s+(?:test|build)|cargo\s+(?:build|test)|mvnw?|gradlew?|pytest|phpunit|rspec|'
                         r'rake\s+(?:test|spec)|composer\s+(?:install|update|dump-autoload)|make|ninja|ant|'
                         r'npm\s+(?:test|run\s+(?:build|test\S*)))\b')
@@ -1442,8 +1544,13 @@ def fc_options(argv):
     p.add_argument('--pool-mib',type=int)
     p.add_argument('--memory',choices=('e2','dram'),default='e2')
     p.add_argument('--dram-budget-gib',type=float,help='Maximum guest RAM per host in DRAM mode')
-    p.add_argument('--dram-budget-per-vm-mib',type=int,default=0,
-                   help='Shared node-0 DRAM budget in MiB per VM slot (0 disables budgeting)')
+    caps = p.add_mutually_exclusive_group()
+    caps.add_argument('--dram-budget-per-vm-mib',type=int,default=0,
+                      help='Shared node-0 DRAM budget in MiB per VM slot (0 disables budgeting)')
+    caps.add_argument('--dram-budget-mib',dest='dram_budget_spec',type=fc_budget_spec,
+                      help='Shared node-0 MiB per host, or auto[:RESERVE_MIB] for node total minus reserve')
+    p.add_argument('--admission',choices=('startup', 'capacity'),default='startup',
+                   help='capacity admits a steady pool fleet using expected RSS and DRAM, CXL and image disk space')
     p.add_argument('--dram-overcommit', action='store_true',
                    help='use the main bundle material RSS p75 for DRAM admission and first-touch memfd RAM')
     p.add_argument('--idle-seconds',type=float,default=5)
@@ -1502,17 +1609,18 @@ def fc_options(argv):
         p.error('return policies require --guest-balloon on')
     if a.dram_budget_per_vm_mib < 0:
         p.error('--dram-budget-per-vm-mib must be nonnegative')
+    has_budget = a.dram_budget_per_vm_mib > 0 or a.dram_budget_spec is not None
     if a.snapshot:
-        if not a.one_host or a.sessions != 'steady' or not a.dram_budget_per_vm_mib:
+        if not a.one_host or a.sessions != 'steady' or not has_budget:
             p.error('snapshot boundaries require one host, steady sessions and a positive DRAM cap')
         # The E2 DRAM reference reserves a minimal node 1 for the pool mapper.
         # Use the same workload and RAM sizes on single-node memfd workers.
         a.memory = 'dram'
         a.dram_overcommit = True
         a.guest_balloon = 'off'  # pv_balloon reporting requires the E2 mapper.
-    a.guest_budget = a.dram_budget_per_vm_mib > 0 and not a.snapshot
+    a.guest_budget = has_budget and not a.snapshot
     if a.boundary.endswith('-budget') and not a.guest_budget:
-        p.error('budget policies require --dram-budget-per-vm-mib greater than 0')
+        p.error('budget policies require a positive shared DRAM budget')
     if a.guest_budget and (a.guest_balloon != 'on' or a.memory != 'e2' or a.stage == 'merge'):
         p.error('DRAM budgeting requires pool guests with --guest-balloon on')
     if a.templates is None:
@@ -1565,6 +1673,10 @@ def fc_options(argv):
     a.swe = isinstance(data,dict)
     a.expected_bundle = a.swe and data.get('format') == 'fc-e2-bundle-v3'
     a.main_bundle = a.expected_bundle or (a.swe and data.get('format')=='fc-e2-bundle-v2')
+    if a.admission == 'capacity' and not (a.one_host and a.sessions == 'steady' and a.guest_budget and a.expected_bundle):
+        p.error('capacity admission requires a one-host steady pool manifest and shared DRAM budget')
+    if a.admission == 'capacity':
+        a.pool_overcommit = True
     if a.dram_overcommit and (a.memory != 'dram' or not a.expected_bundle):
         p.error('--dram-overcommit requires a DRAM manifest with material RSS priors')
     plan = data['admission'] if a.main_bundle else {}
@@ -1614,6 +1726,8 @@ def fc_options(argv):
     for v in a.profiles:
         mib,n0 = v['mib'],v['n0']
         tier = fc_tier(v, a.memory)
+        if a.admission == 'capacity' and tier != 'pool':
+            p.error('capacity admission requires all VMs to be pool guests')
         if a.mixed and v.get('tier') not in ('pool', 'dram'):
             p.error('mixed manifest requires a tier on each VM')
         if not a.mixed and tier != ('dram' if a.memory == 'dram' else 'pool'):
@@ -1656,7 +1770,25 @@ def fc_options(argv):
             a.initial_owner[vm] = role
             guest_mib[side]=round(guest_mib[side]+charge, 3)
             counts[side]+=1
-    a.dram_budget_mib = {role: a.dram_budget_per_vm_mib * counts[i] for i, role in enumerate(physical)}
+    a.budget_plan = {}
+    a.dram_budget_mib = {}
+    a.capacity_plan = None
+    node = int(os.environ.get('E2_HOST_NODE', '0'))
+    for side, role in enumerate(physical):
+        live = [a.profiles[vm] for vm, host in a.initial_owner.items() if host == role]
+        if a.memory == 'dram':
+            overhead = fc_dram_limit(0, len(live))['overhead_mib']
+        else:
+            pool = [v for v in a.profiles if fc_tier(v, a.memory) == 'pool']
+            local = [v for v in live if fc_tier(v, a.memory) == 'pool']
+            workers = pool*2 if a.admission_stage in ('method1', 'method2') else pool
+            overhead = fc_worker_overhead(workers, local, a.receiver) + 64*(len(live)-len(local))
+        info = fc_host_memory(role, node) if isinstance(a.dram_budget_spec, str) or a.admission == 'capacity' else None
+        budget = fc_budget_plan(a.dram_budget_spec, a.dram_budget_per_vm_mib, counts[side], overhead, node, info)
+        if has_budget and budget['budget_mib'] <= 0:
+            p.error(f'host {role} has no positive DRAM budget: {budget}')
+        a.budget_plan[role] = budget
+        a.dram_budget_mib[role] = budget['budget_mib']
     images={a.profiles[v]['rootfs'] for v in a.admitted if a.profiles[v].get('rootfs')}
     for name in images:
         if Path(name).name != name or not (a.bundle/name).is_file():
@@ -1676,6 +1808,9 @@ def fc_options(argv):
         a.limits = fc_mixed_admission(a.profiles, a.boot_jobs, template_images, a.receiver, physical)
     else:
         a.limits = fc_admission(a.profiles,a.admission_stage,a.boot_jobs,expected=a.expected_bundle,template_images=template_images,receiver=a.receiver)
+    if a.guest_budget and a.one_host and template_images is not None:
+        a.limits[0] = fc_budget_startup(a.limits[0], a.profiles, template_images, a.boot_jobs,
+                                       a.budget_plan['A']['overhead_mib'])
     pool_images = {i: template_images[vm] for i, vm in enumerate(pool_ids)} if template_images is not None else None
     strict = fc_admission(pool_profiles, a.admission_stage, a.boot_jobs, template_images=pool_images, receiver=a.receiver) if a.expected_bundle else a.limits
     need = max(l['pool_mib'] for l in strict) * len(strict)
@@ -1699,7 +1834,7 @@ def fc_options(argv):
                 window_mib>65536 or a.pool_mib%2048 or not valid_grants):
             p.error('invalid data or metadata lane geometry')
         budget_field = 'guest_mib' if a.expected_bundle and not a.mixed else 'dram_mib'
-        if sum(grants.values())!=a.pool_mib or any(not a.queue and l[budget_field]>plan['dram_mib_per_host'] or
+        if sum(grants.values())!=a.pool_mib or any(not a.queue and a.admission == 'startup' and l[budget_field]>plan['dram_mib_per_host'] or
                 (a.start=='boot' and l['boot_pool_mib']>grants[h]) for h,l in zip(a.physical,a.limits)):
             p.error('bundle exceeds startup budget')
         if a.expected_bundle:
@@ -1713,6 +1848,10 @@ def fc_options(argv):
     a.pool_need_mib=need
     if a.pool_mib<=0 or a.pool_mib%4 or a.pool_mib>1<<20 or (a.pool_mib<need and not a.pool_overcommit):
         p.error(f'pool needs at least {need} MiB including staged node 0 and standby boot; use --pool-overcommit for first touch')
+    if a.admission == 'capacity':
+        a.capacity_plan = fc_capacity_limits(a, template_images, grants['A'])
+        if a.describe and not a.capacity_plan['fits']:
+            p.error(fc_capacity_error(a.capacity_plan))
     return a
 
 
@@ -2167,6 +2306,10 @@ def fc_experiment(argv):
         if a.one_host:
             meta_used = a.bundle_plan.get('metadata_used_mib', []) if a.pool_mib else []
             host_plan = dict(dram_mib=a.limits[0]['dram_mib'], host_agent_args=fc_budget_args(a, 'A'))
+            if a.budget_plan['A']['mode'] != 'off':
+                host_plan['budget_plan'] = a.budget_plan['A']
+            if a.capacity_plan is not None:
+                host_plan['capacity_plan'] = a.capacity_plan
             if a.snapshot:
                 host_plan.update(dram_cap_mib=a.dram_budget_mib['A'], free_page_reporting=False)
             print(json.dumps(dict(vms=a.vms, memory=a.memory, boundary=a.boundary, pool_mib=a.pool_mib,
@@ -2184,7 +2327,10 @@ def fc_experiment(argv):
     physical = a.physical
     hops = not a.one_host and a.memory=='e2' and a.stage in ('method1','method2','two-host')
     owner = a.initial_owner.copy()
-    budget = dict(dram_budget_per_vm_mib=a.dram_budget_per_vm_mib, dram_budget_mib=a.dram_budget_mib)
+    budget = dict(dram_budget_per_vm_mib=a.dram_budget_per_vm_mib, dram_budget_mib=a.dram_budget_mib,
+                  budget_plan=a.budget_plan)
+    if a.capacity_plan is not None:
+        budget['capacity_plan'] = a.capacity_plan
     failures = {}
     hosts = {}
     hop_count = 0
@@ -2326,6 +2472,13 @@ def fc_experiment(argv):
 
     try:
         (a.out/'run.json').write_text(json.dumps(budget,indent=2)+'\n')
+        for role, plan in a.budget_plan.items():
+            if plan['mode'] != 'off':
+                record('budget_plan',host=role,**plan)
+        if a.capacity_plan is not None:
+            record('capacity_plan',host='A',**a.capacity_plan)
+            if not a.capacity_plan['fits']:
+                raise RuntimeError(fc_capacity_error(a.capacity_plan))
         for vm,reason in a.skipped.items(): record('not_admitted',vm=vm,**reason)
         for role in physical:
             bundle = a.bundle.resolve() if role=='A' else a.peer_bundle
@@ -2411,6 +2564,17 @@ def fc_experiment(argv):
             else:
                 a.limits = fc_admission(a.profiles,a.admission_stage,a.boot_jobs,expected=a.expected_bundle,
                                         template_images=images, receiver=a.receiver)
+            if a.one_host and a.guest_budget:
+                a.limits[0] = fc_budget_startup(a.limits[0], a.profiles, images, a.boot_jobs,
+                                               a.budget_plan['A']['overhead_mib'])
+            if a.capacity_plan is not None:
+                free_pool_mib = initial_free['A'] // 256
+                live_plan = fc_capacity_limits(a, images, free_pool_mib)
+                record('capacity_plan',host='A',phase='templates_ready',**live_plan)
+                if not live_plan['fits']:
+                    raise RuntimeError(fc_capacity_error(live_plan))
+                if a.limits[0]['boot_pool_mib'] + live_plan['pool_reserve_mib'] > free_pool_mib:
+                    raise RuntimeError('template node-1 pages and pool reserve exceed the initial CXL share')
         if a.sessions == 'steady' and a.dram_overcommit:
             # Owners first touch the sparse image and the recorded prime before t=0.
             # The steady command working set is allocated on demand.

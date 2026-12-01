@@ -11,9 +11,11 @@ and the labelled run with the same return code (key: VM slot, session, trace, in
   with start delay  = (matched command time + boundary late starts) / DRAM-only time
 Also prints host DRAM held (time mean over the steady window, from measured.py) and per-kind weighted slowdown.
 """
+import argparse
 import sys
 from collections import defaultdict
 from pathlib import Path
+from statistics import fmean
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from measured import commands, load, memory  # noqa: E402
@@ -59,22 +61,60 @@ def slowdown(dram, run):
     return per_vm
 
 
+def trace_key(command):
+    identity = tuple(command.get(k) for k in ('source', 'source_index', 'index'))
+    return (*identity, command.get('rc')) if None not in identity else None
+
+
+def trace_reference(events):
+    samples = defaultdict(list)
+    for command in events:
+        if command['event'] == 'command' and command.get('exec_s') and (key := trace_key(command)) is not None:
+            samples[key].append(command['exec_s'])
+    return {key: fmean(times) for key, times in samples.items()}
+
+
+def trace_slowdown(reference, events):
+    per_vm = defaultdict(lambda: [0.0, 0.0])
+    matched = set()
+    for command in events:
+        if command['event'] != 'command' or (key := trace_key(command)) not in reference:
+            continue
+        row = per_vm[command['vm']]
+        row[0] += command['exec_s']
+        row[1] += reference[key]
+        matched.add(key)
+    coverage = sum(reference[k] for k in matched) / sum(reference.values()) if reference else float('nan')
+    return per_vm, coverage
+
+
 def main():
-    dpath, *rest = sys.argv[1:]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--trace-identity', action='store_true',
+                        help='match each command to the mean DRAM time for the same source, source_index, index and exit code')
+    parser.add_argument('dram', metavar='DRAM_RUN')
+    parser.add_argument('runs', nargs='*', metavar='LABEL=RUN')
+    args = parser.parse_intermixed_args()
+    dpath, rest = args.dram, args.runs
     _, dev, dres = load(dpath)
     dram = commands(dev)
     total_dram = sum(c['exec_s'] for c in dram.values() if c.get('exec_s'))
-    kind = kinds(dres)
+    reference = trace_reference(dev) if args.trace_identity else None
     dmem, _ = memory(dev)
     rows, cpus = [], [('DRAM', cpu(dev, dres))]
     for item in rest:
         label, path = item.split('=', 1)
         p, ev, res = load(path)
-        per_vm = slowdown(dram, commands(ev))
+        if args.trace_identity:
+            per_vm, coverage = trace_slowdown(reference, ev)
+        else:
+            per_vm = slowdown(dram, commands(ev))
+            coverage = sum(v[1] for v in per_vm.values()) / total_dram if total_dram else float('nan')
         num = sum(v[0] for v in per_vm.values())
         den = sum(v[1] for v in per_vm.values())
         vms = [v[0] / v[1] for v in per_vm.values() if v[1]]
         by_kind = defaultdict(lambda: [0.0, 0.0])
+        kind = kinds(res) or kinds(dres)
         for vm, (a, b) in per_vm.items():
             by_kind[kind.get(vm, '?')][0] += a
             by_kind[kind.get(vm, '?')][1] += b
@@ -83,13 +123,15 @@ def main():
         late = sum(e.get('late_start_s') or 0 for e in ev if e['event'] == 'boundary')
         cpus.append((label, cpu(ev, res)))
         rows.append((label, p, num / den if den else float('nan'), sum(vms) / len(vms) if vms else float('nan'),
-                     den / total_dram if total_dram else float('nan'), len(per_vm), mem['total'], peak,
+                     coverage, len(per_vm), mem['total'], peak,
                      {k: a / b for k, (a, b) in by_kind.items() if b}, len(fails), (num + late) / den if den else float('nan'), late))
     print('runs:')
     print(f'  {"DRAM":10} {dpath}  host DRAM time mean {dmem["total"]:.2f} GiB')
     for r in rows:
         print(f'  {r[0]:10} {r[1]}')
     print('\n## weighted slowdown (sum of command time / DRAM-only), all VMs')
+    if args.trace_identity:
+        print('  Coverage is the share of DRAM reference time across distinct matched command identities.')
     for r in rows:
         print(f'  {r[0]:10} {r[2]:6.3f}   coverage {r[4]:5.2f}  VMs {r[5]}  failures {r[9]}')
     print('\n## weighted slowdown including next-command start delay (boundary work not finished when the command was due)')

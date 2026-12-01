@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/resource.h>
+#include <sys/klog.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -24,6 +25,11 @@ struct counter {
     const char *name;
     unsigned long long value;
     bool present;
+};
+
+struct boot_memory {
+    unsigned long long present[NODE_COUNT], managed[NODE_COUNT];
+    long long reserved_kib;
 };
 
 static long long ns(struct timespec stamp)
@@ -148,7 +154,69 @@ static void tiers(FILE *out)
     globfree(&paths);
 }
 
-static void sample(FILE *out, struct timespec stamp)
+static void collect_zones(FILE *file, struct boot_memory *boot)
+{
+    char line[256];
+    unsigned int node = NODE_COUNT;
+    while (fgets(line, sizeof(line), file)) {
+        if (sscanf(line, "Node %u, zone", &node) == 1 || node >= NODE_COUNT)
+            continue;
+        unsigned long long pages;
+        if (sscanf(line, " present %llu", &pages) == 1)
+            boot->present[node] += pages;
+        else if (sscanf(line, " managed %llu", &pages) == 1)
+            boot->managed[node] += pages;
+    }
+}
+
+static long long kernel_reserved_kib(void)
+{
+    int size = klogctl(10, NULL, 0); /* SYSLOG_ACTION_SIZE_BUFFER */
+    if (size <= 0)
+        return -1;
+    char *log = malloc((size_t)size + 1);
+    if (!log)
+        return -1;
+    long long value = -1;
+    int len = klogctl(3, log, size); /* SYSLOG_ACTION_READ_ALL */
+    if (len > 0) {
+        log[len] = '\0';
+        char *memory = strstr(log, "Memory: ");
+        char *end = memory ? strchr(memory, '\n') : NULL;
+        if (end) {
+            *end = '\0';
+            char *reserved = strstr(memory, "K reserved");
+            if (reserved) {
+                char *digits = reserved;
+                while (digits > memory && digits[-1] >= '0' && digits[-1] <= '9')
+                    digits--;
+                if (digits < reserved)
+                    value = strtoll(digits, NULL, 10);
+            }
+        }
+    }
+    free(log);
+    return value;
+}
+
+static void boot_fields(FILE *out, const struct boot_memory *boot)
+{
+    fprintf(out, ",\"boot_memory\":{\"page_bytes\":%ld", sysconf(_SC_PAGESIZE));
+    if (boot->reserved_kib >= 0)
+        fprintf(out, ",\"kernel_reserved_kib\":%lld", boot->reserved_kib);
+    fputs(",\"zones_pages\":{", out);
+    const char *sep = "";
+    for (unsigned int node = 0; node < NODE_COUNT; node++) {
+        if (!boot->present[node])
+            continue;
+        fprintf(out, "%s\"%u\":{\"present\":%llu,\"managed\":%llu}", sep, node,
+                boot->present[node], boot->managed[node]);
+        sep = ",";
+    }
+    fputs("}}", out);
+}
+
+static void sample(FILE *out, struct timespec stamp, const struct boot_memory *boot)
 {
     struct timespec start, end;
     clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &start);
@@ -191,15 +259,18 @@ static void sample(FILE *out, struct timespec stamp)
     balloon(out, nodes);
     fputs("},\"memory_tiers\":{", out);
     tiers(out);
+    fputc('}', out);
+    if (boot)
+        boot_fields(out, boot);
     clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &end);
-    fprintf(out, "},\"sample_cpu_us\":%lld}\n", (ns(end) - ns(start)) / 1000);
+    fprintf(out, ",\"sample_cpu_us\":%lld}\n", (ns(end) - ns(start)) / 1000);
 }
 
-static void send_sample(const char *data, size_t len)
+static bool send_sample(const char *data, size_t len)
 {
     int fd = socket(AF_VSOCK, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0)
-        return;
+        return false;
     struct sockaddr_vm addr = {
         .svm_family = AF_VSOCK,
         .svm_cid = VMADDR_CID_HOST,
@@ -222,6 +293,7 @@ static void send_sample(const char *data, size_t len)
     }
 done:
     close(fd);
+    return len == 0;
 }
 
 int main(int argc, char **argv)
@@ -239,6 +311,13 @@ int main(int argc, char **argv)
     if (*end || !period || period > INT_MAX)
         return 2;
 
+    struct boot_memory boot = {.reserved_kib = kernel_reserved_kib()};
+    FILE *zones = fopen("/proc/zoneinfo", "r");
+    if (zones) {
+        collect_zones(zones, &boot);
+        fclose(zones);
+    }
+    bool boot_pending = true;
     struct timespec next;
     clock_gettime(CLOCK_MONOTONIC, &next);
     for (;;) {
@@ -247,9 +326,9 @@ int main(int argc, char **argv)
         char data[4096];
         FILE *out = fmemopen(data, sizeof(data), "w");
         if (out) {
-            sample(out, now);
-            if (!fclose(out))
-                send_sample(data, strlen(data));
+            sample(out, now, boot_pending ? &boot : NULL);
+            if (!fclose(out) && send_sample(data, strlen(data)))
+                boot_pending = false;
         }
         clock_gettime(CLOCK_MONOTONIC, &now);
         next.tv_sec += period;

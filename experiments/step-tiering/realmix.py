@@ -3,6 +3,7 @@
 pool: node 0 = 78% of the material's heavy-second RSS median (63 fixed78 shapes), rest on CXL.
 dram: node 0 = whole guest, 128 MiB CXL node (DRAM baseline on the same path).
 cxlN (--node0-mib N): node 0 = N MiB for every VM, the rest on CXL (near all-CXL pool VM).
+uN (--node0-uniform-mib N): reshape an existing pool manifest to N MiB on node 0, keeping at least 128 MiB on node 1.
 wssP (--wss FILE --wss-frac P): node 0 = 256 MiB (guest kernel, measured 207-241 MiB) + P x the VM's working
 set from wss.py (VMs on the same trace list share the largest), rounded up to 64 MiB; node0_per_vm lets VMs of
 one kind differ.
@@ -69,6 +70,20 @@ def pick_diverse(source, want):
     return chosen
 
 
+def uniform_node0(manifest, mib):
+    profiles = manifest['vms']
+    caps = {}
+    for vm in profiles:
+        n0 = min(mib, vm['mib'] - 128)
+        vm.update(n0=n0, n1=vm['mib'] - n0, node0_mean_mib=min(n0, vm['expected_mib']))
+        caps[vm['kind']] = max(caps.get(vm['kind'], 0), n0)
+    plan = manifest['admission']
+    hosts = ('A', 'B') if plan['initial_pool_mib'].get('B') else ('A',)
+    plan.update(node0_per_vm=True, node0_cap_mib=caps,
+                limits=dict(zip(hosts, fc_mixed_admission(profiles, plan['boot_jobs'], receiver='lazy', hosts=hosts))))
+    return manifest
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('fixed78', type=Path)
@@ -83,8 +98,18 @@ def main():
     p.add_argument('--wss-frac', type=float, action='append', default=[], help='e.g. 0.3 and 0.7')
     p.add_argument('--node0-mib', type=int, action='append', default=[],
                    help='also write realmix-cxlN.json with node 0 = N MiB for every VM')
+    p.add_argument('--node0-uniform-mib', type=int, metavar='N',
+                   help='reshape the input pool manifest and write realmix-uN.json')
     a = p.parse_args()
     src = json.loads(a.fixed78.read_text())
+    if a.node0_uniform_mib is not None:
+        n = a.node0_uniform_mib
+        if n < 4 or n % 2 or any(v['tier'] != 'pool' for v in src['vms']):
+            p.error('uniform node 0 needs an even MiB size of at least 4 and a pool manifest')
+        with (a.out/f'realmix-u{n}.json').open('x') as stream:
+            json.dump(uniform_node0(src, n), stream)
+            stream.write('\n')
+        return
     base = pick_diverse(src, {k: int(n) for k, n in (x.split('=') for x in a.diverse.split(','))}) if a.diverse else pick(src)
     keep = base * a.replicate
     commands = [dict(r, vm=new) for new, old in enumerate(keep) for r in src['commands'] if r['vm'] == old]
