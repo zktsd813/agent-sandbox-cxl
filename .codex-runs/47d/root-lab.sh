@@ -1,37 +1,55 @@
 #!/usr/bin/env bash
 # Claude's physical test entry. One controller owns both host changes and cleanup.
 set -euo pipefail
-if [[ ${1:-} != --bound ]]; then
-    exec python3 "$(dirname "$0")/../../implementation/virtual_machine/e2_cpus.py" bash "$0" --bound "$@"
-fi
-shift
+bound=0
+if [[ ${1:-} == --bound ]]; then bound=1; shift; fi
 stage=$1
 shift
 case $stage in merge|guest|pool|method1|method2|two-host|lanes|restore-lanes|scrub) ;; *) exit 2 ;; esac
-test "$(id -u)" = 0
-[[ $(hostname -s) == bud05 || " $(hostname -I) " == *" 143.248.188.122 "* ]]
+one_host=0 describe=0
+for arg in "$@"; do
+    case $arg in
+        --one-host) one_host=1 ;;
+        --describe) describe=1 ;;
+    esac
+    case ${arg%%=*} in --stage|--bundle|--out|--peer-bundle|--peer-out) exit 2 ;; esac
+done
+if ((describe && !one_host)) || { ((one_host)) && [[ $stage != two-host ]]; }; then
+    echo 'Use two-host --one-host for local runs and --describe in this wrapper' >&2
+    exit 2
+fi
+if ((!bound && !describe)); then
+    exec python3 "$(dirname "$0")/../../implementation/virtual_machine/e2_cpus.py" bash "$0" --bound "$stage" "$@"
+fi
 export PYTHONDONTWRITEBYTECODE=1
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 bundle=${E2_BUNDLE:-/Serverless/agent-sandbox-cxl/wt48/48/bundle}
-remote_bundle=${E2_PEER_BUNDLE:-/home/ijkim/agent-sandbox-cxl-metal/48/bundle}
 root="${E2_RUNS_ROOT:-/Serverless/agent-sandbox-cxl/wt48/48/runs}/$(date -u +%Y%m%dT%H%M%SZ)-$$-$stage"
-remote_root="$(dirname "$remote_bundle")/runs/${root##*/}"
+shape_stage=$stage
+case $stage in lanes|restore-lanes|scrub) shape_stage=pool ;; esac
+args=(--stage "$shape_stage" --bundle "$bundle" --out "$root")
+if ((describe)); then
+    exec python3 -B "$repo/harness/trace-replay/experiment.py" fc-e2 "${args[@]}" "$@"
+fi
+test "$(id -u)" = 0
+# Two-host runs start on bud05 (host A) with bud04 as the peer; a one-host DRAM run may also start on bud04.
+if ((one_host)); then [[ $(hostname -s) == bud0[45] ]]; else
+    [[ $(hostname -s) == bud05 || " $(hostname -I) " == *" 143.248.188.122 "* ]]; fi
 locks=/home/ijkim/agent-sandbox-cxl-latest/.codex-runs
 exec 9<"$locks/lab.lock"; flock -x 9
 exec 8<"$locks/quiet.lock"; flock -x 8
 N=(python3 -B "$bundle/e2_cpus.py")
-peer_bind=(env "E2_HOST_NODE=${E2_HOST_NODE:-0}" "E2_CPUS=${E2_CPUS:-}" python3 -B "$remote_bundle/e2_cpus.py")
+if ((!one_host)); then
+    remote_bundle=${E2_PEER_BUNDLE:-/home/ijkim/agent-sandbox-cxl-metal/48/bundle}
+    remote_root="$(dirname "$remote_bundle")/runs/${root##*/}"
+    args+=(--peer-bundle "$remote_bundle" --peer-out "$remote_root")
+    peer_bind=(env "E2_HOST_NODE=${E2_HOST_NODE:-0}" "E2_CPUS=${E2_CPUS:-}" python3 -B "$remote_bundle/e2_cpus.py")
+fi
 peer_shell() {
     local cmd
     printf -v cmd '%q ' sudo -n "${peer_bind[@]}" bash -se -- "$@"
     runuser -u ijkim -- ssh -T -o BatchMode=yes bud04 "$cmd"
 }
-shape_stage=$stage
-case $stage in lanes|restore-lanes|scrub) shape_stage=pool ;; esac
-args=(--stage "$shape_stage" --bundle "$bundle" --out "$root" --peer-bundle "$remote_bundle" --peer-out "$remote_root")
-for arg in "$@"; do
-    case ${arg%%=*} in --stage|--bundle|--out|--peer-bundle|--peer-out|--describe) exit 2 ;; esac
-done
 if [[ $stage == restore-lanes ]]; then
     [[ $# = 1 && $1 =~ ^[0-9]{8}T[0-9]{6}Z-[0-9]+-(lanes|pool|method[12]|two-host|scrub)$ ]]
     root="${root%/*}/$1"
@@ -39,8 +57,18 @@ if [[ $stage == restore-lanes ]]; then
     shift
 fi
 shape=$("${N[@]}" python3 "$repo/harness/trace-replay/experiment.py" fc-e2 "${args[@]}" "$@" --describe)
-read -r vms pool_mib dram_a dram_b pool_a_mib meta_used <<< "$shape"
-if [[ -n $pool_a_mib && $pool_mib != 0 ]]; then
+if ((one_host)); then
+    local_shape=$(python3 -B -c '
+import json, sys
+p = json.load(sys.stdin)
+print(p["vms"], p["pool_mib"], p["hosts"]["A"]["dram_mib"], ",".join(map(str, p["metadata_used_mib"])))
+' <<< "$shape")
+    read -r vms pool_mib dram_a meta_used <<< "$local_shape"
+    pool_a_mib=$pool_mib
+else
+    read -r vms pool_mib dram_a dram_b pool_a_mib meta_used <<< "$shape"
+fi
+if ((!one_host)) && [[ -n $pool_a_mib && $pool_mib != 0 ]]; then
     : "${E2_LANE_BASE:=0x3880000000}"
     ((E2_LANE_BASE == 0x3880000000)) || { echo 'main bundle requires region 1 base 0x3880000000' >&2; exit 2; }
 fi
@@ -51,13 +79,25 @@ if [[ -n $meta_used ]]; then
 else
     meta_lanes=$(( (vms + 24) / 25 ))
 fi
+if ((one_host && pool_mib)); then
+    # End within the reserved HPA range even when data alone fills region 1.
+    excess=$(( pool_mib + 2048 * meta_lanes - 65536 ))
+    if ((excess < 0)); then excess=0; fi
+    : "${E2_LANE_BASE:=$((0x3880000000 - (excess << 20)))}"
+fi
 data= meta= peer_data= peer_meta=
 mkdir -p "$root"
 printf 'Stage %s, results %s\n' "$stage" "$root"
 roles=(A)
-if [[ $stage = two-host ]]; then roles+=(B); fi
+lane_roles=(A)
+restore_roles=(A)
+if ((!one_host)); then
+    lane_roles+=(B)
+    restore_roles=(B A)
+    if [[ $stage = two-host ]]; then roles+=(B); fi
+fi
 peer_locked=0
-if [[ $stage != guest && $stage != merge ]]; then
+if ((!one_host)) && [[ $stage != guest && $stage != merge ]]; then
     # Keep the peer's local shared locks on a dedicated SSH session until restore.
     printf -v lock_cmd '%q ' sudo -n "${peer_bind[@]}" bash -c 'set -eu; exec 9<"$1/lab.lock"; flock -xn 9; exec 8<"$1/quiet.lock"; flock -xn 8; echo LOCKED; cat >/dev/null' bash "$locks"
     coproc PEER_LOCK { runuser -u ijkim -- ssh -T -o BatchMode=yes bud04 "$lock_cmd"; }
@@ -68,14 +108,16 @@ if [[ $stage != guest && $stage != merge ]]; then
     peer_lock_pid=$PEER_LOCK_PID
 fi
 
-# Both experiment locks are held before evicting the previous run's file cache.
+# Evict the previous run's file cache under the experiment locks.
 if [[ ${E2_DROP_CACHES:-0} == 1 && $stage == two-host ]]; then
     sync
     echo 1 > /proc/sys/vm/drop_caches
-    peer_shell <<'CACHE'
+    if ((peer_locked)); then
+        peer_shell <<'CACHE'
 sync
 echo 1 > /proc/sys/vm/drop_caches
 CACHE
+    fi
 fi
 
 lane_geometry() {
@@ -285,12 +327,12 @@ cleanup() {
         on_host "$role" restore >"$root/restore-$role.log" 2>&1 || { restored=0; rc=1; }
     done
     if ((lanes_touched && restored)); then
-        # Neither peer may still be using the HPA when the first host binds kmem.
-        for role in A B; do
+        # Check the lanes before returning them to kmem.
+        for role in "${lane_roles[@]}"; do
             lane_action "$role" check-restore >>"$root/restore-lanes-$role.log" 2>&1 || { restored=0; rc=1; }
         done
         if ((restored)); then
-            for role in B A; do
+            for role in "${restore_roles[@]}"; do
                 lane_action "$role" restore >>"$root/restore-lanes-$role.log" 2>&1 || { rc=1; break; }
             done
         fi
@@ -310,19 +352,19 @@ if [[ $stage == restore-lanes ]]; then
     roles=()
     exit 0
 fi
-if ((peer_locked && pool_mib)); then
-    # Both snapshots (and every offline/busy check) precede the first write.
+if ((pool_mib && (peer_locked || one_host))); then
+    # Snapshot and check every participating host before the first write.
     a_lanes=$(lane_action A snapshot)
-    b_lanes=$(lane_action B snapshot)
     read -r data meta <<< "$a_lanes"
-    read -r peer_data peer_meta <<< "$b_lanes"
-    lane_action A check
-    lane_action B check
+    if ((peer_locked)); then
+        b_lanes=$(lane_action B snapshot)
+        read -r peer_data peer_meta <<< "$b_lanes"
+    fi
+    for role in "${lane_roles[@]}"; do lane_action "$role" check; done
     lanes_touched=1
-    lane_action A prepare
-    lane_action B prepare
+    for role in "${lane_roles[@]}"; do lane_action "$role" prepare; done
     export E2_DATA_DEVICES="$data" E2_EPT_DEVICES="$meta"
-    export E2_PEER_DATA_DEVICES="$peer_data" E2_PEER_EPT_DEVICES="$peer_meta"
+    if ((peer_locked)); then export E2_PEER_DATA_DEVICES="$peer_data" E2_PEER_EPT_DEVICES="$peer_meta"; fi
     if [[ $stage == lanes ]]; then
         roles=()
         echo "Prepared $pool_mib MiB data plus metadata on both hosts; restoring."
@@ -348,9 +390,9 @@ PEER_IDLE
 fi
 for role in "${roles[@]}"; do on_host "$role" precheck >"$root/geometry-$role"; done
 if ((pool_mib)) && [[ $stage != guest && $stage != merge ]]; then
-    for role in A B; do on_host "$role" maintain invalidate >"$root/invalidate-$role.log"; done
+    for role in "${lane_roles[@]}"; do on_host "$role" maintain invalidate >"$root/invalidate-$role.log"; done
     if [[ $stage != scrub ]]; then on_host A maintain prepare >"$root/initialize.log"; fi
-    if [[ $stage = two-host ]]; then on_host B maintain refresh >"$root/refresh.log"; fi
+    if ((!one_host)) && [[ $stage = two-host ]]; then on_host B maintain refresh >"$root/refresh.log"; fi
 fi
 for role in "${roles[@]}"; do on_host "$role" setup >"$root/setup-$role.log" 2>&1; done
 ulimit -l unlimited
