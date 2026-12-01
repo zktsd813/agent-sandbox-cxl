@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <endian.h>
 #include <fcntl.h>
 #include <getopt.h>
 #include <limits>
@@ -38,6 +39,9 @@ constexpr int socket_flags = SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK;
 static bool use_dsa, reuse_populated, priority;
 static unsigned account_ms;
 static size_t quantum = 1024 * 1024;
+constexpr u64 pages_per_mib = (1ull << 20) / PVCP_PAGE;
+static u64 dram_budget, budget_low = 32*pages_per_mib, budget_chunk = 64*pages_per_mib,
+           budget_headroom = 32*pages_per_mib;
 static FILE *logfile = stdout;
 static u64 clock_ns(clockid_t id = CLOCK_MONOTONIC) {
     timespec ts;
@@ -71,6 +75,7 @@ static string field(const Object &o, const char *key) {
 }
 static bool temporary() { return errno == EAGAIN || errno == EINTR; }
 static bool overlap(u64 a, u64 len, u64 b, u64 size) { return a < b + size && b < a + len; }
+static u64 excess(u64 pages, u64 limit) { return pages - std::min(pages,limit); }
 
 struct Region {
     unsigned node;
@@ -111,6 +116,12 @@ struct Guest {
     Stats stats;
     std::vector<u64> written;
     bool have_writes = false;
+    bool budget_started = false;
+    u64 budget_grant{}, budget_pending{}, budget_target{}, budget_deny_at{};
+
+    u64 target(unsigned node) const {
+        return node == 0 && budget_started ? budget_target : node_target(&memory.nodes[node]);
+    }
 
     void mark_write(u64 offset, size_t bytes) {
         if (written.empty()) return;
@@ -227,7 +238,7 @@ struct Listener {
 };
 
 class Server {
-    int ep, signals, ctl, timer = -1;
+    int ep, signals, ctl, timer = -1, budget_timer = -1;
     bool stopping = false;
     Guests guests;
     u64 last_generation{};
@@ -236,10 +247,19 @@ class Server {
     std::map<int,Stream> streams;
     std::deque<Guest *> runnable;
     u64 retired_queue{}, retired_copy_queue{}, retired_wait{}, max_waiting{}, mixed_rounds{}, mixed_dsa_batches{};
+    u64 granted_pages{}, pending_pages{}, budget_grants{}, budget_denies{}, budget_returns{}, budget_over_max{};
     void watch(int fd, int op, unsigned events) {
         epoll_event ev{};
         ev.events = events; ev.data.fd = fd;
         syscheck(epoll_ctl(ep, op, fd, &ev) == 0, "epoll_ctl");
+    }
+    int periodic_timer(unsigned ms) {
+        int fd = timerfd_create(CLOCK_MONOTONIC,TFD_CLOEXEC|TFD_NONBLOCK);
+        timespec period{ms/1000, (ms%1000)*1000000L};
+        itimerspec spec{period,period};
+        syscheck(fd >= 0 && timerfd_settime(fd,0,&spec,nullptr)==0,"periodic timer");
+        watch(fd,EPOLL_CTL_ADD,EPOLLIN);
+        return fd;
     }
     int listen_at(const string &path, uint32_t port, Guest *fc) {
         bool uds = !path.empty();
@@ -405,6 +425,8 @@ class Server {
             if (g.have_writes && ioctl(g.memory.maps[0].fd, _IO('E',18), g.written.data()) < 0)
                 ledger_error = errno;
             auto drain_cpu = g.drain_cpu;
+            granted_pages -= g.budget_grant;
+            pending_pages -= g.budget_pending;
             guests.erase(current); // unmap and close BEFORE making ack writable
             if (fd >= 0) {
                 if (ledger_error) reply_control(fd, {{"ok",false},{"error","host write log"},{"errno",ledger_error}});
@@ -491,7 +513,7 @@ class Server {
                     for (unsigned i = 0; i < g.memory.nnodes; ++i) {
                         const auto &n = g.memory.nodes[i];
                         nodes.emplace_back(Object{{"node",i},{"mode",modes[n.mode]},{"pages",n.rule_pages},
-                            {"free",n.free_pages},{"held",n.held_pages},{"total",n.total_pages},{"target",node_target(&n)}});
+                            {"free",n.free_pages},{"held",n.held_pages},{"total",n.total_pages},{"target",g.target(i)}});
                     }
                     reply["nodes"] = std::move(nodes);
                 } else if (op == "deadline") {
@@ -579,6 +601,14 @@ class Server {
             }
         }
     }
+    void log_budget() const {
+        u64 ticks;
+        if (read(budget_timer,&ticks,sizeof(ticks)) != sizeof(ticks)) return;
+        Object by_vm;
+        for (const auto &[id,g] : guests) by_vm[id] = g->budget_grant;
+        log_row({{"kind","budget"},{"t_ns",clock_ns()},{"budget_pages",dram_budget},
+                 {"granted_pages",granted_pages},{"vms",std::move(by_vm)}});
+    }
     void stream_event(int fd) {
         auto &s = streams.at(fd);
         if (s.reply_len) {
@@ -602,7 +632,9 @@ class Server {
         s.used += n;
         if (offset+n != size) return;
         if (header) {
-            s.bad_header = !valid_header(&s.h);
+            auto h = s.h;
+            if (le16toh(h.op) == PVCP_SYNC) h.flags &= ~htole64(PVCP_SYNC_F_RETURN);
+            s.bad_header = !valid_header(&h);
             if (!s.bad_header) { s.entries.resize(s.h.n); return; }
         }
         s.start = clock_ns();
@@ -642,13 +674,62 @@ class Server {
         cpu_ns += cpu()-before;
         return result;
     }
-    static void prepare(Slice &part, size_t limit) {
+    void sync_budget(Stream &s, pvcp_sync_target &target) {
+        auto &g = s.g;
+        const auto &n = g.memory.nodes[0];
+        granted_pages -= g.budget_grant;
+        g.budget_grant = excess(n.total_pages,n.held_pages);
+        granted_pages += g.budget_grant;
+        u64 overshoot = excess(granted_pages,dram_budget);
+        budget_over_max = std::max(budget_over_max,overshoot);
+
+        // A new target replaces this VM's outstanding growth. Other VMs' growth
+        // still needs capacity until their SYNC reports it or they return it.
+        pending_pages -= g.budget_pending;
+        bool start = !g.budget_started;
+        const char *kind = nullptr;
+        u64 t = 0;
+        if (start || (le64toh(s.h.flags) & PVCP_SYNC_F_RETURN)) {
+            g.budget_started = true;
+            g.budget_target = n.held_pages + excess(n.free_pages,budget_headroom);
+            ++budget_returns;
+            kind = "budget_return";
+        } else if (n.free_pages < budget_low) {
+            u64 room = excess(dram_budget,granted_pages);
+            if (granted_pages <= dram_budget && pending_pages <= room && budget_chunk <= room-pending_pages) {
+                g.budget_target = excess(n.held_pages,budget_chunk);
+                ++budget_grants;
+                kind = "budget_grant";
+            } else {
+                ++budget_denies;
+                t = clock_ns();
+                if (!g.budget_deny_at || t-g.budget_deny_at >= 100000000) {
+                    g.budget_deny_at = t;
+                    kind = "budget_deny";
+                }
+            }
+        }
+        g.budget_pending = excess(excess(n.total_pages,g.budget_target),g.budget_grant);
+        pending_pages += g.budget_pending;
+
+        target.target_pages = htole64(g.budget_target);
+        target.flags = htole64(1);
+        if (kind) {
+            Object row{{"kind",kind},{"t_ns",t ? t : clock_ns()},{"vm",g.id},{"generation",g.memory.generation},
+                       {"seq",s.h.seq},{"free_pages",n.free_pages},{"held_pages",n.held_pages},
+                       {"grant_pages",g.budget_grant},{"target_pages",g.budget_target},{"granted_pages",granted_pages}};
+            if (start) { row["start"] = true; row["overshoot_pages"] = overshoot; }
+            log_row(row);
+        }
+    }
+    void prepare(Slice &part, size_t limit) {
         auto &s = part.s;
         auto &mem = s.g.memory;
         if (s.status) return;
         if (s.h.op == PVCP_SYNC) {
             pvcp_sync_target targets[PVCP_MAX_NODES];
             sync_nodes(&mem,reinterpret_cast<const pvcp_sync_node *>(s.entries.data()),targets,s.h.n);
+            if (dram_budget) sync_budget(s,targets[0]);
             memcpy(s.reply.data()+sizeof(pvcp_resp),targets,s.h.n*sizeof(*targets));
             part.next = s.h.n;
             return;
@@ -799,7 +880,8 @@ class Server {
             for (unsigned i=0; i<s.done; ++i) {
                 const auto &n = s.g.memory.nodes[i];
                 nodes.emplace_back(Object{{"free",n.free_pages},{"held",n.held_pages},{"total",n.total_pages},
-                                          {"target",node_target(&n)},{"flags",unsigned(n.mode!=TARGET_NONE)}});
+                                          {"target",s.g.target(i)},
+                                          {"flags",unsigned((i == 0 && s.g.budget_started) || n.mode!=TARGET_NONE)}});
             }
             row["nodes"] = std::move(nodes);
         }
@@ -863,13 +945,8 @@ public:
         signals = signalfd(-1,&mask,SFD_NONBLOCK|SFD_CLOEXEC);
         syscheck(signals >= 0,"signalfd");
         watch(signals,EPOLL_CTL_ADD,EPOLLIN);
-        if (account_ms) {
-            timer = timerfd_create(CLOCK_MONOTONIC,TFD_CLOEXEC|TFD_NONBLOCK);
-            timespec period{account_ms/1000, (account_ms%1000)*1000000L};
-            itimerspec spec{period,period};
-            syscheck(timer >= 0 && timerfd_settime(timer,0,&spec,nullptr)==0,"account timer");
-            watch(timer,EPOLL_CTL_ADD,EPOLLIN);
-        }
+        if (account_ms) timer = periodic_timer(account_ms);
+        if (dram_budget) budget_timer = periodic_timer(1000);
         ctl = listen_at(control,0,nullptr);
     }
     ~Server() {
@@ -877,6 +954,7 @@ public:
         for (const auto &kv : controls) close(kv.first);
         for (const auto &kv : streams) close(kv.first);
         if (timer >= 0) close(timer);
+        if (budget_timer >= 0) close(budget_timer);
         close(signals); close(ep);
     }
     Object run() {
@@ -896,6 +974,7 @@ public:
                         for (auto &kv : guests) if (!kv.second->draining) begin_drain(*kv.second,-1);
                     }
                 } else if (fd == timer) account();
+                else if (fd == budget_timer) log_budget();
                 else if (listeners.count(fd)) accept_peer(fd);
                 else if (controls.count(fd)) control_event(fd);
                 else if (streams.count(fd)) stream_event(fd);
@@ -903,15 +982,31 @@ public:
             if (!runnable.empty()) service_round();
             drained();
         }
-        return stats();
+        auto total = stats();
+        total["budget_grants"] = budget_grants;
+        total["budget_denies"] = budget_denies;
+        total["budget_returns"] = budget_returns;
+        total["budget_over_max_pages"] = budget_over_max;
+        return total;
     }
 };
+
+static u64 mib_pages(const char *arg) {
+    check(*arg >= '0' && *arg <= '9',"expected nonnegative budget MiB");
+    size_t end;
+    auto mib = std::stoull(arg,&end);
+    check(!arg[end] && mib <= std::numeric_limits<u64>::max()/pages_per_mib,"invalid budget MiB");
+    return mib*pages_per_mib;
+}
 
 int main(int argc,char **argv) {
     string control = "/run/pvcopyd.sock", engine = "cpu", wq = "/dev/dsa/wq0.0";
     const option opts[] = {{"control",1,nullptr,'c'},{"engine",1,nullptr,'e'},{"wq",1,nullptr,'w'},
         {"quantum-kib",1,nullptr,'q'},{"log",1,nullptr,'l'},{"reuse-populated",0,nullptr,'r'},
-        {"account-ms",1,nullptr,'a'},{"priority",0,nullptr,'p'},{"help",0,nullptr,'h'},{nullptr,0,nullptr,0}};
+        {"account-ms",1,nullptr,'a'},{"priority",0,nullptr,'p'},
+        {"dram-budget-mib",1,nullptr,'b'},{"budget-low-mib",1,nullptr,'L'},
+        {"budget-chunk-mib",1,nullptr,'C'},{"budget-headroom-mib",1,nullptr,'H'},
+        {"help",0,nullptr,'h'},{nullptr,0,nullptr,0}};
     try {
         for (int c; (c=getopt_long(argc,argv,"",opts,nullptr)) != -1;) {
             switch (c) {
@@ -933,8 +1028,14 @@ int main(int argc,char **argv) {
             }
             case 'r': reuse_populated=true; break;
             case 'p': priority=true; break;
+            case 'b': dram_budget=mib_pages(optarg); break;
+            case 'L': budget_low=mib_pages(optarg); break;
+            case 'C': budget_chunk=mib_pages(optarg); break;
+            case 'H': budget_headroom=mib_pages(optarg); break;
             case 'h': puts("pvcopyd-fleet [--control PATH] [--engine cpu|dsa] [--wq /dev/dsa/wq0.N] "
-                           "[--log FILE] [--account-ms N] [--quantum-kib 1024] [--reuse-populated] [--priority]"); return 0;
+                           "[--log FILE] [--account-ms N] [--quantum-kib 1024] [--reuse-populated] [--priority] "
+                           "[--dram-budget-mib 0] [--budget-low-mib 32] [--budget-chunk-mib 64] "
+                           "[--budget-headroom-mib 32]"); return 0;
             default: return 2;
             }
         }

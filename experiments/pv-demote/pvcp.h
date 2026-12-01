@@ -8,6 +8,7 @@
 #define PVCP_MAX 65536
 #define PVCP_PAGE 4096
 #define PVCP_MAX_NODES 8
+#define PVCP_SYNC_F_RETURN 1ull
 enum pvcp_op { PVCP_COPY = 1, PVCP_DISCARD = 2, PVCP_SYNC = 3 };
 struct pvcp_req_hdr {
     uint32_t magic;
