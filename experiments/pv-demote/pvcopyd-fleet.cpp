@@ -169,14 +169,17 @@ static void register_map(Guest &g, const Object &o, const std::vector<int> &fds,
           m.offset + m.len <= static_cast<u64>(st.st_size), "backing type or extent");
     m.dev = dax ? st.st_rdev : st.st_dev;
     m.inode = dax ? 0 : st.st_ino;
+    m.first_map = g.memory.nmap;
     m.node = node;
     m.backing = mapping_backing(fd, dax);
     auto check_alias = [&](const Guest &other) {
         for (unsigned i = 0; i < other.memory.nmap; ++i) {
             const auto &b = other.memory.maps[i];
             check(&g != &other || !overlap(m.gpa,m.len,b.gpa,b.len), "overlapping GPAs");
-            check(m.dev != b.dev || m.inode != b.inode || !overlap(m.offset,m.len,b.offset,b.len),
-                  "backing bytes already registered", "EEXIST");
+            if (m.dev == b.dev && m.inode == b.inode) {
+                check(!overlap(m.offset,m.len,b.offset,b.len), "backing bytes already registered", "EEXIST");
+                if (&g == &other) m.first_map = b.first_map;
+            }
         }
     };
     check_alias(g);
@@ -203,22 +206,26 @@ struct Stream {
     explicit Stream(int fd_, Guest &g_) : fd(fd_), g(g_) {}
     pvcp_req_hdr h{};
     std::vector<pvcp_entry> entries;
-    size_t used{}, offset{}; // offset within next DISCARD entry, in bytes
+    std::vector<interval> punch_runs;
+    size_t used{}, offset{}, next_punch{}; // offset within the next COPY or devdax entry
     unsigned done{}, status{}, fallback{}, batches{}, max_inflight{};
-    bool admitted{}, bad_header{}, dsa_used{};
+    bool admitted{}, bad_header{}, dsa_used{}, discard_has_dax{};
     u64 start{}, ready_at{}, cpu_ns{}, wait{}, queue_wait{}, bytes{}, pop_bytes{}, reuse_bytes{}, pop_ns{}, punch_ns{};
     u64 src_pop_ns{}, pop_cpu{}, punch_cpu{}, pop_first{}, pop_last{};
     unsigned dst_calls{}, src_calls{}, punches{};
+    unsigned punch_ranges_before{};
     unsigned dsa_retries{};
     int os_error{};
     std::array<char, sizeof(pvcp_resp) + PVCP_MAX_NODES * sizeof(pvcp_sync_target)> reply{};
     size_t reply_len{}, sent{};
     void reset() {
         used = offset = done = status = fallback = batches = max_inflight = 0;
-        admitted = bad_header = dsa_used = false;
+        admitted = bad_header = dsa_used = discard_has_dax = false;
         cpu_ns = wait = queue_wait = bytes = pop_bytes = reuse_bytes = pop_ns = punch_ns = 0;
         src_pop_ns = pop_cpu = punch_cpu = pop_first = pop_last = 0;
         dst_calls = src_calls = punches = os_error = 0;
+        punch_runs.clear();
+        next_punch = punch_ranges_before = 0;
         dsa_retries = 0;
         reply_len = sent = 0;
     }
@@ -385,10 +392,15 @@ class Server {
             queued += g->stats.queue; copy_queued += g->stats.copy_queue; wait += g->stats.wait;
             waiting_copy += !g->queue.empty() && g->queue.front()->h.op == PVCP_COPY;
         }
-        return {{"ok",true}, {"daemon_cpu_ns",cpu()}, {"dsa_disables",fleet_dsa_disables()}, {"waiting_vms",runnable.size()},
+        Object result{{"ok",true}, {"daemon_cpu_ns",cpu()}, {"dsa_disables",fleet_dsa_disables()}, {"waiting_vms",runnable.size()},
                 {"max_waiting_vms",max_waiting}, {"mixed_rounds",mixed_rounds}, {"mixed_dsa_batches",mixed_dsa_batches},
                 {"copy_waiting_vms",waiting_copy},{"copy_queue_wait_ns",copy_queued},
                 {"queue_wait_ns",queued}, {"dsa_wait_ns",wait}, {"vms",std::move(by_vm)}};
+        if (dram_budget) {
+            result["granted_pages"] = granted_pages;
+            result["pending_pages"] = pending_pages;
+        }
+        return result;
     }
     void close_stream(int fd) { close(fd); streams.erase(fd); }
     void begin_drain(Guest &g, int control_fd) {
@@ -607,7 +619,7 @@ class Server {
         Object by_vm;
         for (const auto &[id,g] : guests) by_vm[id] = g->budget_grant;
         log_row({{"kind","budget"},{"t_ns",clock_ns()},{"budget_pages",dram_budget},
-                 {"granted_pages",granted_pages},{"vms",std::move(by_vm)}});
+                 {"granted_pages",granted_pages},{"pending_pages",pending_pages},{"vms",std::move(by_vm)}});
     }
     void stream_event(int fd) {
         auto &s = streams.at(fd);
@@ -665,14 +677,71 @@ class Server {
     static void *address(const mapping &m, u64 gpa) {
         return static_cast<char *>(m.ptr)+(gpa-m.gpa);
     }
+    static bool range_order(const interval &a, const interval &b) {
+        return a.fd == b.fd ? a.start < b.start : a.fd < b.fd;
+    }
     static range_result apply(range_action action, std::vector<interval> &ranges, u64 &cpu_ns) {
         u64 before = cpu();
-        std::sort(ranges.begin(),ranges.end(),[](const interval &a,const interval &b) {
-            return a.fd == b.fd ? a.start < b.start : a.fd < b.fd;
-        });
+        std::sort(ranges.begin(),ranges.end(),range_order);
         auto result = apply_sorted_ranges(action,ranges.data(),ranges.size());
         cpu_ns += cpu()-before;
         return result;
+    }
+    void plan_discard(Stream &s) {
+        auto &mem = s.g.memory;
+        u64 before = cpu();
+        auto &ranges = s.punch_runs;
+        ranges.reserve(s.entries.size());
+        for (const auto &e : s.entries) {
+            const auto &m = *map_for(&mem,e.src_gpa,e.len);
+            auto &r = s.g.regions[&m-mem.maps];
+            if (r.dax) { s.discard_has_dax = true; continue; }
+            u64 offset = e.src_gpa-m.gpa;
+            u64 start = m.offset+offset;
+            ranges.push_back({start,start+e.len,mem.maps[m.first_map].fd});
+            if (!r.populated.empty())
+                std::fill_n(r.populated.begin()+offset/PVCP_PAGE,e.len/PVCP_PAGE,false);
+        }
+        if (ranges.empty()) return;
+
+        // Punch contiguous file offsets across the whole frame, including
+        // across guest regions of the same backing. Each syscall invalidates
+        // the mapper's aliases before it scrubs and releases the slots.
+        if (!std::is_sorted(ranges.begin(),ranges.end(),range_order))
+            std::sort(ranges.begin(),ranges.end(),range_order);
+        unsigned runs = 0;
+        for (const auto &r : ranges) {
+            if (runs && ranges[runs-1].fd == r.fd && ranges[runs-1].end == r.start)
+                ranges[runs-1].end = r.end;
+            else
+                ranges[runs++] = r;
+        }
+        s.punch_ranges_before = ranges.size();
+        ranges.resize(runs);
+        s.punch_cpu += cpu()-before;
+    }
+    void punch_discard(Slice &part, size_t limit) {
+        auto &s = part.s;
+        size_t first = s.next_punch, end = first+1;
+        const auto &runs = s.punch_runs;
+        u64 bytes = runs[first].end-runs[first].start;
+        // A run can exceed the quantum. Yield between runs once the slice is full.
+        while (end < runs.size() && bytes < limit) {
+            u64 len = runs[end].end-runs[end].start;
+            if (len > limit-bytes) break;
+            bytes += len;
+            ++end;
+        }
+        u64 before = cpu();
+        auto res = apply_sorted_ranges(PUNCH,runs.data()+first,end-first);
+        s.punch_cpu += cpu()-before;
+        s.punch_ns += res.ns;
+        s.punches += res.calls;
+        s.os_error = res.error;
+        s.next_punch += res.done;
+        part.bytes = res.bytes;
+        if (res.error) { s.bytes += res.bytes; s.status = 2; }
+        if (!s.discard_has_dax && s.next_punch == runs.size()) part.next = s.h.n;
     }
     void sync_budget(Stream &s, pvcp_sync_target &target) {
         auto &g = s.g;
@@ -683,9 +752,9 @@ class Server {
         u64 overshoot = excess(granted_pages,dram_budget);
         budget_over_max = std::max(budget_over_max,overshoot);
 
-        // A new target replaces this VM's outstanding growth. Other VMs' growth
-        // still needs capacity until their SYNC reports it or they return it.
-        pending_pages -= g.budget_pending;
+        // Reserve the unreported part of each VM's target until its next
+        // report or exit. A new target replaces that VM's previous reservation.
+        u64 other_pending = pending_pages - g.budget_pending;
         bool start = !g.budget_started;
         const char *kind = nullptr;
         u64 t = 0;
@@ -696,7 +765,7 @@ class Server {
             kind = "budget_return";
         } else if (n.free_pages < budget_low) {
             u64 room = excess(dram_budget,granted_pages);
-            if (granted_pages <= dram_budget && pending_pages <= room && budget_chunk <= room-pending_pages) {
+            if (granted_pages <= dram_budget && other_pending <= room && budget_chunk <= room-other_pending) {
                 g.budget_target = excess(n.held_pages,budget_chunk);
                 ++budget_grants;
                 kind = "budget_grant";
@@ -710,7 +779,7 @@ class Server {
             }
         }
         g.budget_pending = excess(excess(n.total_pages,g.budget_target),g.budget_grant);
-        pending_pages += g.budget_pending;
+        pending_pages = other_pending + g.budget_pending;
 
         target.target_pages = htole64(g.budget_target);
         target.flags = htole64(1);
@@ -734,56 +803,56 @@ class Server {
             part.next = s.h.n;
             return;
         }
-        std::vector<interval> dst_ranges, src_ranges, punches;
+        bool discard = s.h.op == PVCP_DISCARD;
+        if (discard && !s.done && !s.offset) {
+            if (!s.next_punch) plan_discard(s);
+            if (s.next_punch < s.punch_runs.size()) {
+                punch_discard(part,limit);
+                return;
+            }
+        }
+        std::vector<interval> dst_ranges, src_ranges;
         std::vector<CacheRange> mark;
         while (part.next < s.h.n && part.bytes < limit) {
             const auto &e = s.entries[part.next];
             u64 n = std::min<u64>({limit-part.bytes,e.len-part.offset,CHUNK});
-            bool discard = s.h.op == PVCP_DISCARD;
             u64 gpa = (discard ? e.src_gpa : e.dst_gpa) + part.offset;
             auto &m = *map_for(&mem,gpa,n);
             auto &r = s.g.regions[&m-mem.maps];
+            if (discard && !r.dax) {
+                // All file-backed runs have already been punched.
+                ++part.next;
+                continue;
+            }
             auto dst = reinterpret_cast<uintptr_t>(address(m,gpa));
             size_t first = (gpa-m.gpa)/PVCP_PAGE, pages = n/PVCP_PAGE;
-            if (discard && !r.dax) {
-                u64 off = m.offset + gpa-m.gpa;
-                punches.push_back({off,off+n,m.fd});
-                if (!r.populated.empty())
-                    std::fill_n(r.populated.begin()+first,pages,false);
-            } else {
-                void *source = nullptr; // a devdax DISCARD is a zero-pattern DSA MEMFILL
-                if (!discard) {
-                    u64 src_gpa = e.src_gpa + part.offset;
-                    auto &src = *map_for(&mem,src_gpa,n);
-                    source = address(src,src_gpa);
-                    if (use_dsa && !s.g.regions[&src-mem.maps].dax) {
-                        auto a = reinterpret_cast<uintptr_t>(source);
-                        src_ranges.push_back({a,a+n,-1});
-                    }
+            void *source = nullptr; // a devdax DISCARD is a zero-pattern DSA MEMFILL
+            if (!discard) {
+                u64 src_gpa = e.src_gpa + part.offset;
+                auto &src = *map_for(&mem,src_gpa,n);
+                source = address(src,src_gpa);
+                if (use_dsa && !s.g.regions[&src-mem.maps].dax) {
+                    auto a = reinterpret_cast<uintptr_t>(source);
+                    src_ranges.push_back({a,a+n,-1});
                 }
-                if (!r.dax) {
-                    if (r.populated.empty()) dst_ranges.push_back({dst,dst+n,-1});
-                    else {
-                        for (size_t j = 0; j < pages;) {
-                            if (r.populated[first+j]) { s.reuse_bytes += PVCP_PAGE; ++j; continue; }
-                            size_t begin = j++;
-                            while (j < pages && !r.populated[first+j]) ++j;
-                            dst_ranges.push_back({dst+begin*PVCP_PAGE,dst+j*PVCP_PAGE,-1});
-                            mark.push_back({&r.populated,first+begin,j-begin});
-                        }
-                    }
-                }
-                if (!discard) s.g.mark_write(m.offset+gpa-m.gpa, n);
-                part.copies.push_back({source,reinterpret_cast<void *>(dst),n});
-                part.engine_bytes += n;
             }
+            if (!r.dax) {
+                if (r.populated.empty()) dst_ranges.push_back({dst,dst+n,-1});
+                else {
+                    for (size_t j = 0; j < pages;) {
+                        if (r.populated[first+j]) { s.reuse_bytes += PVCP_PAGE; ++j; continue; }
+                        size_t begin = j++;
+                        while (j < pages && !r.populated[first+j]) ++j;
+                        dst_ranges.push_back({dst+begin*PVCP_PAGE,dst+j*PVCP_PAGE,-1});
+                        mark.push_back({&r.populated,first+begin,j-begin});
+                    }
+                }
+            }
+            if (!discard) s.g.mark_write(m.offset+gpa-m.gpa, n);
+            part.copies.push_back({source,reinterpret_cast<void *>(dst),n});
+            part.engine_bytes += n;
             part.bytes += n; part.offset += n;
             if (part.offset == e.len) { ++part.next; part.offset = 0; }
-        }
-        if (!punches.empty()) {
-            auto res = apply(PUNCH,punches,s.punch_cpu);
-            s.punch_ns += res.ns; s.punches += res.calls; s.os_error = res.error;
-            if (res.error) { s.bytes += res.bytes; s.status = 2; return; }
         }
         if (!dst_ranges.empty()) {
             auto res = apply(POPULATE_WRITE,dst_ranges,s.pop_cpu);
@@ -874,7 +943,12 @@ class Server {
                    {"engine",r.engine ? "dsa" : "cpu"},{"batches",s.batches},{"max_inflight_batches",s.max_inflight},
                    {"populate_ns",s.pop_ns},{"src_populate_ns",s.src_pop_ns},{"populate_cpu_ns",s.pop_cpu},
                    {"discard_ns",s.punch_ns},{"punch_cpu_ns",s.punch_cpu}};
-        if (op == PVCP_DISCARD) { row["ranges"]=s.punches; row["errno"]=s.os_error; }
+        if (op == PVCP_DISCARD) {
+            row["ranges"] = s.punches;
+            row["ranges_before"] = s.punch_ranges_before;
+            row["ranges_after"] = s.punch_runs.size();
+            row["errno"] = s.os_error;
+        }
         if (op == PVCP_SYNC) {
             json::array nodes;
             for (unsigned i=0; i<s.done; ++i) {
@@ -922,7 +996,7 @@ class Server {
             auto &part = parts.emplace_back(s);
             prepare(part,limit);
             s.cpu_ns += cpu()-before;
-            budget -= part.bytes;
+            budget -= std::min<u64>(budget,part.bytes);
         }
         execute(parts);
         for (auto &part : parts) {
