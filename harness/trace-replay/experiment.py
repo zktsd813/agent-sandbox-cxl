@@ -1926,7 +1926,7 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
         # Keep-alive under the same DRAM cap: when charged DRAM exceeds the cap, suspend the
         # longest-idle resident VMs (a present-state rule), one 1 s sample at a time.
         seen = None
-        while not expired():
+        while getattr(a, 'deadline', None) is None or not expired():  # the deadline is set at steady start
             time.sleep(.2)
             row = LATEST_RESOURCE.get('A')
             if not row or row['s'] == seen or not row.get('dram_cap_bytes'):
@@ -1945,6 +1945,8 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
                     break
                 picks.append((vm, due))
                 over -= (vms.get(f'vm-{vm}') or {}).get('dram_bytes', 512 << 20)
+            if picks:
+                record('pressure', over_bytes=row['charged_dram_bytes']-row['dram_cap_bytes'], vms=[vm for vm, _ in picks])
             threads = [threading.Thread(target=suspend_once, args=(vm, 'pressure', due), daemon=True) for vm, due in picks]
             for t in threads: t.start()
             for t in threads: t.join()
