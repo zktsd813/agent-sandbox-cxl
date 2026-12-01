@@ -1,0 +1,141 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 15] mm: report free pages to the host through the PV balloon DISCARD
+
+Register the PV balloon as a free page reporting device when
+/sys/kernel/mm/pv_balloon/reporting is set to 1. The core hands over
+free blocks of page_reporting_order (default pageblock order, 2 MiB)
+that were not reported since their last allocation, so blocks whose
+backing the host already dropped are not sent again. Each report is one
+ordered DISCARD; a transport error retries the same idempotent DISCARD
+so that the pages reach the allocator only after the host finished.
+report_stats prints cumulative calls, pages, guest ns, host ns,
+rejects, retries and errors. Needs CONFIG_PAGE_REPORTING=y.
+
+---
+--- a/mm/pv_balloon.c
++++ b/mm/pv_balloon.c
+@@ -18,6 +18,11 @@
+ #include <linux/sysfs.h>
+ #include <linux/vmstat.h>
+ #include <linux/workqueue.h>
++#ifdef CONFIG_PAGE_REPORTING
++#include <linux/delay.h>
++#include <linux/page_reporting.h>
++#include <linux/scatterlist.h>
++#endif
+ 
+ #include "pv_balloon.h"
+ 
+@@ -761,13 +766,111 @@
+ 	return len;
+ }
+ 
++#ifdef CONFIG_PAGE_REPORTING
++/*
++ * Free page reporting: return free blocks of page_reporting_order (default
++ * pageblock order, 2 MiB) to the host with the balloon's DISCARD. The core
++ * marks a reported block and skips it until it is allocated again, so a
++ * block whose backing the host already dropped is not reported twice.
++ */
++static DEFINE_MUTEX(report_lock);
++static bool reporting;
++static struct pvcp_entry report_ranges[PAGE_REPORTING_CAPACITY];
++static struct {
++	u64 calls, pages, ns, host_ns, rejects, retries, errors;
++} rstats;
++
++static int pv_report(struct page_reporting_dev_info *prdev,
++		     struct scatterlist *sgl, unsigned int nents)
++{
++	struct scatterlist *sg;
++	u64 bytes = 0, host_ns = 0, start = ktime_get_ns();
++	unsigned int i, tries;
++	int rc;
++
++	for_each_sg(sgl, sg, nents, i) {
++		report_ranges[i] = (struct pvcp_entry) {
++			.src_gpa = cpu_to_le64(PFN_PHYS(page_to_pfn(sg_page(sg)))),
++			.len = cpu_to_le64(sg->length),
++		};
++		bytes += sg->length;
++	}
++	/*
++	 * A lost ACK may leave the host still punching. The pages must not
++	 * reach the allocator before a later request on the new stream fences
++	 * it, so retry the same idempotent DISCARD after a transport error.
++	 */
++	for (tries = 0; ; tries++) {
++		rc = pv_copy_control(PVCP_DISCARD, report_ranges, nents, bytes, &host_ns);
++		if (rc >= 0 || tries >= 100)
++			break;
++		rstats.retries++;
++		msleep(10);
++	}
++	rstats.calls++;
++	rstats.ns += ktime_get_ns() - start;
++	rstats.host_ns += host_ns;
++	if (rc) {
++		if (rc > 0)
++			rstats.rejects++;
++		else
++			rstats.errors++;
++		return -EIO;
++	}
++	rstats.pages += bytes >> PAGE_SHIFT;
++	return 0;
++}
++
++static struct page_reporting_dev_info pv_prdev = { .report = pv_report };
++
++static ssize_t reporting_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%u\n", READ_ONCE(reporting));
++}
++
++static ssize_t reporting_store(struct kobject *kobj, struct kobj_attribute *attr,
++			       const char *buf, size_t count)
++{
++	bool value;
++	int rc = 0;
++
++	if (kstrtobool(buf, &value))
++		return -EINVAL;
++	mutex_lock(&report_lock);
++	if (value && !reporting) {
++		rc = page_reporting_register(&pv_prdev);
++		if (!rc)
++			WRITE_ONCE(reporting, true);
++	} else if (!value && reporting) {
++		page_reporting_unregister(&pv_prdev);
++		WRITE_ONCE(reporting, false);
++	}
++	mutex_unlock(&report_lock);
++	return rc ? rc : count;
++}
++
++/* calls pages ns host_ns rejects retries errors (cumulative) */
++static ssize_t report_stats_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%llu %llu %llu %llu %llu %llu %llu\n", rstats.calls, rstats.pages,
++			  rstats.ns, rstats.host_ns, rstats.rejects, rstats.retries, rstats.errors);
++}
++
++static struct kobj_attribute reporting_attr = __ATTR_RW(reporting);
++static struct kobj_attribute report_stats_attr = __ATTR_RO(report_stats);
++#define REPORT_ATTRS &reporting_attr.attr, &report_stats_attr.attr,
++#else
++#define REPORT_ATTRS
++#endif
++
+ static struct kobj_attribute enabled_attr = __ATTR_RW(enabled);
+ static struct kobj_attribute sync_ms_attr = __ATTR_RW(sync_ms);
+ static struct kobj_attribute pressure_hold_ms_attr = __ATTR_RW(pressure_hold_ms);
+ static struct kobj_attribute floor_attr = __ATTR_RW(node0_after_demote_floor);
+ static struct bin_attribute stats_attr = __BIN_ATTR_RO(stats, 0);
+ static struct attribute *balloon_attrs[] = {
+-	&enabled_attr.attr, &sync_ms_attr.attr, &pressure_hold_ms_attr.attr, &floor_attr.attr, NULL,
++	&enabled_attr.attr, &sync_ms_attr.attr, &pressure_hold_ms_attr.attr, &floor_attr.attr,
++	REPORT_ATTRS NULL,
+ };
+ static struct bin_attribute *balloon_bin_attrs[] = { &stats_attr, NULL };
+ static const struct attribute_group balloon_group = {

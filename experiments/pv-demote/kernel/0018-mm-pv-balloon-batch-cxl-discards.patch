@@ -1,0 +1,318 @@
+Subject: [PATCH 18] mm: batch CXL PV balloon discards and defer reinflation
+
+Use the budget balloon's order-9 allocations and coalesced DISCARDs
+of up to 256 MiB for node 1, with order-0 fallback. Apply batching
+across host/guest switches, including traditional runs that stay in
+host mode after command dispatch.
+
+Start the existing pressure hold after every node-1 deflation,
+including releases before demotion and target-driven releases. Let
+pending DISCARDs complete while growth is deferred.
+
+Expose per-node activity in stats_node<N>.
+
+---
+diff --git a/Documentation/ABI/testing/sysfs-kernel-mm-pv-balloon b/Documentation/ABI/testing/sysfs-kernel-mm-pv-balloon
+--- a/Documentation/ABI/testing/sysfs-kernel-mm-pv-balloon
++++ b/Documentation/ABI/testing/sysfs-kernel-mm-pv-balloon
+@@ -2,10 +2,11 @@
+ Date:		November 2026
+ Contact:	Linux memory management list <linux-mm@kvack.org>
+ Description:
+-		Enable per-node 4 KiB balloons (default 0). The ordered worker
+-		queue is created at boot. Disabling stops target growth and SYNC,
+-		releases acknowledged pages, and retries outstanding discards
+-		until acknowledged. Configured targets survive a disable.
++		Enable per-node balloons on 4 KiB guests (default 0). The
++		ordered worker queue is created at boot. Disabling stops
++		target growth and SYNC, releases acknowledged pages, and
++		retries outstanding discards until acknowledged. Configured
++		targets survive a disable.
+ 
+ What:		/sys/kernel/mm/pv_balloon/mode_node<N>
+ What:		/sys/kernel/mm/pv_balloon/target_node<N>
+@@ -20,6 +21,9 @@
+ 		SYNC free is the node's free pages above the sum of its zone
+ 		high watermarks, clamped to zero. Held includes pending pages
+ 		and total counts managed pages.
++		Node 1 in either mode prefers 2 MiB allocations with a 4 KiB
++		fallback and coalesces adjacent pages in DISCARD requests
++		of up to 256 MiB.
+ 
+ What:		/sys/kernel/mm/pv_balloon/sync_ms
+ What:		/sys/kernel/mm/pv_balloon/pressure_hold_ms
+@@ -42,7 +46,9 @@
+ 		node. The global OOM notifier releases them on all nodes.
+ 		Each such release pauses new allocations on the affected node
+ 		for pressure_hold_ms milliseconds (default 1000, zero disables
+-		the pause). Pending discards continue through their normal ACK.
++		the pause). On node 1 the pause also follows target-driven and
++		pre-demotion releases and survives mode switches. Pending
++		discards continue through their normal ACK.
+ 
+ What:		/sys/kernel/mm/pv_balloon/stats
+ Date:		November 2026
+@@ -71,3 +77,14 @@
+ 		in deflate_pages). Watermark stops count inflation attempts cut
+ 		short at the high-plus-floor limit and post-demote boundaries
+ 		that reached the limit.
++
++What:		/sys/kernel/mm/pv_balloon/stats_node<N>
++Date:		December 2026
++Contact:	Linux memory management list <linux-mm@kvack.org>
++Description:
++		One line of cumulative key=value counters for this balloon.
++		inflate_calls and deflate_calls count batches. inflate_pages
++		and deflate_pages count 4 KiB pages. inflate_2m_chunks counts
++		2 MiB allocations included in inflate_pages. discard_requests
++		and discard_bytes count attempted balloon DISCARDs, including
++		retries. Page reporting has its own counters in report_stats.
+diff --git a/mm/pv_balloon.c b/mm/pv_balloon.c
+--- a/mm/pv_balloon.c
++++ b/mm/pv_balloon.c
+@@ -28,8 +28,8 @@
+ #include "pv_balloon.h"
+ 
+ #define BATCH_PAGES	1024
+-#define BUDGET_BATCH_PAGES	(SZ_256M >> PAGE_SHIFT)
+-#define BUDGET_ORDER		get_order(SZ_2M)
++#define LARGE_BATCH_PAGES	(SZ_256M >> PAGE_SHIFT)
++#define LARGE_ORDER		get_order(SZ_2M)
+ #define SYNC_NODES	8
+ #define BUDGET_CHECK_MS	10
+ #define BUDGET_RETRY_MS	20
+@@ -45,13 +45,16 @@
+ 	unsigned long retry_at, pressure_until;
+ 	bool backoff, singles, host;
+ 	unsigned int generation;
+-	struct kobj_attribute mode_attr, target_attr;
+-	char mode_name[24], target_name[24];
++	u64 inflate_calls, inflate_pages, inflate_2m_chunks;
++	u64 deflate_calls, deflate_pages;
++	u64 discard_requests, discard_bytes;
++	struct kobj_attribute mode_attr, target_attr, stats_attr;
++	char mode_name[24], target_name[24], stats_name[24];
+ };
+ 
+ static struct balloon_node nodes[MAX_NUMNODES];
+ /* A rejected coalesced range may need retrying as individual 4 KiB entries. */
+-static struct pvcp_entry ranges[BUDGET_BATCH_PAGES];
++static struct pvcp_entry ranges[LARGE_BATCH_PAGES];
+ static struct workqueue_struct *balloon_wq;
+ static DEFINE_MUTEX(balloon_lock);
+ /* Reclaim takes only pages_lock. Never wait for I/O, hotplug, or direct
+@@ -138,6 +141,11 @@
+ 	return free - min(free, floor);
+ }
+ 
++static bool large_batch(struct balloon_node *bn)
++{
++	return bn == &nodes[1] || (bn == &nodes[0] && budget);
++}
++
+ void pv_balloon_promotion_nospace(int from, int to, unsigned long pages)
+ {
+ 	/* The fault path may hold a PTL. Count observed allocation/watermark
+@@ -155,9 +163,8 @@
+ 	gfp_t gfp = (GFP_HIGHUSER_MOVABLE & ~__GFP_DIRECT_RECLAIM) |
+ 		    __GFP_THISNODE | __GFP_NOWARN | __GFP_NOMEMALLOC;
+ 	int nid = bn - nodes;
+-	bool large = nid == 0 && budget;
+-	bool try_large = large;
+-	unsigned long limit, nr = 0;
++	bool try_large = large_batch(bn);
++	unsigned long limit, nr = 0, chunks = 0;
+ 	int ret = -EAGAIN;
+ 
+ 	/*
+@@ -177,13 +184,15 @@
+ 			struct page *page = NULL;
+ 			unsigned int order = 0;
+ 
+-			if (try_large && limit - nr >= (1UL << BUDGET_ORDER)) {
+-				page = alloc_pages_node(0, (gfp & ~__GFP_RECLAIM) |
+-						       __GFP_NORETRY, BUDGET_ORDER);
+-				if (page)
+-					order = BUDGET_ORDER;
+-				else
++			if (try_large && limit - nr >= (1UL << LARGE_ORDER)) {
++				page = alloc_pages_node(nid, (gfp & ~__GFP_RECLAIM) |
++						       __GFP_NORETRY, LARGE_ORDER);
++				if (page) {
++					order = LARGE_ORDER;
++					chunks++;
++				} else {
+ 					try_large = false;
++				}
+ 			}
+ 			if (!page)
+ 				page = alloc_pages_node(nid, gfp, 0);
+@@ -192,14 +201,17 @@
+ 			set_page_private(page, order);
+ 			list_add_tail(&page->lru, &bn->pending_list);
+ 			nr += 1UL << order;
+-			if (large) {
+-				budget_stats.inflate_2m_chunks += !!order;
+-				budget_stats.inflate_4k_pages += !order;
+-			}
+ 		}
+ 		stats.watermark_stops += nr == limit && limit < want;
+ 	}
+ 	WRITE_ONCE(bn->pending, bn->pending + nr);
++	bn->inflate_calls++;
++	bn->inflate_pages += nr;
++	bn->inflate_2m_chunks += chunks;
++	if (!nid && budget) {
++		budget_stats.inflate_2m_chunks += chunks;
++		budget_stats.inflate_4k_pages += nr - (chunks << LARGE_ORDER);
++	}
+ 	stats.inflate_calls++;
+ 	stats.inflate_pages += nr;
+ 	stats.inflate_failures += nr != want;
+@@ -210,7 +222,7 @@
+ 	return ret;
+ }
+ 
+-static unsigned long deflate(struct balloon_node *bn, unsigned long want)
++static unsigned long deflate(struct balloon_node *bn, unsigned long want, bool pressure)
+ {
+ 	unsigned long nr = min(want, bn->returned);
+ 	unsigned long freed = 0;
+@@ -232,6 +244,7 @@
+ 			batch += 1UL << order;
+ 		}
+ 		WRITE_ONCE(bn->returned, bn->returned - batch);
++		bn->deflate_calls++;
+ 		stats.deflate_calls++;
+ 		stats.deflate_pages += batch;
+ 		stats.deflate_ns += ktime_get_ns() - start;
+@@ -239,14 +252,9 @@
+ 		if (freed < nr)
+ 			cond_resched();
+ 	}
+-	return freed;
+-}
+-
+-static unsigned long pressure_deflate(struct balloon_node *bn, unsigned long want)
+-{
+-	unsigned long freed = deflate(bn, want);
+-
+-	if (freed) {
++	bn->deflate_pages += freed;
++	/* Keep the CXL headroom across the host/guest switches at boundaries. */
++	if (freed && (pressure || bn == &nodes[1])) {
+ 		unsigned long hold = msecs_to_jiffies(READ_ONCE(pressure_hold_ms));
+ 
+ 		WRITE_ONCE(bn->pressure_until, jiffies + hold);
+@@ -269,7 +277,7 @@
+ 		mutex_unlock(&pages_lock);
+ 		return SHRINK_STOP;
+ 	}
+-	freed = pressure_deflate(&nodes[sc->nid], sc->nr_to_scan);
++	freed = deflate(&nodes[sc->nid], sc->nr_to_scan, true);
+ 	stats.shrinker_deflate_pages += freed;
+ 	mutex_unlock(&pages_lock);
+ 	if (freed) {
+@@ -286,7 +294,7 @@
+ 
+ 	mutex_lock(&pages_lock);
+ 	for_each_node(nid)
+-		freed += pressure_deflate(&nodes[nid], ULONG_MAX);
++		freed += deflate(&nodes[nid], ULONG_MAX, true);
+ 	stats.oom_deflate_pages += freed;
+ 	mutex_unlock(&pages_lock);
+ 	if (freed) {
+@@ -310,8 +318,7 @@
+ {
+ 	unsigned int n = 0;
+ 	struct page *page;
+-	bool large = bn == &nodes[0] && budget;
+-	u64 max_range = large ? SZ_256M : SZ_2M;
++	u64 max_range = large_batch(bn) ? SZ_256M : SZ_2M;
+ 	u64 bytes = (u64)bn->pending << PAGE_SHIFT;
+ 	u64 host_ns;
+ 	int rc;
+@@ -338,7 +345,9 @@
+ 				};
+ 		}
+ 	}
+-	budget_stats.discard_requests += large;
++	budget_stats.discard_requests += bn == &nodes[0] && budget;
++	bn->discard_requests++;
++	bn->discard_bytes += bytes;
+ 	stats.discard_requests++;
+ 	stats.discard_bytes += bytes;
+ 	mutex_unlock(&balloon_lock);
+@@ -466,7 +475,7 @@
+ 	bool failed = false;
+ 
+ 	if (!bn->pending && held < want) {
+-		unsigned long batch = bn == &nodes[0] && budget ? BUDGET_BATCH_PAGES : BATCH_PAGES;
++		unsigned long batch = large_batch(bn) ? LARGE_BATCH_PAGES : BATCH_PAGES;
+ 		unsigned long nr = min(want - held, batch);
+ 		int allocated = inflate(bn, nr);
+ 
+@@ -555,7 +564,7 @@
+ 		held = held_pages(bn);
+ 		want = balloon_target(bn);
+ 		if (held > want) {
+-			unsigned long freed = deflate(bn, min(held - want, BATCH_PAGES));
++			unsigned long freed = deflate(bn, min(held - want, BATCH_PAGES), false);
+ 
+ 			if (!nid && budget && enabled)
+ 				stats.budget_grant_pages += freed;
+@@ -621,7 +630,7 @@
+ 	mutex_lock(&pages_lock);
+ 	free = free_above_high(1);
+ 	need = movable - min(movable, free);
+-	released = deflate(&nodes[1], need);
++	released = deflate(&nodes[1], need, false);
+ 	mutex_unlock(&pages_lock);
+ 	if (released)
+ 		drain_node(1);
+@@ -869,6 +878,23 @@
+ 	return count;
+ }
+ 
++static ssize_t node_stats_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	struct balloon_node *bn = container_of(attr, struct balloon_node, stats_attr);
++	ssize_t len;
++
++	mutex_lock(&balloon_lock);
++	mutex_lock(&pages_lock);
++	len = sysfs_emit(buf,
++			 "inflate_calls=%llu inflate_pages=%llu inflate_2m_chunks=%llu deflate_calls=%llu deflate_pages=%llu discard_requests=%llu discard_bytes=%llu\n",
++			 bn->inflate_calls, bn->inflate_pages, bn->inflate_2m_chunks,
++			 bn->deflate_calls, bn->deflate_pages,
++			 bn->discard_requests, bn->discard_bytes);
++	mutex_unlock(&pages_lock);
++	mutex_unlock(&balloon_lock);
++	return len;
++}
++
+ static ssize_t budget_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+ {
+ 	return sysfs_emit(buf, "%u\n", READ_ONCE(budget));
+@@ -1157,15 +1183,21 @@
+ 		bn->pressure_until = jiffies;
+ 		snprintf(bn->mode_name, sizeof(bn->mode_name), "mode_node%d", nid);
+ 		snprintf(bn->target_name, sizeof(bn->target_name), "target_node%d", nid);
++		snprintf(bn->stats_name, sizeof(bn->stats_name), "stats_node%d", nid);
+ 		bn->mode_attr = (struct kobj_attribute)__ATTR_RW(mode);
+ 		bn->target_attr = (struct kobj_attribute)__ATTR_RW(target);
++		bn->stats_attr = (struct kobj_attribute)__ATTR_RO(node_stats);
+ 		bn->mode_attr.attr.name = bn->mode_name;
+ 		bn->target_attr.attr.name = bn->target_name;
++		bn->stats_attr.attr.name = bn->stats_name;
+ 		sysfs_attr_init(&bn->mode_attr.attr);
+ 		sysfs_attr_init(&bn->target_attr.attr);
++		sysfs_attr_init(&bn->stats_attr.attr);
+ 		rc = sysfs_create_file(kobj, &bn->mode_attr.attr);
+ 		if (!rc)
+ 			rc = sysfs_create_file(kobj, &bn->target_attr.attr);
++		if (!rc)
++			rc = sysfs_create_file(kobj, &bn->stats_attr.attr);
+ 		if (rc)
+ 			goto fail;
+ 	}

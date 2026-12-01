@@ -1,0 +1,536 @@
+Subject: [PATCH 17] mm: make PV budget returns asynchronous
+
+Queue a single return on the ordered balloon worker, so return_now can
+complete independently of the host reply and acknowledged discards.
+Keep caller time in the existing stats and report background completion
+time in budget_stats.
+
+Prefer order-9 allocations on node 0 in budget mode and combine
+contiguous ranges in DISCARD requests of up to 256 MiB. Fall back to
+order 0 when an order-9 allocation fails or the target needs a short
+tail. Keep each allocation's order for deflation.
+
+Check node-0 free memory locally every 10 ms. Send SYNC for a pending
+return, low free memory or the one-second heartbeat. After a grant,
+suppress low-free SYNC until deflation finishes or 50 ms pass.
+
+---
+--- a/mm/pv_balloon.c
++++ b/mm/pv_balloon.c
+@@ -14,10 +14,10 @@
+ #include <linux/shrinker.h>
+ #include <linux/sizes.h>
+ #include <linux/slab.h>
++#include <linux/spinlock.h>
+ #include <linux/swap.h>
+ #include <linux/sysfs.h>
+ #include <linux/vmstat.h>
+-#include <linux/wait.h>
+ #include <linux/workqueue.h>
+ #ifdef CONFIG_PAGE_REPORTING
+ #include <linux/delay.h>
+@@ -28,9 +28,13 @@
+ #include "pv_balloon.h"
+ 
+ #define BATCH_PAGES	1024
++#define BUDGET_BATCH_PAGES	(SZ_256M >> PAGE_SHIFT)
++#define BUDGET_ORDER		get_order(SZ_2M)
+ #define SYNC_NODES	8
+-#define BUDGET_SYNC_MS	20
+-#define RETURN_TIMEOUT_MS	2000
++#define BUDGET_CHECK_MS	10
++#define BUDGET_RETRY_MS	20
++#define BUDGET_HEARTBEAT_MS	1000
++#define BUDGET_GRANT_MS	50
+ #define GLOBAL_FIELDS	21
+ #define BUDGET_FIELDS	5
+ #define NODE_FIELDS	5
+@@ -46,7 +50,8 @@
+ };
+ 
+ static struct balloon_node nodes[MAX_NUMNODES];
+-static struct pvcp_entry ranges[BATCH_PAGES];
++/* A rejected coalesced range may need retrying as individual 4 KiB entries. */
++static struct pvcp_entry ranges[BUDGET_BATCH_PAGES];
+ static struct workqueue_struct *balloon_wq;
+ static DEFINE_MUTEX(balloon_lock);
+ /* Reclaim takes only pages_lock. Never wait for I/O, hotplug, or direct
+@@ -54,16 +59,16 @@
+  * deflation and protects the returned lists, counts and deflate stats.
+  */
+ static DEFINE_MUTEX(pages_lock);
++/* The sysfs submitter never waits on the worker's allocation or I/O. */
++static DEFINE_SPINLOCK(return_lock);
+ static bool enabled, demoting, budget, budget_target_valid;
+ static unsigned int sync_ms = 100;
++static unsigned int budget_low_mib = 32;
+ static unsigned int pressure_hold_ms = 1000;
+-static unsigned long next_sync;
++static unsigned long next_sync, next_budget_check, grant_until;
+ static long node0_after_demote_floor = -1;
+ static atomic64_t promotion_nospace;
+-static atomic64_t budget_return_ns;
+-static DECLARE_WAIT_QUEUE_HEAD(return_wait);
+-/* The ordered worker sends one flagged sync per request. */
+-static unsigned long return_requested, return_started, return_active, return_done;
++static u64 return_start_ns;
+ static unsigned long return_target;
+ static bool returning;
+ static struct {
+@@ -74,9 +79,14 @@
+ 	u64 sync_requests, sync_errors;
+ 	u64 demote_pre_deflate_pages, demote_post_inflate_pages;
+ 	u64 shrinker_deflate_pages, oom_deflate_pages, watermark_stops;
+-	u64 budget_return_calls, budget_return_pages, budget_grant_pages;
++	u64 budget_return_calls, budget_return_ns, budget_return_pages, budget_grant_pages;
+ 	u64 budget_shrinker_blocked;
+ } stats;
++static struct {
++	u64 syncs, low_syncs, heartbeat_syncs;
++	u64 return_requests, return_bg_ns;
++	u64 inflate_2m_chunks, inflate_4k_pages, discard_requests;
++} budget_stats;
+ 
+ static void balloon_workfn(struct work_struct *work);
+ static DECLARE_DELAYED_WORK(balloon_work, balloon_workfn);
+@@ -145,11 +155,13 @@
+ 	gfp_t gfp = (GFP_HIGHUSER_MOVABLE & ~__GFP_DIRECT_RECLAIM) |
+ 		    __GFP_THISNODE | __GFP_NOWARN | __GFP_NOMEMALLOC;
+ 	int nid = bn - nodes;
++	bool large = nid == 0 && budget;
++	bool try_large = large;
+ 	unsigned long limit, nr = 0;
+ 	int ret = -EAGAIN;
+ 
+ 	/*
+-	 * The allocator reference pins each order-0 GPA. __GFP_MOVABLE selects
++	 * The allocator reference pins each chunk. __GFP_MOVABLE selects
+ 	 * a migratetype, it does not set PageMovable or put the page on an LRU.
+ 	 * Neither compaction, hot-remove, demote_all nor kswapd may migrate it.
+ 	 * Offlining a block containing a held page can require draining it first.
+@@ -162,12 +174,28 @@
+ 	if (node_state(nid, N_MEMORY)) {
+ 		limit = min(want, inflate_room(nid));
+ 		while (nr < limit) {
+-			struct page *page = alloc_pages_node(nid, gfp, 0);
++			struct page *page = NULL;
++			unsigned int order = 0;
+ 
++			if (try_large && limit - nr >= (1UL << BUDGET_ORDER)) {
++				page = alloc_pages_node(0, (gfp & ~__GFP_RECLAIM) |
++						       __GFP_NORETRY, BUDGET_ORDER);
++				if (page)
++					order = BUDGET_ORDER;
++				else
++					try_large = false;
++			}
++			if (!page)
++				page = alloc_pages_node(nid, gfp, 0);
+ 			if (!page)
+ 				break;
++			set_page_private(page, order);
+ 			list_add_tail(&page->lru, &bn->pending_list);
+-			nr++;
++			nr += 1UL << order;
++			if (large) {
++				budget_stats.inflate_2m_chunks += !!order;
++				budget_stats.inflate_4k_pages += !order;
++			}
+ 		}
+ 		stats.watermark_stops += nr == limit && limit < want;
+ 	}
+@@ -189,15 +217,19 @@
+ 
+ 	lockdep_assert_held(&pages_lock);
+ 	while (freed < nr) {
+-		unsigned long batch = min(nr - freed, BATCH_PAGES);
++		unsigned long limit = min(nr - freed, BATCH_PAGES);
++		unsigned long batch = 0;
+ 		u64 start = ktime_get_ns();
+-		unsigned long i;
+ 
+-		for (i = 0; i < batch; i++) {
++		/* A partial last chunk releases the whole allocation. */
++		while (batch < limit) {
+ 			struct page *page = list_first_entry(&bn->returned_list, struct page, lru);
++			unsigned int order = page_private(page);
+ 
+ 			list_del(&page->lru);
+-			__free_page(page);
++			set_page_private(page, 0);
++			__free_pages(page, order);
++			batch += 1UL << order;
+ 		}
+ 		WRITE_ONCE(bn->returned, bn->returned - batch);
+ 		stats.deflate_calls++;
+@@ -278,6 +310,8 @@
+ {
+ 	unsigned int n = 0;
+ 	struct page *page;
++	bool large = bn == &nodes[0] && budget;
++	u64 max_range = large ? SZ_256M : SZ_2M;
+ 	u64 bytes = (u64)bn->pending << PAGE_SHIFT;
+ 	u64 host_ns;
+ 	int rc;
+@@ -288,17 +322,23 @@
+ 	list_sort(NULL, &bn->pending_list, compare_pfns);
+ 	list_for_each_entry(page, &bn->pending_list, lru) {
+ 		u64 gpa = PFN_PHYS(page_to_pfn(page));
++		u64 len = (u64)PAGE_SIZE << page_private(page);
+ 		struct pvcp_entry *prev = n ? &ranges[n - 1] : NULL;
+ 
+-		if (!bn->singles && prev && le64_to_cpu(prev->len) < SZ_2M &&
++		if (!bn->singles && prev && le64_to_cpu(prev->len) + len <= max_range &&
+ 		    le64_to_cpu(prev->src_gpa) + le64_to_cpu(prev->len) == gpa) {
+-			le64_add_cpu(&prev->len, PAGE_SIZE);
++			le64_add_cpu(&prev->len, len);
+ 		} else {
+-			ranges[n++] = (struct pvcp_entry) {
+-				.src_gpa = cpu_to_le64(gpa), .len = cpu_to_le64(PAGE_SIZE),
+-			};
++			u64 step = bn->singles ? PAGE_SIZE : len;
++			u64 end = gpa + len;
++
++			for (; gpa < end; gpa += step)
++				ranges[n++] = (struct pvcp_entry) {
++					.src_gpa = cpu_to_le64(gpa), .len = cpu_to_le64(step),
++				};
+ 		}
+ 	}
++	budget_stats.discard_requests += large;
+ 	stats.discard_requests++;
+ 	stats.discard_bytes += bytes;
+ 	mutex_unlock(&balloon_lock);
+@@ -345,9 +385,17 @@
+ 	return false;
+ }
+ 
+-static unsigned int sync_period(void)
++static bool budget_low_free(void)
+ {
+-	return READ_ONCE(budget) ? BUDGET_SYNC_MS : READ_ONCE(sync_ms);
++	bool low;
++
++	if (until(grant_until) && held_pages(&nodes[0]) > nodes[0].target)
++		return false;
++	get_online_mems();
++	low = node_state(0, N_MEMORY) &&
++	      free_above_high(0) < (u64)READ_ONCE(budget_low_mib) * (SZ_1M >> PAGE_SHIFT);
++	put_online_mems();
++	return low;
+ }
+ 
+ static bool sync_targets(u64 flags)
+@@ -360,8 +408,9 @@
+ 	u64 host_ns;
+ 	bool node0_valid = false;
+ 
+-	next_sync = jiffies + msecs_to_jiffies(sync_period());
++	next_sync = jiffies + msecs_to_jiffies(budget ? BUDGET_HEARTBEAT_MS : sync_ms);
+ 	stats.sync_requests++;
++	budget_stats.syncs += budget;
+ 	get_online_mems();
+ 	mutex_lock(&pages_lock);
+ 	for_each_node_state(nid, N_MEMORY) {
+@@ -389,6 +438,8 @@
+ 			    !(le64_to_cpu(entries[nid].dst_gpa) & BIT_ULL(0)))
+ 				continue;
+ 			bn->target = min_t(u64, value, ULONG_MAX);
++			if (!nid && budget && bn->target < bn->last_sync_target)
++				grant_until = jiffies + msecs_to_jiffies(BUDGET_GRANT_MS);
+ 			bn->last_sync_target = bn->target;
+ 			if (!nid) {
+ 				node0_valid = true;
+@@ -415,7 +466,8 @@
+ 	bool failed = false;
+ 
+ 	if (!bn->pending && held < want) {
+-		unsigned long nr = min(want - held, BATCH_PAGES);
++		unsigned long batch = bn == &nodes[0] && budget ? BUDGET_BATCH_PAGES : BATCH_PAGES;
++		unsigned long nr = min(want - held, batch);
+ 		int allocated = inflate(bn, nr);
+ 
+ 		/* Pressure has its own deadline, independent of retry backoff. */
+@@ -431,7 +483,7 @@
+ 	stats.inflate_ns += ktime_get_ns() - start;
+ 	bn->backoff = failed;
+ 	if (failed)
+-		bn->retry_at = jiffies + msecs_to_jiffies(sync_period());
++		bn->retry_at = jiffies + msecs_to_jiffies(budget ? BUDGET_RETRY_MS : sync_ms);
+ 	return !failed;
+ }
+ 
+@@ -452,21 +504,46 @@
+ 	return bn->target;
+ }
+ 
++static void finish_return(u64 start, bool complete)
++{
++	returning = false;
++	spin_lock(&return_lock);
++	if (return_start_ns == start) {
++		if (complete)
++			budget_stats.return_bg_ns += ktime_get_ns() - start;
++		return_start_ns = 0;
++	}
++	spin_unlock(&return_lock);
++}
++
+ static void balloon_workfn(struct work_struct *work)
+ {
+ 	unsigned long delay = MAX_JIFFY_OFFSET;
++	u64 start;
+ 	int nid;
+ 
+ 	mutex_lock(&balloon_lock);
+-	if (budget && return_started != return_requested) {
+-		return_started++;
++	spin_lock(&return_lock);
++	start = return_start_ns;
++	spin_unlock(&return_lock);
++	if (start && !returning) {
+ 		if (sync_targets(PVCP_SYNC_F_RETURN)) {
+ 			returning = true;
+-			return_active = return_started;
+ 			return_target = nodes[0].target;
++		} else {
++			finish_return(start, false);
++		}
++	} else if (host_mode()) {
++		if (!until(next_sync)) {
++			budget_stats.heartbeat_syncs += budget;
++			sync_targets(0);
++		} else if (budget && !until(next_budget_check)) {
++			next_budget_check = jiffies + msecs_to_jiffies(BUDGET_CHECK_MS);
++			if (budget_low_free()) {
++				budget_stats.low_syncs++;
++				sync_targets(0);
++			}
+ 		}
+-	} else if (host_mode() && !until(next_sync)) {
+-		sync_targets(0);
+ 	}
+ 	for_each_node(nid) {
+ 		struct balloon_node *bn = &nodes[nid];
+@@ -490,21 +567,19 @@
+ 		held = held_pages(bn);
+ 		/* Wait for the DISCARD ACK as well as the allocation. */
+ 		if (!nid && returning && !bn->pending &&
+-		    (held == want || (want > return_target && held >= return_target))) {
+-			returning = false;
+-			WRITE_ONCE(return_done, return_active);
+-			wake_up_all(&return_wait);
+-		}
++		    (held == want || (want > return_target && held >= return_target)))
++			finish_return(start, true);
+ 		if (held > want && held > bn->pending)
+ 			delay = 0;
+ 		if (bn->pending || held < want)
+ 			delay = min(delay, grow_delay(bn));
+ 		cond_resched();
+ 	}
+-	if (host_mode())
++	if (host_mode()) {
+ 		delay = min(delay, until(next_sync));
+-	if (budget && return_started != return_requested)
+-		delay = 0;
++		if (budget)
++			delay = min(delay, until(next_budget_check));
++	}
+ 	/* A concurrent setter may already have queued an immediate pass. */
+ 	if (delay != MAX_JIFFY_OFFSET)
+ 		queue_delayed_work(balloon_wq, &balloon_work, delay);
+@@ -608,7 +683,7 @@
+ 			demote_finish();
+ 	}
+ 	if (!b->begin) {
+-		if (host_mode())
++		if (!budget && host_mode())
+ 			sync_targets(0);
+ 		kick();
+ 	}
+@@ -659,8 +734,11 @@
+ 		for_each_node(nid)
+ 			nodes[nid].generation++;
+ 		budget_target_valid = returning = false;
++		spin_lock(&return_lock);
++		return_start_ns = 0;
+ 		smp_store_release(&enabled, value);
+-		next_sync = jiffies;
++		spin_unlock(&return_lock);
++		next_sync = next_budget_check = grant_until = jiffies;
+ 		kick();
+ 	}
+ 	mutex_unlock(&balloon_lock);
+@@ -669,7 +747,7 @@
+ 
+ static ssize_t sync_ms_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+ {
+-	return sysfs_emit(buf, "%u\n", sync_period());
++	return sysfs_emit(buf, "%u\n", READ_ONCE(sync_ms));
+ }
+ 
+ static ssize_t sync_ms_store(struct kobject *kobj, struct kobj_attribute *attr,
+@@ -681,8 +759,10 @@
+ 		return -EINVAL;
+ 	mutex_lock(&balloon_lock);
+ 	WRITE_ONCE(sync_ms, value);
+-	next_sync = jiffies;
+-	kick();
++	if (!budget) {
++		next_sync = jiffies;
++		kick();
++	}
+ 	mutex_unlock(&balloon_lock);
+ 	return count;
+ }
+@@ -747,7 +827,8 @@
+ 	WRITE_ONCE(bn->host, host);
+ 	if (bn != &nodes[0] || !budget)
+ 		bn->generation++;
+-	next_sync = jiffies;
++	if (!budget)
++		next_sync = jiffies;
+ 	kick();
+ 	mutex_unlock(&balloon_lock);
+ 	return count;
+@@ -803,44 +884,79 @@
+ 	mutex_lock(&balloon_lock);
+ 	if (budget != value) {
+ 		mutex_lock(&pages_lock);
++		spin_lock(&return_lock);
+ 		WRITE_ONCE(budget, value);
++		return_start_ns = 0;
++		spin_unlock(&return_lock);
+ 		mutex_unlock(&pages_lock);
+ 		nodes[0].generation++;
+ 		budget_target_valid = returning = false;
+-		return_started = return_requested;
+-		next_sync = jiffies;
++		next_sync = next_budget_check = grant_until = jiffies;
+ 		kick();
+ 	}
+ 	mutex_unlock(&balloon_lock);
+ 	return count;
+ }
+ 
++static ssize_t budget_low_mib_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%u\n", READ_ONCE(budget_low_mib));
++}
++
++static ssize_t budget_low_mib_store(struct kobject *kobj, struct kobj_attribute *attr,
++				    const char *buf, size_t count)
++{
++	unsigned int value;
++
++	if (kstrtouint(buf, 0, &value))
++		return -EINVAL;
++	WRITE_ONCE(budget_low_mib, value);
++	return count;
++}
++
+ static ssize_t return_now_store(struct kobject *kobj, struct kobj_attribute *attr,
+ 				const char *buf, size_t count)
+ {
+-	ktime_t start = ktime_get(), remaining;
+-	unsigned long request;
++	u64 start = ktime_get_ns();
+ 
+ 	if (!sysfs_streq(buf, "1"))
+ 		return -EINVAL;
+-	mutex_lock(&balloon_lock);
++	spin_lock(&return_lock);
+ 	if (!budget) {
+-		mutex_unlock(&balloon_lock);
++		spin_unlock(&return_lock);
+ 		return -EINVAL;
+ 	}
+ 	stats.budget_return_calls++;
+-	request = ++return_requested;
+-	kick();
+-	mutex_unlock(&balloon_lock);
+-
+-	remaining = ktime_sub(ktime_add_ms(start, RETURN_TIMEOUT_MS), ktime_get());
+-	if (remaining > 0)
+-		wait_event_hrtimeout(return_wait, time_after_eq(READ_ONCE(return_done), request),
+-				     remaining);
+-	atomic64_add(ktime_to_ns(ktime_sub(ktime_get(), start)), &budget_return_ns);
++	if (!return_start_ns) {
++		return_start_ns = start;
++		budget_stats.return_requests++;
++		kick();
++	}
++	/* Preserve the legacy field as time spent by the sysfs caller. */
++	stats.budget_return_ns += ktime_get_ns() - start;
++	spin_unlock(&return_lock);
+ 	return count;
+ }
+ 
++static ssize_t budget_stats_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	typeof(budget_stats) snapshot;
++
++	mutex_lock(&balloon_lock);
++	spin_lock(&return_lock);
++	snapshot = budget_stats;
++	spin_unlock(&return_lock);
++	mutex_unlock(&balloon_lock);
++	return sysfs_emit(buf, "budget_syncs=%llu budget_low_syncs=%llu "
++			  "budget_heartbeat_syncs=%llu budget_return_requests=%llu "
++			  "budget_return_bg_ns=%llu budget_inflate_2m_chunks=%llu "
++			  "budget_inflate_4k_pages=%llu budget_discard_requests=%llu\n",
++			  snapshot.syncs, snapshot.low_syncs, snapshot.heartbeat_syncs,
++			  snapshot.return_requests, snapshot.return_bg_ns,
++			  snapshot.inflate_2m_chunks, snapshot.inflate_4k_pages,
++			  snapshot.discard_requests);
++}
++
+ /* Fixed-width text keeps offsets stable across reads in the same mode.
+  * A two-tier guest gets a single coherent snapshot.
+  */
+@@ -850,6 +966,7 @@
+ 	struct seq_buf s;
+ 	char *data;
+ 	ssize_t len;
++	u64 return_calls, return_ns;
+ 	int nid, i;
+ 
+ 	data = kvmalloc(attr->size + 1, GFP_KERNEL);
+@@ -858,6 +975,10 @@
+ 	seq_buf_init(&s, data, attr->size + 1);
+ 	mutex_lock(&balloon_lock);
+ 	mutex_lock(&pages_lock);
++	spin_lock(&return_lock);
++	return_calls = stats.budget_return_calls;
++	return_ns = stats.budget_return_ns;
++	spin_unlock(&return_lock);
+ 	{
+ 		u64 fields[] = {
+ 			stats.inflate_calls, stats.inflate_pages, stats.inflate_ns,
+@@ -870,8 +991,8 @@
+ 			atomic64_read(&promotion_nospace),
+ 			stats.shrinker_deflate_pages, stats.oom_deflate_pages,
+ 			stats.watermark_stops,
+-			stats.budget_return_calls, stats.budget_return_pages,
+-			atomic64_read(&budget_return_ns), stats.budget_grant_pages,
++			return_calls, stats.budget_return_pages,
++			return_ns, stats.budget_grant_pages,
+ 			stats.budget_shrinker_blocked,
+ 		};
+ 
+@@ -998,11 +1119,13 @@
+ static struct kobj_attribute pressure_hold_ms_attr = __ATTR_RW(pressure_hold_ms);
+ static struct kobj_attribute floor_attr = __ATTR_RW(node0_after_demote_floor);
+ static struct kobj_attribute budget_attr = __ATTR_RW(budget);
++static struct kobj_attribute budget_low_mib_attr = __ATTR_RW(budget_low_mib);
++static struct kobj_attribute budget_stats_attr = __ATTR_RO(budget_stats);
+ static struct kobj_attribute return_now_attr = __ATTR_WO(return_now);
+ static struct bin_attribute stats_attr = __BIN_ATTR_RO(stats, 0);
+ static struct attribute *balloon_attrs[] = {
+ 	&enabled_attr.attr, &sync_ms_attr.attr, &pressure_hold_ms_attr.attr, &floor_attr.attr,
+-	&budget_attr.attr, &return_now_attr.attr,
++	&budget_attr.attr, &budget_low_mib_attr.attr, &budget_stats_attr.attr, &return_now_attr.attr,
+ 	REPORT_ATTRS NULL,
+ };
+ static struct bin_attribute *balloon_bin_attrs[] = { &stats_attr, NULL };
