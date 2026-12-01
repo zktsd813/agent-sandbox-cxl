@@ -6,7 +6,7 @@ Definitions (all times in seconds from the steady start):
   queue wait        = session start - release time (waiting for memory)
   session time      = session end - release time
   command ratio     = run's command exec time / first run's exec time, same session and command index
-                      (coding sessions only, their ids are unique)
+                      (coding sessions only, their ids are unique; mix traces split human / auto)
   vCPU wait         = run-queue wait of vCPU threads (core-s); 'over 32' = seconds a host's demand exceeded 32 cores
 """
 import json, statistics as st, sys, collections
@@ -37,7 +37,7 @@ def load(run):
                 sess[rid]['end'] = e['end_s']
     cmds = {}
     for e in ev:
-        if e['event'] == 'command' and str(e.get('session_id', '')).startswith('long-coding'):
+        if e['event'] == 'command' and str(e.get('session_id', '')).startswith(('long-coding', 'mix-human', 'mix-auto')):
             cmds[(e['session_id'], e['index'])] = e
     res = [e for e in ev if e['event'] == 'resource' and e['s'] >= t0]
     hosts = {}
@@ -79,6 +79,12 @@ if len(runs) > 1:
         if pairs:
             print(f"| {name} | {len(pairs)} | {st.median(b/a for a, b in pairs if a > 0):.3f} / {sum(b for _, b in pairs)/sum(a for a, _ in pairs):.3f} | "
                   f"{sum(b for _, b in heavy)/max(1e-9, sum(a for a, _ in heavy)):.3f} |")
+        for cls in ('mix-human', 'mix-auto'):
+            sub = [(base['cmds'][k]['exec_s'], r['cmds'][k]['exec_s']) for k in base['cmds'].keys() & r['cmds'].keys() if k[0].startswith(cls)]
+            hv = [(a, b) for a, b in sub if a >= 1]
+            if sub:
+                print(f"| {name} {cls[4:]} | {len(sub)} | {st.median(b/a for a, b in sub if a > 0):.3f} / {sum(b for _, b in sub)/sum(a for a, _ in sub):.3f} | "
+                      f"{sum(b for _, b in hv)/max(1e-9, sum(a for a, _ in hv)):.3f} |")
 print()
 for name, r in runs:
     h = r['hand']; diverged = sum(1 for e in r['ev'] if e['event'] == 'diverged')

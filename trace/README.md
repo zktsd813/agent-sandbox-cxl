@@ -43,7 +43,7 @@
 
 명령은 세션마다 하나의 묶음 파일(shell blob)에 담고, 각 행은 그 파일 안의 위치로 명령을 가리킨다.
 
-## 5. trace 두 벌
+## 5. trace
 
 ### 5.1 11-30 trace (`wt48/long`): 너무 가벼웠다
 
@@ -56,7 +56,7 @@
 | coding VM 시간 중 사용자 쉼 | 76% (Azure 실측 82%) |
 | 슬롯 | 373개(coding 300, RL 64, Terminal-Bench 9). 슬롯은 동시 실행 상한일 뿐이고, 실제 동시 수는 메모리 수용이 정한다 |
 | CXL | 64 GiB 공유 영역(dcdctl tag 2ff17dc1…) = guest 데이터 52 GiB + VM별 EPT·상태표 6 lane(12 GiB) |
-| 반복 | coding 명령은 저장소 안에서 평균 약 5번 반복된다(서로 다른 trace 129개). RL group은 15개를 돌려 쓴다 |
+| 반복 | coding 명령은 저장소 안에서 평균 5.7번 반복된다(서로 다른 trace 129개). RL group은 15개를 돌려 쓴다 |
 
 명목상 수치는 모든 세션이 도착하자마자 시작하고, 명령마다 녹화 대기 + 3초가 걸린다고 본 값이다(`nominal.py`).
 
@@ -74,6 +74,30 @@
 | CXL | 64 GiB = guest 데이터 48 GiB + VM별 EPT·상태표 8 lane(16 GiB) |
 | 수용 예비 | host당 16 GiB |
 | 반복 | coding 명령은 서로 다른 7,279개가 평균 10.2번 반복된다. RL group은 13개를 돌려 쓴다 |
+
+### 5.3 12-01 섞은 trace (`mix_trace.py`, `wt48/mix2`·bud04 `metal-mix1`)
+
+12-01 trace는 사람이 붙은 세션뿐이라 CPU가 놀았고, hand-off가 할 일이 없었다. 그래서 세션을 작업 종류가 아니라 "VM 시간 중 명령을 실행하는 비율"로 나눠 섞었다. 목표는 DRAM 전용이 약 2시간 걸리는 정해진 일감이다.
+
+| 세션 종류 | 만드는 법 | 실측 특성 | 맡는 단계 |
+|---|---|---|---|
+| 사람이 붙은 세션 (human) | Azure 세션 뼈대 + SWE 명령, 30분에서 자름 [가정] | 명령 실행 3%, VM당 0.02~0.07코어 | 메모리가 VM 수를 막는다, CXL이 늘린다 |
+| 사람 없는 세션 (auto) | 한 저장소의 SWE trajectory 1~6개를 녹화된 LLM 대기로 이어 붙임 | 명령 실행 11~20%, vCPU 8이면 VM당 0.41코어 | hand-off가 CPU 불균형을 받는다 |
+| RL group | 형제 8대를 10분마다 함께 시작 [가정: 학습과 서비스가 같은 cluster] | 형제가 한 host에 모인다, 옮기지 않는다 | pool이 메모리 불균형을 받는다 |
+| Terminal-Bench | 네트워크 설치 없는 Terminus-2 trajectory | 빌드가 무거운 fix-ocaml-gc 포함 | CPU burst |
+
+| 항목 | 2-host (`wt48/mix2`) | 1-host (bud04 `metal-mix1`) |
+|---|---|---|
+| 생성 | `mix_trace.py ... --shares human=0.5,auto=0.32,rl=0.15,terminal=0.03 --load 1.6 --arrive-minutes 58 --seed 12 --hosts 2` | 같음, `--hosts 1` |
+| 세션 | human 1,228, auto 434, RL 30 group, TB 116 | human 598, auto 216, RL 12 group, TB 67 |
+| 도착 | 58분 동안 Poisson. 메모리 수요 = DRAM 전용 용량의 1.6배 [가정] | 같음 |
+| 끝나는 시간 [계산, 경합 없음] | DRAM 전용 120분, pool(용량 1.2배 가정) 104분 | 119분, 106분 |
+| 슬롯 | 410 (lane 7개, CXL 데이터 50 GiB) | 214 |
+| 반복 | 서로 다른 trace 151개에서 명령 129,299행 | 65,618행 |
+
+- 용량: DRAM 전용 실행이 막힌 순간 VM DRAM 합은 host당 약 90 GiB였다(12-01 long2, 11-30 wide150 [실측]). 비율과 도착률은 이 값과 종류별 VM당 DRAM [실측]으로 정했다.
+- 섞는 비율(사람 50 : 사람 없음 32 : RL 15 : TB 3, 동시 VM 기준)은 가정이다. 사람 없는 세션 비중은 pool 실행의 host당 바쁜 코어가 11-30 wide150 실행(평균 11~15코어, 32코어 넘는 시간 14~22%, 반대 host가 받을 수 있는 초과분 37% [실측])과 비슷해지도록 골랐다.
+- 1-host 판은 bud04 한 대에서 CXL 없이(`--one-host --memory dram`) DRAM 전용 시간을 확인하는 용도다.
 
 ## 6. 실행
 
@@ -102,6 +126,7 @@
 | `handoff_gain.py` | 실측 1초 기록으로 hand-off가 없앨 수 있는 vCPU 대기의 상한 [계산] |
 | `ghcp_stats.py`, `ghcp_sessions.py` | Azure trace의 도구별 시간과 세션 모양 |
 | `wide_mix.py` | 고정 대수 실행용 manifest(2026-11-30 1~4차) |
+| `mix_trace.py` | 섞은 정해진 일감 manifest와 크기 계산(5.3) |
 
 ## 8. 한계
 
