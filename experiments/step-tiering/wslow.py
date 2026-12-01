@@ -8,6 +8,7 @@ and the labelled run with the same return code (key: VM slot, session, trace, in
                       (= per-VM slowdowns averaged with each VM's DRAM-only time as the weight)
   mean slowdown     = plain mean of the per-VM slowdowns (every VM slot counts the same)
   coverage          = matched DRAM-only time / all DRAM-only command time
+  with start delay  = (matched command time + boundary late starts) / DRAM-only time
 Also prints host DRAM held (time mean over the steady window, from measured.py) and per-kind weighted slowdown.
 """
 import sys
@@ -58,9 +59,10 @@ def main():
             by_kind[kind.get(vm, '?')][1] += b
         mem, peak = memory(ev)
         fails = [e for e in ev if e['event'] in ('vm_failed', 'failed')]
+        late = sum(e.get('late_start_s') or 0 for e in ev if e['event'] == 'boundary')
         rows.append((label, p, num / den if den else float('nan'), sum(vms) / len(vms) if vms else float('nan'),
                      den / total_dram if total_dram else float('nan'), len(per_vm), mem['total'], peak,
-                     {k: a / b for k, (a, b) in by_kind.items() if b}, len(fails)))
+                     {k: a / b for k, (a, b) in by_kind.items() if b}, len(fails), (num + late) / den if den else float('nan'), late))
     print('runs:')
     print(f'  {"DRAM":10} {dpath}  host DRAM time mean {dmem["total"]:.2f} GiB')
     for r in rows:
@@ -68,6 +70,9 @@ def main():
     print('\n## weighted slowdown (sum of command time / DRAM-only), all VMs')
     for r in rows:
         print(f'  {r[0]:10} {r[2]:6.3f}   coverage {r[4]:5.2f}  VMs {r[5]}  failures {r[9]}')
+    print('\n## weighted slowdown including next-command start delay (boundary work not finished when the command was due)')
+    for r in rows:
+        print(f'  {r[0]:10} {r[10]:6.3f}   start delay {r[11]:7.1f} s')
     print('\n## mean of per-VM slowdowns (every VM slot equal)')
     for r in rows:
         print(f'  {r[0]:10} {r[3]:6.3f}')
