@@ -33,7 +33,7 @@ class Steady(unittest.TestCase):
                        session_pool='coding', cwd='/', argv=['sh', '-c'])
         commands = [dict(vm=0, index=i, gap_s=gap, command='true', heavy=False)
                     for i, gap in enumerate((0, .001, .06))]
-        args = SimpleNamespace(memory='dram', sessions='steady', duration=.5, profiles=[profile],
+        args = SimpleNamespace(memory='dram', sessions='steady', queue=False, duration=.5, profiles=[profile],
                                boot_jobs=1, commands=commands, steady=dict(extra=dict(coding=[])),
                                mixed=False, tiering='kernel', boundary='snapshot-cache', snapshot=True,
                                swe=True, heavy_cpu_s=5, policy='static', command_timeout=1, allow_diverged=False)
