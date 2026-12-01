@@ -1913,8 +1913,11 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
 
     def suspend_once(vm, cause, due):
         with snap_lock:
-            if vm in suspended_late or vm in suspending:
+            # Claim the VM only while it is still idle. execute() pops idle[vm] before it waits for
+            # `suspending`, so a suspend picked earlier cannot close a VM whose next command started.
+            if vm not in idle or vm in suspended_late or vm in suspending:
                 return
+            idle.pop(vm)
             suspending.add(vm)
         try:
             suspended_late[vm] = snapshot_boundary(vm, 'suspend', cause, due)
