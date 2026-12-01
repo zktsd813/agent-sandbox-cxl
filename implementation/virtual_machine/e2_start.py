@@ -202,6 +202,26 @@ def snapshot_residency(root):
     return cached, mapped
 
 
+def snapshot_unclean(root):
+    """Dirty + writeback bytes of the image (cachestat). Substrate never fadvises such files."""
+    total = 0
+    whole = _CachestatRange(0, 0)
+    for name in SNAPSHOT_FILES:
+        try:
+            fd = os.open(root/name, os.O_RDONLY)
+        except FileNotFoundError:
+            continue
+        try:
+            stat = _Cachestat()
+            if _SYSCALL(CACHESTAT, fd, ctypes.byref(whole), ctypes.byref(stat), 0):
+                error = ctypes.get_errno()
+                raise OSError(error, os.strerror(error), str(root/name))
+            total += (stat.dirty + stat.writeback) * PAGE
+        finally:
+            os.close(fd)
+    return total
+
+
 SYNC_FILE_RANGE = ctypes.CDLL(None, use_errno=True).sync_file_range
 SYNC_FILE_RANGE.argtypes = [ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_uint]
 
@@ -238,6 +258,8 @@ def evict_snapshot_async(root):
             try:
                 if pinned() != pin:  # a newer suspend rewrote the image
                     return
+                if snapshot_unclean(root):  # Substrate EvictFiles: retry once writeback has cleaned it
+                    continue
                 drop_snapshot_cache(root, sync=False)
                 if not snapshot_residency(root)[0]:
                     return

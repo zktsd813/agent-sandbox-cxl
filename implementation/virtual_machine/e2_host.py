@@ -27,7 +27,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from metal import api, exact
 from e2_cpus import host_node
 from e2_start import (SNAPSHOT_FILES, Starts, add_options, boot_args, drop_snapshot_cache, evict_snapshot_async,
-                      fill_snapshot, phase, snapshot_residency, start_snapshot_writeback)
+                      fill_snapshot, phase, snapshot_residency, snapshot_unclean, start_snapshot_writeback)
 
 CLOCK_GETCPUCLOCKID = ctypes.CDLL(None).clock_getcpuclockid
 
@@ -789,8 +789,10 @@ class SnapshotRoom:
             if charged + need <= self.cap:
                 break
             path = self.path(other)
-            if cached.get(path):
-                drop_snapshot_cache(path, sync=False)  # clean pages only; dirty ones stay charged until writeback
+            # Substrate EvictFiles: skip images with dirty or writeback pages, so fadvise
+            # never starts synchronous writeback on a busy disk; they stay charged until clean.
+            if cached.get(path) and not snapshot_unclean(path):
+                drop_snapshot_cache(path, sync=False)
                 charged -= cached[path] - snapshot_residency(path)[0]
         return charged + need <= self.cap
 
