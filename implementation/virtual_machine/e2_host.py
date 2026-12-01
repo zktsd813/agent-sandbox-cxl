@@ -5,6 +5,7 @@ import ctypes
 import errno
 import fcntl
 import json
+import math
 import mmap
 import os
 from pathlib import Path
@@ -1480,13 +1481,16 @@ class Host:
                         self.pool_guard.notify()
                 elif op == 'pool_activate':
                     w.idle_since = None
+                    w.activated_at = time.monotonic()
                     if w.on_disk:
                         waited = time.monotonic_ns()-begin
                         result = self.disk_restore(key, w, args.get('command_timeout', 300))
                         result['worker_wait_ns'] = waited
                         result['wall_ns'] = time.monotonic_ns()-begin
                         return result
-                elif not w.on_disk and w.serving:
+                elif not w.on_disk and w.serving and getattr(w, 'activated_at', 0) < args.get('decided', math.inf):
+                    # A timer suspend decided before the next command's pool_activate but reaching
+                    # the lock after it would close a VM that is about to run.
                     return self.disk_suspend(key, w)
             return
         w = self.workers[key]

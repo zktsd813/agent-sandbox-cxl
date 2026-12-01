@@ -2006,14 +2006,20 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
             if cause != 'command-end':
                 if not math.isfinite(when) or (due is None and not tail) or (due is not None and due <= when):
                     break
-                if not wait(start+when) or (due is not None and time.monotonic()-start >= due):
+                if not wait(start+when):
                     break
+                decided = time.monotonic()
+                if due is not None and decided-start >= due:
+                    break
+            else:
+                decided = time.monotonic()
             if expired():
                 break
             host = owner[vm]
             issued = time.monotonic()-start
             if action == 'disk-suspend':
-                stats = call(host, vm, 'pool_suspend')
+                # The host skips the suspend if the next command activated the VM after `decided`.
+                stats = call(host, vm, 'pool_suspend', decided=decided)
                 if stats:
                     record('boundary', vm=vm, host=host, generation=a.profiles[vm].get('generation', 0),
                            policy=boundary, cause=cause, action=action, started_s=issued, issued_s=issued,
