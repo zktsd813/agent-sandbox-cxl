@@ -1202,6 +1202,7 @@ def fc_trace(rows, vms, relative=False):
 
 
 AGENT_TIMEOUT_S = 60  # mini-swe-agent swebench.yaml environment timeout
+LATEST_RESOURCE = {}  # host -> latest 1 s resource row (keep-alive snapshot pressure)
 
 
 def fc_guest_command(profile, row):
@@ -1745,6 +1746,50 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
     boundary = getattr(a, 'boundary', a.tiering)
     snapshot = getattr(a, 'snapshot', False)
     suspended_late = {}
+    snap_lock = threading.Lock()
+    idle = {}          # resident VMs between commands: vm -> (ended_s, next due_s)
+    suspending = set()
+
+    def suspend_once(vm, cause, due):
+        with snap_lock:
+            if vm in suspended_late or vm in suspending:
+                return
+            suspending.add(vm)
+        try:
+            suspended_late[vm] = snapshot_boundary(vm, 'suspend', cause, due)
+        finally:
+            with snap_lock:
+                suspending.discard(vm)
+
+    def pressure():
+        # Keep-alive under the same DRAM cap: when charged DRAM exceeds the cap, suspend the
+        # longest-idle resident VMs (a present-state rule), one 1 s sample at a time.
+        seen = None
+        while not expired():
+            time.sleep(.2)
+            row = LATEST_RESOURCE.get('A')
+            if not row or row['s'] == seen or not row.get('dram_cap_bytes'):
+                continue
+            seen = row['s']
+            over = row['charged_dram_bytes'] - row['dram_cap_bytes']
+            if over <= 0:
+                continue
+            vms = row.get('vms') or {}
+            with snap_lock:
+                order = sorted((ended, vm, due) for vm, (ended, due) in idle.items()
+                               if vm not in suspended_late and vm not in suspending)
+            picks = []
+            for ended, vm, due in order:
+                if over <= 0:
+                    break
+                picks.append((vm, due))
+                over -= (vms.get(f'vm-{vm}') or {}).get('dram_bytes', 512 << 20)
+            threads = [threading.Thread(target=suspend_once, args=(vm, 'pressure', due), daemon=True) for vm, due in picks]
+            for t in threads: t.start()
+            for t in threads: t.join()
+
+    if snapshot and getattr(a, 'snapshot_after_s', 0.0) > 0:
+        threading.Thread(target=pressure, daemon=True, name='snap-pressure').start()
 
     def wait_until(when):
         time.sleep(max(0, when-time.monotonic()))
@@ -1757,12 +1802,17 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
                     destroy_session(vm, a.profiles[vm].get('generation', 0))
             elif not expired():
                 after = getattr(a, 'snapshot_after_s', 0.0)
-                if after > 0:
-                    # Keep-alive: stay resident for `after` s of idle, then snapshot (none if the next command comes first).
-                    when = ended + after
-                    if due <= when or not wait(start+when) or time.monotonic()-start >= due or expired():
-                        return
-                suspended_late[vm] = snapshot_boundary(vm, 'suspend', 'command-end' if after <= 0 else 'wait-T', due)
+                if after <= 0:
+                    suspended_late[vm] = snapshot_boundary(vm, 'suspend', 'command-end', due)
+                    return
+                # Keep-alive: stay resident for `after` s of idle, then snapshot (none if the next command
+                # comes first). The pressure thread may suspend it earlier when DRAM is over the cap.
+                with snap_lock:
+                    idle[vm] = (ended, due)
+                when = ended + after
+                if due <= when or not wait(start+when) or time.monotonic()-start >= due or expired():
+                    return
+                suspend_once(vm, 'wait-T', due)
             return
         if fc_tier(a.profiles[vm], a.memory) != 'pool':
             return
@@ -1837,6 +1887,14 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
                 return
             vm = row['vm']
             late = 0
+            if snapshot:
+                with snap_lock:
+                    idle.pop(vm, None)
+                while True:  # a pressure suspend of this VM may still be running
+                    with snap_lock:
+                        if vm not in suspending:
+                            break
+                    time.sleep(.01)
             if vm in suspended_late:
                 late = suspended_late.pop(vm) + snapshot_boundary(vm, 'restore', 'next-command', due)
             ended = dispatch(row,due,ticket,late)
@@ -2140,6 +2198,9 @@ def fc_experiment(argv):
     def record(kind, **fields):
         nonlocal hop_count, snapshot_cpu_ns
         row = dict(event=kind,s=time.monotonic()-origin,**fields)
+        if kind == 'resource':
+            for h, hrow in (fields.get('hosts') or {}).items():
+                LATEST_RESOURCE[h] = dict(hrow, s=row['s'])
         with mutex:
             journal.write(json.dumps(row)+'\n')
             journal.flush()
