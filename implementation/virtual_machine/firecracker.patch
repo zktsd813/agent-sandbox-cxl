@@ -1777,7 +1777,7 @@
  /// KVM determines support for CPUID-dependent MSRs from guest CPUID. Install
 --- a/src/vmm/src/arch/x86_64/vcpu.rs
 +++ b/src/vmm/src/arch/x86_64/vcpu.rs
-@@ -16,6 +16,7 @@
+@@ -16,6 +16,7 @@ use kvm_bindings::{
  use kvm_ioctls::{VcpuExit, VcpuFd};
  use serde::{Deserialize, Serialize};
  use vmm_sys_util::fam::{self, FamStruct};
@@ -1785,7 +1785,7 @@
  
  use crate::arch::EntryPoint;
  use crate::arch::x86_64::generated::msr_index::{MSR_IA32_TSC, MSR_IA32_TSC_DEADLINE};
-@@ -36,6 +37,15 @@
+@@ -36,6 +37,15 @@ use crate::vstate::vm::KvmVm;
  const TSC_KHZ_TOL_NUMERATOR: i64 = 250;
  const TSC_KHZ_TOL_DENOMINATOR: i64 = 1_000_000;
  
@@ -1801,7 +1801,7 @@
  /// A set of MSRs that should be restored separately after all other MSRs have already been restored
  const DEFERRED_MSRS: [u32; 1] = [
      // MSR_IA32_TSC_DEADLINE must be restored after MSR_IA32_TSC, otherwise we risk "losing" timer
-@@ -95,6 +105,8 @@
+@@ -95,6 +105,8 @@ pub enum KvmVcpuError {
      VcpuSetMsrs(kvm_ioctls::Error),
      /// Failed to set all KVM MSRs for this vCPU. Only a partial write was done.
      VcpuSetMsrsIncomplete,
@@ -1810,7 +1810,7 @@
      /// Failed to set KVM vcpu regs: {0}
      VcpuSetRegs(kvm_ioctls::Error),
      /// Failed to set KVM vcpu sregs: {0}
-@@ -217,7 +229,31 @@
+@@ -217,7 +229,31 @@ impl KvmVcpu {
              u8::from(vcpu_count > 1 && smt),
          )?;
  
@@ -1843,7 +1843,38 @@
          self.fd
              .set_cpuid2(&kvm_cpuid)
              .map_err(KvmVcpuConfigureError::SetCpuid)?;
-@@ -631,6 +667,7 @@
+@@ -447,6 +483,30 @@ impl KvmVcpu {
+         }
+     }
+ 
++    /// One-shot LAPIC timer counterpart of [`Self::fix_zero_tsc_deadline_msr`] for guests that
++    /// use the count-down timer (no TSC-deadline mode). KVM_GET_LAPIC reports a current count of 0
++    /// once the timer expired. KVM_SET_LAPIC then fires such a timer at once, and with APICv the
++    /// interrupt is posted and wiped by the post-restore PIR reset in the same ioctl: the vCPU never
++    /// gets its tick again while the guest believes the event is armed (idle vCPUs of template
++    /// clones stalled for good). Restart the timer with its full initial count instead, so it
++    /// fires about one period after the restore and the guest reprograms its next event.
++    fn rearm_expired_oneshot_timer(lapic: &mut kvm_lapic_state) -> bool {
++        let read = |regs: &[std::os::raw::c_char; 1024], at: usize| {
++            u32::from_le_bytes(std::array::from_fn(|i| regs[at + i] as u8))
++        };
++        let lvt = read(&lapic.regs, 0x320);
++        let masked = lvt & (1 << 16) != 0;
++        let one_shot = (lvt >> 17) & 0b11 == 0;
++        if masked || !one_shot || read(&lapic.regs, 0x380) == 0 || read(&lapic.regs, 0x390) != 0 {
++            return false;
++        }
++        let initial = read(&lapic.regs, 0x380);
++        for (i, byte) in initial.to_le_bytes().iter().enumerate() {
++            lapic.regs[0x390 + i] = *byte as std::os::raw::c_char;
++        }
++        true
++    }
++
+     /// Looks for MSRs from the [`DEFERRED_MSRS`] array and removes them from `msr_chunks`.
+     /// Returns a new [`Msrs`] object containing all the removed MSRs.
+     ///
+@@ -631,6 +691,7 @@ impl KvmVcpu {
              .get_vcpu_events()
              .map_err(KvmVcpuError::VcpuGetVcpuEvents)?;
  
@@ -1851,7 +1882,7 @@
          Ok(VcpuState {
              cpuid,
              saved_msrs,
-@@ -680,6 +717,42 @@
+@@ -680,6 +741,42 @@ impl KvmVcpu {
          self.fd.set_tsc_khz(tsc_freq).map_err(SetTscError)
      }
  
@@ -1894,17 +1925,29 @@
      /// Use provided state to populate KVM internal state.
      pub fn restore_state(&self, state: &VcpuState) -> Result<(), KvmVcpuError> {
          // Ordering requirements:
-@@ -740,6 +813,14 @@
+@@ -732,14 +829,25 @@ impl KvmVcpu {
+         self.fd
+             .set_debug_regs(&state.debug_regs)
+             .map_err(KvmVcpuError::VcpuSetDebugRegs)?;
++        let mut lapic = state.lapic;
++        if Self::rearm_expired_oneshot_timer(&mut lapic) {
++            crate::logger::info!("LAPIC_ONESHOT_REARM vcpu={}", self.index);
++        }
+         self.fd
+-            .set_lapic(&state.lapic)
++            .set_lapic(&lapic)
+             .map_err(KvmVcpuError::VcpuSetLapic)?;
+         for msrs in &state.saved_msrs {
+             let nmsrs = self.fd.set_msrs(msrs).map_err(KvmVcpuError::VcpuSetMsrs)?;
              if nmsrs < msrs.as_fam_struct_ref().nmsrs as usize {
                  return Err(KvmVcpuError::VcpuSetMsrsIncomplete);
              }
-+            // Prepared EPT workers can return within KVM's near-TSC write window.
-+            if crate::ept_adopt::enabled() {
-+                if let Some(tsc) = msrs.as_slice().iter().find(|msr| msr.index == MSR_IA32_TSC) {
-+                    // KVM_SET_MSRS can coalesce a near-zero TSC with vCPU creation's
-+                    // zero write. Restore the exact offset before the deadline chunk.
-+                    self.restore_exact_tsc(tsc.data)?;
-+                }
++            // Every snapshot restore can land within KVM's near-TSC write window: a fresh
++            // vCPU's creation write of 0 and a small saved TSC (template guests booted only
++            // seconds ago) are coalesced, leaving that vCPU's TSC-deadline timer silent.
++            if let Some(tsc) = msrs.as_slice().iter().find(|msr| msr.index == MSR_IA32_TSC) {
++                // Restore the exact offset before the deadline chunk.
++                self.restore_exact_tsc(tsc.data)?;
 +            }
          }
          self.fd
