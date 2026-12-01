@@ -1478,6 +1478,8 @@ def fc_options(argv):
                                                  'step-budget','idle-return','idle-report','idle-budget','snapshot-cache','snapshot-direct'),
                    help='VM policy at command end and during waits (default step)')
     p.add_argument('--boundary-t', type=float, default=2, metavar='SECONDS')
+    p.add_argument('--snapshot-after-s', type=float, default=0.0, metavar='SECONDS',
+                   help='snapshot-* boundaries: suspend only after this many seconds of idle (0 = at every wait start)')
     p.add_argument('--boundary-t2', type=float, default=30, metavar='SECONDS', help='Idle-return full demotion timer; inf disables it')
     p.add_argument('--promote-after-handoff',action='store_true',
                    help='copy node 0 residual homes back to destination DRAM after arrival (default: keep them on CXL)')
@@ -1754,7 +1756,13 @@ def fc_replay(a, hosts, owner, dram_budget, failures, call, handoff, record, vm_
                 if not tail:
                     destroy_session(vm, a.profiles[vm].get('generation', 0))
             elif not expired():
-                suspended_late[vm] = snapshot_boundary(vm, 'suspend', 'command-end', due)
+                after = getattr(a, 'snapshot_after_s', 0.0)
+                if after > 0:
+                    # Keep-alive: stay resident for `after` s of idle, then snapshot (none if the next command comes first).
+                    when = ended + after
+                    if due <= when or not wait(start+when) or time.monotonic()-start >= due or expired():
+                        return
+                suspended_late[vm] = snapshot_boundary(vm, 'suspend', 'command-end' if after <= 0 else 'wait-T', due)
             return
         if fc_tier(a.profiles[vm], a.memory) != 'pool':
             return
