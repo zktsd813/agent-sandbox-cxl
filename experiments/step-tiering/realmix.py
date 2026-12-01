@@ -47,6 +47,7 @@ def main():
     p.add_argument('--vcpus', type=int, help='set every VM to this many vCPUs [assumption]')
     p.add_argument('--data-mib', type=int, default=DATA_MIB, help='CXL pool data size over both hosts')
     p.add_argument('--pool-a-mib', type=int, help='initial pool share of host A (default half)')
+    p.add_argument('--one-host', action='store_true', help='place every VM on host A (bud05 only) with the whole pool')
     p.add_argument('--wss', type=Path, help='wss.py output of a DRAM-only run (per-VM working set)')
     p.add_argument('--wss-frac', type=float, action='append', default=[], help='e.g. 0.3 and 0.7')
     p.add_argument('--node0-mib', type=int, action='append', default=[],
@@ -74,6 +75,8 @@ def main():
             vm = dict(src['vms'][old], session_pool=f'realmix-{new}')
             if a.vcpus:
                 vm['vcpus'] = a.vcpus
+            if a.one_host:
+                vm['owner'] = 'A'
             if name == 'dram':
                 n0 = vm['mib'] - 128
                 vm.update(n0=n0, n1=128, node0_mean_mib=min(n0, vm['expected_mib']))
@@ -96,7 +99,8 @@ def main():
                     **({'node0_per_vm': True} if name.startswith('wss') else {}),
                     node0_cap_mib=caps, counts=counts, pool_counts=counts,
                     data_mib=a.data_mib, pool_mib=a.data_mib + 2048*len(used),
-                    initial_pool_mib=dict(A=a.pool_a_mib or a.data_mib//2, B=a.data_mib-(a.pool_a_mib or a.data_mib//2)),
+                    initial_pool_mib=(dict(A=a.data_mib, B=0) if a.one_host else
+                                      dict(A=a.pool_a_mib or a.data_mib//2, B=a.data_mib-(a.pool_a_mib or a.data_mib//2))),
                     metadata_lanes=len(used), metadata_used_mib=used,
                     limits=dict(zip('AB', fc_mixed_admission(profiles, 1, receiver='lazy'))))
         steady = dict(src.get('steady', {}), extra={vm['session_pool']: [] for vm in profiles})
