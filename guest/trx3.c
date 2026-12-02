@@ -8,10 +8,6 @@
                              node{0,1} {FilePages,AnonPages} before and after (KiB), VMSTAT deltas.
                              Prints "SWE_CMD_START idx" / "SWE_CMD_END idx rc" on stdout (the serial console).
    trx snap OUT              append one sample line (as `sample`) to OUT once.
-   trx turn IDX K OUT        turn-end demotion (guest kernel patch, /sys/kernel/mm/page_idle/turn): node 0 folios not
-                             touched for K turns move to node 1 (K = 0: only mark and count), then node 1 is counted
-                             and marked. Appends "idx k <node 0 result> <node 1 result> node0_ns total_ns" to OUT and
-                             prints the total seconds. IDX = -1 is the first marking before command 0.
    (trx2: the run row also has node-0 MemFree before and after, KiB, after the node file/anon fields.)
    trx pty DIR               (trx3, Terminal-Bench replay) run DIR/shell (an interactive bash) on a pseudo-terminal
                              and type the recorded keystrokes DIR/NNN.keys (NNN < DIR/count) into it, like the agent's
@@ -130,39 +126,6 @@ static void sample_line(FILE *out) {
 
 static volatile sig_atomic_t timed_out;
 static void on_alarm(int s) { (void)s; timed_out = 1; }
-
-static int turn_op(const char *cmd, char *res, size_t len) {
-  int fd = open("/sys/kernel/mm/page_idle/turn", O_RDWR);
-  if (fd < 0) return -1;
-  if (write(fd, cmd, strlen(cmd)) < 0) { close(fd); return -1; }
-  lseek(fd, 0, SEEK_SET);
-  int n = read(fd, res, len - 1);
-  close(fd);
-  if (n <= 0) return -1;
-  res[n] = 0;
-  char *nl = strchr(res, '\n');
-  if (nl) *nl = 0;
-  for (char *c = res; *c; c++) if (*c == ' ') *c = '\t';
-  return 0;
-}
-
-static int turn_main(int idx, int k, const char *path) {
-  char r0[200] = "-", r1[200] = "-", cmd[64];
-  long long t0 = now_ns();
-  if (k > 0 && idx >= 0) snprintf(cmd, sizeof(cmd), "0 1 %d", k);
-  else snprintf(cmd, sizeof(cmd), "0 -1 1");
-  if (turn_op(cmd, r0, sizeof(r0)) < 0) snprintf(r0, sizeof(r0), "error\t%d", errno);
-  long long t1 = now_ns();
-  if (turn_op("1 -1 1", r1, sizeof(r1)) < 0) snprintf(r1, sizeof(r1), "error\t%d", errno);
-  long long t2 = now_ns();
-  FILE *out = fopen(path, "a");
-  if (out) {
-    fprintf(out, "%d\t%d\t%s\t%s\t%lld\t%lld\n", idx, k, r0, r1, t1 - t0, t2 - t0);
-    fclose(out);
-  }
-  printf("%.3f\n", (t2 - t0) / 1e9);
-  return 0;
-}
 
 /* ---- trx3: pty replay of Terminal-Bench keystrokes ---- */
 static int log_fd = -1;
@@ -362,7 +325,6 @@ static int pty_main(const char *dir) {
 
 int main(int argc, char **argv) {
   if (argc >= 3 && !strcmp(argv[1], "pty")) return pty_main(argv[2]);
-  if (argc >= 5 && !strcmp(argv[1], "turn")) return turn_main(atoi(argv[2]), atoi(argv[3]), argv[4]);
   if (argc >= 4 && !strcmp(argv[1], "sample")) {
     int ms = atoi(argv[2]);
     FILE *out = fopen(argv[3], "a");
