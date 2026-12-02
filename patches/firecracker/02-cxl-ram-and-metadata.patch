@@ -1212,7 +1212,7 @@ index 0000000..4eff080
 +    }
 +}
 diff --git a/src/vmm/src/vstate/memory.rs b/src/vmm/src/vstate/memory.rs
-index 888e8c5..eabcc8c 100644
+index 888e8c5..bb05b8f 100644
 --- a/src/vmm/src/vstate/memory.rs
 +++ b/src/vmm/src/vstate/memory.rs
 @@ -46,6 +46,8 @@ const HUGETLB_FLAG_MASK: libc::c_int = libc::MAP_HUGETLB | (0x3F << libc::MAP_HU
@@ -1224,20 +1224,10 @@ index 888e8c5..eabcc8c 100644
      /// Cannot dump memory: {0}
      WriteMemory(GuestMemoryError),
      /// Cannot create mmap region: {0}
-@@ -264,11 +266,62 @@ impl RawGuestRegionMmap {
+@@ -264,11 +266,52 @@ impl RawGuestRegionMmap {
          flags: libc::c_int,
          fd: libc::c_int,
          offset: libc::off_t,
-+    ) -> Result<Self, MemoryError> {
-+        Self::allocate_at(size, prot, flags, fd, offset, None)
-+    }
-+
-+    fn allocate_at(
-+        size: usize,
-+        prot: libc::c_int,
-+        flags: libc::c_int,
-+        fd: libc::c_int,
-+        offset: libc::off_t,
 +        fixed_address: Option<usize>,
      ) -> Result<Self, MemoryError> {
          let hugetlb_flags = Self::extract_huge_tlb_mmap_flags(flags);
@@ -1288,7 +1278,7 @@ index 888e8c5..eabcc8c 100644
  
          // SAFETY: this mmap is performed over the same memory region we just allocated, so it's
          // guarantee it's not in use elsewhere.
-@@ -348,6 +401,26 @@ impl GuestRegionMmap {
+@@ -348,6 +391,26 @@ impl GuestRegionMmap {
          flags: libc::c_int,
          file_offset: Option<FileOffset>,
          track_dirty_pages: bool,
@@ -1315,20 +1305,16 @@ index 888e8c5..eabcc8c 100644
      ) -> Result<Self, MemoryError> {
          let (fd, offset) = if let Some(ref f_off) = file_offset {
              let fd = f_off.file().as_raw_fd();
-@@ -359,7 +432,11 @@ impl GuestRegionMmap {
+@@ -359,7 +422,7 @@ impl GuestRegionMmap {
          } else {
              (-1, 0)
          };
 -        let region = RawGuestRegionMmap::allocate(size, prot, flags, fd, offset)?;
-+        let region = if fixed_address.is_some() {
-+            RawGuestRegionMmap::allocate_at(size, prot, flags, fd, offset, fixed_address)?
-+        } else {
-+            RawGuestRegionMmap::allocate(size, prot, flags, fd, offset)?
-+        };
++        let region = RawGuestRegionMmap::allocate(size, prot, flags, fd, offset, fixed_address)?;
  
          let mut builder = MmapRegionBuilder::new_with_bitmap(
              size,
-@@ -923,6 +1000,8 @@ pub fn create(
+@@ -923,6 +986,8 @@ pub fn create(
          .collect::<Result<Vec<_>, _>>()
  }
  
@@ -1337,7 +1323,7 @@ index 888e8c5..eabcc8c 100644
  /// Creates a GuestMemoryMmap with `size` in MiB backed by a memfd.
  pub fn memfd_backed(
      regions: &[(GuestAddress, usize)],
-@@ -933,7 +1012,11 @@ pub fn memfd_backed(
+@@ -933,7 +998,11 @@ pub fn memfd_backed(
          .iter()
          .try_fold(0u64, |acc, &(_, size)| acc.checked_add(size as u64))
          .ok_or(MemoryError::OffsetTooLarge)?;
@@ -1350,7 +1336,7 @@ index 888e8c5..eabcc8c 100644
  
      create(
          regions.iter().copied(),
-@@ -944,12 +1027,63 @@ pub fn memfd_backed(
+@@ -944,12 +1013,63 @@ pub fn memfd_backed(
      )
  }
  
@@ -1414,7 +1400,7 @@ index 888e8c5..eabcc8c 100644
      create(
          regions,
          libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | huge_pages.mmap_flags(),
-@@ -1286,6 +1420,44 @@ mod tests {
+@@ -1286,6 +1406,44 @@ mod tests {
      use crate::utils::mib_to_bytes;
      use crate::vstate::memory::test_utils::into_region_ext;
  
@@ -1459,7 +1445,7 @@ index 888e8c5..eabcc8c 100644
      #[test]
      fn test_anonymous() {
          for dirty_page_tracking in [true, false] {
-@@ -2308,6 +2480,44 @@ mod tests {
+@@ -2308,6 +2466,44 @@ mod tests {
          ));
      }
  
@@ -1469,7 +1455,7 @@ index 888e8c5..eabcc8c 100644
 +        let address = 0x4000_0000_0000;
 +        let size = GUEST_MEMORY_ALIGNMENT;
 +        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
-+        let region = RawGuestRegionMmap::allocate_at(
++        let region = RawGuestRegionMmap::allocate(
 +            size,
 +            libc::PROT_READ | libc::PROT_WRITE,
 +            flags,
@@ -1484,7 +1470,7 @@ index 888e8c5..eabcc8c 100644
 +            region.mmap_address.write_volatile(0x5a);
 +        }
 +        assert!(
-+            RawGuestRegionMmap::allocate_at(
++            RawGuestRegionMmap::allocate(
 +                size,
 +                libc::PROT_READ | libc::PROT_WRITE,
 +                flags,
@@ -1496,7 +1482,7 @@ index 888e8c5..eabcc8c 100644
 +        );
 +        // SAFETY: a rejected reservation must not replace or unmap the original.
 +        assert_eq!(unsafe { region.mmap_address.read_volatile() }, 0x5a);
-+        assert!(RawGuestRegionMmap::allocate_at(
++        assert!(RawGuestRegionMmap::allocate(
 +            size, libc::PROT_READ, flags, -1, 0, Some(address + 1),
 +        ).is_err());
 +    }

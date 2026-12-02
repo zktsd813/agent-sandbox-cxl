@@ -943,10 +943,10 @@ index 7a16fdd..52b4cd2 100644
      }
  }
 diff --git a/src/vmm/src/vstate/memory.rs b/src/vmm/src/vstate/memory.rs
-index eabcc8c..7704706 100644
+index bb05b8f..ed10ead 100644
 --- a/src/vmm/src/vstate/memory.rs
 +++ b/src/vmm/src/vstate/memory.rs
-@@ -1600,7 +1600,7 @@ mod tests {
+@@ -1586,7 +1586,7 @@ mod tests {
  
          // Test with Snapshot wrapper
          let snapshot_data = bitcode::serialize(&Snapshot::new(original_state.clone())).unwrap();
