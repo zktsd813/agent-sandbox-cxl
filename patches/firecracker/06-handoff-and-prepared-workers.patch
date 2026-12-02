@@ -311,10 +311,10 @@ index d099020..500d533 100644
      B: VsockBackend + 'static + Debug,
 diff --git a/src/vmm/src/e2_handoff.rs b/src/vmm/src/e2_handoff.rs
 new file mode 100644
-index 0000000..f6fce6d
+index 0000000..2eae6c5
 --- /dev/null
 +++ b/src/vmm/src/e2_handoff.rs
-@@ -0,0 +1,830 @@
+@@ -0,0 +1,828 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! The sparse RAM file owns all guest and daemon aliases. Its slot table travels
 +//! in the VM's private metadata extent. The small semantic packet names the table.
@@ -440,10 +440,8 @@ index 0000000..f6fce6d
 +        return Err(invalid("sparse metadata outside EPT device"));
 +    }
 +    let f = OpenOptions::new().read(true).write(true).open(device())?;
-+    let ptr = unsafe {libc::mmap(std::ptr::null_mut(),size as usize,libc::PROT_READ|libc::PROT_WRITE,
-+                      libc::MAP_SHARED,f.as_raw_fd(),offset as libc::off_t)};
-+    if ptr == libc::MAP_FAILED {return Err(io::Error::last_os_error());}
-+    let _ = META.set(crate::cxl_ram::View{ptr,bytes:size as usize});
++    let view = crate::cxl_ram::View::map(&f, offset, size as usize, libc::MAP_SHARED)?;
++    let _ = META.set(view);
 +    Ok(META.get().unwrap())
 +}
 +fn table_bytes(pages: usize) -> usize {

@@ -1,9 +1,9 @@
 diff --git a/src/vmm/src/cxl_ram.rs b/src/vmm/src/cxl_ram.rs
 new file mode 100644
-index 0000000..4b678d3
+index 0000000..fe8cf53
 --- /dev/null
 +++ b/src/vmm/src/cxl_ram.rs
-@@ -0,0 +1,970 @@
+@@ -0,0 +1,976 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Linear node1 RAM and process-local node0 CXL homes. Ownership is a cooperative stopped-worker protocol.
 +use std::fs::{File, OpenOptions};
@@ -135,6 +135,12 @@ index 0000000..4b678d3
 +}
 +pub(crate) fn node0_chunks()->usize {manifest_for_profile().map_or(0,|m|m.homes.len())}
 +pub(crate) struct View {pub ptr: *mut libc::c_void, pub bytes: usize}
++impl View {
++    pub(crate) fn map(file: &File, offset: u64, bytes: usize, flags: i32) -> io::Result<Self> {
++        let ptr = map(file, offset, bytes, None, flags)?;
++        Ok(Self { ptr, bytes })
++    }
++}
 +unsafe impl Sync for View {} // Shared aliases used for disjoint cache operations, not Rust references.
 +unsafe impl Send for View {} // Access serialized by STATE or noncoherent's mutex.
 +impl Drop for View {fn drop(&mut self) {unsafe {libc::munmap(self.ptr,self.bytes);}}}
@@ -182,7 +188,7 @@ index 0000000..4b678d3
 +}
 +fn metadata(m:&Manifest)->io::Result<View> {
 +    let file=OpenOptions::new().read(true).write(true).open(env("FC_METADATA_DEVICE")?)?;
-+    Ok(View{ptr:map(&file,crate::metal::metadata_offset(m.metadata)?,4096,None,libc::MAP_SHARED)?,bytes:4096})
++    View::map(&file, crate::metal::metadata_offset(m.metadata)?, 4096, libc::MAP_SHARED)
 +}
 +fn owner_words(m:&Manifest)->[u64;7] {[OWNER_MAGIC,m.allocation_generation,m.owner,m.generation,m.state,m.ram_offset,m.ram_bytes]}
 +fn read_owner(v:&View)->[u64;7] {
@@ -348,7 +354,7 @@ index 0000000..4b678d3
 +        if fd<0 {return Err(io::Error::last_os_error())}
 +        use std::os::fd::FromRawFd;
 +        let file=unsafe {File::from_raw_fd(fd)};file.set_len(bytes as u64)?;
-+        let view=View{ptr:map(&file,0,bytes,None,libc::MAP_SHARED|libc::MAP_POPULATE)?,bytes};
++        let view=View::map(&file, 0, bytes, libc::MAP_SHARED | libc::MAP_POPULATE)?;
 +        if unsafe {libc::mlock(view.ptr,bytes)}<0 {return Err(io::Error::last_os_error())}
 +        Ok(Arc::new(Self{file,view,slots:Mutex::new(ArenaSlots {
 +            free:(0..bytes/CHUNK).collect(),installed:BTreeMap::new()})}))
@@ -572,7 +578,7 @@ index 0000000..4b678d3
 +        use std::os::fd::FromRawFd;
 +        let fd=unsafe {libc::memfd_create(c"bg-test".as_ptr(),libc::MFD_CLOEXEC)};assert!(fd>=0);
 +        let file=unsafe {File::from_raw_fd(fd)};file.set_len(bytes as u64).unwrap();
-+        let view=View{ptr:map(&file,0,bytes,None,libc::MAP_SHARED).unwrap(),bytes};(file,view)
++        let view=View::map(&file, 0, bytes, libc::MAP_SHARED).unwrap();(file,view)
 +    }
 +    #[test]
 +    fn arena_installed_slot_survives_drop_until_guest_remap_and_reuses_same_va() {
@@ -839,7 +845,7 @@ index 0000000..4b678d3
 +        let _mapped=View{ptr:reserve,bytes:2*CHUNK};
 +        let other_fd=unsafe {libc::memfd_create(c"second-device".as_ptr(),libc::MFD_CLOEXEC)};assert!(other_fd>=0);
 +        let other=unsafe {File::from_raw_fd(other_fd)};other.set_len(CHUNK as u64).unwrap();
-+        let second=View{ptr:map(&other,0,CHUNK,None,libc::MAP_SHARED).unwrap(),bytes:CHUNK};
++        let second=View::map(&other, 0, CHUNK, libc::MAP_SHARED).unwrap();
 +        unsafe {std::ptr::write_bytes(second.ptr,0x55,CHUNK);}
 +        let segments=vec![(home.try_clone().unwrap(),CHUNK as u64),(other,CHUNK as u64)];
 +        assert!(map_segments(&segments,0,at,3*CHUNK).is_err());

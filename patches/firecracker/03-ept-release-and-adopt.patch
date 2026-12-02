@@ -1,9 +1,9 @@
 diff --git a/src/vmm/src/ept_adopt.rs b/src/vmm/src/ept_adopt.rs
 new file mode 100644
-index 0000000..a413223
+index 0000000..4ff2c60
 --- /dev/null
 +++ b/src/vmm/src/ept_adopt.rs
-@@ -0,0 +1,372 @@
+@@ -0,0 +1,373 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! CXL RAM/EPT only. Semantic state enters an ordinary prepared KVM worker.
 +use std::fs::OpenOptions;
@@ -105,10 +105,11 @@ index 0000000..a413223
 +    let mut guard=VIEW.get_or_init(||Mutex::new(None)).lock().unwrap();
 +    if guard.is_none() {
 +        let file=OpenOptions::new().read(true).write(true).open(device())?;
-+        let ptr=unsafe {libc::mmap(std::ptr::null_mut(),ept_bytes()? as usize,libc::PROT_READ|libc::PROT_WRITE,
-+            libc::MAP_SHARED|libc::MAP_POPULATE,file.as_raw_fd(),number("FC_EPT_OFFSET")? as libc::off_t)};
-+        if ptr==libc::MAP_FAILED {return Err(io::Error::last_os_error())}
-+        *guard=Some(std::sync::Arc::new(crate::cxl_ram::View{ptr,bytes:ept_bytes()? as usize}));
++        let view = crate::cxl_ram::View::map(
++            &file, number("FC_EPT_OFFSET")?, ept_bytes()? as usize,
++            libc::MAP_SHARED | libc::MAP_POPULATE,
++        )?;
++        *guard = Some(std::sync::Arc::new(view));
 +    }
 +    Ok(guard.as_ref().unwrap().clone())
 +}

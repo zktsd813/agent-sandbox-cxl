@@ -1,14 +1,13 @@
 diff --git a/src/vmm/src/noncoherent.rs b/src/vmm/src/noncoherent.rs
 new file mode 100644
-index 0000000..a895c13
+index 0000000..3e273d0
 --- /dev/null
 +++ b/src/vmm/src/noncoherent.rs
-@@ -0,0 +1,594 @@
+@@ -0,0 +1,589 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Dirty page logging and cache maintenance for noncoherent handoff.
-+use std::fs::{File, OpenOptions};
++use std::fs::OpenOptions;
 +use std::io;
-+use std::os::fd::AsRawFd;
 +use std::sync::{Mutex, OnceLock};
 +use std::time::Instant;
 +use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
@@ -68,14 +67,10 @@ index 0000000..a895c13
 +    pub cookie: [u64; 2], pub metadata: u64, pub phys_base: u64, pub device_bytes: u64, pub pages: usize, pub ram_offset: u64, pub node0_bytes:u64, pub homes:Vec<u64>,
 +}
 +struct Shared {
-+    address: usize, _file: File, home: std::sync::Arc<crate::cxl_ram::View>, id: Identity, consumed: u64,
++    metadata: crate::cxl_ram::View, home: std::sync::Arc<crate::cxl_ram::View>, id: Identity, consumed: u64,
 +    epoch: u64, inv_from: u64,
 +    ram_wb_lines: std::cell::Cell<u64>, ram_inv_lines: std::cell::Cell<u64>,
 +    wb_ns: u64, log_ns: u64, read_ns: u64, inv_ns: u64, control_ns: u64, log_lines: u64, read_lines: u64, control_lines: u64, kernel: [u64; 6],
-+}
-+unsafe impl Send for Shared {} // Mapping accessed only under the process-local mutex.
-+impl Drop for Shared {
-+    fn drop(&mut self) { unsafe { libc::munmap(self.address as *mut libc::c_void, 64*MIB); } }
 +}
 +fn fence(invalidate: bool) {
 +    unsafe {
@@ -127,11 +122,11 @@ index 0000000..a895c13
 +            return Err(invalid("noncoherent metadata reservation"));
 +        }
 +        let file = OpenOptions::new().read(true).write(true).open(std::env::var("FC_METADATA_DEVICE").unwrap_or_else(|_|"/dev/dax0.0".into()))?;
-+        let p = unsafe { libc::mmap(std::ptr::null_mut(),64*MIB,libc::PROT_READ|libc::PROT_WRITE,
-+            libc::MAP_SHARED,file.as_raw_fd(),crate::metal::metadata_offset(id.metadata)? as libc::off_t) };
-+        if p == libc::MAP_FAILED { return Err(io::Error::last_os_error()); }
++        let metadata = crate::cxl_ram::View::map(
++            &file, crate::metal::metadata_offset(id.metadata)?, 64 * MIB, libc::MAP_SHARED,
++        )?;
 +        let home=crate::cxl_ram::home_view()?;
-+        let result = Self { address:p as usize,_file:file,home,id:id.clone(),consumed:0,
++        let result = Self { metadata,home,id,consumed:0,
 +            epoch:0,inv_from:0,
 +            ram_wb_lines: std::cell::Cell::new(0),ram_inv_lines: std::cell::Cell::new(0),
 +            wb_ns:0,log_ns:0,read_ns:0,inv_ns:0,control_ns:0,log_lines:0,read_lines:0,control_lines:0,kernel:[0;6] };
@@ -141,11 +136,11 @@ index 0000000..a895c13
 +    }
 +    fn cache_metadata(&self, offset: usize, bytes: usize, invalidate: bool) -> u64 {
 +        assert!(offset<=64*MIB && bytes<=64*MIB-offset);
-+        let count=lines(self.address+offset,bytes,invalidate);fence(invalidate);count
++        let count=lines(self.metadata.ptr as usize+offset,bytes,invalidate);fence(invalidate);count
 +    }
 +    fn consume(&mut self, epoch:u64)->io::Result<()> {self.consumed=epoch;Ok(())}
-+    fn read(&self, offset: usize) -> u64 { unsafe { ((self.address+offset) as *const u64).read_volatile() } }
-+    fn write(&self, offset: usize, value: u64) { unsafe { ((self.address+offset) as *mut u64).write_volatile(value); } }
++    fn read(&self, offset: usize) -> u64 { unsafe { ((self.metadata.ptr as usize+offset) as *const u64).read_volatile() } }
++    fn write(&self, offset: usize, value: u64) { unsafe { ((self.metadata.ptr as usize+offset) as *mut u64).write_volatile(value); } }
 +    fn stride(&self) -> usize { (16+self.id.pages.div_ceil(64)*8+63)&!63 }
 +    fn slot(&self, epoch: u64) -> usize { LOG+64+((epoch-1)%K) as usize*self.stride() }
 +    fn header(&self) -> io::Result<u64> {
@@ -167,7 +162,7 @@ index 0000000..a895c13
 +        let slot=self.slot(epoch);
 +        self.write(slot,epoch);
 +        self.write(slot+8,0);
-+        unsafe { std::ptr::copy_nonoverlapping(bitmap.as_ptr(),(self.address+slot+16) as *mut u64,bitmap.len()); }
++        unsafe { std::ptr::copy_nonoverlapping(bitmap.as_ptr(),(self.metadata.ptr as usize+slot+16) as *mut u64,bitmap.len()); }
 +        self.log_lines=self.cache_metadata(slot,self.stride(),false); fence(false);
 +        self.write(LOG+40,next);
 +        self.log_lines+=self.cache_metadata(LOG,64,false); fence(false);
@@ -182,7 +177,7 @@ index 0000000..a895c13
 +    }
 +    fn mailbox_write(&self, bytes: &[u8], epoch: u64) -> io::Result<u64> {
 +        if bytes.is_empty() || bytes.len()>=65536 { return Err(invalid("mailbox packet size")); }
-+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(),(self.address+MAILBOX+64) as *mut u8,bytes.len()); }
++        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(),(self.metadata.ptr as usize+MAILBOX+64) as *mut u8,bytes.len()); }
 +        let emitted=self.cache_metadata(MAILBOX+64,bytes.len(),false); fence(false);
 +        for (i,v) in [MAIL_MAGIC,epoch,bytes.len() as u64,self.id.cookie[0],self.id.cookie[1]].iter().enumerate() {
 +            self.write(MAILBOX+i*8,*v);
@@ -218,7 +213,7 @@ index 0000000..a895c13
 +        replay_records(self.id.pages,self.consumed,last,|epoch| {
 +            let slot=self.slot(epoch);
 +            self.read_lines+=self.cache_metadata(slot,self.stride(),true); fence(true);
-+            let words=unsafe { std::slice::from_raw_parts((self.address+slot+16) as *const u64,self.id.pages.div_ceil(64)) }.to_vec();
++            let words=unsafe { std::slice::from_raw_parts((self.metadata.ptr as usize+slot+16) as *const u64,self.id.pages.div_ceil(64)) }.to_vec();
 +            Ok((self.read(slot),words))
 +        })
 +    }
