@@ -535,6 +535,19 @@ out:
 	kvfree(selected);
 	return ret ? ret : count;
 }
+static void maintain_home(u32 slot, bool invalidate)
+{
+	char *p = address(slot);
+	unsigned int off;
+
+	for (off = 0; off < PAGE_SIZE; off += 64) {
+		if (invalidate)
+			clflushopt(p + off);
+		else
+			clwb(p + off);
+	}
+}
+
 /* PML has 4 KiB granularity. Fence once per set, including an empty set. */
 static unsigned int maintain_homes(struct ram *r, const unsigned long *bits, bool invalidate)
 {
@@ -543,15 +556,8 @@ static unsigned int maintain_homes(struct ram *r, const unsigned long *bits, boo
 
 	mb();
 	for_each_set_bit(i, bits, r->pages) {
-		char *p;
-		unsigned int off;
-
 		if (r->slot[i] == NONE) continue;
-		p = address(r->slot[i]);
-		for (off = 0; off < PAGE_SIZE; off += 64) {
-			if (invalidate) clflushopt(p+off);
-			else clwb(p+off);
-		}
+		maintain_home(r->slot[i], invalidate);
 		count++;
 	}
 	mb();
@@ -811,12 +817,8 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 		if (IS_ERR(list)) { ret = PTR_ERR(list); break; }
 		mb();
 		for (k = 0; k < q.count; k++) {
-			char *p;
-			unsigned int off;
 			if (list[k] >= capacity) { ret = -EINVAL; break; }
-			p = address(list[k]);
-			for (off = 0; off < PAGE_SIZE; off += 64)
-				clflushopt(p+off);
+			maintain_home(list[k], true);
 			if (!(k & 1023)) cond_resched();
 		}
 		mb();
