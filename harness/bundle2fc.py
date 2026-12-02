@@ -643,6 +643,7 @@ def main():
 def stage(bundle, payload, initrd, manifests):
     """Resolve the measured rootfs and payload for the requested manifests."""
     images,assets={},set()
+    rootfs = os.environ.get("E2_ROOTFS")
     for filename in manifests:
         source=Path(filename).read_bytes()
         manifest = json.loads(source)
@@ -657,7 +658,7 @@ def stage(bundle, payload, initrd, manifests):
             elif p.get('tb_payload'):
                 assets.add(p['tb_payload'])
             if not p['rootfs']: continue
-            disk=Path(p['image'])
+            disk=Path(rootfs)/p['rootfs'] if rootfs else Path(p['image'])
             path=disk.resolve(strict=True)
             if images.setdefault(p['rootfs'],path)!=path: raise ValueError(f'conflicting images for {p["rootfs"]}')
     for name in sorted(assets):
