@@ -109,7 +109,7 @@ index 37d00db..7e38a1a 100644
          match &self.virtio_devices {
              VirtioDevices::Mmio(mmio_devices) => mmio_devices.for_each_virtio_device(&mut f),
 diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/devices/virtio/block/virtio/device.rs
-index 78c1add..5b6d6c7 100644
+index 78c1add..0cbd5c4 100644
 --- a/src/vmm/src/devices/virtio/block/virtio/device.rs
 +++ b/src/vmm/src/devices/virtio/block/virtio/device.rs
 @@ -5,6 +5,7 @@
@@ -132,16 +132,12 @@ index 78c1add..5b6d6c7 100644
      // Helper function that opens the file with the proper access permissions
      fn open_file(disk_image_path: &str, is_disk_read_only: bool) -> Result<File, VirtioBlockError> {
          OpenOptions::new()
-@@ -100,14 +105,33 @@ impl DiskProperties {
-         is_disk_read_only: bool,
+@@ -101,13 +106,25 @@ impl DiskProperties {
          file_engine_type: FileEngineType,
      ) -> Result<Self, VirtioBlockError> {
-+
-+        let mut timing = crate::persist::RestoreTiming::new("disk_properties");
          let mut disk_image = Self::open_file(&disk_image_path, is_disk_read_only)?;
 -        let disk_size = Self::file_size(&disk_image_path, &mut disk_image)?;
 -        let image_id = Self::build_disk_image_id(&disk_image);
-+        timing.mark("open");
 +        // A regular image needs only one fstat for size and ID. SEEK_END can
 +        // revalidate NFS attributes, then the old ID path did another fstat.
 +        // Keep SEEK_END for raw block devices (st_size is not their capacity).
@@ -154,13 +150,9 @@ index 78c1add..5b6d6c7 100644
 +        } else {
 +            Self::file_size(&disk_image_path, &mut disk_image)?
 +        };
-+        timing.mark("size");
 +        let image_id = Self::image_id_from_metadata(&metadata);
-+        timing.mark("image_id");
 +        let file_engine = FileEngine::from_file(disk_image, file_engine_type)
 +            .map_err(VirtioBlockError::FileEngine)?;
-+        timing.mark("file_engine");
-+        timing.finish();
  
          Ok(Self {
              file_path: disk_image_path,
@@ -170,7 +162,7 @@ index 78c1add..5b6d6c7 100644
              nsectors: disk_size >> SECTOR_SHIFT,
              image_id,
          })
-@@ -132,35 +156,22 @@ impl DiskProperties {
+@@ -132,35 +149,22 @@ impl DiskProperties {
          Ok(())
      }
  
@@ -217,7 +209,7 @@ index 78c1add..5b6d6c7 100644
      }
  }
  
-@@ -403,6 +414,8 @@ pub struct VirtioBlock {
+@@ -403,6 +407,8 @@ pub struct VirtioBlock {
      pub disk: DiskProperties,
      pub rate_limiter: RateLimiter,
      pub is_io_engine_throttled: bool,
@@ -226,7 +218,7 @@ index 78c1add..5b6d6c7 100644
      pub metrics: Arc<BlockDeviceMetrics>,
  }
  
-@@ -504,6 +517,7 @@ impl VirtioBlock {
+@@ -504,6 +510,7 @@ impl VirtioBlock {
              disk: disk_properties,
              rate_limiter,
              is_io_engine_throttled: false,
@@ -234,7 +226,7 @@ index 78c1add..5b6d6c7 100644
              metrics: BlockMetricsPerDevice::alloc(config.drive_id),
          })
      }
-@@ -744,13 +758,31 @@ impl VirtioBlock {
+@@ -744,13 +751,31 @@ impl VirtioBlock {
  
      /// Prepare device for being snapshotted.
      pub fn prepare_save(&mut self) {
@@ -268,7 +260,7 @@ index 78c1add..5b6d6c7 100644
          }
      }
  }
-@@ -985,8 +1017,9 @@ mod tests {
+@@ -985,8 +1010,9 @@ mod tests {
  
              assert_eq!(size, u64::from(SECTOR_SIZE) * num_sectors);
              assert_eq!(disk_properties.nsectors, num_sectors);
@@ -280,7 +272,7 @@ index 78c1add..5b6d6c7 100644
  
              let res = DiskProperties::new("invalid-disk-path".to_string(), true, engine);
              assert!(
-@@ -1968,6 +2001,58 @@ mod tests {
+@@ -1968,6 +1994,58 @@ mod tests {
          }
      }
  
@@ -339,7 +331,7 @@ index 78c1add..5b6d6c7 100644
      #[test]
      fn test_prepare_save() {
          for engine in [FileEngineType::Sync, FileEngineType::Async] {
-@@ -1983,6 +2068,7 @@ mod tests {
+@@ -1983,6 +2061,7 @@ mod tests {
              add_flush_requests_batch(&mut block, &vq, 5);
              simulate_queue_event(&mut block, None);
              block.prepare_save();

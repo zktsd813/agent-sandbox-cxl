@@ -1,6 +1,6 @@
 diff --git a/src/vmm/src/ept_adopt.rs b/src/vmm/src/ept_adopt.rs
 new file mode 100644
-index 0000000..4ff2c60
+index 0000000..d9edf19
 --- /dev/null
 +++ b/src/vmm/src/ept_adopt.rs
 @@ -0,0 +1,373 @@
@@ -256,7 +256,7 @@ index 0000000..4ff2c60
 +
 +    /// No guest RAM access: paused vCPUs, drained I/O and sealed ownership.
 +    pub(crate) fn ept_retire(&mut self, events:&mut EventManager)->io::Result<()> {
-+        let Some(epoch)=self.ept_retire_epoch.take() else {return Ok(())};
++        if self.ept_retire_epoch.take().is_none() { return Ok(()); }
 +        let mut timing=RestoreTiming::new("ept_retire");
 +        let vm=self.vm.as_kvm().unwrap();
 +        // Only the local-EPT comparison retires its old translation context.
@@ -276,7 +276,7 @@ index 0000000..4ff2c60
 +        let VirtioDevices::Mmio(mmio)=&mut self.device_manager.virtio_devices else {unreachable!()};
 +        mmio.unbind_worker_ioevents(vm).map_err(invalid)?;mmio.suspend_events(events);
 +        if !crate::e2::enabled() {crate::cxl_ram::release_mapping(vm.guest_memory())?;}
-+        self.worker_prepared=Some(crate::worker::Prepared{irqfds,generation:epoch});
++        self.worker_prepared=Some(crate::worker::Prepared { irqfds });
 +        self.worker_restore_failed=false;
 +        timing.mark("retire");timing.finish();
 +        if !crate::e2::enabled() {crate::noncoherent::release_invalidate()?;}

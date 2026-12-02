@@ -1144,7 +1144,7 @@ index 0000000..2eae6c5
 +    }
 +}
 diff --git a/src/vmm/src/vstate/vcpu.rs b/src/vmm/src/vstate/vcpu.rs
-index 5af0b76..c82481c 100644
+index 5af0b76..54b3161 100644
 --- a/src/vmm/src/vstate/vcpu.rs
 +++ b/src/vmm/src/vstate/vcpu.rs
 @@ -193,11 +193,12 @@ impl Vcpu {
@@ -1179,20 +1179,7 @@ index 5af0b76..c82481c 100644
          // Load seccomp filters for this vCPU thread.
          // Execution panics if filters cannot be loaded, use --no-seccomp if skipping filters
          // altogether is the desired behaviour.
-@@ -226,6 +237,12 @@ impl Vcpu {
-         }
- 
-         // Start running the machine state in the `Paused` state.
-+        if std::env::var("FC_EPT_ADOPT").as_deref() == Ok("1") {
-+            // SAFETY: gettid takes no arguments and cannot invalidate Rust references.
-+            let tid = unsafe { libc::syscall(libc::SYS_gettid) };
-+            crate::logger::info_unrestricted!("EPT_WORKER_VCPU_IDENTITY phase=initial vcpu={} vcpu_ptr={:p} fd={} tid={}",
-+                self.kvm_vcpu.index, &self.kvm_vcpu, self.kvm_vcpu.fd.as_raw_fd(), tid);
-+        }
-         let mut state = VcpuRunState::Paused;
-         loop {
-             state = match state {
-@@ -269,14 +286,39 @@ impl Vcpu {
+@@ -269,14 +280,39 @@ impl Vcpu {
          match self.event_receiver.try_recv() {
              // Running ---- Pause ----> Paused
              Ok(VcpuEvent::Pause) => {
@@ -1236,7 +1223,7 @@ index 5af0b76..c82481c 100644
                  // Move to 'paused' state.
                  state = VcpuRunState::Paused;
              }
-@@ -293,6 +335,11 @@ impl Vcpu {
+@@ -293,6 +329,11 @@ impl Vcpu {
                      )))
                      .expect("vcpu channel unexpectedly closed");
              }
@@ -1248,16 +1235,13 @@ index 5af0b76..c82481c 100644
              // DumpCpuConfig cannot be performed on a running Vcpu.
              Ok(VcpuEvent::DumpCpuConfig) => {
                  self.response_sender
-@@ -355,6 +402,52 @@ impl Vcpu {
+@@ -355,6 +396,40 @@ impl Vcpu {
  
                  VcpuRunState::Paused
              }
 +            #[cfg(target_arch = "x86_64")]
 +            Ok(VcpuEvent::PrepareWorker) => {
-+                let mut timing = crate::persist::RestoreTiming::new("worker_prepare_vcpu");
 +                let result = self.invalidate_worker_translation();
-+                timing.mark("invalidate_guest_translation");
-+                timing.finish();
 +                self.response_sender.send(match result {
 +                    Ok(()) => VcpuResponse::PreparedWorker,
 +                    Err(err) => VcpuResponse::Error(err),
@@ -1266,7 +1250,6 @@ index 5af0b76..c82481c 100644
 +            }
 +            #[cfg(target_arch = "x86_64")]
 +            Ok(VcpuEvent::RestoreState(state)) => {
-+                let mut timing = crate::persist::RestoreTiming::new("worker_vcpu");
 +                let result = (|| {
 +                    // E2 workers drain userspace IO before acknowledging Pause.
 +                    // Their incoming RAM is already installed here. Re-entering
@@ -1280,18 +1263,10 @@ index 5af0b76..c82481c 100644
 +                            Ok(exit) => return Err(VcpuError::FaultyKvmExit(format!("worker drain: {exit:?}"))),
 +                        }
 +                    }
-+                    timing.mark("complete_userspace_io");
-+                    // SAFETY: gettid takes no arguments and cannot invalidate Rust references.
-+                    let tid = unsafe { libc::syscall(libc::SYS_gettid) };
-+                    crate::logger::info_unrestricted!("EPT_WORKER_VCPU_IDENTITY phase=restore vcpu={} vcpu_ptr={:p} fd={} tid={}",
-+                        self.kvm_vcpu.index, &self.kvm_vcpu, self.kvm_vcpu.fd.as_raw_fd(), tid);
-+                    timing.mark("invalidate_guest_translation");
 +                    self.kvm_vcpu.restore_state(&state).map_err(VcpuError::VcpuResponse)?;
 +                    self.kvm_vcpu.retain_snapshot_msr_indices(&state);
-+                    timing.mark("apply_arch_state");
 +                    Ok(())
 +                })();
-+                timing.finish();
 +                self.response_sender.send(match result {
 +                    Ok(()) => VcpuResponse::RestoredState,
 +                    Err(err) => VcpuResponse::Error(err),
@@ -1301,7 +1276,7 @@ index 5af0b76..c82481c 100644
              Ok(VcpuEvent::DumpCpuConfig) => {
                  self.kvm_vcpu
                      .dump_cpu_config()
-@@ -380,6 +473,27 @@ impl Vcpu {
+@@ -380,6 +455,27 @@ impl Vcpu {
          }
      }
  
@@ -1329,7 +1304,7 @@ index 5af0b76..c82481c 100644
      // Transition to the exited state and finish on command.
      // Note that this function isn't called when the guest asks for a CPU
      // reset via the i8042 controller on x86.
-@@ -530,7 +644,7 @@ fn handle_kvm_exit(
+@@ -530,7 +626,7 @@ fn handle_kvm_exit(
  }
  
  /// List of events that the Vcpu can receive.
@@ -1338,7 +1313,7 @@ index 5af0b76..c82481c 100644
  pub enum VcpuEvent {
      /// The vCPU thread will end when receiving this message.
      Finish,
-@@ -540,6 +654,12 @@ pub enum VcpuEvent {
+@@ -540,6 +636,12 @@ pub enum VcpuEvent {
      Resume,
      /// Event to save the state of a paused Vcpu.
      SaveState,
@@ -1351,7 +1326,7 @@ index 5af0b76..c82481c 100644
      /// Event to dump CPU configuration of a paused Vcpu.
      DumpCpuConfig,
  }
-@@ -558,6 +678,10 @@ pub enum VcpuResponse {
+@@ -558,6 +660,10 @@ pub enum VcpuResponse {
      Resumed,
      /// Vcpu state is saved.
      SavedState(Box<VcpuState>),
@@ -1362,7 +1337,7 @@ index 5af0b76..c82481c 100644
      /// Vcpu is in the state where CPU config is dumped.
      DumpedCpuConfig(Box<CpuConfiguration>),
  }
-@@ -570,6 +694,8 @@ impl fmt::Debug for VcpuResponse {
+@@ -570,6 +676,8 @@ impl fmt::Debug for VcpuResponse {
              Resumed => write!(f, "VcpuResponse::Resumed"),
              Exited(code) => write!(f, "VcpuResponse::Exited({:?})", code),
              SavedState(_) => write!(f, "VcpuResponse::SavedState"),
@@ -1371,7 +1346,7 @@ index 5af0b76..c82481c 100644
              Error(err) => write!(f, "VcpuResponse::Error({:?})", err),
              NotAllowed(reason) => write!(f, "VcpuResponse::NotAllowed({})", reason),
              DumpedCpuConfig(_) => write!(f, "VcpuResponse::DumpedCpuConfig"),
-@@ -636,6 +762,25 @@ impl VcpuHandle {
+@@ -636,6 +744,24 @@ impl VcpuHandle {
          Ok(())
      }
  
@@ -1393,11 +1368,10 @@ index 5af0b76..c82481c 100644
 +        self.event_sender.send(VcpuEvent::SaveState).expect("vcpu event channel closed");
 +    }
 +
-+
      /// Returns a reference to the [`Received`] from which the vcpu's responses can be read.
      pub fn response_receiver(&self) -> &Receiver<VcpuResponse> {
          &self.response_receiver
-@@ -841,11 +986,12 @@ pub(crate) mod tests {
+@@ -841,11 +967,12 @@ pub(crate) mod tests {
              use crate::VcpuResponse::*;
              // Guard match with no wildcard to make sure we catch new enum variants.
              match self {
@@ -1444,33 +1418,28 @@ index dfedd64..5f93ebb 100644
                  .map_err(MicrovmStateError::SignalVcpu)?;
 diff --git a/src/vmm/src/worker.rs b/src/vmm/src/worker.rs
 new file mode 100644
-index 0000000..308794b
+index 0000000..d1291e3
 --- /dev/null
 +++ b/src/vmm/src/worker.rs
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,189 @@
 +// Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
 +// SPDX-License-Identifier: Apache-2.0
 +
 +//! Opt-in, deliberately narrow semantic restore into an already-used KVM worker.
 +//! RAM stays at the same DAX offset; this does not import kernel pointers or VMCS bytes.
 +
-+use std::sync::atomic::{AtomicU64, Ordering};
-+
 +use crate::device_manager::VirtioDevicesState;
 +use crate::devices::legacy::EventFdTrigger;
-+use crate::persist::{MicrovmState, RestoreTiming};
++use crate::persist::MicrovmState;
 +use crate::vmm_config::instance_info::VmState;
 +use crate::vmm_config::machine_config::HugePageConfig;
 +use crate::{VcpuResponse, Vmm};
-+
-+static WORKER_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 +
 +/// A single outstanding local preparation. Eventfd clones retain kernel identity across UART
 +/// replacement. No snapshot bytes, guest RAM, or remote pointers are stored here.
 +#[derive(Debug)]
 +pub(crate) struct Prepared {
 +    pub(crate) irqfds: [(EventFdTrigger, u32); 4],
-+    pub(crate) generation: u64,
 +}
 +
 +fn ensure(ok: bool, reason: &str) -> Result<(), String> {
@@ -1541,14 +1510,9 @@ index 0000000..308794b
 +            "worker preparation requires a healthy paused worker",
 +        )?;
 +        // A duplicate never toggles EFER back or queues another vCPU event.
-+        if let Some(prepared) = &self.worker_prepared {
-+            crate::logger::info_unrestricted!(
-+                "EPT_WORKER_PREPARED generation={} duplicate=true",
-+                prepared.generation
-+            );
++        if self.worker_prepared.is_some() {
 +            return Ok(());
 +        }
-+        let mut timing = RestoreTiming::new("worker_prepare");
 +        ensure(
 +            crate::ept_adopt::enabled()
 +                && (1..=8).contains(&self.machine_config.vcpu_count)
@@ -1560,7 +1524,6 @@ index 0000000..308794b
 +        let irqfds = self.worker_irqfds()?;
 +        self.worker_restore_failed = true;
 +        vm.quiesce_worker_pit().map_err(|e| e.to_string())?;
-+        timing.mark("quiesce_old_timers");
 +        {
 +            for (event, gsi) in &irqfds {
 +                vm.fd()
@@ -1568,11 +1531,9 @@ index 0000000..308794b
 +                    .map_err(|e| e.to_string())?;
 +            }
 +        }
-+        timing.mark("irqfd_deassign");
 +        for (event, _) in &irqfds {
 +            while event.read().is_ok() {}
 +        }
-+        timing.mark("drain_old_events");
 +        {
 +            let mut handles = vm.vcpus_handles();
 +            for handle in handles.iter_mut() {
@@ -1583,24 +1544,13 @@ index 0000000..308794b
 +                }
 +            }
 +        }
-+        timing.mark("vcpu_prepare");
-+        let generation = WORKER_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-+        self.worker_prepared = Some(Prepared {
-+            irqfds,
-+            generation,
-+        });
++        self.worker_prepared = Some(Prepared { irqfds });
 +        self.worker_restore_failed = false;
-+        crate::logger::info_unrestricted!(
-+            "EPT_WORKER_PREPARED generation={} duplicate=false",
-+            generation
-+        );
-+        timing.finish();
 +        Ok(())
 +    }
 +
 +    pub(crate) fn restore_worker_state(&mut self,
 +        mut state: MicrovmState) -> Result<(), String> {
-+        let mut timing = RestoreTiming::new("worker");
 +        ensure(self.instance_info.state == VmState::Paused && !self.worker_restore_failed,
 +            "worker restore requires a healthy paused worker")?;
 +        if crate::e2::enabled() {
@@ -1616,14 +1566,6 @@ index 0000000..308794b
 +        self.worker_restore_failed = true;
 +        let vm = self.vm.as_kvm().unwrap();
 +
-+        timing.mark("quiesce_old_timers");
-+        // KVM_IRQFD deassignment synchronizes its waitqueue and flushes injection work.
-+        // Reading the eventfd counter alone cannot drain already-queued kernel work.
-+
-+        timing.mark("irqfd_deassign");
-+        // Drain stale notifications before overwriting the saved IRQ controller state.
-+
-+        timing.mark("drain_old_events");
 +        {
 +            let mut handles = vm.vcpus_handles();
 +            ensure(handles.len() == state.vcpu_states.len(), "invalid worker vCPU count")?;
@@ -1635,14 +1577,12 @@ index 0000000..308794b
 +                }
 +            }
 +        }
-+        timing.mark("vcpu_state_restore");
 +        vm.restore_state(&state.vm_state, false)
 +            .map_err(|e| e.to_string())?;
 +        self.device_manager
 +            .acpi_devices
 +            .replay_gsi_allocations(vm)
 +            .map_err(|e| e.to_string())?;
-+        timing.mark("vm_irq_clock_restore");
 +        {
 +            for (event, gsi) in &irqfds {
 +                vm.fd()
@@ -1650,7 +1590,6 @@ index 0000000..308794b
 +                    .map_err(|e| e.to_string())?;
 +            }
 +        }
-+        timing.mark("irqfd_register");
 +        legacy
 +            .stdio_serial
 +            .lock()
@@ -1668,9 +1607,7 @@ index 0000000..308794b
 +            mmio.restore_worker(vm.guest_memory(), saved)?;
 +
 +        self.boot_source_config = state.vm_info.boot_source;
-+        timing.mark("devices_restore");
 +        self.worker_restore_failed = false;
-+        timing.finish();
 +        Ok(())
 +    }
 +}
