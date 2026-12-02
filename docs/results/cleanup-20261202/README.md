@@ -69,6 +69,18 @@
 - 증상: 2 GiB RL VM(DRAM node 1,920 MiB, CXL node 128 MiB 고정)이 명령 도중 DRAM을 더 원했지만 예산이 286번 거절했다(그때 DRAM node 중 1,410 MiB는 balloon이 host에 돌려준 상태). 새 할당이 CXL node로 가서 122 MiB까지 찼고, guest가 page 회수에 빠진 뒤 멈췄다.
 - 고침(`9aa936e`): 예산이 거절할 상황이라도 그 VM의 CXL node 여유(남은 page + balloon으로 다시 받을 수 있는 page)가 한 번에 주는 양(64 MiB)보다 적으면 준다. `--budget-starve-mib`로 문턱을 바꾸고 0이면 끈다. daemon log `budget_starved_grant`, 합계 `budget_starved_grants`로 센다.
 
+**VM 56대 새 방식, 600초** (최종 빌드, 07:04 UTC)
+
+| 지표 | 밤 실험, daemon 기본 (2회) | 밤 실험, daemon -10 (1회) | 정리 후 (기본이 -10) |
+|---|---:|---:|---:|
+| 느려짐 (명령 시간만) | 1.088 / 1.078 | 1.130 | 1.130 |
+| 느려짐 (시작 지연 포함) | 1.109 / 1.095 | 1.148 | 1.146 |
+| 끝낸 명령 | 6,004 / 6,019 | – | 5,996 |
+| host DRAM 시간 평균 | 12.1 / 11.9 GiB | – | 12.0 GiB |
+
+- 정리 후 값은 밤 실험에서 daemon을 -10으로 돌린 값과 같다. 차이는 정리 작업이 아니라 이번에 daemon 기본 우선순위를 -10으로 바꾼 데서 온다.
+- -10은 CPU가 꽉 차는 70·84대에서 크게 낫고(밤 실험 70대 1.67 → 1.31), CPU가 남는 56대에서는 3~5% 손해다. 기본값을 무엇으로 둘지(또는 CPU 사용률을 보고 바꿀지)는 아직 정하지 않았다. 예전 동작은 `PVCP_NICE=0 PVCP_DISCARD_NICE=5`로 돌릴 수 있다.
+
 ## 5. 두 서버 확인 [실측, bud05(A) + bud04(B), 1회]
 
 - 구성: VM 56대 manifest의 앞 2대(coding, 16 GiB guest, CXL node 약 15 GiB), 120초, 서버를 일부러 번갈아 고르는 이동 정책(`alternate`), lazy receiver, Linux tiering. CXL pool은 두 서버에 30 GiB씩 나눴다. 두 서버의 rootfs image는 크기와 앞 256 MiB가 같은 것을 확인했다.
@@ -85,6 +97,7 @@
 - 두 서버에서 DRAM 예산이 옮겨 가는 VM을 따라가는 경로, 첫 hop 손상(약 1/260)은 그대로다.
 
 **정책**
+- daemon 기본 우선순위: -10은 VM 56대에서 3~5% 손해, 70·84대에서 크게 이득이다. 고정값으로 둘지 CPU 사용률에 따라 바꿀지 아직 정하지 않았다.
 - 예산 초과 허용 문턱(지금 64 MiB)과 그 양의 상한은 아직 정하지 않았다.
 - 디스크 대기 문턱, DRAM node 크기, 이동 규칙은 RESEARCH 6장 그대로다.
 
