@@ -36,7 +36,6 @@ module_param(count, ulong, 0400);
 #define PRECOPY _IO('E', 2) /* node0-relative guest bitmap; returns packed copy page count */
 #define FINISH  _IO('E', 3) /* dense KVM/device bitmap; revoke aliases, prepare final copy */
 struct transfer { __u64 slots, changed; }; /* dense slot table + logical-page bitmap */
-#define TABLE   _IO('E', 20)
 #define IMPORT  _IO('E', 21)
 #define DETACH  _IO('E', 5)
 #define HOST_DIRTY _IO('E', 18) /* accumulated daemon destinations, dense file order */
@@ -855,15 +854,6 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 			drop_dram(r);
 			bitmap_zero(r->local_chunks, r->n0pages/512);
 		}
-		break;
-	case TABLE:
-		if (!r->sealed || r->frozen) { ret = -EBUSY; break; }
-		if (copy_from_user(&t, (void __user *)arg, sizeof(t))) { ret = -EFAULT; break; }
-		/* A successful final WRITEBACK is required before publishing. */
-		if (!bitmap_empty(r->cached, r->pages)) { ret = -EBUSY; break; }
-		if (copy_to_user(u64_to_user_ptr(t.slots), r->slot, r->pages*sizeof(u32)) ||
-		    copy_to_user(u64_to_user_ptr(t.changed), r->changed, BITS_TO_LONGS(r->pages)*sizeof(long)))
-			ret = -EFAULT;
 		break;
 	case DETACH:
 	case STANDBY:
