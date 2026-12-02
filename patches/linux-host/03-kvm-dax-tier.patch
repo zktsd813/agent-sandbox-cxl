@@ -1,8 +1,8 @@
 diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
-index 51a609b..4c02e66 100644
+index 51a609b..8faf94a 100644
 --- a/arch/x86/kvm/mmu/tdp_mmu.c
 +++ b/arch/x86/kvm/mmu/tdp_mmu.c
-@@ -2243,0 +2244,236 @@ fail:
+@@ -2243,0 +2244,235 @@ fail:
 +static int ept_tier_fill_pt(struct kvm_vcpu *vcpu,
 +                            struct kvm_memory_slot *slot,
 +                            struct kvm_mmu_page *sp,
@@ -154,8 +154,8 @@ index 51a609b..4c02e66 100644
 +    mutex_lock(&kvm->slots_lock);
 +    nr = atomic_read(&kvm->online_vcpus);
 +    if (!s || s->failed || s->released || q.chunk >= s->data_bytes >> 21 ||
-+        q.dram > 2 || q.flags & ~(7ULL | KVM_EPT_TIER_RANGE) ||
-+        (s->sparse && (q.flags & 7)) || ((q.flags & 4) && q.dram) ||
++        q.dram > 2 || q.flags & ~(5ULL | KVM_EPT_TIER_RANGE) ||
++        (s->sparse && (q.flags & 5)) || ((q.flags & 4) && q.dram) ||
 +        nr < 1 || nr > KVM_EPT_MAX_VCPUS) goto out;
 +    if (q.flags & KVM_EPT_TIER_RANGE) {
 +        chunks = q.eager_pages;
@@ -190,8 +190,7 @@ index 51a609b..4c02e66 100644
 +    if (q.dram) bitmap_set(s->dram, q.chunk, chunks);
 +    else bitmap_clear(s->dram, q.chunk, chunks);
 +    rcu_read_unlock();
-+    /* Includes hardware EPT contexts and nested-lab shadow invalidation. */
-+    if (!(q.flags & 2)) kvm_flush_remote_tlbs(kvm);
++    kvm_flush_remote_tlbs(kvm);
 +    write_unlock(&kvm->mmu_lock);
 +    /* vCPUs are still locked. Restore room for refaults if tier changes
 +     * retired more pages than half of the sparse extent's reserve. */

@@ -1,6 +1,6 @@
 diff --git a/include/uapi/linux/kvm_dax.h b/include/uapi/linux/kvm_dax.h
 new file mode 100644
-index 0000000..99d0a86
+index 0000000..ff59fd0
 --- /dev/null
 +++ b/include/uapi/linux/kvm_dax.h
 @@ -0,0 +1,31 @@
@@ -29,7 +29,7 @@ index 0000000..99d0a86
 +};
 +#define KVM_EPT_RELEASE _IOWR(0xae, 0xfa, struct kvm_ept_adopt)
 +#define KVM_EPT_ADOPT _IOWR(0xae, 0xfb, struct kvm_ept_adopt)
-+/* dram: 0=CXL, 1=DRAM, 2=query PT placement. flags: 1=eager, 2=lab skip final flush. */
++/* dram: 0=CXL, 1=DRAM, 2=query PT placement. flags: 1=eager, 4=direct fill. */
 +/* Sparse, non-eager range. eager_pages supplies the input chunk count. */
 +#define KVM_EPT_TIER_RANGE (1ULL << 3)
 +struct kvm_ept_tier { __u64 chunk, dram, flags, local_pt, cxl_pt, eager_pages; };
