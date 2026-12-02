@@ -23,7 +23,7 @@
 | 2단계 축소·최적화 | metadata 크기 조정, guest patch 19개 → 6개, daemon 우선순위 기본 -10, 디스크 복원 경로(1 MiB 단위 읽기 + non-temporal store), 수용 계획의 디스크 몫 축소, 빌드 입력 한곳으로, Firecracker patch 11개·KVM patch 4개로 분리 |
 | git 밖 정리 | `~/agent-sandbox-cxl-latest`(88 GB), worktree 전부, `/Serverless`의 `wt47`·`wt48`과 Codex 빌드 폴더 삭제. 기준 실행과 밤 원자료는 `/Serverless/agent-sandbox-cxl/reference-runs/`, 옛 Codex 기록은 `archive-20261202/`로 옮겨 남김 |
 
-새 repo는 `~/agent-sandbox-cxl-clean`, branch `clean-20261202`다. push하지 않았다.
+현재 작업 저장소는 `~/agent-sandbox-cxl`의 `main`이다. 정리 작업은 `clean-20261202`에 남아 있다.
 
 ## 2. vanilla 대비 변경량
 
