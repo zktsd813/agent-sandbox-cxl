@@ -29,10 +29,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#define MAX_VMS 32
-#define MAX_LISTEN 32
-#define MAX_CLIENTS 64
-struct listener { int fd, vm; const char *address; bool control; };
 struct wire_reply {
     struct pvcp_resp header;
     struct pvcp_sync_target nodes[PVCP_MAX_NODES];
@@ -45,12 +41,6 @@ struct client {
     size_t sent, reply_len;
     bool close_after_reply;
     unsigned char *data;
-};
-struct control_client {
-    int fd;
-    char input[256], output[PVCP_MAX_NODES * 128 + 4];
-    size_t used, sent, reply_len;
-    bool dropping;
 };
 _Static_assert(sizeof(struct pvcp_req_hdr) % _Alignof(struct pvcp_entry) == 0, "wire buffer alignment");
 /* Same descriptor/completion ABI and dedicated-WQ submission as 31e dsa-bench. */
@@ -83,26 +73,23 @@ _Static_assert(sizeof(struct dsa_completion_record) == 32, "DSA completion ABI")
 _Static_assert(offsetof(struct dsa_completion_record, bytes_completed) == 4, "DSA completed count ABI");
 _Static_assert(offsetof(struct dsa_hw_desc, dst_addr) == 24, "DSA destination ABI");
 static struct queue q = {.fd = -1};
-static struct vm vms[MAX_VMS];
-static struct listener listeners[MAX_LISTEN + 1]; /* optional control listener */
-static struct client clients[MAX_CLIENTS];
-static struct control_client controls[MAX_CLIENTS];
-static unsigned nvms, nlisten, max_entries = PVCP_MAX;
-static bool dsa, spin, dsa_broken, populate_all = true, eager_dsa_ready;
+static unsigned max_entries = PVCP_MAX;
+static bool dsa, spin, dsa_broken;
+#ifdef PVCOPY_TEST
+static struct vm vms[1];
+static bool populate_all = true, eager_dsa_ready;
+#endif
 static unsigned dsa_disables;
 static const char *wq;
-static uint64_t account_ms, account_cpu_ns;
-static int account_timer, shutdown_fd;
-static pthread_t account_thread;
 static unsigned test_discard_fail_after = PVCP_MAX + 1;
 static uint64_t bandwidth = 3972844748ULL, timeout_ns = 30000000000ULL;
 static FILE *logfile;
-static _Atomic int stopping;
-_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal-safe stop flag");
+#ifdef PVCOPY_TEST
 static struct {
     uint64_t requests, rejected, errors, bytes, entries, fallback, wall, cpu, wait;
 } totals;
 
+#endif
 static void die(const char *fmt, ...) __attribute__((noreturn, format(printf, 1, 2)));
 static void die(const char *fmt, ...)
 {
@@ -118,18 +105,12 @@ static uint64_t now(clockid_t clock)
     if (clock_gettime(clock, &t)) die("clock_gettime: %s", strerror(errno));
     return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
-static uint64_t number(const char *s)
-{
-    char *end;
-    errno = 0;
-    uint64_t n = strtoull(s, &end, 0);
-    if (!*s || *s == '-' || *end || errno) die("invalid integer: %s", s);
-    return n;
-}
+#ifdef PVCOPY_TEST
 static bool overlaps(uint64_t a, uint64_t alen, uint64_t b, uint64_t blen)
 {
     return a < b + blen && b < a + alen;
 }
+#endif
 bool valid_header(const struct pvcp_req_hdr *h)
 {
     unsigned op = le16toh(h->op), n = le32toh(h->n);
@@ -244,46 +225,7 @@ const char *mapping_backing(int fd, bool dax)
     }
     return "memfd";
 }
-static void register_map(struct vm *vm, const char *arg)
-{
-    char *s = strdup(arg), *g, *len, *path, *offset;
-    if (!s) die("strdup");
-    g = s; len = strchr(g, ':');
-    if (!len) die("map must be GPA:LEN:PATH:OFFSET");
-    *len++ = 0; path = strchr(len, ':');
-    if (!path) die("map must be GPA:LEN:PATH:OFFSET");
-    *path++ = 0; offset = strrchr(path, ':');
-    if (!offset) die("map must be GPA:LEN:PATH:OFFSET");
-    *offset++ = 0;
-    struct mapping m = {.gpa = number(g), .len = number(len), .offset = number(offset)};
-    if (!m.len || ((m.gpa | m.len | m.offset) & (PVCP_PAGE - 1)) ||
-        m.gpa > UINT64_MAX - m.len || m.len > SIZE_MAX ||
-        m.offset > INT64_MAX || m.len > INT64_MAX - m.offset) die("invalid map range");
-    if (vm->nmap == MAX_MAPS) die("too many maps");
-    int fd = open(path, O_RDWR | O_CLOEXEC);
-    if (fd < 0) die("open map %s: %s", path, strerror(errno));
-    struct stat st;
-    if (fstat(fd, &st)) die("fstat map: %s", strerror(errno));
-    if (S_ISREG(st.st_mode) && (uint64_t)st.st_size < m.offset + m.len) die("map exceeds file");
-    m.dev = st.st_dev; m.inode = st.st_ino; m.first_map = vm->nmap;
-    m.backing = mapping_backing(fd, S_ISCHR(st.st_mode));
-    m.node = -1; /* standalone --map has no guest NUMA field */
-    vm->generation = 1;
-    for (unsigned i = 0; i < vm->nmap; i++) {
-        struct mapping *other = &vm->maps[i];
-        if (overlaps(m.gpa, m.len, other->gpa, other->len) ||
-            (m.dev == other->dev && m.inode == other->inode &&
-             overlaps(m.offset, m.len, other->offset, other->len))) die("overlapping/aliased maps");
-        if (m.dev == other->dev && m.inode == other->inode) m.first_map = other->first_map;
-    }
-    if (m.first_map != vm->nmap) {
-        close(fd);
-        fd = vm->maps[m.first_map].fd;
-    }
-    m.fd = fd;
-    vm->maps[vm->nmap++] = m;
-    free(s);
-}
+#ifdef PVCOPY_TEST
 static void map_range(struct mapping *m)
 {
     int flags = MAP_SHARED | (populate_all ? MAP_POPULATE : 0);
@@ -297,6 +239,7 @@ static void map_range(struct mapping *m)
         eager_dsa_ready = false;
     }
 }
+#endif
 static bool attr(const char *base, const char *name, const char *expected)
 {
     char path[256], value[128] = {0};
@@ -799,6 +742,7 @@ struct range_result apply_sorted_ranges(enum range_action action, const struct i
     return r;
 }
 
+#ifdef PVCOPY_TEST
 static struct range_result apply_ranges(enum range_action action, unsigned n)
 {
     return apply_sorted_ranges(action, work.ranges, n);
@@ -848,6 +792,8 @@ static unsigned copy_request(const struct pvcp_entry *entries, unsigned n, struc
     return 0;
 }
 
+#endif
+
 uint64_t node_target(const struct balloon_node *node)
 {
     if (node->mode == TARGET_NONE) return 0;
@@ -874,6 +820,7 @@ void sync_nodes(struct vm *vm, const struct pvcp_sync_node *entries,
     }
 }
 
+#ifdef PVCOPY_TEST
 static size_t process_request(struct vm *vm, const unsigned char *data, struct wire_reply *out)
 {
     const struct pvcp_req_hdr *h = (const void *)data;
@@ -955,165 +902,6 @@ static size_t process_request(struct vm *vm, const unsigned char *data, struct w
     funlockfile(logfile);
     return size;
 }
-static void stop(int sig)
-{
-    (void)sig;
-    int saved = errno;
-    uint64_t one = 1;
-    stopping = 1;
-    /* Wake both pollers even if the signal arrived just before poll(). Leave
-     * the event readable until the sampler and the request loop have exited. */
-    while (write(shutdown_fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
-    errno = saved;
-}
-static int vm_index(uint32_t cid)
-{
-    for (unsigned i = 0; i < nvms; i++) if (vms[i].cid == cid) return i;
-    return -1;
-}
-static void parse(int argc, char **argv)
-{
-    enum { LISTEN = 1000, CID, VM, MAP, ENGINE, WQ, WAIT, LOG, BANDWIDTH, TIMEOUT, MAX_ENTRIES,
-           POPULATE, CONTROL, ACCOUNT_MS, TEST_DISCARD_FAIL_AFTER };
-    const struct option opts[] = {{"listen",1,0,LISTEN},{"cid",1,0,CID},{"vm",1,0,VM},
-        {"map",1,0,MAP},{"engine",1,0,ENGINE},{"wq",1,0,WQ},{"wait",1,0,WAIT},
-        {"log",1,0,LOG},{"bandwidth",1,0,BANDWIDTH},{"timeout-ms",1,0,TIMEOUT},
-        {"max-entries",1,0,MAX_ENTRIES},{"populate",1,0,POPULATE},{"control",1,0,CONTROL},
-        {"account-ms",1,0,ACCOUNT_MS},{"test-discard-fail-after",1,0,TEST_DISCARD_FAIL_AFTER},
-        {"help",0,0,'h'},{0,0,0,0}};
-    int current = -1, c;
-    const char *control = NULL;
-    logfile = stdout;
-    while ((c = getopt_long(argc, argv, "h", opts, NULL)) != -1) {
-        switch (c) {
-        case LISTEN:
-            if (nlisten == MAX_LISTEN) die("too many listeners");
-            listeners[nlisten++] = (struct listener){.fd = -1, .vm = current, .address = optarg}; break;
-        case CID: case VM: {
-            uint64_t cid = number(optarg);
-            if (cid < 3 || cid >= UINT32_MAX || vm_index(cid) >= 0 || nvms == MAX_VMS) die("invalid/duplicate guest CID");
-            current = nvms++; vms[current].cid = cid; break;
-        }
-        case MAP:
-            if (current < 0) die("--map requires preceding --cid/--vm");
-            register_map(&vms[current], optarg); break;
-        case POPULATE:
-            if (strcmp(optarg, "all") && strcmp(optarg, "none")) die("populate must be all|none");
-            populate_all = !strcmp(optarg, "all"); break;
-        case CONTROL:
-            if (control || strncmp(optarg, "unix:", 5) || !optarg[5]) die("need one --control unix:PATH");
-            control = optarg; break;
-        case ACCOUNT_MS: account_ms = number(optarg); break;
-        case TEST_DISCARD_FAIL_AFTER: {
-            uint64_t n = number(optarg);
-            if (n > PVCP_MAX) die("test-discard-fail-after must be 0..%u", PVCP_MAX);
-            test_discard_fail_after = n; break;
-        }
-        case ENGINE:
-            if (strcmp(optarg, "cpu") && strcmp(optarg, "dsa")) die("engine must be cpu|dsa");
-            dsa = !strcmp(optarg, "dsa"); break;
-        case WQ: wq = optarg; break;
-        case WAIT:
-            if (strcmp(optarg, "sleep") && strcmp(optarg, "spin")) die("wait must be sleep|spin");
-            spin = !strcmp(optarg, "spin"); break;
-        case LOG:
-            logfile = fopen(optarg, "a");
-            if (!logfile) die("open log: %s", strerror(errno));
-            break;
-        case BANDWIDTH: bandwidth = number(optarg); if (!bandwidth) die("zero bandwidth"); break;
-        case MAX_ENTRIES: {
-            uint64_t n = number(optarg);
-            if (!n || n > PVCP_MAX) die("max-entries must be 1..%u", PVCP_MAX);
-            max_entries = n; break;
-        }
-        case TIMEOUT: timeout_ns = number(optarg); if (!timeout_ns || timeout_ns > 3600000) die("invalid timeout");
-            timeout_ns *= 1000000; break;
-        case 'h':
-            puts("pvcopyd --listen vsock:9407 [--listen unix:PATH] --cid CID\n"
-                 "  --map GPA:LEN:PATH:OFFSET ... --engine cpu|dsa [--wq /dev/dsa/wq0.0]\n"
-                 "  [--max-entries 65536] [--wait sleep|spin] [--bandwidth BYTES_PER_SECOND]\n"
-                 "  [--timeout-ms 30000] [--log FILE] [--populate all|none]\n"
-                 "  [--control unix:PATH] [--account-ms N]\n"
-                 "  [--test-discard-fail-after N] (inject one DISCARD error after N entries)\n"
-                 "Multiple VMs: repeat --vm CID --map ...; place each UNIX listener after its --vm.\n"
-                 "Use pvmap.py (QMP share=on check) to generate QEMU memfd maps."); exit(0);
-        default: die("invalid arguments");
-        }
-    }
-    if (optind != argc || !nvms || !nlisten) die("need VM, maps and listener; see --help");
-    if (control) listeners[nlisten++] = (struct listener){.fd = -1, .address = control, .control = true};
-    for (unsigned i = 0; i < nvms; i++) if (!vms[i].nmap) die("VM has no maps");
-    if (dsa && (!wq || strlen(wq) != 14 || strncmp(wq, "/dev/dsa/wq0.", 13) ||
-                wq[13] < '0' || wq[13] > '7')) die("DSA needs explicit /dev/dsa/wq0.0..7");
-    eager_dsa_ready = dsa && populate_all;
-    for (unsigned i = 0; i < nvms; i++) for (unsigned j = 0; j < vms[i].nmap; j++)
-        map_range(&vms[i].maps[j]);
-    setvbuf(logfile, NULL, _IOLBF, 0);
-}
-static void close_listeners(void)
-{
-    for (unsigned i = 0; i < nlisten; i++) {
-        struct listener *l = &listeners[i];
-        if (l->fd < 0) continue;
-        close(l->fd); l->fd = -1;
-        if (!strncmp(l->address, "unix:", 5)) unlink(l->address + 5);
-    }
-}
-static void listen_all(void)
-{
-    if (atexit(close_listeners)) die("register listener cleanup");
-    for (unsigned i = 0; i < nlisten; i++) {
-        struct listener *l = &listeners[i];
-        int fd;
-        if (!strncmp(l->address, "unix:", 5)) {
-            struct sockaddr_un a = {.sun_family = AF_UNIX};
-            const char *path = l->address + 5;
-            if (!*path || strlen(path) >= sizeof(a.sun_path)) die("invalid UNIX path");
-            if (!l->control && l->vm < 0 && nvms == 1) l->vm = 0;
-            if (!l->control && l->vm < 0) die("multiple VMs: UNIX listener must follow --vm CID");
-            strcpy(a.sun_path, path);
-            fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-            /* Never remove a pre-existing socket owned by another daemon. */
-            if (fd < 0 || bind(fd, (void *)&a, sizeof(a))) die("UNIX bind %s: %s", path, strerror(errno));
-            l->fd = fd;
-            if (chmod(path, 0600)) die("UNIX chmod %s: %s", path, strerror(errno));
-        } else if (!strncmp(l->address, "vsock:", 6)) {
-            uint64_t port = number(l->address + 6);
-            if (!port || port >= UINT32_MAX) die("invalid vsock port");
-            struct sockaddr_vm a = {.svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_ANY, .svm_port = port};
-            fd = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-            if (fd < 0 || bind(fd, (void *)&a, sizeof(a))) die("vsock bind: %s", strerror(errno));
-        } else die("listen must be unix:PATH or vsock:PORT");
-        l->fd = fd;
-        if (listen(fd, 16)) die("listen: %s", strerror(errno));
-    }
-}
-static void accept_client(struct listener *l)
-{
-    struct sockaddr_storage peer;
-    socklen_t len = sizeof(peer);
-    int fd = accept4(l->fd, (void *)&peer, &len, SOCK_CLOEXEC | SOCK_NONBLOCK);
-    if (fd < 0) return;
-    if (l->control) {
-        for (unsigned i = 0; i < MAX_CLIENTS; i++) if (controls[i].fd < 0) {
-            controls[i] = (struct control_client){.fd = fd};
-            return;
-        }
-        close(fd);
-        return;
-    }
-    int vm = l->vm;
-    if (peer.ss_family == AF_VSOCK) vm = vm_index(((struct sockaddr_vm *)&peer)->svm_cid);
-    if (vm >= 0) for (unsigned i = 0; i < MAX_CLIENTS; i++) if (clients[i].fd < 0) {
-        unsigned capacity = max_entries < PVCP_MAX_NODES ? PVCP_MAX_NODES : max_entries;
-        unsigned char *data = malloc(sizeof(struct pvcp_req_hdr) + capacity * sizeof(struct pvcp_entry));
-        if (!data) break;
-        /* malloc guarantees alignment for the wire structs. */
-        clients[i] = (struct client){.fd = fd, .vm = vm, .data = data, .wanted = sizeof(struct pvcp_req_hdr)};
-        return;
-    }
-    close(fd); /* includes unknown guest CIDs */
-}
 static void disconnect_client(struct client *c)
 {
     close(c->fd); c->fd = -1;
@@ -1152,162 +940,9 @@ static void write_client(struct client *c)
 }
 
 enum control_op { CMD_INVALID, CMD_SET, CMD_HEADROOM, CMD_CLEAR, CMD_GET, CMD_DROP_PTES };
-static const char *const command_names[] = {"invalid", "set", "headroom", "clear", "get", "tcg-drop-ptes"};
-struct command { enum control_op op; uint64_t cid, node, pages; };
+#endif
 
-static bool decimal(const char *s, uint64_t *value)
-{
-    if (!s || !*s || s[strspn(s, "0123456789")]) return false;
-    errno = 0;
-    *value = strtoull(s, NULL, 10);
-    return !errno;
-}
-
-static const char *parse_command(char *line, struct command *cmd)
-{
-    const char *separators = " \t\r";
-    char *save = NULL, *verb = strtok_r(line, separators, &save);
-    if (!verb) return "empty command";
-    for (unsigned i = CMD_SET; i <= CMD_DROP_PTES; i++)
-        if (!strcmp(verb, command_names[i])) cmd->op = i;
-    if (cmd->op == CMD_INVALID) return "unknown command";
-    if (!decimal(strtok_r(NULL, separators, &save), &cmd->cid) || cmd->cid > UINT32_MAX) return "invalid CID";
-    if (cmd->op != CMD_GET && cmd->op != CMD_DROP_PTES &&
-        (!decimal(strtok_r(NULL, separators, &save), &cmd->node) || cmd->node >= PVCP_MAX_NODES))
-        return "invalid node";
-    if ((cmd->op == CMD_SET || cmd->op == CMD_HEADROOM) &&
-        !decimal(strtok_r(NULL, separators, &save), &cmd->pages)) return "invalid pages";
-    return strtok_r(NULL, separators, &save) ? "extra argument" : NULL;
-}
-
-static void control_reply(struct control_client *c, char *line)
-{
-    struct command cmd = {0};
-    const char *error = line ? parse_command(line, &cmd) : "invalid line";
-    int index = -1;
-    if (!error) {
-        index = vm_index(cmd.cid);
-        if (index < 0) error = "unknown CID";
-    }
-    if (!error && cmd.op == CMD_DROP_PTES) {
-        /* Unprivileged TCG MOVE cannot migrate a multiply mapped page.
-         * Drop this CPU daemon's PTEs while the VM is stopped. MAP_SHARED
-         * shmem keeps the bytes. This control runs between wire requests. */
-        struct vm *vm = &vms[index];
-        if (dsa || populate_all) error = "requires lazy CPU mappings";
-        for (unsigned i = 0; !error && i < vm->nmap; i++)
-            if (madvise(vm->maps[i].ptr, vm->maps[i].len, MADV_DONTNEED))
-                error = strerror(errno);
-    }
-    c->sent = c->reply_len = 0;
-    if (error) {
-        c->reply_len = snprintf(c->output, sizeof(c->output), "err %s\n", error);
-    } else {
-        struct vm *vm = &vms[index];
-        if (cmd.op == CMD_GET) {
-            static const char *const modes[] = {"none", "set", "headroom"};
-            for (unsigned i = 0; i < vm->nnodes; i++) {
-                const struct balloon_node *node = &vm->nodes[i];
-                /* At most 4 uint64 decimals, a node index and a mode per 128 bytes. */
-                c->reply_len += snprintf(c->output + c->reply_len, sizeof(c->output) - c->reply_len,
-                        "%u %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %s\n", i,
-                        node->free_pages, node->held_pages, node->total_pages, node_target(node), modes[node->mode]);
-            }
-        } else if (cmd.op != CMD_DROP_PTES) {
-            struct balloon_node *node = &vm->nodes[cmd.node];
-            node->mode = cmd.op == CMD_SET ? TARGET_SET : cmd.op == CMD_HEADROOM ? TARGET_HEADROOM : TARGET_NONE;
-            node->rule_pages = cmd.pages;
-        }
-        memcpy(c->output + c->reply_len, "ok\n", 3);
-        c->reply_len += 3;
-    }
-    fprintf(logfile, "{\"kind\":\"control\",\"t_ns\":%" PRIu64 ",\"command\":\"%s\",\"cid\":%" PRIu64
-            ",\"node\":%" PRIu64 ",\"pages\":%" PRIu64 ",\"status\":\"%s\"}\n",
-            now(CLOCK_MONOTONIC), command_names[cmd.op], cmd.cid, cmd.node, cmd.pages, error ? "err" : "ok");
-}
-
-/* Keep bytes following a newline for this client's next turn. Consume an
- * oversized line through its newline and send exactly one error for it. */
-static void next_control_line(struct control_client *c)
-{
-    char *end = memchr(c->input, '\n', c->used);
-    if (end) {
-        size_t len = end - c->input;
-        *end = 0;
-        control_reply(c, c->dropping || memchr(c->input, 0, len) ? NULL : c->input);
-        c->used -= len + 1;
-        memmove(c->input, end + 1, c->used);
-        c->dropping = false;
-    } else if (c->used == sizeof(c->input)) {
-        c->used = 0;
-        c->dropping = true;
-    }
-}
-
-static void service_control(struct control_client *c)
-{
-    bool writing = c->sent < c->reply_len;
-    ssize_t n;
-    if (writing) n = send(c->fd, c->output + c->sent, c->reply_len - c->sent, MSG_NOSIGNAL);
-    else n = recv(c->fd, c->input + c->used, sizeof(c->input) - c->used, 0);
-    if (n < 0 && (errno == EINTR || errno == EAGAIN)) return;
-    if (n <= 0) { close(c->fd); c->fd = -1; return; }
-    if (writing) {
-        c->sent += n;
-        if (c->sent < c->reply_len) return;
-    } else c->used += n;
-    next_control_line(c);
-}
-
-static void account_backends(void)
-{
-    uint64_t t = now(CLOCK_MONOTONIC);
-    for (unsigned i = 0; i < nvms; i++) {
-        struct vm *vm = &vms[i];
-        unsigned backend = 0;
-        for (unsigned j = 0; j < vm->nmap; j++) {
-            const struct mapping *m = &vm->maps[j];
-            if (j != m->first_map) continue;
-            struct stat st;
-            int rc;
-            do { rc = fstat(m->fd, &st); } while (rc < 0 && errno == EINTR);
-            if (rc < 0) die("account CID %u map %u: %s", vm->cid, j, strerror(errno));
-            fprintf(logfile, "{\"kind\":\"account\",\"cid\":%u,\"map\":%u,\"backend\":%u,"
-                    "\"dev\":%ju,\"inode\":%ju,\"bytes\":%" PRIu64 ",\"t_ns\":%" PRIu64 "}\n",
-                    vm->cid, j, backend++, (uintmax_t)m->dev, (uintmax_t)m->inode, (uint64_t)st.st_blocks * 512, t);
-        }
-    }
-}
-
-static void *account_loop(void *arg)
-{
-    (void)arg;
-    struct pollfd p[] = {{.fd = shutdown_fd, .events = POLLIN}, {.fd = account_timer, .events = POLLIN}};
-    for (;;) {
-        if (poll(p, 2, -1) < 0) { if (errno == EINTR) continue; die("account poll: %s", strerror(errno)); }
-        if (p[0].revents) { account_cpu_ns = now(CLOCK_THREAD_CPUTIME_ID); return NULL; }
-        uint64_t ticks;
-        ssize_t rc = read(account_timer, &ticks, sizeof(ticks));
-        if (rc < 0 && errno == EINTR) continue;
-        if (rc != sizeof(ticks)) die("account timer read: %s", strerror(errno));
-        account_backends(); /* one observation of the actual state, even after a scheduling delay */
-    }
-}
-
-static void start_accounting(void)
-{
-    if (!account_ms) return;
-    account_timer = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
-    struct timespec interval = {.tv_sec = account_ms / 1000, .tv_nsec = account_ms % 1000 * 1000000};
-    struct itimerspec timer = {.it_interval = interval, .it_value = interval};
-    if (account_timer < 0 || timerfd_settime(account_timer, 0, &timer, NULL)) die("account timer: %s", strerror(errno));
-    account_backends();
-    /* Long COPY/populate/punch calls can span many periods. Only this sampler
-     * reads fd metadata; the poll loop still owns every guest/control request. */
-    int rc = pthread_create(&account_thread, NULL, account_loop, NULL);
-    if (rc) die("account thread: %s", strerror(rc));
-}
-
+#ifdef PVCOPY_FLEET
 static void allocate_workspace(void)
 {
     work.src = calloc(max_entries, sizeof(*work.src));
@@ -1317,7 +952,6 @@ static void allocate_workspace(void)
     if (!work.src || !work.dst || !work.ranges || (dsa && !work.owners)) die("allocate validation workspace");
 }
 
-#ifdef PVCOPY_FLEET
 void fleet_engine_open(const char *wq_path, FILE *log)
 {
     logfile = log;
@@ -1345,66 +979,3 @@ bool fleet_copy(void **src, void **dst, const struct pvcp_entry *entries, unsign
     return false;
 }
 #endif
-
-int main(int argc, char **argv)
-{
-    parse(argc, argv);
-    allocate_workspace();
-    shutdown_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (shutdown_fd < 0) die("shutdown event: %s", strerror(errno));
-    struct sigaction sa = {.sa_handler = stop};
-    sigemptyset(&sa.sa_mask); sigaction(SIGTERM, &sa, NULL); sigaction(SIGINT, &sa, NULL);
-    signal(SIGPIPE, SIG_IGN);
-    for (unsigned i = 0; i < MAX_CLIENTS; i++) clients[i].fd = controls[i].fd = -1;
-    listen_all();
-    start_accounting();
-    unsigned ncontrols = listeners[nlisten - 1].control ? MAX_CLIENTS : 0;
-    unsigned nfds = nlisten + MAX_CLIENTS + ncontrols + 1;
-    fprintf(stderr, "pvcopyd: ready (%u VM%s, engine=%s)\n", nvms, nvms == 1 ? "" : "s", dsa ? "dsa" : "cpu");
-    while (!stopping) {
-        struct pollfd p[MAX_LISTEN + 1 + MAX_CLIENTS * 2 + 1];
-        struct pollfd *data = p + nlisten, *control = data + MAX_CLIENTS;
-        for (unsigned i = 0; i < nlisten; i++) p[i] = (struct pollfd){.fd = listeners[i].fd, .events = POLLIN};
-        for (unsigned i = 0; i < MAX_CLIENTS; i++)
-            data[i] = (struct pollfd){.fd = clients[i].fd,
-                .events = clients[i].sent < clients[i].reply_len ? POLLOUT : POLLIN};
-        for (unsigned i = 0; i < ncontrols; i++)
-            control[i] = (struct pollfd){.fd = controls[i].fd,
-                .events = controls[i].sent < controls[i].reply_len ? POLLOUT : POLLIN};
-        p[nfds - 1] = (struct pollfd){.fd = shutdown_fd, .events = POLLIN};
-        if (poll(p, nfds, -1) < 0) { if (errno == EINTR) continue; die("poll"); }
-        if (stopping) break;
-        for (unsigned i = 0; i < nlisten; i++) if (p[i].revents & POLLIN) accept_client(&listeners[i]);
-        for (unsigned i = 0; i < MAX_CLIENTS && !stopping; i++) {
-            if (i < ncontrols && control[i].revents) service_control(&controls[i]);
-            if (data[i].revents) {
-                if (data[i].events == POLLOUT) write_client(&clients[i]);
-                else read_client(&clients[i]);
-            }
-        }
-    }
-    close_queue();
-    for (unsigned i = 0; i < MAX_CLIENTS; i++) if (clients[i].fd >= 0) disconnect_client(&clients[i]);
-    for (unsigned i = 0; i < MAX_CLIENTS; i++) if (controls[i].fd >= 0) close(controls[i].fd);
-    if (account_ms) {
-        pthread_join(account_thread, NULL);
-        close(account_timer);
-    }
-    free(work.src); free(work.dst); free(work.ranges); free(work.owners);
-    close_listeners();
-    for (unsigned i = 0; i < nvms; i++) for (unsigned j = 0; j < vms[i].nmap; j++) {
-        struct mapping *m = &vms[i].maps[j];
-        munmap(m->ptr, m->len);
-        if (j == m->first_map) close(m->fd);
-    }
-    fprintf(logfile, "{\"kind\":\"total\",\"requests\":%" PRIu64 ",\"rejected\":%" PRIu64
-            ",\"errors\":%" PRIu64 ",\"entries\":%" PRIu64 ",\"bytes\":%" PRIu64
-            ",\"fallback\":%" PRIu64 ",\"wall_ns\":%" PRIu64 ",\"cpu_ns\":%" PRIu64 ",\"wait_ns\":%" PRIu64
-            ",\"dsa_disables\":%u,\"daemon_cpu_ns\":%" PRIu64 "}\n",
-            totals.requests, totals.rejected, totals.errors, totals.entries, totals.bytes,
-            totals.fallback, totals.wall, totals.cpu, totals.wait, dsa_disables,
-            now(CLOCK_THREAD_CPUTIME_ID) + account_cpu_ns);
-    fclose(logfile);
-    close(shutdown_fd);
-    return 0;
-}

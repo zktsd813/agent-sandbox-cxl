@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 
-from fleetvm import HERE, control
+from daemon_client import HERE, control
 from test_fleet import ENTRY, HEADER, MAGIC, PAGE, REPLY, frame, read_bytes
 
 MIB = 1 << 20

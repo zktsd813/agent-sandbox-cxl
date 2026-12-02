@@ -1,9 +1,7 @@
 /* Exercise real validation/completion code without opening a device. */
 #define PVCOPY_TEST
 #define DSA_SYSFS "/dev/null/no-idxd"
-#define main daemon_main
-#include "pvcopyd.c"
-#undef main
+#include "pvcopy-core.c"
 #include <assert.h>
 
 /* Replace only MOVDIR64B. Execute the data writes, including the completed

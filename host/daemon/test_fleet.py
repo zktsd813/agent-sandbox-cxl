@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import unittest
 
-from fleetvm import HERE, control
+from daemon_client import HERE, control
 import fleetreport
 
 PAGE = 4096
