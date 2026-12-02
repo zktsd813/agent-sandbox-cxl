@@ -47,6 +47,12 @@ are configurable in MiB. `PVCP_BUDGET_ACCOUNT=guest` uses guest reports.
 `PVCP_BUDGET_ACCOUNT=backed` accounts for the mapper's live backed pages. Booked disk restores
 and pending grants reduce available room.
 
+A grant the budget would deny is issued anyway when the VM's CXL node has less room
+(free plus balloon-held pages) than `--budget-starve-mib` (default one grant chunk, 0 turns it
+off). Without it a VM whose CXL node is full stalls in guest reclaim. These grants are logged
+as `budget_starved_grant` and counted in `budget_starved_grants`; they can push the charge
+above the budget.
+
 ## Policy, stats and hand-off
 
 | Request | Successful response and effect |
