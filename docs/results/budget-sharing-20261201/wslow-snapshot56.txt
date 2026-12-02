@@ -1,34 +1,26 @@
 runs:
   DRAM       /Serverless/agent-sandbox-cxl/wt48/step/snap-build/physical/20261201T132415Z/dram/20261201T132415Z-1642052-two-host  host DRAM time mean 39.69 GiB
   cache      /Serverless/agent-sandbox-cxl/wt48/step/snap-build/physical/20261201T143702Z/snapcache-576/20261201T143702Z-1850345-two-host
-  direct     /Serverless/agent-sandbox-cxl/wt48/step/snap-build/physical/20261201T143702Z/snapdirect-576/20261201T144731Z-1984037-two-host
 
 ## weighted slowdown (sum of command time / DRAM-only), all VMs
   cache       1.036   coverage  0.20  VMs 56  failures 0
-  direct      1.875   coverage  0.19  VMs 56  failures 2
 
 ## weighted slowdown including next-command start delay (boundary work not finished when the command was due)
   cache      41.149   start delay 24172.6 s
-  direct     41.615   start delay 22666.1 s
 
 ## mean of per-VM slowdowns (every VM slot equal)
   cache       1.307
-  direct      2.787
 
 ## host DRAM held by all VMs (GiB): time mean / max
   cache        1.94  13.22
-  direct      18.76  30.24
 
 ## CPU: busy host cores (mean / p90 of 1 s samples), vCPUs waiting for a core (mean cores, share of time > 1 core)
   DRAM       busy  10.5 /  31.8   waiting  5.17 / 0.17
   cache      busy  37.0 /  85.6   waiting  0.04 / 0.01
-  direct     busy   2.0 /   5.4   waiting  0.07 / 0.01
 
 ## CPU core-seconds over the run: VMs (Firecracker) / host memory daemon / harness runner / guest CPU in boundary ops
   DRAM           6095     0.0   37.7    0.0
   cache          1295     0.0  935.0    0.0
-  direct         1003     0.0  193.0    0.0
 
 ## weighted slowdown by VM kind
   cache      coding 1.339  rl 0.693  terminal 1.118
-  direct     coding 2.858  rl 1.444  terminal 1.144
