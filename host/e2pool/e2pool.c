@@ -814,23 +814,19 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 		if (!ret) ret = q.count;
 		break;
 	}
-	case REVOKE:
+	case REVOKE: {
+		unsigned long start, end;
+
 		if (r->frozen || r->copying || !r->copied || r->stopped) { ret = -EBUSY; break; }
-		if (arg && copy_to_user((void __user *)arg, r->local_chunks,
+		if (copy_to_user((void __user *)arg, r->local_chunks,
 					BITS_TO_LONGS(r->n0pages/512)*sizeof(long))) { ret = -EFAULT; break; }
 		r->stopped = true;
-		if (arg) {
-			unsigned long start, end;
-			/* CXL-backed chunks have the same lifetime as node 1. DETACH
-			 * still revokes every remaining alias before marker release. */
-			for_each_set_bitrange(start, end, r->local_chunks, r->n0pages/512)
-				unmap_mapping_range(f->f_mapping, (loff_t)(r->n0 + start*512)<<PAGE_SHIFT,
-						    (loff_t)(end-start)*SZ_2M, 1);
-		} else {
-			unmap_mapping_range(f->f_mapping, (loff_t)r->n0<<PAGE_SHIFT,
-					    (loff_t)r->n0pages<<PAGE_SHIFT, 1);
-		}
+		/* DETACH revokes the remaining CXL mappings before marker release. */
+		for_each_set_bitrange(start, end, r->local_chunks, r->n0pages/512)
+			unmap_mapping_range(f->f_mapping, (loff_t)(r->n0 + start*512)<<PAGE_SHIFT,
+					    (loff_t)(end-start)*SZ_2M, 1);
 		break;
+	}
 	case PRECOPY:
 	case FINISH:
 		if (r->frozen || r->copying || r->sealed ||
