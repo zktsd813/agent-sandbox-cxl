@@ -1066,8 +1066,10 @@ def run_trial(a):
         transitions=c.transitions,receipts=c.receipts,launches=c.launches,control_commands=c.commands,
         commands=c.trace_commands,trace=c.trace,cxl_timeline=[],scope='physical hosts; explicit shared HPA')
     from experiment_sources import record_sources
-    report['source_reference']=record_sources(HERE.parent,['runner/metal.py','host/metal_probe.c','patches/firecracker/firecracker.patch',
-        'patches/linux-host/kvm-dax-state.patch','guest/swe-handoff-guest-run.sh'])
+    patches=sorted(str(p.relative_to(HERE.parent)) for d in ('patches/firecracker','patches/linux-host')
+                   for p in (HERE.parent/d).glob('*.patch'))
+    report['source_reference']=record_sources(HERE.parent,['runner/metal.py','host/metal_probe.c',*patches,
+        'guest/swe-handoff-guest-run.sh'])
     try:
         save(c.out/'report.json',report)
         initialize_run(a,l,report['initialization'])
