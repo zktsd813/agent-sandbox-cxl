@@ -101,7 +101,7 @@ guest() {
     local variant=$1 dest=$2 patches=$repo/patches/linux-guest
     local pins=$patches/source.json src=$d/linux-guest-$variant-src out=$d/linux-guest-$variant-build
     local config=$patches/guest.config
-    local -a series=("$patches"/[0-9]*.patch "$patches/reference/pool-fixtures.patch")
+    local -a series=("$patches"/[0-9]*.patch)
     if [[ $variant == 56 ]]; then
         config=$patches/guest-56.config
         series=("$patches"/reference/{guest-56,pool-fixtures}.patch)
