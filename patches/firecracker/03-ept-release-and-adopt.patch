@@ -1,9 +1,9 @@
 diff --git a/src/vmm/src/ept_adopt.rs b/src/vmm/src/ept_adopt.rs
 new file mode 100644
-index 0000000..9eecb36
+index 0000000..cea43e1
 --- /dev/null
 +++ b/src/vmm/src/ept_adopt.rs
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,359 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! CXL RAM/EPT only. Semantic state enters an ordinary prepared KVM worker.
 +use std::fs::OpenOptions;
@@ -117,27 +117,13 @@ index 0000000..9eecb36
 +fn maintain(ept: &Ept, invalidate: bool) -> io::Result<()> {
 +    if ept.bump==0 || ept.bump>ept_bytes()? || ept.bump%4096!=0 {return Err(invalid("EPT bump geometry"));}
 +    if std::arch::x86_64::__cpuid_count(7,0).ebx & (3<<23) != 3<<23 {return Err(invalid("cache instructions absent"));}
-+    let view=cache_view()?;let address=view.ptr;
-+    let start=Instant::now();let mut emitted=0;
-+    if crate::noncoherent::active() {
-+        for byte in (0..ept.bump as usize).step_by(64) {
-+            let p=unsafe {address.cast::<u8>().add(byte)};
-+            unsafe {
-+                if invalidate {std::arch::asm!("clflushopt [{p}]",p=in(reg)p,options(nostack,preserves_flags));}
-+                else {std::arch::asm!("clwb [{p}]",p=in(reg)p,options(nostack,preserves_flags));}
-+            }
-+            emitted+=1;
-+        }
-+    }
-+    unsafe {
-+        if invalidate {std::arch::asm!("mfence",options(nostack,preserves_flags));}
-+        else {std::arch::asm!("sfence",options(nostack,preserves_flags));}
++    let view = cache_view()?;
++    let start = Instant::now();
++    let bytes = if crate::noncoherent::active() { ept.bump } else { 0 };
++    crate::cxl_ram::cache(view.ptr as usize, bytes as usize, invalidate);
 +
-+    }
 +    let mut r=RECEIPT.lock().unwrap();let i=usize::from(invalidate);
-+    r[i]=start.elapsed().as_nanos() as u64;r[2+i]=ept.bump;r[4+i]=emitted;
-+    crate::logger::info_unrestricted!("EPT_CACHE_JSON {}",serde_json::json!({"invalidate":invalidate,
-+        "bytes":ept.bump,"lines":emitted,"ns":r[i]}));
++    r[i]=start.elapsed().as_nanos() as u64;r[2+i]=ept.bump;r[4+i]=bytes/64;
 +    Ok(())
 +}
 +
