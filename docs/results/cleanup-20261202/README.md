@@ -8,6 +8,7 @@
 - **vanilla 대비 변경:** guest kernel은 +7,114줄에서 +3,627줄로 줄었다. Firecracker(+7,229줄)와 host KVM(+849줄)은 기능별 patch로 나눴지만, 대부분 실제로 쓰는 기능이라 4% 정도만 줄었다.
 - **빌드:** `scripts/build.sh all` 하나가 고정한 vanilla 소스와 `/Serverless/agent-sandbox-cxl/inputs/`만으로 bundle 전체를 만든다(처음부터 213초).
 - **동작:** 같은 명령끼리 비교하면 정리 전후의 새 방식 느려짐이 같다(1.026 vs 1.029) [실측]. 디스크 복원은 빨라졌고(이미지 읽기 0.80 → 0.40초), guest kernel이 부팅 때 쓰는 메모리는 VM당 약 390 MiB 줄었다(옛 시험용 driver 제거).
+- **확인:** VM 84대 600초는 예산 수정 뒤 실패 없이 정리 전보다 조금 나았다(느려짐 1.946, 명령 8,981개) [실측]. 두 서버(bud05↔bud04) 확인은 VM 2대가 6번 옮겨 다니며 통과했다 [실측].
 - **정리하다 찾아 고친 문제:**
   1. VM당 metadata가 커서 VM 56대 이상이 metadata lane 하나에 안 들어갔다(밤 실험은 lane 2~3개를 썼다). VM 크기에 맞춰 잡게 바꿔 84대가 lane 하나(1,978 MiB)에 들어간다.
   2. 옛 시험용 pool driver 4개가 guest마다 384 MiB를 잡고 있었다. 뺐다.
@@ -68,9 +69,13 @@
 - 증상: 2 GiB RL VM(DRAM node 1,920 MiB, CXL node 128 MiB 고정)이 명령 도중 DRAM을 더 원했지만 예산이 286번 거절했다(그때 DRAM node 중 1,410 MiB는 balloon이 host에 돌려준 상태). 새 할당이 CXL node로 가서 122 MiB까지 찼고, guest가 page 회수에 빠진 뒤 멈췄다.
 - 고침(`9aa936e`): 예산이 거절할 상황이라도 그 VM의 CXL node 여유(남은 page + balloon으로 다시 받을 수 있는 page)가 한 번에 주는 양(64 MiB)보다 적으면 준다. `--budget-starve-mib`로 문턱을 바꾸고 0이면 끈다. daemon log `budget_starved_grant`, 합계 `budget_starved_grants`로 센다.
 
-## 5. 예산 수정 뒤 확인
+## 5. 두 서버 확인 [실측, bud05(A) + bud04(B), 1회]
 
-(실행 중. 끝나면 채운다.)
+- 구성: VM 56대 manifest의 앞 2대(coding, 16 GiB guest, CXL node 약 15 GiB), 120초, 서버를 일부러 번갈아 고르는 이동 정책(`alternate`), lazy receiver, Linux tiering. CXL pool은 두 서버에 30 GiB씩 나눴다. 두 서버의 rootfs image는 크기와 앞 256 MiB가 같은 것을 확인했다.
+- 결과: `two-host e2 PASS, 2/2 VMs, 6 hand-offs`. 이동은 A→B 4번, B→A 2번이었다. 명령 63개 중 36개는 A, 27개는 B에서 실행됐다. 기록과 종료 코드가 다른 명령은 3개, 오류 기록은 양쪽 모두 0이었다.
+- 이동 한 번의 멈춘 구간(`stop_envelope`): 27.3, 29.8, 42.7, 19.3, 18.9, 17.0 ms. 11-30 밤(VM 64대, 2 GiB 위주)에 잰 정지 중앙값 5.6~6.2 ms와는 VM 크기와 측정 구간 정의가 달라 바로 비교하지 않는다.
+- 새 metadata 크기 규칙(EPT를 guest 주소 범위에 맞춤)과 새 Firecracker·KVM module이 두 서버에서 함께 동작한다는 것을 확인한 것이다. 성능 비교용 실행은 아니다.
+- 실행: `~/agent-sandbox-cxl-builds/merge67/handoff2.sh`, manifest `merge67/handoff2-manifest.json`(VM 56대 manifest에서 2대만 남기고 pool을 반씩 나눔). bud04에는 같은 경로로 bundle과 template을 복사했다.
 
 ## 6. 남은 일
 
