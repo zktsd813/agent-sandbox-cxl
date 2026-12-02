@@ -1,9 +1,0 @@
-{
-  "python_tests": 93,
-  "rust_unique": 45,
-  "rust_executions": 46,
-  "failed": 0,
-  "ignored": 0,
-  "rust_test_threads": 1,
-  "full_exit": 0
-}

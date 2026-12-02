@@ -1,2 +1,0 @@
-WB first leaf=0x0600000200000a77 last=0x06000002001ffa77; 512 dirty marks
-actual fill_pt/make_spte/vmx memtype/notifier predicate: 13 cases passed

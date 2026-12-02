@@ -1,4 +1,0 @@
-   Compiling vmm v0.1.0 (/home/ijkim/agent-sandbox-cxl-wt/32/implementation/virtual_machine/.local/metal/20261124-bg2/fc/src/vmm)
-   Compiling firecracker v1.17.0 (/home/ijkim/agent-sandbox-cxl-wt/32/implementation/virtual_machine/.local/metal/20261124-bg2/fc/src/firecracker)
-    Finished `release` profile [optimized] target(s) in 47.54s
-Firecracker: /home/ijkim/agent-sandbox-cxl-wt/32/implementation/virtual_machine/.local/metal/20261124-bg2/fc/build/cargo_target/x86_64-unknown-linux-musl/release/firecracker
