@@ -1,0 +1,55 @@
+material,threshold_logical,command_class,burst_vm_s,total_burst_vm_s,share
+coding,2,test runner,4009,5479,0.731702865
+coding,2,package install,0,5479,0
+coding,2,build/compile,935,5479,0.170651579
+coding,2,edit,0,5479,0
+coding,2,python script,195,5479,0.0355904362
+coding,2,git,0,5479,0
+coding,2,search/read,0,5479,0
+coding,2,other,340,5479,0.0620551195
+coding,2,unattributed,0,5479,0
+coding,4,test runner,64,181,0.35359116
+coding,4,package install,0,181,0
+coding,4,build/compile,117,181,0.64640884
+coding,4,edit,0,181,0
+coding,4,python script,0,181,0
+coding,4,git,0,181,0
+coding,4,search/read,0,181,0
+coding,4,other,0,181,0
+coding,4,unattributed,0,181,0
+rl,2,test runner,2235,4007,0.557773896
+rl,2,package install,0,4007,0
+rl,2,build/compile,803,4007,0.200399301
+rl,2,edit,0,4007,0
+rl,2,python script,238,4007,0.0593960569
+rl,2,git,0,4007,0
+rl,2,search/read,0,4007,0
+rl,2,other,731,4007,0.182430746
+rl,2,unattributed,0,4007,0
+rl,4,test runner,63,215,0.293023256
+rl,4,package install,0,215,0
+rl,4,build/compile,152,215,0.706976744
+rl,4,edit,0,215,0
+rl,4,python script,0,215,0
+rl,4,git,0,215,0
+rl,4,search/read,0,215,0
+rl,4,other,0,215,0
+rl,4,unattributed,0,215,0
+tb,2,test runner,0,543,0
+tb,2,package install,0,543,0
+tb,2,build/compile,0,543,0
+tb,2,edit,0,543,0
+tb,2,python script,543,543,1
+tb,2,git,0,543,0
+tb,2,search/read,0,543,0
+tb,2,other,0,543,0
+tb,2,unattributed,0,543,0
+tb,4,test runner,0,64,0
+tb,4,package install,0,64,0
+tb,4,build/compile,0,64,0
+tb,4,edit,0,64,0
+tb,4,python script,64,64,1
+tb,4,git,0,64,0
+tb,4,search/read,0,64,0
+tb,4,other,0,64,0
+tb,4,unattributed,0,64,0

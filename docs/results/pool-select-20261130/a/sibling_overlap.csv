@@ -1,0 +1,9 @@
+source,threshold_logical,command_class,cohort_seconds,cohorts,median_start_spread_s,at_least_one_s,at_least_two_s,coincidence_share,coincidence_given_any
+swe4x4-jitter,2,all,76180,120,95,7374,2962,0.0388815962,0.401681584
+swe4x4-jitter,2,test runner,76180,120,95,4421,1548,0.020320294,0.350147026
+swe4x4-jitter,4,all,76180,120,95,537,90,0.00118141244,0.167597765
+swe4x4-jitter,4,test runner,76180,120,95,178,11,0.000144394854,0.0617977528
+code-v4-rl-measured,2,all,5303,9,2,280,219,0.0412973788,0.782142857
+code-v4-rl-measured,2,test runner,5303,9,2,245,200,0.0377145012,0.816326531
+code-v4-rl-measured,4,all,5303,9,2,45,28,0.00528003017,0.622222222
+code-v4-rl-measured,4,test runner,5303,9,2,39,24,0.00452574015,0.615384615
