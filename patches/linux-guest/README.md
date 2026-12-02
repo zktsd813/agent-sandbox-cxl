@@ -1,6 +1,9 @@
 # Guest demotion, explicit promote-back, bulk copy와 node balloon
 
-47m의 여러 VM 실험은 `fleetvm.py --condition`으로 선택한다. 기본값은 E2다. 실행기는 전용 tier.py에 42·44·47 통합 patch를 순서대로 적용한다. [8개 조건, 검증 결과와 bud05 실행 명령](../../.codex-runs/47m.report.md)
+`scripts/build.sh guest`는 Linux 6.12.119, 0000–0013과 round 56의 config로 guest를 빌드한다.
+`scripts/build.sh guest-live`는 0014–0018과 현재 bundle의 config를 사용한다.
+두 빌드에 원래 bundle의 pool driver도 포함된다.
+아래의 QEMU 실행 예와 측정은 `pre-clean-20261202`의 경로와 조건을 따른 기록이다.
 
 ## 42a–42e. 4 KiB node balloon
 

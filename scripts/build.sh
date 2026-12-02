@@ -59,6 +59,7 @@ fc_source() {
 
 fc_cargo() (
     export CARGO_BUILD_JOBS=$jobs
+    export RUST_TEST_THREADS=$jobs
     local rust=${E2_RUST:-/Serverless/agent-sandbox-cxl/wt47/47d/rust}
     local cache=${E2_CARGO_CACHE:-/Serverless/agent-sandbox-cxl/wt48/step/tiers-build/cargo}
     local musl=${E2_MUSL:-/Serverless/agent-sandbox-cxl/wt48/step/tiers-build/musl}

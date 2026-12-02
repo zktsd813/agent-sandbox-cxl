@@ -6,12 +6,12 @@ release/adopt한다. `--baseline`은 같은 준비 worker에서 빈 로컬 EPT�
 
 | 구성 | 파일 |
 |---|---|
-| EPT 할당·release/adopt·tier·leaf 범위 검사 | `kvm-dax-state.patch` |
-| 직접 RAM mapping·소유 marker·cache 정리·준비 worker | `firecracker.patch` (`cxl_ram.rs`, `noncoherent.rs` 등) |
-| 실제 두 서버 runner·suite·비root preflight·run 초기화 | `metal.py` |
-| 현재 kernel용 private module 빌드·CRC 감사·bundle | `metal_build.py` |
-| 플랫폼 cache probe·page hash | `metal_probe.c`, `page_hash.c` |
-| SWE fixture·검증 | `swe_handoff_prepare.py`, `verify_swe_handoff.py` |
+| EPT 할당·release/adopt·tier·leaf 범위 검사 | `patches/linux-host/kvm-dax-state.patch` |
+| 직접 RAM mapping·소유 marker·cache 정리·준비 worker | `patches/firecracker/firecracker.patch` (`cxl_ram.rs`, `noncoherent.rs` 등) |
+| 실제 두 서버 runner·suite·run 초기화 | `runner/metal.py` |
+| pinned source·host module 빌드와 bundle | `scripts/build.sh` |
+| 플랫폼 cache probe | `host/metal_probe.c` |
+| SWE guest 초기화와 heartbeat·NUMA probe | `guest/metal-init.sh`, `guest/swe-handoff-guest-run.sh`, `guest/metal-guest.c` |
 
 mapper module/UAPI와 `/dev/cxl_pool`을 제거했다. RAM은 고정 HVA `0x400000000000`의
 MAP_SHARED devdax mapping이다. 장치가2개이면 MAP_FIXED로 이어 붙이고 단일 memslot을 유지한다.
@@ -24,22 +24,13 @@ GPA page i는 RAM offset+i×4096이다. page 위치 표는 없다.
 24번 mapper 버전의 실제 bud05↔bud04 시험은 통과했다. 25번은 재빌드·비root 검증을 준비하며
 실제 새 module 적재와 물리 suite는 운영자의 검토·승인 범위에서 실행한다.
 
-원본은 Firecracker `95f868c8`, Linux DCD6.6.0-rc6, QEMU10.2.2다.
-출처는 `kernel-source.json`, `ram-backend-source.json`, `kvm-dax-source.json`이다.
-Firecracker 원본에 `firecracker.patch`를 fuzz0으로 적용한다.
-`CXL_LAB_FC_SOURCE`와 `CXL_LAB_KERNEL_SOURCE`로 private tree를 선택한다.
-`build.sh firecracker`, `build.sh test`를 NUMA0·nice19·공유 quiet.lock·최대16jobs에서 실행한다.
-현재 host module은 `metal_build.py`로 Niagara의 header/config/symvers를 private 복사해 빌드한다.
-외부 tree는 읽기만 한다. guest 전체 빌드는 순수 DCD 소스의 별도 tree를 사용한다.
-
-기존 `lab.py`, `dirty_oracle.py`, QEMU CXL direct RAM, L1 제어기, NFS 공급 코드는 남긴다.
-이들은 제거한 mapper를 전제로 하므로 실행 호환성이 깨졌고 이번에는 복구하지 않았다.
-Python의 파일 기반 계약 시험 통과와 nested VM 실행 호환성을 혼동하지 않는다.
-이전 구현은 annotated tag `vm-pre-mapper-removal-20261123`에 보존했다.
-`vm-pre-ept-adopt-cleanup-20261119`, `vm-pre-cleanup-20261111`과 과거 결과·원시 자료도 유지한다.
-태그·commit은 로컬에만 두고 push하지 않는다.
-
+원본은 Firecracker `95f868c8`, Linux DCD 6.6.0-rc6, guest Linux 6.12.119다.
+원본 pin과 patch 순서는 `patches/`에 있다.
+`scripts/build.sh all`은 replay bundle을 만든다. `scripts/build.sh metal-pack BASE_ASSETS HEAVY_PLAN`은
+빌드한 바이너리와 trace 입력으로 bare-metal suite용 initramfs를 묶는다.
+이전 구현과 실행 기록은 `pre-clean-20261202`와 `archive/*` 태그에 있다.
 
 ## Firecracker E2 hand-off
 
-`harness/trace-replay/experiment.py fc-e2`는 47c 공유 pv-copy daemon, 4 KiB sparse devdax pool과 두 가지 node 0 배치를 사용한다. `root-run-merge.sh`는 E2 플래그가 없는 부팅을 확인한다. [설계와 주소 배치](E2_FC_PLAN.md) · [장비 실행 순서와 판정 기준](../../.codex-runs/47d.report.md)
+`harness/experiment.py fc-e2`는 공유 pv-copy daemon, 4 KiB sparse devdax pool과 두 가지 node 0 배치를 사용한다.
+두 host의 물리 실행은 `scripts/root-run-two-host.sh`에서 시작한다. [설계와 주소 배치](E2_FC_PLAN.md)
