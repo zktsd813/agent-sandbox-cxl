@@ -28,6 +28,7 @@ sys.path.insert(0, str(HERE))
 from experiment import fc_metadata_plan, fc_mixed_admission
 import long_trace as lt
 import wide_mix
+from input_paths import PAYLOAD
 
 CODING_MIB = 6144
 # Measured mean host DRAM per live VM, GiB, DRAM-only shape [실측]: human = 12-01 long2 (Azure-shaped),
@@ -78,10 +79,10 @@ def main():
     for k in ('fixed78', 'azure', 'width_run', 'width_manifest', 'out', 'payload'):
         ap.add_argument('--'+k.replace('_', '-'), type=Path, required=True)
     ap.add_argument('--exec-runs', required=True, help='comma-separated run dirs with measured command times')
-    ap.add_argument('--payload-src', type=Path, default=Path('/Serverless/agent-sandbox-cxl/wt48/63/payload'))
+    ap.add_argument('--payload-src', type=Path, default=PAYLOAD)
     ap.add_argument('--hosts', type=int, default=2, help='hosts the trace is sized for (capacity scales with it)')
     ap.add_argument('--capacity-gib', type=float, default=90, help='measured VM DRAM per host at the admission limit')
-    ap.add_argument('--pool-gain', type=float, default=1.2, help='pool capacity / DRAM-only capacity [가정, capacity.py]')
+    ap.add_argument('--pool-gain', type=float, default=1.2, help='pool capacity / DRAM-only capacity [가정]')
     ap.add_argument('--load', type=float, default=1.3, help='memory demand / DRAM-only capacity while sessions arrive')
     ap.add_argument('--arrive-minutes', type=float, default=70)
     ap.add_argument('--shares', default='human=0.5,auto=0.3,rl=0.15,terminal=0.05', help='live-VM shares at DRAM-only capacity')
@@ -164,7 +165,7 @@ def main():
     for task in wide_mix.HEAVY_TB + wide_mix.LIGHT_TB:
         for model in wide_mix.MODELS:
             try:
-                tb[(task, model)] = wide_mix.tb_profile(task, model, a.out/'payload-tb', a.out/'tb-images')
+                tb[(task, model)] = wide_mix.tb_profile(task, model, a.out/'payload-tb')
             except (ValueError, FileNotFoundError, AssertionError):
                 pass
     tbl = sorted(tb)

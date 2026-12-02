@@ -27,7 +27,7 @@ from handoff_bench import HandoffController, Sandbox, MIB, PAGE, require
 
 HERE = Path(__file__).resolve().parent
 LOCK_DIR = Path(os.environ.get('E2_LOCK_DIR', '/Serverless/agent-sandbox-cxl/lab-locks'))
-REMOTE = Path('/home/ijkim/agent-sandbox-cxl-metal')
+REMOTE = Path(os.environ.get('E2_METAL_RUNS_ROOT', '/Serverless/agent-sandbox-cxl/metal-runs')).resolve()
 BASE = 0x2880000000
 DAX_BYTES = 2*1024**3
 EPT_BYTES = 16*MIB

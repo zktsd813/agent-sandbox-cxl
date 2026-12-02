@@ -34,6 +34,7 @@ sys.path.insert(0, str(HERE))
 from experiment import fc_metadata_plan, fc_mixed_admission
 import long_trace as lt
 import wide_mix
+from input_paths import PAYLOAD
 from mix_trace import MEM_GIB, CPU_CORES, CODING_MIB, measured_exec, queue_model
 
 # commands that never finish without network (12-01: fluentd-3616 #34 test_in_http hung 9 VMs)
@@ -47,7 +48,7 @@ def main():
     for k in ('fixed78', 'azure', 'width_run', 'width_manifest', 'out', 'payload'):
         ap.add_argument('--'+k.replace('_', '-'), type=Path, required=True)
     ap.add_argument('--exec-runs', required=True)
-    ap.add_argument('--payload-src', type=Path, default=Path('/Serverless/agent-sandbox-cxl/wt48/63/payload'))
+    ap.add_argument('--payload-src', type=Path, default=PAYLOAD)
     ap.add_argument('--tag', default='wi')
     ap.add_argument('--load', type=float, default=1.1, help='mean memory load of the two hosts')
     ap.add_argument('--mem-skew', type=float, default=0.3, help='hot host load + skew, cool host load - skew')
@@ -142,7 +143,7 @@ def main():
     for task in wide_mix.HEAVY_TB + wide_mix.LIGHT_TB:
         for model in wide_mix.MODELS:
             try:
-                tb[(task, model)] = wide_mix.tb_profile(task, model, a.out/'payload-tb', a.out/'tb-images')
+                tb[(task, model)] = wide_mix.tb_profile(task, model, a.out/'payload-tb')
             except (ValueError, FileNotFoundError, AssertionError):
                 pass
     tbk = sorted(tb)

@@ -13,13 +13,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'harness'))
 from experiment import fc_metadata_plan, fc_mixed_admission
+from input_paths import TB2, TB2_TRAJ, rootfs_image
 from tb2_convert import chunks
 
 SLOTS = dict(coding=66, rl_groups=5, terminal=10)
 HEAVY_TB = ['fix-ocaml-gc']                    # compile-heavy, no network installs
 LIGHT_TB = ['cancel-async-tasks', 'cobol-modernization', 'constraints-scheduling', 'filter-js-from-html', 'fix-git']
 MODELS = ['Terminus2__Claude-Opus-4.6', 'Terminus2__Kimi-k2.5']
-TB = Path('/Serverless/agent-sandbox-cxl/tb2'); TRAJ = Path('/home/ijkim/agent-sandbox-cxl-latest/experiments/tier-ratio/.local/tb2/traj')
 DATA_MIB = 32768
 NETWORK = ('apt-get update', 'apt-get install', 'apt install', 'pip install', 'pip3 install', 'npm install', 'curl ', 'wget ')
 
@@ -41,9 +41,9 @@ def measured(run, manifest):
     return peak, {k: st.mean(v) for k, v in dram.items()}
 
 
-def tb_profile(task, model, payload, tb_images):
+def tb_profile(task, model, payload):
     """Terminal profile + rows, the same conversion bundle2fc.tb_commands does."""
-    result = TB/'runs'/model/task/'result.json'; traj = TRAJ/model/f'{task}.json'; img = TB/'images'/f'tb2-{task}'/'image.json'
+    result = TB2/'runs'/model/task/'result.json'; traj = TB2_TRAJ/model/f'{task}.json'; img = TB2/'images'/f'tb2-{task}'/'image.json'
     original = json.loads(result.read_text()); meta = json.loads(img.read_text())
     keys = chunks(json.loads(traj.read_bytes())); obs = original['commands']
     assert len(keys) == len(obs) and keys
@@ -66,10 +66,9 @@ def tb_profile(task, model, payload, tb_images):
         last = j+1 == len(keys) or keys[j+1]['step'] != k['step']
         gap = max(0, round(k['allow']-m['wall_ns']/1e9)) if last else 0
     heavy = max(m['busy_ticks'] for m in obs)/100 >= 30
-    root = tb_images/f'tb2-{task}'/'rootfs.ext4'
-    existing = [p for p in Path('/Serverless/agent-sandbox-cxl/wt48').glob(f'*/tb-images/tb2-{task}/rootfs.ext4') if p.is_file()]
+    rootfs = f'tb2-{task}.ext4'
     profile = dict(id=f'terminal-{model}-{task}', kind='terminal', cwd=meta.get('working_dir') or '/app', argv=['/bin/sh', '-c'],
-                   group=None, start_s=0, name=task, image=str(existing[0].resolve() if existing else root), rootfs=f'tb2-{task}.ext4',
+                   group=None, start_s=0, name=task, image=str(rootfs_image(rootfs)), rootfs=rootfs,
                    image_digest=original['image'][0], image_meta=str(img), result=str(result), trajectory=str(traj), model=model,
                    mib=original['meta']['memory_mib'], record_id=str(result), tb_payload=directory)
     return profile, rows, (8 if heavy else original['meta']['cpus'])
@@ -85,7 +84,7 @@ def main():
     ap.add_argument('--pool-cap-scale', type=float, help='CXL pool: guest node 0 = scale x fixed-ratio cap (coding 1536, RL 896, TB 640 MiB), rest on CXL')
     a = ap.parse_args()
     SLOTS.update(coding=a.coding, rl_groups=a.rl_groups, terminal=a.terminal)
-    src = json.loads(a.fixed78.read_text()); out = a.out; payload = out/'payload-tb'; tb_images = out/'tb-images'
+    src = json.loads(a.fixed78.read_text()); out = a.out; payload = out/'payload-tb'
     peak, _ = measured(a.width_run, json.loads(a.width_manifest.read_text()))
     _, mean_mib = measured(a.mem_run, json.loads(a.mem_manifest.read_text()))
     mean_mib = {k.split('/')[0]: v for k, v in mean_mib.items()}
@@ -125,7 +124,7 @@ def main():
     for task in HEAVY_TB + LIGHT_TB:
         for model in MODELS:
             try:
-                tb[(task, model)] = tb_profile(task, model, payload, tb_images)
+                tb[(task, model)] = tb_profile(task, model, payload)
             except (ValueError, FileNotFoundError, AssertionError) as err:
                 print('skip', model, task, err)
     heavy = [k for k in tb if k[0] in HEAVY_TB]; light = [k for k in tb if k[0] in LIGHT_TB]

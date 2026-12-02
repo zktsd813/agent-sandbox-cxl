@@ -2,9 +2,10 @@
 # Long finite two-host workload: run-long.sh [--describe] LABEL MANIFEST POLICY DURATION_S
 set -uo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
+source "$repo/scripts/paths.sh"
 describe=0
 if [[ ${1:-} == --describe ]]; then describe=1; shift; fi
-D=${E2_BUILD_ROOT:-/Serverless/agent-sandbox-cxl/clean-build}
+D=$E2_BUILD_ROOT
 L=$D/physical
 bundle=${E2_BUNDLE:-$D/bundle}
 label=$1 manifest=$2 policy=$3 duration=$4
@@ -16,7 +17,7 @@ common=(two-host --vms 373 --sessions steady --duration "$duration" --start rest
         --idle-seconds 0 --command-timeout 240)
 launch=(env E2_DROP_CACHES=1 FC_E2_FULL_INVALIDATE=0 FC_E2_SYNC_RETIRE=0
     E2_BUILD_ROOT="$D" E2_HOST_NODE=0 E2_CPUS=0-31 E2_LANE_BASE=0x3880000000 E2_SCRUB_ENGINE=dsa
-    E2_BUNDLE="$bundle" E2_PEER_BUNDLE="${E2_PEER_BUNDLE:-/Serverless/agent-sandbox-cxl/metal-long/bundle}"
+    E2_BUNDLE="$bundle" E2_PEER_BUNDLE="${E2_PEER_BUNDLE:-$E2_INPUTS/metal/long/bundle}"
     E2_RUNS_ROOT="$L/$batch/$label" bash "$repo/scripts/root-run.sh" "${common[@]}" --trace "$manifest" --tiering kernel)
 if ((describe)); then exec "${launch[@]}" --describe; fi
 mkdir -p "$L"
