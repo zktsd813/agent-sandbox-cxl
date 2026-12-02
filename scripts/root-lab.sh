@@ -31,7 +31,7 @@ case $stage in lanes|restore-lanes|scrub) shape_stage=pool ;; esac
 args=(--stage "$shape_stage" --bundle "$bundle" --out "$root")
 if ((!one_host)); then
     remote_bundle=${E2_PEER_BUNDLE:-$E2_INPUTS/metal/bundle}
-    remote_root="${E2_PEER_RUNS_ROOT:-$E2_BUILD_ROOT/runs}/${root##*/}"
+    remote_root="$E2_PEER_RUNS_ROOT/${root##*/}"
     args+=(--peer-bundle "$remote_bundle" --peer-out "$remote_root")
     peer_bind=(env "E2_HOST_NODE=${E2_HOST_NODE:-0}" "E2_CPUS=${E2_CPUS:-}" python3 -B "$remote_bundle/e2_cpus.py")
 fi

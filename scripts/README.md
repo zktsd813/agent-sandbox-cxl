@@ -34,7 +34,7 @@ bare-metal 시험 입력은 `build.sh metal-pack "$E2_INPUTS/metal/assets" "$E2_
 | `run-long.sh LABEL MANIFEST POLICY DURATION_S` | 두 서버, 긴 trace(cross-node context switch) |
 | `root-run-two-host.sh` | 두 서버 실행 진입점 |
 
-두 서버 실행에는 bud04에도 같은 bundle과 rootfs 경로가 필요하다. 기본 peer bundle은 `$E2_INPUTS/metal/bundle`이고, `run-long.sh`는 `$E2_INPUTS/metal/long/bundle`을 쓴다. `E2_PEER_BUNDLE`로 위치를 바꾸고, `E2_PEER_RUNS_ROOT`로 bud04의 출력 위치(`$E2_BUILD_ROOT/runs`)를 바꾼다. 복사된 long manifest를 pack할 때는 `E2_PAYLOAD=$E2_INPUTS/long-payload`를 지정한다.
+두 서버 실행에는 bud04에도 같은 bundle과 rootfs 경로가 필요하다. 기본 peer bundle은 `$E2_INPUTS/metal/bundle`이고, `run-long.sh`는 양쪽에서 `$E2_INPUTS/metal/long/bundle`을 쓴다. `E2_BUNDLE`과 `E2_PEER_BUNDLE`로 bundle 위치를 바꾸고, `E2_PEER_RUNS_ROOT`로 bud04의 출력 위치(`$E2_BUILD_ROOT/runs`)를 바꾼다. 복사된 long manifest를 pack할 때는 `E2_PAYLOAD=$E2_INPUTS/long-payload`를 지정한다.
 
 **metadata lane:** CXL은 2 GiB lane 32개이고 1개만 metadata(EPT와 VM별 표)에 쓴다. 지금 VM 한 대가 metadata 32 MiB를 써서 lane 하나에 64대까지 들어간다. harness는 이보다 많은 VM의 실행을 거부한다. 12-02 밤 실험의 56·70·84대 조건은 lane 2~3개를 썼으므로, VM당 metadata를 줄이기 전에는 그대로 다시 돌릴 수 없다.
 
