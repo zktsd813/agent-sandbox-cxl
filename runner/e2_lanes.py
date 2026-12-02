@@ -1,5 +1,6 @@
 """Take an HPA-selected DAX window through prepare and restore under the two-host lab locks."""
 import argparse
+from bisect import insort
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,32 @@ def metadata_sizes(mib, shared=True):
     # Marker page, u32 slots, eight epoch records, PRE/LATE and slot delta.
     tables = PAGE + pages*4 + 9*(64+bitmap) + bitmap
     return ept, (tables+PAGE-1)//PAGE*PAGE
+
+
+class MetadataLane:
+    """First-fit extent leases. The controller serializes allocation and return."""
+
+    def __init__(self):
+        self.used = []
+
+    def claim(self, sizes):
+        used = self.used.copy()
+        slots = []
+        for size in sizes:
+            offset = 0
+            for start, length in used:
+                if start-offset >= size:
+                    break
+                offset = start+length
+            if offset+size > LANE:
+                return None
+            insort(used, (offset, size))
+            slots.append((0, offset, size))
+        self.used = used
+        return slots
+
+    def release(self, slot):
+        self.used.remove(slot[1:])
 
 
 def number(path):

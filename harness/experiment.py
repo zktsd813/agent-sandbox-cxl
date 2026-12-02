@@ -155,15 +155,15 @@ METADATA_LANES = 1
 CXL_DATA_MIB = CXL_POOL_MIB - 2048*METADATA_LANES
 
 
-def fc_metadata_plan(profiles, *, shared=True):
+def fc_metadata_plan(profiles, *, queued=False, shared=True):
     """Plan fields for the CXL geometry; metadata_used_mib is None when the extents need more than one lane."""
-    _, used = fc_metadata_layout(profiles, shared=shared)
+    _, used = fc_metadata_layout(profiles, queued=queued, shared=shared)
     fits = len(used) <= METADATA_LANES
     return dict(data_mib=CXL_DATA_MIB, pool_mib=CXL_POOL_MIB, metadata_lanes=METADATA_LANES,
                 metadata_used_mib=used if fits else None, metadata_need_lanes=len(used))
 
 
-def fc_metadata_layout(profiles, *, shared=True):
+def fc_metadata_layout(profiles, *, queued=False, shared=True):
     """Byte-addressed VM extents and lane high-water marks rounded up to MiB."""
     slots, used = [], []
     sizes = [sum(e2_lanes.metadata_sizes(v['mib'], shared)) for v in profiles]
@@ -176,6 +176,14 @@ def fc_metadata_layout(profiles, *, shared=True):
             used.append(0)
         slots.append((lane, used[lane], size))
         used[lane] += size
+    if queued and len(used) > METADATA_LANES:
+        groups = {}
+        for vm, (profile, size) in enumerate(zip(profiles, sizes)):
+            key = profile.get('group') or vm
+            groups[key] = groups.get(key, 0) + size
+        if max(groups.values()) <= e2_lanes.LANE:
+            # Empty logical slots hold no metadata. Scrub the whole lease lane.
+            return [], [2048]
     return slots, [(end + (1 << 20) - 1) >> 20 for end in used]
 
 
@@ -768,12 +776,18 @@ def fc_options(argv):
         a.pool_mib=plan['data_mib']
         grants=plan['initial_pool_mib']
         if a.expected_bundle:
-            slots, used = fc_metadata_layout(pool_profiles, shared=not a.one_host)
+            slots, used = fc_metadata_layout(pool_profiles, queued=a.queue, shared=not a.one_host)
             if len(used) > METADATA_LANES:
                 p.error(f'{len(pool_profiles)} pool VMs need {len(used)} metadata lanes; only {METADATA_LANES} lane holds metadata')
             plan.update(metadata_used_mib=used, metadata_need_lanes=len(used))
             for v, slot in zip(pool_profiles, slots):
                 v['meta_slot'] = slot
+            if used and not slots:
+                if a.warm_pool:
+                    p.error('metadata leases are assigned at session admission; use --warm-pool 0')
+                a.metadata_lane = e2_lanes.MetadataLane()
+                for v in pool_profiles:
+                    v['meta_bytes'] = sum(e2_lanes.metadata_sizes(v['mib'], shared=not a.one_host))
             lanes = len(used)
         else:
             lanes = (a.vms+24)//25

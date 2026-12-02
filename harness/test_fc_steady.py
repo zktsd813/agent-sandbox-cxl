@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 
 import fc_steady
-from experiment import fc_replay
+from experiment import e2_lanes, fc_replay
 
 
 class Host:
@@ -27,6 +27,38 @@ class Host:
 
 
 class Steady(unittest.TestCase):
+    def test_queue_returns_the_extent_after_worker_teardown(self):
+        host = Host(1024, 1024)
+        lane = e2_lanes.MetadataLane()
+        size = sum(e2_lanes.metadata_sizes(2048))
+        profiles = [dict(kind='coding', tier='pool', session_pool='coding', meta_bytes=size)]
+        sessions = [[dict(profile={'record_id': i}, commands=[{'gap_s': 0}])] for i in range(2)]
+        args = SimpleNamespace(memory='e2', duration=2, boot_jobs=1, profiles=profiles, commands=[],
+                               metadata_lane=lane, steady=dict(queue=True, extra={'coding': sessions}))
+        owner = {0: None}
+        seen = []
+        start = time.monotonic()
+
+        def create(vm, host, decision):
+            self.assertEqual(args.profiles[vm]['meta_slot'], (0, 0, size))
+            seen.append('create')
+
+        def execute(row, due):
+            seen.append('execute')
+            return time.monotonic()-start
+
+        def destroy(vm, generation):
+            self.assertEqual(lane.used, [(0, size)])
+            seen.append('destroy')
+
+        def reassign(members, host):
+            owner.update(dict.fromkeys(members, host))
+
+        fc_steady.replay(args, {'A': host}, owner, lambda: start, execute, create, destroy,
+                         reassign, lambda *_args, **_fields: None, {'coding': 100}, self.fail)
+        self.assertEqual(seen, ['create', 'execute', 'destroy']*2)
+        self.assertEqual(lane.used, [])
+
     def test_tiers_walk_the_wait_and_charge_restore_once(self):
         host = Host(0, 0)
         profile = dict(id='coding', kind='coding', record_id=1, tier='pool', n0=128,

@@ -214,7 +214,7 @@ def main():
                              group=f'{kind}-g{gid}' if size > 1 else None, start_s=0)
                     profiles.append(p)
                 gid += 1
-        meta = fc_metadata_plan(profiles)
+        meta = fc_metadata_plan(profiles, queued=True)
         counts = dict(collections.Counter(p['kind'] for p in profiles))
         data_mib = meta['data_mib']
         plan = dict(src['admission'], pool_select=f'fixed-cap:{a.cap_scale:g}' if shape == 'pool' else 'fixed:1.00',

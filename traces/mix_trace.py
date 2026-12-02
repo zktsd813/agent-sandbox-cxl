@@ -285,7 +285,7 @@ def main():
                              group=f'{kind}-g{gid}' if size > 1 else None, start_s=0)
                     profiles.append(p)
                 gid += 1
-        meta = fc_metadata_plan(profiles)
+        meta = fc_metadata_plan(profiles, queued=True, shared=a.hosts == 2)
         counts = dict(collections.Counter(p['kind'] for p in profiles))
         data_mib = meta['data_mib']
         hosts = ('A', 'B') if a.hosts == 2 else ('A',)
