@@ -7,10 +7,11 @@ if [[ ${1:-} != --bound ]]; then
     exec numactl --cpunodebind=0 --membind=0 bash "$repo/scripts/build.sh" --bound "$@"
 fi
 shift
+source "$repo/scripts/paths.sh"
 export PYTHONDONTWRITEBYTECODE=1
 jobs=${JOBS:-16}
 [[ $jobs =~ ^([1-9]|1[0-6])$ ]] || { echo 'JOBS must be between 1 and 16' >&2; exit 2; }
-d=$(realpath -m "${E2_BUILD_ROOT:-/Serverless/agent-sandbox-cxl/clean-build}")
+d=$(realpath -m "$E2_BUILD_ROOT")
 bundle=$d/bundle
 mkdir -p "$d/downloads" "$bundle"
 
@@ -21,7 +22,12 @@ pin() {
 download() {
     local url=$1 dest=$2
     if [[ ! -f $dest ]]; then
-        curl -fLsS --retry 3 "$url" -o "$dest.new"
+        local archive=$E2_INPUTS/archives/${dest##*/}
+        if [[ -f $archive ]]; then
+            cp -a --reflink=auto "$archive" "$dest.new"
+        else
+            curl -fLsS --retry 3 "$url" -o "$dest.new"
+        fi
         mv "$dest.new" "$dest"
     fi
 }
@@ -60,11 +66,11 @@ fc_source() {
 fc_cargo() (
     export CARGO_BUILD_JOBS=$jobs
     export RUST_TEST_THREADS=$jobs
-    local rust=${E2_RUST:-/Serverless/agent-sandbox-cxl/wt47/47d/rust}
-    local cache=${E2_CARGO_CACHE:-/Serverless/agent-sandbox-cxl/wt48/step/tiers-build/cargo}
-    local musl=${E2_MUSL:-/Serverless/agent-sandbox-cxl/wt48/step/tiers-build/musl}
+    local rust=${E2_RUST:-$E2_INPUTS/toolchain/rust}
+    local cache=${E2_CARGO_CACHE:-$E2_INPUTS/toolchain/cargo}
+    local musl=${E2_MUSL:-$E2_INPUTS/toolchain/musl}
     export CARGO_HOME="$d/cargo"
-    if [[ ! -d $CARGO_HOME ]]; then cp -a "$cache" "$CARGO_HOME"; fi
+    if [[ ! -d $CARGO_HOME ]]; then cp -a --reflink=auto "$cache" "$CARGO_HOME"; fi
     local linker=$d/musl-linker
     mkdir -p "$linker/uapi"
     sed "s|/usr/|$musl/usr/|g; s|/lib/ld-musl|$musl/lib/ld-musl|g" \
@@ -121,14 +127,13 @@ guest() {
 modules() (
     local release=6.6.0-rc6-roam-20261128
     local pins=$repo/patches/linux-host/kernel-source.json
-    local archive=${E2_DCD_ARCHIVE:-$(pin "$pins" archive)}
-    if [[ ! -f $archive && -z ${E2_DCD_ARCHIVE:-} ]]; then archive=$(pin "$pins" tar_archive); fi
+    local archive=${E2_DCD_ARCHIVE:-$E2_INPUTS/archives/dcd-$(pin "$pins" tar_commit).tar.gz}
     if [[ ! -f $archive && -z ${E2_DCD_ARCHIVE:-} ]]; then
-        archive=$d/downloads/dcd-$(pin "$pins" tar_commit).tar.gz
+        archive=$d/downloads/${archive##*/}
         download "$(pin "$pins" archive_url)" "$archive"
     fi
-    local roam=${E2_ROAM_BUILD:-/Serverless/agent-sandbox-cxl/wt47/47r/kmod-$release.aYxdrPfK/build}
-    local toolchain=${E2_ROAM_TOOLCHAIN:-/Serverless/agent-sandbox-cxl/wt47/47r/bud04-toolchain}
+    local roam=${E2_ROAM_BUILD:-$E2_INPUTS/roam-kbuild}
+    local toolchain=${E2_ROAM_TOOLCHAIN:-$E2_INPUTS/toolchain/bud04-toolchain}
     local work=$d/kmod-$release src=$d/host-src mod=$bundle/modules/$release
     prepare_source "$src" "$archive" "$repo"/patches/linux-host/{cxl-static-capacity,kvm-dax-state}.patch
     mkdir -p "$work/e2pool" "$mod"
@@ -147,7 +152,7 @@ modules() (
 )
 
 pack() (
-    local manifests=${E2_MANIFESTS:-/Serverless/agent-sandbox-cxl/wt48/step/v8h} image
+    local manifests=${E2_MANIFESTS:-$E2_V8H} image
     if (($# == 0)); then
         set -- "$manifests"/realmix-{dram,cxl576,cxl736,wss100,u2048,70,84,70f,84f}.json
     fi
@@ -162,7 +167,7 @@ pack() (
     gcc -std=gnu11 -Wall -Wextra -Werror -O2 -static guest/guest-memlog.c -o "$image/bin/e2-memlog"
     gcc -std=gnu11 -Wall -Wextra -Werror -O2 -static -pthread guest/bundle-load.c -lm -o "$image/e2-replay/load"
     gcc -O2 -static guest/trx3.c -o "$image/e2-replay/trx"
-    python3 -B harness/bundle2fc.py stage "$bundle" "${E2_PAYLOAD:-/Serverless/agent-sandbox-cxl/wt48/63/payload}" "$image/e2-replay" "$@"
+    python3 -B harness/bundle2fc.py stage "$bundle" "${E2_PAYLOAD:-$E2_INPUTS/payload}" "$image/e2-replay" "$@"
     (cd "$image" && find . -print0 | sort -z | cpio --quiet --null -o -H newc --owner=0:0) > "$bundle/initramfs.cpio.new"
     mv "$bundle/initramfs.cpio.new" "$bundle/initramfs.cpio"
     if [[ ! -s $bundle/template-release ]]; then

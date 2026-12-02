@@ -9,8 +9,19 @@ import tempfile
 
 import urllib.request
 
-CATALOG = Path('/Serverless/agent-sandbox-cxl/wt47/47c/catalog.json')
+from input_paths import TRACES, rootfs_image
+
 BUILD = re.compile(r'\b(?:go\s+(?:test|build)|cargo\s+(?:build|test)|mvnw?|gradlew?|pytest|phpunit|rspec|rake\s+(?:test|spec)|composer\s+(?:install|update|dump-autoload)|make|ninja|npm\s+(?:test|run build))\b')
+
+
+def read_catalog(path):
+    entries = json.loads(path.read_text())
+    for entry in entries.values():
+        for field in ('trace', 'pv40_reference'):
+            if entry.get(field) and not entry[field].startswith('https://'):
+                entry[field] = str(path.parent / entry[field])
+        entry['image'] = str(rootfs_image(entry['name'] + '.ext4', entry.get('image')))
+    return entries
 
 
 def load_trace(source):
@@ -113,8 +124,8 @@ def stage_images(bundle, profiles):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('traces', nargs='+', help='47c catalog names or original .traj.json paths, repeated round-robin')
-    ap.add_argument('--catalog', type=Path, default=CATALOG)
+    ap.add_argument('traces', nargs='+', help='catalog names or .traj.json paths, repeated round-robin')
+    ap.add_argument('--catalog', type=Path, default=TRACES/'swe/catalog.json')
     ap.add_argument('--out', required=True, type=Path)
     ap.add_argument('--bundle', type=Path, help='stage the selected ext4 files in the bundle')
     ap.add_argument('--vms-per-host', type=int, default=8)
@@ -127,7 +138,7 @@ def main():
         ap.error('invalid fleet size, gap cap or CPU threshold')
     if len(a.traces)>2*a.vms_per_host:
         ap.error('more selected traces than VMs')
-    entries = json.loads(a.catalog.read_text())
+    entries = read_catalog(a.catalog)
     names = {Path(e['trace']).resolve(): n for n,e in entries.items()}
     selected = []
     for name in a.traces:

@@ -18,7 +18,6 @@ vCPU [가정]    : 8 if the repo's commands reached >= 3 cores at vCPU 8 (width 
                  command used >= 30 s CPU, else the declared cpus. Coding guests are 6 GiB (measured peak 4.7 GiB).
 Memory shapes  : dram = guest node 0 is the whole guest; pool = node 0 capped at --cap-scale x the fixed-ratio
                  cap (coding 1.5 GiB, RL 0.875 GiB, TB 0.625 GiB at scale 1), the rest on the shared CXL node.
-                 Pick the scale with capacity.py on a DRAM-only run of the same workload.
 The harness runs it with steady.queue: slots start empty, a session starts after its release time once a
 host has free DRAM above steady.dram_reserve_mib, and the run ends when every session has finished.
 """
@@ -31,6 +30,7 @@ sys.path.insert(0, str(HERE.parent/'harness'))
 sys.path.insert(0, str(HERE))
 from experiment import fc_metadata_plan, fc_mixed_admission
 import wide_mix
+from input_paths import PAYLOAD
 
 CODING_MIB = 6144
 BASE_CAP = dict(coding=1536, rl=896, terminal=640)
@@ -89,7 +89,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for k in ('fixed78', 'azure', 'width_run', 'width_manifest', 'out', 'payload'):
         ap.add_argument('--'+k.replace('_', '-'), type=Path, required=True)
-    ap.add_argument('--payload-src', type=Path, default=Path('/Serverless/agent-sandbox-cxl/wt48/63/payload'))
+    ap.add_argument('--payload-src', type=Path, default=PAYLOAD)
     ap.add_argument('--minutes', type=float, default=105); ap.add_argument('--arrive-minutes', type=float, default=90)
     ap.add_argument('--coding-concurrency', type=float, default=140, help='target mean live coding sessions')
     ap.add_argument('--rl-step-s', type=float, default=600); ap.add_argument('--rl-groups-per-step', type=int, default=2)
@@ -180,7 +180,7 @@ def main():
     for task in wide_mix.HEAVY_TB + wide_mix.LIGHT_TB:
         for model in wide_mix.MODELS:
             try:
-                tb[(task, model)] = wide_mix.tb_profile(task, model, a.out/'payload-tb', a.out/'tb-images')
+                tb[(task, model)] = wide_mix.tb_profile(task, model, a.out/'payload-tb')
             except (ValueError, FileNotFoundError, AssertionError):
                 pass
     tbl = sorted(tb)

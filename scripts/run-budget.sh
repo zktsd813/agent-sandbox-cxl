@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Budget comparison on bud05. Usage: run-budget.sh [--describe] COND...
-# COND is dram, trad-1024, step-1024 or idle-1024.
+# Examples for the default 32-VM manifests: dram, trad-512, step-512, idle-512.
 set -euo pipefail
-D=${E2_BUILD_ROOT:-/Serverless/agent-sandbox-cxl/clean-build}
+source "$(dirname "$0")/paths.sh"
+D=$E2_BUILD_ROOT
 repo=${E2_REPO:-$(cd "$(dirname "$0")/.." && pwd)}
 bundle=${E2_BUNDLE:-$D/bundle}
 L=$D/physical
-M=${E2_MANIFESTS:-/Serverless/agent-sandbox-cxl/wt48/step/v8e}
+M=${E2_MANIFESTS:-$E2_V8E}
 T=${E2_TEMPLATES:-"$D/templates/$(cat "$bundle/template-release")"}
 batch=$(date -u +%Y%m%dT%H%M%SZ)
 describe=0

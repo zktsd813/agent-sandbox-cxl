@@ -15,13 +15,12 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'traces'))
 from tb2_convert import chunks
-from trace2fc import session
+from input_paths import TB2, TB2_TRAJ, TRACES, rootfs_image
+from trace2fc import read_catalog, session
 from experiment import (METADATA_LANES, fc_admission, fc_dram_limit, fc_guest_command, fc_metadata_layout,
                         fc_mixed_admission, fc_series_file, HEAVY_RSS_MIB)
 
 ROOT = Path(__file__).resolve().parents[1]
-LATEST = Path('/home/ijkim/agent-sandbox-cxl-latest')
-STORE = Path('/Serverless/agent-sandbox-cxl')
 SHARES = dict(coding=45, rl=20, desktop=15, browser=10, terminal=8, android=2)
 LABELS = dict(desktop='desk-slow', browser='web', android='android')
 TIER_LABELS = dict(coding='chain', rl='swe4x4', terminal='tb2rec', **LABELS)
@@ -95,7 +94,7 @@ class Inputs:
         import numpy as np
         self.a = args
         self.series_files = {}
-        self.catalog = json.loads(args.catalog.read_text())
+        self.catalog = read_catalog(args.catalog)
         all_swe = json.loads(args.inventory.read_text())['traces']
         self.swe = {e['name']:e for e in all_swe}
         self.names = sorted(self.catalog)
@@ -137,14 +136,20 @@ class Inputs:
         self.tb = []
         for img in sorted((args.tb_root/'images').glob('tb2-*/image.json')):
             task = img.parent.name[4:]
+            root = img.with_name('rootfs.ext4')
+            if not root.is_file():
+                root = args.tb_cache/img.parent.name/root.name if args.tb_cache else None
+            disk = rootfs_image(img.parent.name+'.ext4', root)
+            if not disk.is_file():
+                continue
             for result in sorted((args.tb_root/'runs').glob('*/'+task+'/result.json')):
                 raw = args.tb_traj/result.parent.parent.name/(task+'.json')
                 if raw.is_file():
                     rec=json.loads(result.read_text())
                     if rec['completed'] and rec['commands']:
-                        self.tb.append((task, img, result, raw))
+                        self.tb.append((task, img, result, raw, disk))
         if not self.tb:
-            raise ValueError('no Terminal-Bench image metadata with a matching trajectory and measured run')
+            raise ValueError('no Terminal-Bench rootfs with a matching trajectory and measured run')
 
     @lru_cache(None)
     def profile(self, kind, i, record=None):
@@ -166,12 +171,10 @@ class Inputs:
             if kind=='rl':
                 p['start_s'] = round(rng(a.seed,'rl-start',i).uniform(0,120),3)
         elif kind=='terminal':
-            task,img,result,raw = pick.choice(self.tb) if record is None else self.tb[record]
+            task,img,result,raw,disk = pick.choice(self.tb) if record is None else self.tb[record]
             original = json.loads(result.read_text())
             meta = json.loads(img.read_text())
-            root = img.with_name('rootfs.ext4')
-            if not root.is_file(): root = a.tb_cache/img.parent.name/root.name
-            p.update(name=task, image=str(root), rootfs=img.parent.name+'.ext4', image_digest=original['image'][0],
+            p.update(name=task, image=str(disk), rootfs=img.parent.name+'.ext4', image_digest=original['image'][0],
                      image_meta=str(img), result=str(result), trajectory=str(raw), model=original['model'],
                      cwd=meta.get('working_dir') or '/app', mib=original['meta']['memory_mib'],vcpus=original['meta']['cpus'])
         else:
@@ -551,9 +554,6 @@ def steady_library(inputs, slots):
         else:
             candidates = [[i] for i in inputs.ids[kind]]
         rng(a.seed, key, 0).shuffle(candidates)
-        # Prefer locally staged terminal images.
-        if kind == 'terminal':
-            candidates.sort(key=lambda g: not Path(inputs.profile(kind, 0, g[0])['image']).is_file())
         extra[key] = []
         covered = count = 0
         for group in candidates:
@@ -607,14 +607,14 @@ def main():
     ap.add_argument('--pool-select', type=selection_rule, help='mix sparse DRAM and pool VMs using a material prior')
     ap.add_argument('--vms','--population',type=int); ap.add_argument('--smoke',action='store_true',help='8 guests, two RL siblings, short excerpts')
     ap.add_argument('--smoke-handoff',action='store_true',help='mark just both coding-0 excerpts for a 16 GiB out-and-back with --policy alternate')
-    ap.add_argument('--catalog',type=Path,default=STORE/'wt48/policy-20261128/catalog.json')
+    ap.add_argument('--catalog',type=Path,default=TRACES/'swe/core-catalog.json')
     ap.add_argument('--inventory',type=Path,default=ROOT/'traces/candidates-all.json')
-    ap.add_argument('--pilots',type=Path,default=STORE/'core-trace/runs')
-    ap.add_argument('--library',type=Path,default=LATEST/'experiments/core-trace/.local/bundle/lib4.npz')
-    ap.add_argument('--tb-root',type=Path,default=STORE/'tb2'); ap.add_argument('--tb-cache',type=Path,help='directory containing pinned TB images (default: build root or output directory)')
-    ap.add_argument('--tb-traj',type=Path,default=LATEST/'experiments/tier-ratio/.local/tb2/traj')
+    ap.add_argument('--pilots',type=Path,default=TRACES/'pilots')
+    ap.add_argument('--library',type=Path,default=TRACES/'lib4.npz')
+    ap.add_argument('--tb-root',type=Path,default=TB2)
+    ap.add_argument('--tb-cache',type=Path,help='alternate directory containing pinned TB images')
+    ap.add_argument('--tb-traj',type=Path,default=TB2_TRAJ)
     a=ap.parse_args()
-    a.tb_cache = a.tb_cache or Path(os.environ.get('E2_BUILD_ROOT', a.out.parent))/'tb-images'
     if (not math.isfinite(a.dram_gib) or a.dram_gib<=0 or not 0<=a.pool_gib<=64 or a.pool_gib%2 or
         (a.memory=='e2' and a.pool_gib<4) or not 1<=a.boot_jobs<=32 or a.record_block<1 or
         (a.vms is not None and not (2 if a.pool_select else 13)<=a.vms<=512 and not (a.smoke and a.vms==8)) or (a.smoke and a.vms not in (8,None))):
@@ -643,7 +643,6 @@ def main():
 def stage(bundle, payload, initrd, manifests):
     """Resolve the measured rootfs and payload for the requested manifests."""
     images,assets={},set()
-    rootfs = os.environ.get("E2_ROOTFS")
     for filename in manifests:
         source=Path(filename).read_bytes()
         manifest = json.loads(source)
@@ -658,7 +657,7 @@ def stage(bundle, payload, initrd, manifests):
             elif p.get('tb_payload'):
                 assets.add(p['tb_payload'])
             if not p['rootfs']: continue
-            disk=Path(rootfs)/p['rootfs'] if rootfs else Path(p['image'])
+            disk=rootfs_image(p['rootfs'], p.get('image'))
             path=disk.resolve(strict=True)
             if images.setdefault(p['rootfs'],path)!=path: raise ValueError(f'conflicting images for {p["rootfs"]}')
     for name in sorted(assets):

@@ -23,14 +23,15 @@ if ((!bound && !describe)); then
 fi
 export PYTHONDONTWRITEBYTECODE=1
 repo=$(cd "$(dirname "$0")/.." && pwd)
-bundle=${E2_BUNDLE:-${E2_BUILD_ROOT:-/Serverless/agent-sandbox-cxl/clean-build}/bundle}
-root="${E2_RUNS_ROOT:-${E2_BUILD_ROOT:-/Serverless/agent-sandbox-cxl/clean-build}/runs}/$(date -u +%Y%m%dT%H%M%SZ)-$$-$stage"
+source "$repo/scripts/paths.sh"
+bundle=${E2_BUNDLE:-$E2_BUILD_ROOT/bundle}
+root="${E2_RUNS_ROOT:-$E2_BUILD_ROOT/runs}/$(date -u +%Y%m%dT%H%M%SZ)-$$-$stage"
 shape_stage=$stage
 case $stage in lanes|restore-lanes|scrub) shape_stage=pool ;; esac
 args=(--stage "$shape_stage" --bundle "$bundle" --out "$root")
 if ((!one_host)); then
-    remote_bundle=${E2_PEER_BUNDLE:-/home/ijkim/agent-sandbox-cxl-metal/48/bundle}
-    remote_root="$(dirname "$remote_bundle")/runs/${root##*/}"
+    remote_bundle=${E2_PEER_BUNDLE:-$E2_INPUTS/metal/bundle}
+    remote_root="$E2_PEER_RUNS_ROOT/${root##*/}"
     args+=(--peer-bundle "$remote_bundle" --peer-out "$remote_root")
     peer_bind=(env "E2_HOST_NODE=${E2_HOST_NODE:-0}" "E2_CPUS=${E2_CPUS:-}" python3 -B "$remote_bundle/e2_cpus.py")
 fi
@@ -41,7 +42,7 @@ test "$(id -u)" = 0
 # Two-host runs start on bud05 (host A) with bud04 as the peer; a one-host DRAM run may also start on bud04.
 if ((one_host)); then [[ $(hostname -s) == bud0[45] || " $(hostname -I) " == *" 143.248.188."@(22|122)" "* ]]; else
     [[ $(hostname -s) == bud05 || " $(hostname -I) " == *" 143.248.188.122 "* ]]; fi
-locks=${E2_LOCK_DIR:-/Serverless/agent-sandbox-cxl/lab-locks}
+locks=$E2_LOCK_DIR
 mkdir -p "$locks"
 exec 9>>"$locks/lab.lock"; flock -x 9
 exec 8>>"$locks/quiet.lock"; flock -x 8

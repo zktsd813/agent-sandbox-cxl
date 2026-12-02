@@ -5,12 +5,12 @@
 # tiers-small-S and tiers-small-unguarded-S use POOL_SMALL_MIB (default 8192)
 # with the idle disk timer off by default, to isolate pressure-triggered spills.
 set -euo pipefail
-S=/Serverless/agent-sandbox-cxl/wt48/step
-D=${E2_BUILD_ROOT:-/Serverless/agent-sandbox-cxl/clean-build}
+source "$(dirname "$0")/paths.sh"
+D=$E2_BUILD_ROOT
 repo=${E2_REPO:-$(cd "$(dirname "$0")/.." && pwd)}
 bundle=${E2_BUNDLE:-$D/bundle}
 L=$D/physical
-M=${E2_MANIFESTS:-$S/v8h}
+M=${E2_MANIFESTS:-$E2_V8H}
 T=${E2_TEMPLATES:-"$D/templates/$(cat "$bundle/template-release")"}
 batch=$(date -u +%Y%m%dT%H%M%SZ)
 describe=0
