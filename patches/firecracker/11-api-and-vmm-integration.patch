@@ -69,10 +69,10 @@ index a3b3f3f..aaf8f45 100644
              parse_put_actions(&Body::new("invalid_body")).unwrap_err();
  
 diff --git a/src/firecracker/src/api_server_adapter.rs b/src/firecracker/src/api_server_adapter.rs
-index 70abff4..c7f06ef 100644
+index 70abff4..d9b95f7 100644
 --- a/src/firecracker/src/api_server_adapter.rs
 +++ b/src/firecracker/src/api_server_adapter.rs
-@@ -2,10 +2,13 @@
+@@ -2,6 +2,8 @@
  // SPDX-License-Identifier: Apache-2.0
  
  use std::os::unix::io::AsRawFd;
@@ -81,12 +81,7 @@ index 70abff4..c7f06ef 100644
  use std::path::PathBuf;
  use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
  use std::sync::{Arc, Mutex};
- use std::thread;
-+use std::time::Instant;
- 
- use event_manager::{EventOps, Events, MutEventSubscriber, SubscriberOps};
- use vmm::logger::{ProcessTimeReporter, error_unrestricted, info_unrestricted, warn_unrestricted};
-@@ -48,6 +51,139 @@ struct ApiServerAdapter {
+@@ -48,6 +50,131 @@ struct ApiServerAdapter {
      request: Option<ApiRequest>,
  }
  
@@ -106,9 +101,7 @@ index 70abff4..c7f06ef 100644
 +impl ResidentControl {
 +    fn new() -> Option<Self> {
 +        if std::env::var("FC_RESIDENT_NATIVE").as_deref() != Ok("1") { return None; }
-+        let export = PathBuf::from(std::env::var_os("FC_EPT_PACKET").unwrap());
-+        let path = std::env::var_os("FC_RESIDENT_SOCK").map(PathBuf::from)
-+            .unwrap_or_else(|| export.parent().unwrap().join("resident.sock"));
++        let path = PathBuf::from(std::env::var_os("FC_RESIDENT_SOCK").unwrap());
 +        let listener = UnixListener::bind(path).unwrap();
 +        listener.set_nonblocking(true).unwrap();
 +        Some(Self { listener, stream: None, request: None, input: Vec::new(), reply: Vec::new(), sent: 0 })
@@ -116,27 +109,21 @@ index 70abff4..c7f06ef 100644
 +
 +    fn dispatch(&mut self, events: &mut EventManager, vmm: &Arc<Mutex<Vmm>>, id: event_manager::SubscriberId) {
 +        let Some((command, input)) = self.request.take() else { return; };
-+        let start = Instant::now();
-+        let mut payload = Vec::new();
-+        let status = match command {
-+            0 => 0,
-+            9 | 10 | 11 => {
-+                let mut vm=vmm.lock().unwrap();
-+                let result=match command {
-+                    9 => vm.ept_send_memory(events).map(|bytes|payload=bytes),
-+                    10 => vm.ept_receive_memory(events,&input),
-+                    _ => vm.ept_clean(),
-+                };
-+                if let Err(error)=result {error_unrestricted!("EPT handoff failed: {error}");std::process::abort();}
-+                0
++        let mut status = 0;
++        let result = match command {
++            9 => vmm.lock().unwrap().ept_send_memory(events),
++            10 => vmm.lock().unwrap().ept_receive_memory(events, &input).map(|()| Vec::new()),
++            _ => {
++                status = libc::EINVAL as u64;
++                Ok(Vec::new())
 +            }
-+            _ => libc::EINVAL as u64,
 +        };
-+        let mut response = [0u8; 16];
-+        response[..8].copy_from_slice(&status.to_le_bytes());
-+        let value = if command==9 { payload.len() as u64 } else { start.elapsed().as_nanos() as u64 };
-+        response[8..].copy_from_slice(&value.to_le_bytes());
-+        self.reply.extend_from_slice(&response);
++        let mut payload = result.unwrap_or_else(|error| {
++            error_unrestricted!("EPT handoff failed: {error}");
++            std::process::abort();
++        });
++        self.reply.extend_from_slice(&status.to_le_bytes());
++        self.reply.extend_from_slice(&(payload.len() as u64).to_le_bytes());
 +        self.reply.append(&mut payload);
 +        self.flush_reply(&mut events.event_ops(id).unwrap(), false);
 +    }
@@ -226,7 +213,7 @@ index 70abff4..c7f06ef 100644
  impl ApiServerAdapter {
      /// Runs the vmm to completion, while any arising control events are deferred
      /// to a `RuntimeApiController`.
-@@ -58,6 +194,7 @@ impl ApiServerAdapter {
+@@ -58,6 +185,7 @@ impl ApiServerAdapter {
          vmm: Arc<Mutex<Vmm>>,
          event_manager: &mut EventManager,
      ) -> Result<(), ApiServerError> {
@@ -234,7 +221,7 @@ index 70abff4..c7f06ef 100644
          let api_adapter = Arc::new(Mutex::new(Self {
              api_event_fd,
              from_api,
-@@ -66,10 +203,20 @@ impl ApiServerAdapter {
+@@ -66,10 +194,20 @@ impl ApiServerAdapter {
              request: None,
          }));
          event_manager.add_subscriber(api_adapter.clone());
@@ -255,7 +242,7 @@ index 70abff4..c7f06ef 100644
              api_adapter
                  .lock()
                  .expect("Poisoned lock")
-@@ -84,33 +231,37 @@ impl ApiServerAdapter {
+@@ -84,33 +222,37 @@ impl ApiServerAdapter {
          Ok(())
      }
  
@@ -300,7 +287,7 @@ index 70abff4..c7f06ef 100644
                          break;
                      }
                  }
-@@ -272,3 +423,64 @@ pub(crate) fn run_with_api(
+@@ -272,3 +414,64 @@ pub(crate) fn run_with_api(
  
      result
  }
