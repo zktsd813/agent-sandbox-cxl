@@ -1,0 +1,1066 @@
+diff --git a/src/vmm/src/dsa.rs b/src/vmm/src/dsa.rs
+new file mode 100644
+index 0000000..fd10dab
+--- /dev/null
++++ b/src/vmm/src/dsa.rs
+@@ -0,0 +1,372 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Dedicated SVA DSA batches: legacy promotion plus configured demotion/flush/wait additions.
++use std::fs::{File, OpenOptions};
++use std::io;
++use std::os::fd::AsRawFd;
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant};
++const CHUNK:usize=2<<20;
++const SUCCESS:u8=1;
++const COMPLETION:u32=0x0c; // CRAV | RCR; CC=0
++const BOF:u32=2;
++
++#[repr(C,align(64))]
++#[derive(Clone)]
++struct Descriptor([u8;64]);
++#[repr(C,align(64))]
++struct Completion(std::cell::UnsafeCell<[u8;64]>);
++impl Completion {
++    fn reset(&self) {unsafe {self.0.get().write([0;64]);}}
++    fn completed(&self)->u32 {
++        unsafe {self.0.get().cast::<u8>().add(4).cast::<u32>().read_volatile()}
++    }
++    fn status(&self)->u8 {
++        // Device writes are external to Rust; status is written last by hardware.
++        let status=unsafe {self.0.get().cast::<u8>().read_volatile()} & 0x7f;
++        if status!=0 {std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);}
++        status
++    }
++}
++fn descriptor(op:u8,done:&Completion,source:u64,target:u64,count:u32)->Descriptor {
++    let mut d=Descriptor([0;64]);
++    let flags=COMPLETION|if op==3 {BOF} else {0};
++    d.0[4..8].copy_from_slice(&(flags|((op as u32)<<24)).to_le_bytes());
++    d.0[8..16].copy_from_slice(&(done as *const _ as u64).to_le_bytes());
++    d.0[16..24].copy_from_slice(&source.to_le_bytes());
++    d.0[24..32].copy_from_slice(&target.to_le_bytes());
++    d.0[32..36].copy_from_slice(&count.to_le_bytes());d
++}
++// Stable allocations also avoid recycling descriptor/completion VAs between batches.
++struct Scratch {done:Completion,completions:Vec<Completion>,leaves:Vec<Descriptor>}
++impl Scratch {
++    fn new(n:usize)->Box<Self> {Box::new(Self{done:Completion(std::cell::UnsafeCell::new([0;64])),
++        completions:(0..n).map(|_|Completion(std::cell::UnsafeCell::new([0;64]))).collect(),
++        leaves:vec![Descriptor([0;64]);n]})}
++}
++struct Queue {file:Option<File>,portal:usize,max_batch:usize,scratch:Box<Scratch>}
++impl Drop for Queue {
++    fn drop(&mut self) {
++        // VMA holds a file reference: unmap AND close before backing buffers die.
++        // idxd_file_dev_release disables/drains the dedicated PASID WQ before
++        // iommu_sva_unbind_device. Also used on timeout/batch errors before CPU.
++        if self.portal!=0 {unsafe {libc::munmap(self.portal as *mut _,4096);}}
++        drop(self.file.take());
++    }
++}
++fn invalid(s:impl ToString)->io::Error {io::Error::other(s.to_string())}
++fn attr(base:&str,name:&str)->io::Result<String> {Ok(std::fs::read_to_string(format!("{base}/{name}"))?.trim().into())}
++fn require(base:&str,name:&str,value:&str)->io::Result<()> {
++    if attr(base,name)?!=value {return Err(invalid(format!("DSA {base}/{name} requires {value}")))} Ok(())
++}
++impl Queue {
++    fn open(path:&str)->io::Result<Self> {
++        let name=path.strip_prefix("/dev/dsa/").ok_or_else(||invalid("FC_DSA_WQ path"))?;
++        let suffix=name.strip_prefix("wq0.").ok_or_else(||invalid("DSA0 WQ required"))?;
++        if suffix.is_empty() || !suffix.bytes().all(|c|c.is_ascii_digit()) {return Err(invalid("DSA WQ number"))}
++        if std::arch::x86_64::__cpuid_count(7,0).ecx&(1<<28)==0 {return Err(invalid("MOVDIR64B unavailable"))}
++        let dev="/sys/bus/dsa/devices/dsa0";
++        require(dev,"numa_node","0")?;require(dev,"state","enabled")?;require(dev,"pasid_enabled","1")?;
++        let base=format!("/sys/bus/dsa/devices/{name}");
++        for (field,value) in [("mode","dedicated"),("type","user"),("state","enabled"),("block_on_fault","1")] {require(&base,field,value)?;}
++        let max_batch=attr(&base,"max_batch_size")?.parse::<usize>().map_err(invalid)?.min(1024);
++        let max_transfer=attr(&base,"max_transfer_size")?.parse::<usize>().map_err(invalid)?;
++        if max_batch<2 || max_transfer<CHUNK {return Err(invalid("DSA WQ transfer/batch limit"))}
++        let file=OpenOptions::new().read(true).write(true).open(path)?;
++        let portal=unsafe {libc::mmap(std::ptr::null_mut(),4096,libc::PROT_WRITE,libc::MAP_SHARED,file.as_raw_fd(),0)};
++        if portal==libc::MAP_FAILED {return Err(io::Error::last_os_error())}
++        Ok(Self{file:Some(file),portal:portal as usize,max_batch,scratch:Scratch::new(max_batch)})
++    }
++    fn submit(&self,top:&Descriptor) {
++        unsafe {
++            std::arch::x86_64::_mm_sfence();
++            std::arch::asm!("movdir64b {portal}, [{desc}]",portal=in(reg) self.portal,desc=in(reg) top.0.as_ptr(),options(nostack));
++        }
++    }
++}
++struct Engine {requested:bool,queue:Option<Queue>}
++static ENGINE:OnceLock<Mutex<Engine>>=OnceLock::new();
++fn state()->&'static Mutex<Engine> {
++    if saving_requested() {return saving_state()}
++    ENGINE.get_or_init(|| {
++        let requested=std::env::var("FC_COPY_ENGINE").as_deref()==Ok("dsa");
++        let queue=if requested {
++            let result=std::env::var("FC_DSA_WQ").map_err(invalid).and_then(|path|Queue::open(&path));
++            match result {Ok(q)=>Some(q),Err(e)=>{crate::logger::warn_unrestricted!("DSA unavailable; promotion CPU fallback: {e}");None}}
++        } else {None};
++        Mutex::new(Engine{requested,queue})
++    })
++}
++/// Called by Firecracker before sandbox/thread startup. CPU default opens nothing.
++pub fn init() {let _=state();init_saving();}
++pub(crate) fn engine()->&'static str {
++    if saving_requested() {return if std::env::var("FC_COPY_ENGINE").as_deref()==Ok("dsa") {"dsa"} else {"cpu"}}
++    if state().lock().unwrap().requested {"dsa"} else {"cpu"}
++}
++pub(crate) struct CopyRange {pub source:*const u8,pub target:*mut u8,pub populated:bool}
++#[derive(Default)]
++pub(crate) struct CopyStats {pub copy_ns:u64,pub dsa_fallbacks:u64}
++// Intel DSA 8.2.4: fully completed memmove reports ZERO bytes_completed.
++// Partial/page-fault statuses are always rejected, including BOF failures; never
++// interpret bytes_completed==CHUNK as success or resume an incomplete DMA here.
++fn needs_fallback(parent:u8,leaf:u8,bytes:u32)->bool {parent!=SUCCESS || leaf!=SUCCESS || bytes!=0}
++fn batch_ok(done:&Completion,leaves:&[Completion],descriptors:&[Descriptor],n:usize)->bool {
++    done.status()==SUCCESS && done.completed()==n as u32
++        && leaves[..n].iter().zip(&descriptors[..n]).all(|(c,d)| {
++            let status=c.status();
++            // NOOP has no bytes_completed contract; its unused fields may hold
++            // any value. Only MEMMOVE's successful byte count must be zero.
++            status==SUCCESS && (d.0[7]!=3 || !needs_fallback(SUCCESS,status,c.completed()))
++        })
++}
++unsafe fn cpu(range:&CopyRange) {unsafe {std::ptr::copy_nonoverlapping(range.source,range.target,CHUNK);}}
++/// Caller owns populated, disjoint source/destination ranges through completion.
++/// No DMA can outlive this function, including error and timeout fallback.
++pub(crate) unsafe fn copy(ranges:&[CopyRange])->CopyStats {
++    if configured_wait().is_some() {return unsafe {copy_saving(ranges)}}
++    if ranges.is_empty() {return CopyStats::default()}
++    unsafe {copy_with_engine(&mut state().lock().unwrap(),ranges)}
++}
++unsafe fn copy_with_engine(engine:&mut Engine,ranges:&[CopyRange])->CopyStats {
++    let start=Instant::now();let mut fallbacks=0;
++    let mut at=0;
++    while at<ranges.len() {
++        let Some(queue)=engine.queue.as_mut() else {
++            for range in &ranges[at..] {unsafe {cpu(range);}}
++            if engine.requested {fallbacks+=(ranges.len()-at) as u64;}
++            break
++        };
++        let count=(ranges.len()-at).min(queue.max_batch);let n=count.max(2);
++        let scratch=&mut queue.scratch;
++        scratch.done.reset();
++        for i in 0..n {
++            scratch.completions[i].reset();
++            scratch.leaves[i]=if i<count && ranges[at+i].populated {
++                let r=&ranges[at+i];descriptor(3,&scratch.completions[i],r.source as u64,r.target as u64,CHUNK as u32)
++            } else {descriptor(0,&scratch.completions[i],0,0,0)};
++        }
++        let top=descriptor(1,&scratch.done,scratch.leaves.as_ptr() as u64,0,n as u32);
++        queue.submit(&top);
++        let deadline=Instant::now()+Duration::from_secs(30);
++        let scratch=&queue.scratch;
++        while scratch.done.status()==0 && Instant::now()<deadline {std::hint::spin_loop();}
++        let parent=scratch.done.status();
++        let bad=!batch_ok(&scratch.done,&scratch.completions,&scratch.leaves,n);
++        // Close and drain the queue before falling back or releasing DMA buffers.
++        if bad {
++            crate::logger::warn_unrestricted!("DSA batch failed status={parent}; draining WQ before CPU fallback");
++            drop(engine.queue.take());
++        }
++        for i in 0..count {
++            if bad || !ranges[at+i].populated {
++                unsafe {cpu(&ranges[at+i]);} fallbacks+=1;
++            }
++        }
++        at+=count;
++    }
++    CopyStats{copy_ns:start.elapsed().as_nanos() as u64,dsa_fallbacks:fallbacks}
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn descriptor_abi_and_error_policy() {
++        assert_eq!(std::mem::size_of::<Descriptor>(),64);assert_eq!(std::mem::align_of::<Descriptor>(),64);
++        assert_eq!(std::mem::size_of::<Completion>(),64);
++        let done=Completion(std::cell::UnsafeCell::new([0;64]));let d=descriptor(3,&done,0x1234,0x5678,CHUNK as u32);
++        assert_eq!(u32::from_le_bytes(d.0[4..8].try_into().unwrap()),0x0300000e);
++        assert_eq!(u64::from_le_bytes(d.0[8..16].try_into().unwrap()),&done as *const _ as u64);
++        assert_eq!(u64::from_le_bytes(d.0[16..24].try_into().unwrap()),0x1234);
++        assert_eq!(u64::from_le_bytes(d.0[24..32].try_into().unwrap()),0x5678);
++        assert_eq!(u32::from_le_bytes(d.0[32..36].try_into().unwrap()),CHUNK as u32);
++        let batch=descriptor(1,&done,0x1000,0,2);
++        assert_eq!(u32::from_le_bytes(batch.0[4..8].try_into().unwrap()),0x0100000c);
++        assert!(!needs_fallback(1,1,0));
++        assert!(needs_fallback(1,1,CHUNK as u32));
++        for (parent,leaf) in [(0,0),(3,1),(1,3),(1,0),(6,0)] {assert!(needs_fallback(parent,leaf,0));}
++    }
++    #[test]
++    fn actual_batch_validation_checks_every_leaf_and_success_zero_byte_contract() {
++        let mut scratch=Scratch::new(3);
++        let set=|c:&Completion,status:u8,bytes:u32|unsafe {
++            let raw=c.0.get().cast::<u8>();raw.write(status);raw.add(4).cast::<u32>().write(bytes);
++        };
++        set(&scratch.done,1,3);
++        for (i,c) in scratch.completions.iter().enumerate() {
++            set(c,1,0);scratch.leaves[i]=descriptor(3,c,0,0,CHUNK as u32);
++        }
++        assert!(batch_ok(&scratch.done,&scratch.completions,&scratch.leaves,3));
++        for status in [0,3,4,6,0x1f,0x83] {
++            set(&scratch.completions[2],status,4096);
++            assert!(!batch_ok(&scratch.done,&scratch.completions,&scratch.leaves,3));
++            assert_eq!(scratch.completions[2].completed(),4096);
++        }
++        set(&scratch.completions[2],1,CHUNK as u32);
++        assert!(!batch_ok(&scratch.done,&scratch.completions,&scratch.leaves,3));
++        set(&scratch.completions[2],1,0);set(&scratch.done,1,2);
++        assert!(!batch_ok(&scratch.done,&scratch.completions,&scratch.leaves,3));
++        set(&scratch.done,1,3);
++        scratch.leaves[2]=descriptor(0,&scratch.completions[2],0,0,0);
++        set(&scratch.completions[2],1,0xdeadbeef);
++        assert!(batch_ok(&scratch.done,&scratch.completions,&scratch.leaves,3));
++        set(&scratch.completions[2],3,0);
++        assert!(!batch_ok(&scratch.done,&scratch.completions,&scratch.leaves,3));
++        scratch.done.reset();assert_eq!(scratch.done.status(),0);assert_eq!(scratch.done.completed(),0);
++    }
++    #[test]
++    fn actual_cpu_copy_and_no_queue_fallback() {
++        let source=vec![0x5au8;CHUNK];let mut target=vec![0u8;CHUNK];
++        let range=CopyRange{source:source.as_ptr(),target:target.as_mut_ptr(),populated:true};
++        unsafe {cpu(&range);};assert_eq!(source,target);
++        // Exercise the real copy entrypoint, without env mutation or DSA access.
++        assert!(!state().lock().unwrap().requested);
++        target.fill(0);let stats=unsafe {copy(&[range])};
++        assert_eq!(source,target);assert_eq!(stats.dsa_fallbacks,0);assert!(stats.copy_ns>0);
++        target.fill(0);
++        let mut unavailable=Engine{requested:true,queue:None};
++        let stats=unsafe {copy_with_engine(&mut unavailable,&[CopyRange{source:source.as_ptr(),target:target.as_mut_ptr(),populated:true}])};
++        assert_eq!(source,target);assert_eq!(stats.dsa_fallbacks,1);
++    }
++}
++
++// 38: independent additions; existing diagnostic/spin path remains available above.
++fn configured_wait()->Option<bool> {
++    match std::env::var("FC_DSA_WAIT").as_deref() {
++        Ok("spin")=>Some(false),Ok("sleep")|Err(_)=>Some(true),
++        _=>panic!("FC_DSA_WAIT must be spin or sleep"),
++    }
++}
++fn sleep_ns(ns:u64) {
++    let mut req=libc::timespec{tv_sec:(ns/1_000_000_000) as _,tv_nsec:(ns%1_000_000_000) as _};
++    loop {let mut rem=req;if unsafe {libc::nanosleep(&req,&mut rem)}==0 {break}
++        if io::Error::last_os_error().raw_os_error()!=Some(libc::EINTR) {break} req=rem;}
++}
++fn wait_saving(mut ready:impl FnMut()->bool,deadline:Instant,bytes:usize,phase:&str) {
++    let t=Instant::now();let cpu=crate::cpu_time::Timer::new();
++    // bud05 measured 1 GiB: promotion 105ms, demotion/flush 271ms.
++    let expected=bytes as u64*if phase=="promotion" {105_000_000} else {271_000_000}/(1<<30);
++    let sleeping=configured_wait().unwrap_or(true);
++    if sleeping && !ready() {
++        let budget=deadline.saturating_duration_since(Instant::now()).as_nanos() as u64;
++        sleep_ns((expected*4/5).min(budget));
++    }
++    while !ready() && Instant::now()<deadline {
++        if sleeping {sleep_ns(50_000)} else {std::hint::spin_loop();}
++    }
++    let wall=t.elapsed().as_nanos() as u64;
++    crate::logger::info_unrestricted!("DSA_WAIT_JSON {}",serde_json::json!({"phase":phase,"mode":if sleeping {"sleep"} else {"spin"},
++        "bytes":bytes,"expected_ns":expected,"wait_ns":wall,"over_expected_ns":wall.saturating_sub(expected),"cpu_ns":cpu.elapsed()}));
++}
++struct Transfer {source:*const u8,target:*mut u8,bytes:usize,op:u8,populated:bool}
++fn saving_descriptor(r:&Transfer,done:&Completion)->Descriptor {
++    let mut d=if r.op==0x20 {descriptor(r.op,done,0,r.source as u64,r.bytes as u32)} else {descriptor(r.op,done,r.source as u64,r.target as u64,r.bytes as u32)};
++    if r.op==0x20 {d.0[4]|=BOF as u8;} // CACHE_FLUSH: writeback AND invalidate.
++    d
++}
++unsafe fn transfer_cpu(r:&Transfer,phase:&str) {
++    if r.op==3 {unsafe {if phase=="promotion" {std::ptr::copy_nonoverlapping(r.source,r.target,r.bytes);} else {crate::noncoherent::copy_non_temporal(r.source,r.target,r.bytes);}}}
++    else {
++        for offset in (0..r.bytes).step_by(64) {unsafe {std::arch::asm!("clflushopt [{p}]",p=in(reg)r.source.add(offset),options(nostack,preserves_flags));}}
++        unsafe {std::arch::x86_64::_mm_mfence();}
++    }
++}
++static SAVING:OnceLock<Mutex<Engine>>=OnceLock::new();
++fn saving_requested()->bool {["FC_DEMOTE_ENGINE","FC_FLUSH_ENGINE"].iter().any(|k|std::env::var(k).as_deref()==Ok("dsa"))}
++fn saving_state()->&'static Mutex<Engine> {
++    SAVING.get_or_init(|| {
++        let requested=saving_requested() || std::env::var("FC_COPY_ENGINE").as_deref()==Ok("dsa");
++        let queue=if requested {std::env::var("FC_DSA_WQ").map_err(invalid).and_then(|p|Queue::open(&p)).map_err(|e| {
++            crate::logger::warn_unrestricted!("DSA demotion/flush unavailable; single-thread CPU fallback: {e}");e
++        }).ok()} else {None};
++        Mutex::new(Engine{requested,queue})
++    })
++}
++fn init_saving() {if saving_requested() {let _=saving_state();} let _=configured_wait();}
++unsafe fn copy_saving(ranges:&[CopyRange])->CopyStats {
++    let ranges=ranges.iter().map(|r|Transfer{source:r.source,target:r.target,bytes:CHUNK,op:3,populated:r.populated}).collect::<Vec<_>>();
++    if engine()=="dsa" {unsafe {transfer_saving(&mut state().lock().unwrap(),&ranges,"promotion")}}
++    else {unsafe {transfer_saving(&mut Engine{requested:false,queue:None},&ranges,"promotion")}}
++}
++/// Caller proves target contains no dirty local cache lines, owns disjoint ranges,
++/// and keeps every mapping alive through completion/drain and CPU fallback.
++pub(crate) unsafe fn demote_saving(ranges:&[CopyRange])->CopyStats {
++    let ranges=ranges.iter().map(|r|Transfer{source:r.source,target:r.target,bytes:CHUNK,op:3,populated:true}).collect::<Vec<_>>();
++    unsafe {transfer_saving(&mut saving_state().lock().unwrap(),&ranges,"demotion")}
++}
++/// Same cache semantics as CLFLUSHOPT+MFENCE; no writeback-only capability assumed.
++pub(crate) unsafe fn flush_saving(ranges:&[(usize,usize)],phase:&str)->CopyStats {
++    let ranges=ranges.iter().flat_map(|&(base,bytes)|(0..bytes).step_by(CHUNK).map(move |off|Transfer{
++        source:(base+off) as *const u8,target:std::ptr::null_mut(),bytes:(bytes-off).min(CHUNK),op:0x20,populated:true})).collect::<Vec<_>>();
++    unsafe {transfer_saving(&mut saving_state().lock().unwrap(),&ranges,phase)}
++}
++unsafe fn transfer_saving(engine:&mut Engine,ranges:&[Transfer],phase:&str)->CopyStats {
++    let cpu=crate::cpu_time::Timer::new();
++    let start=Instant::now();let mut fallbacks=0;
++    let mut at=0;
++    while at<ranges.len() {
++        let Some(queue)=engine.queue.as_mut() else {
++            for range in &ranges[at..] {unsafe {transfer_cpu(range,phase);}}
++            if engine.requested {fallbacks+=(ranges.len()-at) as u64;}
++            break
++        };
++        let count=(ranges.len()-at).min(queue.max_batch);let n=count.max(2);
++        let scratch=&mut queue.scratch;
++        scratch.done.reset();
++        for i in 0..n {
++            scratch.completions[i].reset();
++            scratch.leaves[i]=if i<count && ranges[at+i].populated {
++                let r=&ranges[at+i];saving_descriptor(r,&scratch.completions[i])
++            } else {descriptor(0,&scratch.completions[i],0,0,0)};
++        }
++        let top=descriptor(1,&scratch.done,scratch.leaves.as_ptr() as u64,0,n as u32);
++        queue.submit(&top);
++        let deadline=Instant::now()+Duration::from_secs(30);
++        let scratch=&queue.scratch;
++        let bytes=ranges[at..at+count].iter().map(|r|r.bytes).sum::<usize>();
++        wait_saving(||scratch.done.status()!=0,deadline,bytes,phase);
++        let parent=scratch.done.status();
++        let bad=!batch_ok_saving(&scratch.done,&scratch.completions,&scratch.leaves,n);
++        // Close and drain the queue before falling back or releasing DMA buffers.
++        if bad {
++            crate::logger::warn_unrestricted!("DSA batch failed status={parent}; draining WQ before CPU fallback");
++            drop(engine.queue.take());
++        }
++        for i in 0..count {
++            if bad || !ranges[at+i].populated {
++                unsafe {transfer_cpu(&ranges[at+i],phase);} fallbacks+=1;
++            }
++        }
++        at+=count;
++    }
++    let copy_ns=start.elapsed().as_nanos() as u64;
++    crate::logger::info_unrestricted!("DSA_OPERATION_JSON {}",serde_json::json!({"phase":phase,"cpu_ns":cpu.elapsed(),"total_ns":copy_ns,"dsa_fallbacks":fallbacks}));
++    CopyStats{copy_ns,dsa_fallbacks:fallbacks}
++}
++
++#[cfg(test)] mod saving_tests {
++    use super::*;
++    #[test] fn actual_sleep_wait_and_transfer_fallback_without_device() {
++        let mut engine=Engine{requested:true,queue:None};
++        let source=vec![0x73;CHUNK];let mut target=vec![0;CHUNK];
++        let range=Transfer{source:source.as_ptr(),target:target.as_mut_ptr(),bytes:CHUNK,op:3,populated:true};
++        let d=saving_descriptor(&range,&Completion(std::cell::UnsafeCell::new([0;64])));
++        assert_eq!(d.0[4],14);assert_eq!(d.0[7],3); // BOF, CC=0
++        let stats=unsafe {transfer_saving(&mut engine,&[range],"demotion")};
++        assert_eq!(target,source);assert_eq!(stats.dsa_fallbacks,1);
++        let range=Transfer{source:target.as_ptr(),target:std::ptr::null_mut(),bytes:CHUNK,op:0x20,populated:true};
++        let d=saving_descriptor(&range,&Completion(std::cell::UnsafeCell::new([0;64])));
++        assert_eq!(d.0[4],14);assert_eq!(d.0[7],0x20);
++        assert_eq!(u64::from_le_bytes(d.0[16..24].try_into().unwrap()),0);
++        assert_eq!(u64::from_le_bytes(d.0[24..32].try_into().unwrap()),target.as_ptr() as u64);
++        assert_eq!(unsafe {transfer_saving(&mut engine,&[range],"preinvalidate")}.dsa_fallbacks,1);
++        let at=Instant::now();let cpu=crate::cpu_time::Timer::new();
++        wait_saving(||at.elapsed()>=Duration::from_millis(10),at+Duration::from_secs(1),1<<26,"demotion");
++        assert!(cpu.elapsed()<at.elapsed().as_nanos() as u64/2);
++        let at=Instant::now();wait_saving(||false,at+Duration::from_millis(2),0,"promotion");
++        assert!(at.elapsed()<Duration::from_millis(100));
++    }
++}
++
++fn batch_ok_saving(done:&Completion,leaves:&[Completion],descriptors:&[Descriptor],n:usize)->bool {
++    batch_ok(done,leaves,descriptors,n) && leaves[..n].iter().zip(&descriptors[..n]).all(|(c,d)|d.0[7]!=0x20 || c.completed()==0)
++}
+--- /dev/null
++++ b/src/firecracker/src/main.rs
+@@ -0,0 +1,685 @@
++// Copyright 2018 Amazon.com, Inc. or its affiliates. All Rights Reserved.
++// SPDX-License-Identifier: Apache-2.0
++
++#[cfg(all(feature = "fuzzing", not(debug_assertions)))]
++compile_error!(
++    "The `fuzzing` feature must not be used in release builds. \
++     Build with the dev profile instead: `cargo build --features fuzzing`"
++);
++
++mod api_server;
++mod api_server_adapter;
++mod generated;
++mod metrics;
++mod seccomp;
++
++use std::fs::{self, File};
++use std::path::PathBuf;
++use std::process::ExitCode;
++use std::str::FromStr;
++use std::sync::{Arc, Mutex};
++use std::{io, panic};
++
++use api_server_adapter::ApiServerError;
++use event_manager::SubscriberOps;
++use seccomp::FilterError;
++use utils::arg_parser::{ArgParser, Argument};
++use utils::validators::validate_instance_id;
++use vmm::arch::host_page_size;
++use vmm::builder::StartMicrovmError;
++#[cfg(feature = "fuzzing")]
++use vmm::logger::warn_unrestricted;
++use vmm::logger::{
++    LOGGER, LoggerConfig, METRICS, ProcessTimeReporter, StoreMetric, debug, error_unrestricted,
++    info_unrestricted,
++};
++use vmm::persist::SNAPSHOT_VERSION;
++use vmm::resources::VmResources;
++use vmm::seccomp::BpfThreadMap;
++use vmm::signal_handler::register_signal_handlers;
++use vmm::snapshot::{SnapshotError, get_format_version};
++use vmm::vmm_config::instance_info::{InstanceInfo, VmState};
++use vmm::vmm_config::metrics::{MetricsConfig, MetricsConfigError, init_metrics};
++use vmm::{EventManager, FcExitCode, HTTP_MAX_PAYLOAD_SIZE};
++use vmm_sys_util::terminal::Terminal;
++
++use crate::seccomp::SeccompConfig;
++
++// The reason we place default API socket under /run is that API socket is a
++// runtime file.
++// see https://refspecs.linuxfoundation.org/FHS_3.0/fhs/ch03s15.html for more information.
++const DEFAULT_API_SOCK_PATH: &str = "/run/firecracker.socket";
++const FIRECRACKER_VERSION: &str = if cfg!(feature = "fuzzing") {
++    concat!(env!("CARGO_PKG_VERSION"), "+fuzzing")
++} else {
++    env!("CARGO_PKG_VERSION")
++};
++const MMDS_CONTENT_ARG: &str = "metadata";
++
++#[derive(Debug, thiserror::Error, displaydoc::Display)]
++enum MainError {
++    /// Failed to set the logger: {0}
++    SetLogger(vmm::logger::LoggerInitError),
++    /// Failed to register signal handlers: {0}
++    RegisterSignalHandlers(#[source] vmm_sys_util::errno::Error),
++    /// Arguments parsing error: {0} \n\nFor more information try --help.
++    ParseArguments(#[from] utils::arg_parser::UtilsArgParserError),
++    /// When printing Snapshot Data format: {0}
++    PrintSnapshotDataFormat(#[from] SnapshotVersionError),
++    /// Invalid value for logger level: {0}.Possible values: [Error, Warning, Info, Debug]
++    InvalidLogLevel(vmm::logger::LevelFilterFromStrError),
++    /// Could not initialize logger: {0}
++    LoggerInitialization(vmm::logger::LoggerUpdateError),
++    /// Could not initialize metrics: {0}
++    MetricsInitialization(MetricsConfigError),
++    /// Seccomp error: {0}
++    SeccompFilter(FilterError),
++    /// Failed to resize fd table: {0}
++    ResizeFdtable(ResizeFdTableError),
++    /// RunWithApiError error: {0}
++    RunWithApi(ApiServerError),
++    /// RunWithoutApiError error: {0}
++    RunWithoutApiError(RunWithoutApiError),
++}
++
++#[derive(Debug, thiserror::Error, displaydoc::Display)]
++enum ResizeFdTableError {
++    /// Failed to get RLIMIT_NOFILE
++    GetRlimit,
++    /// Failed to call dup2 to resize fdtable
++    Dup2(io::Error),
++    /// Failed to close dup2'd file descriptor
++    Close(io::Error),
++}
++
++impl From<MainError> for FcExitCode {
++    fn from(value: MainError) -> Self {
++        match value {
++            MainError::ParseArguments(_) => FcExitCode::ArgParsing,
++            MainError::InvalidLogLevel(_) => FcExitCode::BadConfiguration,
++            MainError::RunWithApi(ApiServerError::MicroVMStoppedWithError(code)) => code,
++            MainError::RunWithoutApiError(RunWithoutApiError::Shutdown(code)) => code,
++            _ => FcExitCode::GenericError,
++        }
++    }
++}
++
++fn main() -> ExitCode {
++    let result = main_exec();
++    if let Err(err) = result {
++        error_unrestricted!("{err}");
++        eprintln!("Error: {err:?}");
++        let exit_code = FcExitCode::from(err) as u8;
++        error_unrestricted!("Firecracker exiting with error. exit_code={exit_code}");
++        ExitCode::from(exit_code)
++    } else {
++        info_unrestricted!("Firecracker exiting successfully. exit_code=0");
++        ExitCode::SUCCESS
++    }
++}
++
++fn main_exec() -> Result<(), MainError> {
++    // Initialize the logger.
++    LOGGER.init().map_err(MainError::SetLogger)?;
++
++    // First call to this function updates the value to current
++    // host page size.
++    _ = host_page_size();
++
++    // We need this so that we can reset terminal to canonical mode if panic occurs.
++    let stdin = io::stdin();
++
++    // Start firecracker by setting up a panic hook, which will be called before
++    // terminating as we're building with panic = "abort".
++    // It's worth noting that the abort is caused by sending a SIG_ABORT signal to the process.
++    panic::set_hook(Box::new(move |info| {
++        // We're currently using the closure parameter, which is a &PanicInfo, for printing the
++        // origin of the panic, including the payload passed to panic! and the source code location
++        // from which the panic originated.
++        error_unrestricted!("Firecracker {}", info);
++        if let Err(err) = stdin.lock().set_canon_mode() {
++            error_unrestricted!(
++                "Failure while trying to reset stdin to canonical mode: {}",
++                err
++            );
++        }
++
++        METRICS.vmm.panic_count.store(1);
++
++        // Write the metrics before aborting.
++        if let Err(err) = METRICS.write() {
++            error_unrestricted!("Failed to write metrics while panicking: {}", err);
++        }
++    }));
++
++    let http_max_payload_size_str = HTTP_MAX_PAYLOAD_SIZE.to_string();
++
++    let mut arg_parser =
++        ArgParser::new()
++            .arg(
++                Argument::new("api-sock")
++                    .takes_value(true)
++                    .default_value(DEFAULT_API_SOCK_PATH)
++                    .help("Path to unix domain socket used by the API."),
++            )
++            .arg(
++                Argument::new("id")
++                    .takes_value(true)
++                    .default_value(vmm::logger::DEFAULT_INSTANCE_ID)
++                    .help("MicroVM unique identifier."),
++            )
++            .arg(
++                Argument::new("seccomp-filter")
++                    .takes_value(true)
++                    .forbids(vec!["no-seccomp"])
++                    .help(
++                        "Optional parameter which allows specifying the path to a custom seccomp \
++                         filter. For advanced users.",
++                    ),
++            )
++            .arg(
++                Argument::new("no-seccomp")
++                    .takes_value(false)
++                    .forbids(vec!["seccomp-filter"])
++                    .help(
++                        "Optional parameter which allows starting and using a microVM without \
++                         seccomp filtering. Not recommended.",
++                    ),
++            )
++            .arg(
++                Argument::new("start-time-us").takes_value(true).help(
++                    "Process start time (wall clock, microseconds). This parameter is optional.",
++                ),
++            )
++            .arg(Argument::new("start-time-cpu-us").takes_value(true).help(
++                "Process start CPU time (wall clock, microseconds). This parameter is optional.",
++            ))
++            .arg(Argument::new("parent-cpu-time-us").takes_value(true).help(
++                "Parent process CPU time (wall clock, microseconds). This parameter is optional.",
++            ))
++            .arg(
++                Argument::new("config-file")
++                    .takes_value(true)
++                    .help("Path to a file that contains the microVM configuration in JSON format."),
++            )
++            .arg(
++                Argument::new(MMDS_CONTENT_ARG).takes_value(true).help(
++                    "Path to a file that contains metadata in JSON format to add to the mmds.",
++                ),
++            )
++            .arg(
++                Argument::new("no-api")
++                    .takes_value(false)
++                    .requires("config-file")
++                    .help(
++                        "Optional parameter which allows starting and using a microVM without an \
++                         active API socket.",
++                    ),
++            )
++            .arg(
++                Argument::new("log-path")
++                    .takes_value(true)
++                    .help("Path to a fifo or a file used for configuring the logger on startup."),
++            )
++            .arg(
++                Argument::new("level")
++                    .takes_value(true)
++                    .help("Set the logger level."),
++            )
++            .arg(
++                Argument::new("module")
++                    .takes_value(true)
++                    .help("Set the logger module filter."),
++            )
++            .arg(
++                Argument::new("show-level")
++                    .takes_value(false)
++                    .help("Whether or not to output the level in the logs."),
++            )
++            .arg(Argument::new("show-log-origin").takes_value(false).help(
++                "Whether or not to include the file path and line number of the log's origin.",
++            ))
++            .arg(
++                Argument::new("metrics-path")
++                    .takes_value(true)
++                    .help("Path to a fifo or a file used for configuring the metrics on startup."),
++            )
++            .arg(Argument::new("boot-timer").takes_value(false).help(
++                "Whether or not to load boot timer device for logging elapsed time since \
++                 InstanceStart command.",
++            ))
++            .arg(
++                Argument::new("version")
++                    .takes_value(false)
++                    .help("Print the binary version number."),
++            )
++            .arg(
++                Argument::new("snapshot-version")
++                    .takes_value(false)
++                    .help("Print the supported data format version."),
++            )
++            .arg(
++                Argument::new("describe-snapshot")
++                    .takes_value(true)
++                    .help("Print the data format version of the provided snapshot state file."),
++            )
++            .arg(
++                Argument::new("http-api-max-payload-size")
++                    .takes_value(true)
++                    .default_value(&http_max_payload_size_str)
++                    .help("Http API request payload max size, in bytes."),
++            )
++            .arg(
++                Argument::new("mmds-size-limit")
++                    .takes_value(true)
++                    .help("Mmds data store limit, in bytes."),
++            )
++            .arg(
++                Argument::new("enable-pci")
++                    .takes_value(false)
++                    .help("Enables PCIe support."),
++            );
++
++    arg_parser.parse_from_cmdline()?;
++    let arguments = arg_parser.arguments();
++
++    if arguments.flag_present("help") {
++        println!("Firecracker v{}\n", FIRECRACKER_VERSION);
++        println!("{}", arg_parser.formatted_help());
++        return Ok(());
++    }
++
++    if arguments.flag_present("version") {
++        println!("Firecracker v{}\n", FIRECRACKER_VERSION);
++        return Ok(());
++    }
++
++    if arguments.flag_present("snapshot-version") {
++        println!("v{SNAPSHOT_VERSION}");
++        return Ok(());
++    }
++
++    if let Some(snapshot_path) = arguments.single_value("describe-snapshot") {
++        print_snapshot_data_format(snapshot_path)?;
++        return Ok(());
++    }
++
++    // It's safe to unwrap here because the field's been provided with a default value.
++    let instance_id = arguments.single_value("id").unwrap();
++    validate_instance_id(instance_id.as_str()).expect("Invalid instance ID");
++
++    // Apply the logger configuration.
++    vmm::logger::INSTANCE_ID
++        .set(String::from(instance_id))
++        .unwrap();
++    let log_path = arguments.single_value("log-path").map(PathBuf::from);
++    let level = arguments
++        .single_value("level")
++        .map(|s| vmm::logger::LevelFilter::from_str(s))
++        .transpose()
++        .map_err(MainError::InvalidLogLevel)?;
++    let show_level = arguments.flag_present("show-level").then_some(true);
++    let show_log_origin = arguments.flag_present("show-log-origin").then_some(true);
++    let module = arguments.single_value("module").cloned();
++    LOGGER
++        .update(LoggerConfig {
++            log_path,
++            level,
++            show_level,
++            show_log_origin,
++            module,
++        })
++        .map_err(MainError::LoggerInitialization)?;
++    info_unrestricted!("Running Firecracker v{FIRECRACKER_VERSION}");
++    // Open the dedicated SVA WQ in the owning mm, before sandbox/thread startup.
++    vmm::dsa::init();
++
++    #[cfg(feature = "fuzzing")]
++    warn_unrestricted!(
++        "This Firecracker binary was built with the `fuzzing` feature enabled. This disables \
++         security-critical randomness and relaxes error handling. DO NOT use in production."
++    );
++
++    register_signal_handlers().map_err(MainError::RegisterSignalHandlers)?;
++
++    #[cfg(target_arch = "aarch64")]
++    enable_ssbd_mitigation();
++
++    if let Err(err) = resize_fdtable() {
++        match err {
++            // These errors are non-critical: In the worst case we have worse snapshot restore
++            // performance.
++            ResizeFdTableError::GetRlimit | ResizeFdTableError::Dup2(_) => {
++                debug!("Failed to resize fdtable: {err}")
++            }
++            // This error means that we now have a random file descriptor lying around, abort to be
++            // cautious.
++            ResizeFdTableError::Close(_) => return Err(MainError::ResizeFdtable(err)),
++        }
++    }
++
++    // Display warnings for any used deprecated parameters.
++    // Currently unused since there are no deprecated parameters. Uncomment the line when
++    // deprecating one.
++    // warn_deprecated_parameters(&arguments);
++
++    let instance_info = InstanceInfo {
++        id: instance_id.clone(),
++        state: VmState::NotStarted,
++        vmm_version: FIRECRACKER_VERSION.to_string(),
++        app_name: "Firecracker".to_string(),
++    };
++
++    if let Some(metrics_path) = arguments.single_value("metrics-path") {
++        let metrics_config = MetricsConfig {
++            metrics_path: PathBuf::from(metrics_path),
++            emit_id: false,
++            properties: None,
++        };
++        init_metrics(metrics_config).map_err(MainError::MetricsInitialization)?;
++    }
++
++    let mut seccomp_filters: BpfThreadMap = SeccompConfig::from_args(
++        arguments.flag_present("no-seccomp"),
++        arguments.single_value("seccomp-filter"),
++    )
++    .and_then(seccomp::get_filters)
++    .map_err(MainError::SeccompFilter)?;
++
++    let vmm_config_json = arguments
++        .single_value("config-file")
++        .map(fs::read_to_string)
++        .map(|x| x.expect("Unable to open or read from the configuration file"));
++
++    let metadata_json = arguments
++        .single_value(MMDS_CONTENT_ARG)
++        .map(fs::read_to_string)
++        .map(|x| x.expect("Unable to open or read from the mmds content file"));
++
++    let boot_timer_enabled = arguments.flag_present("boot-timer");
++    let pci_enabled = arguments.flag_present("enable-pci");
++    let api_enabled = !arguments.flag_present("no-api");
++    let api_payload_limit = arg_parser
++        .arguments()
++        .single_value("http-api-max-payload-size")
++        .map(|lim| {
++            lim.parse::<usize>()
++                .expect("'http-api-max-payload-size' parameter expected to be of 'usize' type.")
++        })
++        // Safe to unwrap as we provide a default value.
++        .unwrap();
++
++    // If the mmds size limit is not explicitly configured, default to using the
++    // `http-api-max-payload-size` value.
++    let mmds_size_limit = arg_parser
++        .arguments()
++        .single_value("mmds-size-limit")
++        .map(|lim| {
++            lim.parse::<usize>()
++                .expect("'mmds-size-limit' parameter expected to be of 'usize' type.")
++        })
++        .unwrap_or_else(|| api_payload_limit);
++
++    if api_enabled {
++        let bind_path = arguments
++            .single_value("api-sock")
++            .map(PathBuf::from)
++            .expect("Missing argument: api-sock");
++
++        let start_time_us = arguments.single_value("start-time-us").map(|s| {
++            s.parse::<u64>()
++                .expect("'start-time-us' parameter expected to be of 'u64' type.")
++        });
++
++        let start_time_cpu_us = arguments.single_value("start-time-cpu-us").map(|s| {
++            s.parse::<u64>()
++                .expect("'start-time-cpu-us' parameter expected to be of 'u64' type.")
++        });
++
++        let parent_cpu_time_us = arguments.single_value("parent-cpu-time-us").map(|s| {
++            s.parse::<u64>()
++                .expect("'parent-cpu-time-us' parameter expected to be of 'u64' type.")
++        });
++
++        let process_time_reporter =
++            ProcessTimeReporter::new(start_time_us, start_time_cpu_us, parent_cpu_time_us);
++
++        api_server_adapter::run_with_api(
++            &mut seccomp_filters,
++            vmm_config_json,
++            bind_path,
++            instance_info,
++            process_time_reporter,
++            boot_timer_enabled,
++            pci_enabled,
++            api_payload_limit,
++            mmds_size_limit,
++            metadata_json.as_deref(),
++        )
++        .map_err(MainError::RunWithApi)
++    } else {
++        let seccomp_filters: BpfThreadMap = seccomp_filters
++            .into_iter()
++            .filter(|(k, _)| k != "api")
++            .collect();
++        run_without_api(
++            &seccomp_filters,
++            vmm_config_json,
++            instance_info,
++            boot_timer_enabled,
++            pci_enabled,
++            mmds_size_limit,
++            metadata_json.as_deref(),
++        )
++        .map_err(MainError::RunWithoutApiError)
++    }
++}
++
++/// Attempts to resize the processes file descriptor table to match RLIMIT_NOFILE or 2048 if no
++/// RLIMIT_NOFILE is set (this can only happen if firecracker is run outside the jailer. 2048 is
++/// the default the jailer would set).
++///
++/// We do this resizing because the kernel default is 64, with a reallocation happening whenever
++/// the table fills up. This was happening for some larger microVMs, and reallocating the
++/// fdtable while a lot of file descriptors are active (due to being eventfds/timerfds registered
++/// to epoll) incurs a penalty of 30ms-70ms on the snapshot restore path.
++fn resize_fdtable() -> Result<(), ResizeFdTableError> {
++    let mut rlimit = libc::rlimit {
++        rlim_cur: 0,
++        rlim_max: 0,
++    };
++
++    // SAFETY: We pass a pointer to a valid area of memory to which we have exclusive mutable access
++    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlimit as *mut libc::rlimit) } < 0 {
++        return Err(ResizeFdTableError::GetRlimit);
++    }
++
++    // If no jailer is used, there might not be an NOFILE limit set. In this case, resize
++    // the table to the default that the jailer would usually impose (2048)
++    let limit: libc::c_int = if rlimit.rlim_cur == libc::RLIM_INFINITY {
++        2048
++    } else {
++        rlimit.rlim_cur.try_into().unwrap_or(2048)
++    };
++
++    // Resize the file descriptor table to its maximal possible size, to ensure that
++    // firecracker will not need to reallocate it later. If the file descriptor table
++    // needs to be reallocated (which by default happens once more than 64 fds exist,
++    // something that happens for reasonably complex microvms due to each device using
++    // a multitude of eventfds), this can incur a significant performance impact (it
++    // was responsible for a 30ms-70ms impact on snapshot restore times).
++    if limit > 3 {
++        // SAFETY: Duplicating stdin is safe
++        if unsafe { libc::dup2(0, limit - 1) } < 0 {
++            return Err(ResizeFdTableError::Dup2(io::Error::last_os_error()));
++        }
++
++        // SAFETY: Closing the just created duplicate is safe
++        if unsafe { libc::close(limit - 1) } < 0 {
++            return Err(ResizeFdTableError::Close(io::Error::last_os_error()));
++        }
++    }
++
++    Ok(())
++}
++
++/// Enable SSBD mitigation through `prctl`.
++#[cfg(target_arch = "aarch64")]
++pub fn enable_ssbd_mitigation() {
++    // SAFETY: Parameters are valid since they are copied verbatim
++    // from the kernel's UAPI.
++    // PR_SET_SPECULATION_CTRL only uses those 2 parameters, so it's ok
++    // to leave the latter 2 as zero.
++    let ret = unsafe {
++        libc::prctl(
++            generated::prctl::PR_SET_SPECULATION_CTRL,
++            generated::prctl::PR_SPEC_STORE_BYPASS,
++            generated::prctl::PR_SPEC_FORCE_DISABLE,
++            0,
++            0,
++        )
++    };
++
++    if ret < 0 {
++        let last_error = std::io::Error::last_os_error().raw_os_error().unwrap();
++        error_unrestricted!(
++            "Could not enable SSBD mitigation through prctl, error {}",
++            last_error
++        );
++        if last_error == libc::EINVAL {
++            error_unrestricted!("The host does not support SSBD mitigation through prctl.");
++        }
++    }
++}
++
++// Log a warning for any usage of deprecated parameters.
++#[allow(unused)]
++fn warn_deprecated_parameters() {}
++
++#[derive(Debug, thiserror::Error, displaydoc::Display)]
++enum SnapshotVersionError {
++    /// Unable to open snapshot state file: {0}
++    OpenSnapshot(io::Error),
++    /// Invalid data format version of snapshot file: {0}
++    SnapshotVersion(SnapshotError),
++}
++
++// Print data format of provided snapshot state file.
++fn print_snapshot_data_format(snapshot_path: &str) -> Result<(), SnapshotVersionError> {
++    let mut snapshot_reader =
++        File::open(snapshot_path).map_err(SnapshotVersionError::OpenSnapshot)?;
++
++    let data_format_version =
++        get_format_version(&mut snapshot_reader).map_err(SnapshotVersionError::SnapshotVersion)?;
++
++    println!("v{}", data_format_version);
++    Ok(())
++}
++
++#[derive(Debug, thiserror::Error, displaydoc::Display)]
++pub enum BuildFromJsonError {
++    /// Configuration for VMM from one single json failed: {0}
++    ParseFromJson(vmm::resources::ResourcesError),
++    /// Could not Start MicroVM from one single json: {0}
++    StartMicroVM(StartMicrovmError),
++}
++
++// Configure and start a microVM as described by the command-line JSON.
++#[allow(clippy::too_many_arguments)]
++fn build_microvm_from_json(
++    seccomp_filters: &BpfThreadMap,
++    event_manager: &mut EventManager,
++    config_json: String,
++    instance_info: InstanceInfo,
++    boot_timer_enabled: bool,
++    pci_enabled: bool,
++    mmds_size_limit: usize,
++    metadata_json: Option<&str>,
++) -> Result<Arc<Mutex<vmm::Vmm>>, BuildFromJsonError> {
++    let mut vm_resources =
++        VmResources::from_json(&config_json, &instance_info, mmds_size_limit, metadata_json)
++            .map_err(BuildFromJsonError::ParseFromJson)?;
++    vm_resources.boot_timer = boot_timer_enabled;
++    vm_resources.pci_enabled = pci_enabled;
++    let vmm = vmm::builder::build_and_boot_microvm(
++        &instance_info,
++        &vm_resources,
++        event_manager,
++        seccomp_filters,
++    )
++    .map_err(BuildFromJsonError::StartMicroVM)?;
++
++    info_unrestricted!("Successfully started microvm that was configured from one single json");
++
++    Ok(vmm)
++}
++
++#[derive(Debug, thiserror::Error, displaydoc::Display)]
++enum RunWithoutApiError {
++    /// MicroVMStopped without an error: {0:?}
++    Shutdown(FcExitCode),
++    /// Failed to build MicroVM from Json: {0}
++    BuildMicroVMFromJson(BuildFromJsonError),
++    /// Missing vmm seccomp filter
++    MissingSeccompFilter,
++    /// Failed to install vmm seccomp filter: {0}
++    SeccompFilter(vmm::seccomp::InstallationError),
++}
++
++fn run_without_api(
++    seccomp_filters: &BpfThreadMap,
++    config_json: Option<String>,
++    instance_info: InstanceInfo,
++    bool_timer_enabled: bool,
++    pci_enabled: bool,
++    mmds_size_limit: usize,
++    metadata_json: Option<&str>,
++) -> Result<(), RunWithoutApiError> {
++    let mut event_manager = EventManager::new().expect("Unable to create EventManager");
++
++    // Create the firecracker metrics object responsible for periodically printing metrics.
++    let firecracker_metrics = Arc::new(Mutex::new(metrics::PeriodicMetrics::new()));
++    event_manager.add_subscriber(firecracker_metrics.clone());
++
++    // Build the microVm. We can ignore VmResources since it's not used without api.
++    let vmm = build_microvm_from_json(
++        seccomp_filters,
++        &mut event_manager,
++        // Safe to unwrap since '--no-api' requires this to be set.
++        config_json.unwrap(),
++        instance_info,
++        bool_timer_enabled,
++        pci_enabled,
++        mmds_size_limit,
++        metadata_json,
++    )
++    .map_err(RunWithoutApiError::BuildMicroVMFromJson)?;
++
++    // INVARIANT: seccomp must be applied before entering the event loop.
++    vmm::seccomp::apply_filter(
++        seccomp_filters
++            .get("vmm")
++            .ok_or(RunWithoutApiError::MissingSeccompFilter)?,
++    )
++    .map_err(RunWithoutApiError::SeccompFilter)?;
++
++    // Start the metrics.
++    firecracker_metrics
++        .lock()
++        .expect("Poisoned lock")
++        .start(metrics::WRITE_METRICS_PERIOD_MS);
++
++    // Run the EventManager that drives everything in the microVM.
++    loop {
++        event_manager
++            .run()
++            .expect("Failed to start the event manager");
++
++        match vmm.lock().unwrap().shutdown_exit_code() {
++            Some(FcExitCode::Ok) => break,
++            Some(exit_code) => return Err(RunWithoutApiError::Shutdown(exit_code)),
++            None => continue,
++        }
++    }
++    Ok(())
++}

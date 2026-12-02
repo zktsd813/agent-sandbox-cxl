@@ -57,10 +57,12 @@ prepare_source() (
 )
 
 fc_source() {
-    local pins=$repo/patches/firecracker/source.json archive
+    local patches=$repo/patches/firecracker archive
+    local pins=$patches/source.json
+    local -a series=("$patches"/[0-9]*.patch)
     archive=$d/downloads/firecracker-$(pin "$pins" firecracker_base_commit).tar.gz
     download "$(pin "$pins" archive_url)" "$archive"
-    prepare_source "$d/fc" "$archive" "$repo/patches/firecracker/$(pin "$pins" firecracker_patch)"
+    prepare_source "$d/fc" "$archive" "${series[@]}"
 }
 
 fc_cargo() (

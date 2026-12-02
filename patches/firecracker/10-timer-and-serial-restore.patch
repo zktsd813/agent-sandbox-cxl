@@ -1,0 +1,387 @@
+diff --git a/src/vmm/src/arch/x86_64/vcpu.rs b/src/vmm/src/arch/x86_64/vcpu.rs
+index 26c82dd..a1c3117 100644
+--- a/src/vmm/src/arch/x86_64/vcpu.rs
++++ b/src/vmm/src/arch/x86_64/vcpu.rs
+@@ -16,6 +16,7 @@ use kvm_bindings::{
+ use kvm_ioctls::{VcpuExit, VcpuFd};
+ use serde::{Deserialize, Serialize};
+ use vmm_sys_util::fam::{self, FamStruct};
++use vmm_sys_util::ioctl::ioctl_with_ref;
+ 
+ use crate::arch::EntryPoint;
+ use crate::arch::x86_64::generated::msr_index::{MSR_IA32_TSC, MSR_IA32_TSC_DEADLINE};
+@@ -36,6 +37,15 @@ use crate::vstate::vm::KvmVm;
+ const TSC_KHZ_TOL_NUMERATOR: i64 = 250;
+ const TSC_KHZ_TOL_DENOMINATOR: i64 = 1_000_000;
+ 
++// kvm-ioctls 0.25 exposes vCPU device attributes only on aarch64. These
++// definitions match Linux's public x86 TSC-offset migration interface.
++mod tsc_attrs {
++    use kvm_bindings::{KVMIO, kvm_device_attr};
++    use vmm_sys_util::ioctl_iow_nr;
++    ioctl_iow_nr!(KVM_GET_DEVICE_ATTR, KVMIO, 0xe2, kvm_device_attr);
++    ioctl_iow_nr!(KVM_SET_DEVICE_ATTR, KVMIO, 0xe1, kvm_device_attr);
++}
++
+ /// A set of MSRs that should be restored separately after all other MSRs have already been restored
+ const DEFERRED_MSRS: [u32; 1] = [
+     // MSR_IA32_TSC_DEADLINE must be restored after MSR_IA32_TSC, otherwise we risk "losing" timer
+@@ -95,6 +105,8 @@ pub enum KvmVcpuError {
+     VcpuSetMsrs(kvm_ioctls::Error),
+     /// Failed to set all KVM MSRs for this vCPU. Only a partial write was done.
+     VcpuSetMsrsIncomplete,
++    /// Failed to restore exact guest TSC offset: {0}
++    VcpuTscOffset(kvm_ioctls::Error),
+     /// Failed to set KVM vcpu regs: {0}
+     VcpuSetRegs(kvm_ioctls::Error),
+     /// Failed to set KVM vcpu sregs: {0}
+@@ -217,7 +229,31 @@ impl KvmVcpu {
+             u8::from(vcpu_count > 1 && smt),
+         )?;
+ 
+-        let kvm_cpuid = CpuId::try_from(cpuid)?;
++        let mut kvm_cpuid = CpuId::try_from(cpuid)?;
++        if crate::ept_adopt::enabled() || (crate::e2_clone::template() && crate::e2::enabled()) {
++            for leaf in kvm_cpuid.as_mut_slice() {
++                if leaf.function == 1 { leaf.ecx &= !(1 << 5); }
++                if leaf.function == 0x80000001 { leaf.ecx &= !(1 << 2); }
++            }
++        }
++        if crate::ept_adopt::enabled() || (crate::e2_clone::template() && crate::e2::enabled()) {
++            // The EPT worker supports PV clock and excludes APF/steal/PV EOI,
++            // PMU perf_event bindings and hardware TSC-deadline timers.
++            for leaf in kvm_cpuid.as_mut_slice() {
++                if leaf.function == 1 {
++                    leaf.ecx &= !(1u32 << 24);
++                }
++                if leaf.function == 0x40000001 {
++                    leaf.eax &= (1u32 << 0) | (1u32 << 1) | (1u32 << 3) | (1u32 << 24);
++                }
++                if leaf.function == 0xa {
++                    leaf.eax = 0;
++                    leaf.ebx = 0;
++                    leaf.ecx = 0;
++                    leaf.edx = 0;
++                }
++            }
++        }
+         self.fd
+             .set_cpuid2(&kvm_cpuid)
+             .map_err(KvmVcpuConfigureError::SetCpuid)?;
+@@ -447,6 +483,30 @@ impl KvmVcpu {
+         }
+     }
+ 
++    /// One-shot LAPIC timer counterpart of [`Self::fix_zero_tsc_deadline_msr`] for guests that
++    /// use the count-down timer (no TSC-deadline mode). KVM_GET_LAPIC reports a current count of 0
++    /// once the timer expired. KVM_SET_LAPIC then fires such a timer at once, and with APICv the
++    /// interrupt is posted and wiped by the post-restore PIR reset in the same ioctl: the vCPU never
++    /// gets its tick again while the guest believes the event is armed (idle vCPUs of template
++    /// clones stalled for good). Restart the timer with its full initial count instead, so it
++    /// fires about one period after the restore and the guest reprograms its next event.
++    fn rearm_expired_oneshot_timer(lapic: &mut kvm_lapic_state) -> bool {
++        let read = |regs: &[std::os::raw::c_char; 1024], at: usize| {
++            u32::from_le_bytes(std::array::from_fn(|i| regs[at + i] as u8))
++        };
++        let lvt = read(&lapic.regs, 0x320);
++        let masked = lvt & (1 << 16) != 0;
++        let one_shot = (lvt >> 17) & 0b11 == 0;
++        if masked || !one_shot || read(&lapic.regs, 0x380) == 0 || read(&lapic.regs, 0x390) != 0 {
++            return false;
++        }
++        let initial = read(&lapic.regs, 0x380);
++        for (i, byte) in initial.to_le_bytes().iter().enumerate() {
++            lapic.regs[0x390 + i] = *byte as std::os::raw::c_char;
++        }
++        true
++    }
++
+     /// Looks for MSRs from the [`DEFERRED_MSRS`] array and removes them from `msr_chunks`.
+     /// Returns a new [`Msrs`] object containing all the removed MSRs.
+     ///
+@@ -631,6 +691,7 @@ impl KvmVcpu {
+             .get_vcpu_events()
+             .map_err(KvmVcpuError::VcpuGetVcpuEvents)?;
+ 
++
+         Ok(VcpuState {
+             cpuid,
+             saved_msrs,
+@@ -680,6 +741,42 @@ impl KvmVcpu {
+         self.fd.set_tsc_khz(tsc_freq).map_err(SetTscError)
+     }
+ 
++
++
++    /// Preserve CPUID/template-dependent MSRs in subsequent DAX checkpoints.
++    pub(crate) fn retain_snapshot_msr_indices(&mut self, state: &VcpuState) {
++        self.msrs_to_save = state.saved_msrs.iter()
++            .flat_map(|chunk| chunk.as_slice().iter().map(|entry| entry.index))
++            .collect();
++    }
++
++    fn restore_exact_tsc(&self, saved_tsc: u64) -> Result<(), KvmVcpuError> {
++        let mut old_offset = 0u64;
++        let attr = kvm_bindings::kvm_device_attr {
++            group: kvm_bindings::KVM_VCPU_TSC_CTRL,
++            attr: u64::from(kvm_bindings::KVM_VCPU_TSC_OFFSET),
++            addr: (&mut old_offset as *mut u64) as u64,
++            flags: 0,
++        };
++        // SAFETY: a valid vCPU FD and a writable u64 that outlives this ioctl.
++        if unsafe { ioctl_with_ref(&self.fd, tsc_attrs::KVM_GET_DEVICE_ATTR(), &attr) } != 0 {
++            return Err(KvmVcpuError::VcpuTscOffset(kvm_ioctls::Error::last()));
++        }
++        let current = self.get_msr_chunk(std::iter::once(MSR_IA32_TSC), 1)?;
++        let current_tsc = current.as_slice()[0].data;
++        let new_offset = old_offset.wrapping_add(saved_tsc.wrapping_sub(current_tsc));
++        let attr = kvm_bindings::kvm_device_attr {
++            addr: (&new_offset as *const u64) as u64,
++            ..attr
++        };
++        // SAFETY: a valid vCPU FD and a readable u64 that outlives this ioctl.
++        if unsafe { ioctl_with_ref(&self.fd, tsc_attrs::KVM_SET_DEVICE_ATTR(), &attr) } != 0 {
++            return Err(KvmVcpuError::VcpuTscOffset(kvm_ioctls::Error::last()));
++        }
++        crate::logger::info!("EPT_TSC_REBASE saved={} observed={}", saved_tsc, current_tsc);
++        Ok(())
++    }
++
+     /// Use provided state to populate KVM internal state.
+     pub fn restore_state(&self, state: &VcpuState) -> Result<(), KvmVcpuError> {
+         // Ordering requirements:
+@@ -732,14 +829,25 @@ impl KvmVcpu {
+         self.fd
+             .set_debug_regs(&state.debug_regs)
+             .map_err(KvmVcpuError::VcpuSetDebugRegs)?;
++        let mut lapic = state.lapic;
++        if Self::rearm_expired_oneshot_timer(&mut lapic) {
++            crate::logger::info!("LAPIC_ONESHOT_REARM vcpu={}", self.index);
++        }
+         self.fd
+-            .set_lapic(&state.lapic)
++            .set_lapic(&lapic)
+             .map_err(KvmVcpuError::VcpuSetLapic)?;
+         for msrs in &state.saved_msrs {
+             let nmsrs = self.fd.set_msrs(msrs).map_err(KvmVcpuError::VcpuSetMsrs)?;
+             if nmsrs < msrs.as_fam_struct_ref().nmsrs as usize {
+                 return Err(KvmVcpuError::VcpuSetMsrsIncomplete);
+             }
++            // Every snapshot restore can land within KVM's near-TSC write window: a fresh
++            // vCPU's creation write of 0 and a small saved TSC (template guests booted only
++            // seconds ago) are coalesced, leaving that vCPU's TSC-deadline timer silent.
++            if let Some(tsc) = msrs.as_slice().iter().find(|msr| msr.index == MSR_IA32_TSC) {
++                // Restore the exact offset before the deadline chunk.
++                self.restore_exact_tsc(tsc.data)?;
++            }
+         }
+         self.fd
+             .set_vcpu_events(&state.vcpu_events)
+diff --git a/src/vmm/src/devices/legacy/mod.rs b/src/vmm/src/devices/legacy/mod.rs
+index 9804625..e471e1d 100644
+--- a/src/vmm/src/devices/legacy/mod.rs
++++ b/src/vmm/src/devices/legacy/mod.rs
+@@ -13,6 +13,8 @@ pub mod serial;
+ 
+ use std::io;
+ use std::ops::Deref;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ use serde::Serializer;
+ use serde::ser::SerializeMap;
+@@ -28,37 +30,51 @@ pub use self::serial::{SerialDevice, SerialEventsWrapper, SerialWrapper};
+ ///
+ /// The trigger is used for handling events in the legacy devices.
+ #[derive(Debug)]
+-pub struct EventFdTrigger(EventFd);
++pub struct EventFdTrigger {
++    event: EventFd,
++    // Host lifetime count, shared by dup() and worker restore; never snapshotted.
++    count: Arc<AtomicU64>,
++}
+ 
+ impl Trigger for EventFdTrigger {
+     type E = io::Error;
+ 
+     fn trigger(&self) -> io::Result<()> {
+-        self.write(1)
++        self.write(1)?;
++        self.count.fetch_add(1, Ordering::Relaxed);
++        Ok(())
+     }
+ }
+ 
+ impl Deref for EventFdTrigger {
+     type Target = EventFd;
+     fn deref(&self) -> &Self::Target {
+-        &self.0
++        &self.event
+     }
+ }
+ 
+ impl EventFdTrigger {
+     /// Clone an `EventFdTrigger`.
+     pub fn try_clone(&self) -> io::Result<Self> {
+-        Ok(EventFdTrigger((**self).try_clone()?))
++        Ok(Self {
++            event: (**self).try_clone()?,
++            count: self.count.clone(),
++        })
+     }
+ 
+     /// Create an `EventFdTrigger`.
+     pub fn new(evt: EventFd) -> Self {
+-        Self(evt)
++        Self { event: evt, count: Arc::new(AtomicU64::new(0)) }
++    }
++
++    /// Successful trigger writes, including resume kicks, not guest IRQ deliveries.
++    pub fn trigger_count(&self) -> u64 {
++        self.count.load(Ordering::Relaxed)
+     }
+ 
+     /// Get the associated event fd out of an `EventFdTrigger`.
+     pub fn get_event(&self) -> EventFd {
+-        self.0.try_clone().unwrap()
++        self.event.try_clone().unwrap()
+     }
+ }
+ 
+diff --git a/src/vmm/src/devices/legacy/serial.rs b/src/vmm/src/devices/legacy/serial.rs
+index e384801..de0fc31 100644
+--- a/src/vmm/src/devices/legacy/serial.rs
++++ b/src/vmm/src/devices/legacy/serial.rs
+@@ -94,7 +94,7 @@ impl<EV: SerialEvents + Debug, W: Write + Debug> RawIOHandler for Serial<EventFd
+ #[derive(Debug)]
+ pub struct SerialEventsWrapper {
+     /// Buffer ready event.
+-    pub buffer_ready_event_fd: Option<EventFdTrigger>,
++    pub buffer_ready_event_fd: Option<Arc<EventFdTrigger>>,
+ }
+ 
+ impl SerialEvents for SerialEventsWrapper {
+@@ -265,6 +265,49 @@ impl<I: Read + AsRawFd + Send + Debug> SerialWrapper<EventFdTrigger, SerialEvent
+ pub type SerialDevice = SerialWrapper<EventFdTrigger, SerialEventsWrapper, Stdin>;
+ 
+ impl SerialDevice {
++    /// Re-signal an edge after vCPU resume without acknowledging IIR or consuming RX.
++    /// vm-superio suppresses another edge while an IIR pending bit remains set.
++    pub(crate) fn kick_after_resume(&self) -> io::Result<()> {
++        let state = self.serial.state();
++        if !state.in_buffer.is_empty()
++            || (state.line_status & 0x20 != 0 && state.interrupt_enable & 0x02 != 0)
++        {
++            self.serial.interrupt_evt().trigger()?;
++        }
++        Ok(())
++    }
++
++    /// Non-destructive UART snapshot: reading IIR through PIO would clear it.
++    pub(crate) fn diagnostics(&self) -> serde_json::Value {
++        let state = self.serial.state();
++        serde_json::json!({
++            "ier": state.interrupt_enable,
++            "iir": state.interrupt_identification | 0xc0,
++            "lcr": state.line_control, "mcr": state.modem_control,
++            "lsr": state.line_status, "rx_fifo_len": state.in_buffer.len(),
++            "interrupt_count": self.serial.interrupt_evt().trigger_count(),
++            "interrupt_count_scope": "successful host eventfd trigger writes; includes resume kicks; not deliveries"
++        })
++    }
++
++    /// Restore UART registers while retaining the host's epoll registration.
++    pub(crate) fn restore_worker(&mut self, state: &SerialState) -> io::Result<()> {
++        assert!(self.input.is_none() || crate::ept_adopt::enabled());
++        let interrupt = self.serial.interrupt_evt().try_clone()?;
++        // dup() preserves the eventfd counter, but changes the numeric FD stored
++        // in epoll's event data. Keep the same owned FD across reconstruction so
++        // process() recognizes and consumes pending buffer-ready notifications.
++        let buffer = self.serial.events().buffer_ready_event_fd.clone();
++        let output = std::mem::replace(
++            self.serial.writer_mut(), SerialOut::new(SerialOutInner::Sink, None));
++        self.serial = Serial::from_state(state, interrupt, SerialEventsWrapper {
++            buffer_ready_event_fd: buffer,
++        }, output).map_err(|err| match err {
++            SerialError::Trigger(err) | SerialError::IOError(err) => err,
++            SerialError::FullFifo => io::Error::other("FIFO buffer too large"),
++        })?;
++        Ok(())
++    }
+     pub fn new(
+         serial_in: Option<Stdin>,
+         serial_out: SerialOut,
+@@ -273,7 +316,7 @@ impl SerialDevice {
+         let interrupt_evt = EventFdTrigger::new(EventFd::new(EFD_NONBLOCK)?);
+         let buffer_read_event_fd = EventFdTrigger::new(EventFd::new(EFD_NONBLOCK)?);
+         let events = SerialEventsWrapper {
+-            buffer_ready_event_fd: Some(buffer_read_event_fd),
++            buffer_ready_event_fd: Some(Arc::new(buffer_read_event_fd)),
+         };
+ 
+         let serial =
+@@ -501,6 +544,64 @@ mod tests {
+         assert_eq!(buf[0], b'c');
+     }
+ 
++    #[test]
++    fn test_resume_kick_reissues_lost_rx_and_thre_edges_without_changing_uart() {
++        let mut serial = SerialDevice::new(None, test_serial_out_sink(), None).unwrap();
++        let irq = serial.serial.interrupt_evt().try_clone().unwrap();
++        serial.kick_after_resume().unwrap();
++        assert!(irq.read().is_err()); // idle, interrupts disabled
++        serial.serial.write(1, 1).unwrap(); // RX interrupt enable
++        serial.serial.raw_input(b"command\n").unwrap();
++        assert_eq!(irq.read().unwrap(), 1); // model a consumed/lost edge
++        let before = serial.serial.state();
++        let diagnostics = serial.diagnostics();
++        assert_eq!(diagnostics["rx_fifo_len"], 8);
++        assert_eq!(diagnostics["iir"], 0xc4);
++        assert_eq!(diagnostics["interrupt_count"], 1);
++        assert_eq!(serial.serial.state(), before); // diagnostic IIR is non-destructive
++        serial.kick_after_resume().unwrap();
++        assert_eq!(irq.read().unwrap(), 1);
++        assert_eq!(serial.serial.state(), before);
++        assert_eq!(serial.diagnostics()["interrupt_count"], 2);
++        for byte in b"command\n" { assert_eq!(serial.serial.read(0), *byte); }
++        serial.serial.write(1, 2).unwrap(); // ETBEI
++        serial.serial.write(0, b'x').unwrap();
++        assert_eq!(irq.read().unwrap(), 1);
++        let before = serial.serial.state();
++        serial.kick_after_resume().unwrap();
++        assert_eq!(irq.read().unwrap(), 1);
++        assert_eq!(serial.serial.state(), before);
++        assert_eq!(serial.serial.read(2), 0xc2);
++        // Guest may have acknowledged IIR before resume; a spurious edge is safe.
++        serial.kick_after_resume().unwrap();
++        assert_eq!(irq.read().unwrap(), 1);
++        assert_eq!(serial.serial.read(2), 0xc1);
++        serial.serial.write(1, 0).unwrap();
++        serial.kick_after_resume().unwrap();
++        assert!(irq.read().is_err());
++    }
++
++    #[test]
++    fn test_repeated_restore_retains_registered_buffer_event() {
++        use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent};
++        let mut serial = SerialDevice::new(None, test_serial_out_sink(), None).unwrap();
++        let fd = serial.buffer_ready_evt_fd();
++        let epoll = Epoll::new().unwrap();
++        epoll.ctl(ControlOperation::Add, fd, EpollEvent::new(EventSet::IN, fd as u64)).unwrap();
++        let mut events = [EpollEvent::default(); 1];
++        for _ in 0..32 {
++            serial.serial.raw_input(b"x").unwrap();
++            let state = serial.serial.state();
++            serial.restore_worker(&state).unwrap();
++            assert_eq!(serial.buffer_ready_evt_fd(), fd);
++            assert_eq!(serial.serial.read(0), b'x');
++            assert_eq!(epoll.wait(0, &mut events).unwrap(), 1);
++            assert_eq!(events[0].data(), fd as u64);
++            assert!(serial.consume_buffer_ready_event().unwrap() > 0);
++            assert_eq!(epoll.wait(0, &mut events).unwrap(), 0);
++        }
++    }
++
+     #[test]
+     fn test_is_fifo() {
+         // invalid file descriptors arent fifos

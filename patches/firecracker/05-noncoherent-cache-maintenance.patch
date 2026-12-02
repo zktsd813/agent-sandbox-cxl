@@ -1,0 +1,726 @@
+diff --git a/src/vmm/src/noncoherent.rs b/src/vmm/src/noncoherent.rs
+new file mode 100644
+index 0000000..316d181
+--- /dev/null
++++ b/src/vmm/src/noncoherent.rs
+@@ -0,0 +1,720 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Dirty page logging and cache maintenance for noncoherent handoff.
++use std::fs::{File, OpenOptions};
++use std::io;
++use std::os::fd::AsRawFd;
++use std::sync::{Mutex, OnceLock};
++use std::time::Instant;
++use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
++use crate::vstate::memory::GuestMemoryMmap;
++use crate::vstate::vm::KvmVm;
++
++pub(crate) fn enabled() -> bool { std::env::var_os("FC_DIRTY_LEDGER").is_some() }
++pub(crate) fn active() -> bool { std::env::var("FC_NONCOHERENT").as_deref() == Ok("1") }
++pub(crate) fn require<T>(result: io::Result<T>) -> T {
++    result.unwrap_or_else(|error| {
++        crate::logger::error_unrestricted!("NONCOHERENT_FATAL {error}");
++        std::process::abort()
++    })
++}
++
++fn invalid(s: impl ToString) -> io::Error { io::Error::other(s.to_string()) }
++pub(crate) struct Ledger { pub union: Vec<u64>, pub fresh: Vec<u64>, pub collect_ns: u64, pub collect_cpu_ns:u64 }
++
++
++// Region order is dense file order. Query KVM by the actual slot ID.
++fn dirty_slots(vm: &KvmVm) -> io::Result<(Vec<u64>,Vec<u64>)> {
++    let mem = vm.guest_memory();
++    if !crate::e2::enabled() && mem.num_regions()!=1 {return Err(invalid("ledger requires one RAM region"));}
++    let mut kernel = vm.get_dirty_bitmap().map_err(invalid)?;
++    let (mut kvm, mut device) = (Vec::new(), Vec::new());
++    for region in mem.iter() {
++        let bits = (**region).bitmap().as_ref().ok_or_else(||invalid("dirty tracking absent"))?;
++        let log = kernel.remove(&region.slot_from).ok_or_else(||invalid("dirty slot absent"))?;
++        let dev = bits.get_and_reset();
++        if log.len() != (region.len() as usize/4096).div_ceil(64) || dev.len()!=log.len() {
++            return Err(invalid("dirty slot geometry"));
++        }
++        kvm.extend(log);
++        device.extend(dev);
++    }
++    if !kernel.is_empty() {return Err(invalid("unexpected dirty slots"));}
++    Ok((kvm,device))
++}
++
++pub(crate) fn collect(vm: &KvmVm) -> io::Result<Ledger> {
++    if std::env::var("FC_CPU_ACCOUNTING").as_deref()!=Ok("0") {return collect_saving(vm)}
++    let start = Instant::now();
++    let (kvm, device) = dirty_slots(vm)?;
++    let (fresh,union)=harvest(&kvm,&device,crate::ept_tier::accumulate);
++    let collect_ns=start.elapsed().as_nanos() as u64;
++
++    Ok(Ledger { union, fresh, collect_ns,collect_cpu_ns:0 })
++}
++
++/// Preserve the raw KVM/device harvest separately from accumulated handoff history.
++pub(crate) fn harvest(kvm:&[u64],device:&[u64],accumulate:impl FnOnce(&mut [u64]))->(Vec<u64>,Vec<u64>) {
++    let fresh:Vec<u64>=kvm.iter().zip(device.iter()).map(|(k,d)|k|d).collect();
++    let mut union=fresh.clone();accumulate(&mut union);
++    (fresh,union)
++}
++
++const MIB: usize = 1024 * 1024;
++const LOG: usize = 32 * MIB;
++const MAILBOX: usize = 48 * MIB;
++const LOG_MAGIC: u64 = 0x4e43484c4f473031;
++const MAIL_MAGIC: u64 = 0x4e434d424f583031;
++const K: u64 = 8;
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(crate) struct Identity {
++    pub cookie: [u64; 2], pub metadata: u64, pub phys_base: u64, pub device_bytes: u64, pub pages: usize, pub ram_offset: u64, pub node0_bytes:u64, pub homes:Vec<u64>,
++}
++struct Shared {
++    address: usize, _file: File, home: std::sync::Arc<crate::cxl_ram::View>, id: Identity, consumed: u64,
++    epoch: u64, inv_from: u64,
++    ram_wb_lines: std::cell::Cell<u64>, ram_inv_lines: std::cell::Cell<u64>,
++    wb_ns: u64, log_ns: u64, read_ns: u64, inv_ns: u64, control_ns: u64, log_lines: u64, read_lines: u64, control_lines: u64, kernel: [u64; 6],
++}
++unsafe impl Send for Shared {} // Mapping accessed only under the process-local mutex.
++impl Drop for Shared {
++    fn drop(&mut self) { unsafe { libc::munmap(self.address as *mut libc::c_void, 64*MIB); } }
++}
++fn fence(invalidate: bool) {
++    unsafe {
++        if invalidate { std::arch::asm!("mfence", options(nostack, preserves_flags)); }
++        else { std::arch::asm!("sfence", options(nostack, preserves_flags)); }
++    }
++}
++fn lines(address: usize, bytes: usize, invalidate: bool) -> u64 {
++    let first = address & !63;
++    let end = (address + bytes + 63) & !63;
++    for p in (first..end).step_by(64) {
++        // SAFETY: caller owns a checked, mapped range. CPUID is checked before use.
++        unsafe {
++            if invalidate { std::arch::asm!("clflushopt [{p}]", p=in(reg)p, options(nostack,preserves_flags)); }
++            else { std::arch::asm!("clwb [{p}]", p=in(reg)p, options(nostack,preserves_flags)); }
++        }
++    }
++    ((end-first)/64) as u64
++}
++fn full(pages: usize) -> Vec<u64> {
++    let mut result = vec![u64::MAX; pages.div_ceil(64)];
++    if pages%64 != 0 { *result.last_mut().unwrap() = (1u64 << (pages%64))-1; }
++    result
++}
++
++fn replay_records(pages: usize, consumed: u64, last: u64,
++    mut load: impl FnMut(u64)->io::Result<(u64,Vec<u64>)>) -> io::Result<Vec<u64>> {
++    if consumed>last { return Err(invalid("future consumed epoch")); }
++    if last-consumed>K { return Ok(full(pages)); }
++    let mut result=vec![0u64;pages.div_ceil(64)];
++    let allowed=full(pages);
++    for epoch in consumed+1..=last {
++        let (actual,words)=load(epoch)?;
++        if actual!=epoch || words.len()!=result.len()
++            || words.iter().zip(&allowed).any(|(b,a)|b & !a !=0) {
++            return Err(invalid("missing/corrupt log record"));
++        }
++        for (r,b) in result.iter_mut().zip(words) { *r|=b; }
++    }
++    Ok(result)
++}
++impl Shared {
++    fn new(id: Identity) -> io::Result<Self> {
++        let features = std::arch::x86_64::__cpuid_count(7,0).ebx;
++        if features & (3 << 23) != 3 << 23 { return Err(invalid("CLWB/CLFLUSHOPT unavailable")); }
++        let configured: u64 = std::env::var("FC_POOL_MEMORY_METADATA_OFFSET").map_err(invalid)?.parse().map_err(invalid)?;
++        if id.metadata != configured || id.metadata%4096 != 0 || id.pages == 0 || id.pages > 1<<20
++            || id.device_bytes < 64*MIB as u64 || id.metadata > id.device_bytes-64*MIB as u64 {
++            return Err(invalid("noncoherent metadata reservation"));
++        }
++        let file = OpenOptions::new().read(true).write(true).open(std::env::var("FC_METADATA_DEVICE").unwrap_or_else(|_|"/dev/dax0.0".into()))?;
++        let p = unsafe { libc::mmap(std::ptr::null_mut(),64*MIB,libc::PROT_READ|libc::PROT_WRITE,
++            libc::MAP_SHARED,file.as_raw_fd(),crate::metal::metadata_offset(id.metadata)? as libc::off_t) };
++        if p == libc::MAP_FAILED { return Err(io::Error::last_os_error()); }
++        let home=crate::cxl_ram::home_view()?;
++        let result = Self { address:p as usize,_file:file,home,id:id.clone(),consumed:0,
++            epoch:0,inv_from:0,
++            ram_wb_lines: std::cell::Cell::new(0),ram_inv_lines: std::cell::Cell::new(0),
++            wb_ns:0,log_ns:0,read_ns:0,inv_ns:0,control_ns:0,log_lines:0,read_lines:0,control_lines:0,kernel:[0;6] };
++        let initial=result.cache_metadata(0,4096,true); fence(true);
++        crate::logger::info_unrestricted!("NONCOHERENT_INIT_JSON {}",serde_json::json!({"control_invalidate_lines":initial}));
++        Ok(result)
++    }
++    fn cache_metadata(&self, offset: usize, bytes: usize, invalidate: bool) -> u64 {
++        assert!(offset<=64*MIB && bytes<=64*MIB-offset);
++        let count=lines(self.address+offset,bytes,invalidate);fence(invalidate);count
++    }
++    fn consume(&mut self, epoch:u64)->io::Result<()> {self.consumed=epoch;Ok(())}
++    fn read(&self, offset: usize) -> u64 { unsafe { ((self.address+offset) as *const u64).read_volatile() } }
++    fn write(&self, offset: usize, value: u64) { unsafe { ((self.address+offset) as *mut u64).write_volatile(value); } }
++    fn stride(&self) -> usize { (16+self.id.pages.div_ceil(64)*8+63)&!63 }
++    fn slot(&self, epoch: u64) -> usize { LOG+64+((epoch-1)%K) as usize*self.stride() }
++    fn header(&self) -> io::Result<u64> {
++        if self.read(LOG)!=LOG_MAGIC || self.read(LOG+8)!=1 || self.read(LOG+16)!=self.id.cookie[0]
++            || self.read(LOG+24)!=self.id.cookie[1] || self.read(LOG+32)!=self.id.pages as u64
++            || self.read(LOG+48)!=K || self.read(LOG+56)!=self.stride() as u64 || self.read(LOG+40)==0 {
++            return Err(invalid("noncoherent log identity/geometry"));
++        }
++        Ok(self.read(LOG+40))
++    }
++    fn publish(&mut self, bitmap: &[u64], initialize: bool) -> io::Result<u64> {
++        if initialize {
++            for (i,value) in [LOG_MAGIC,1,self.id.cookie[0],self.id.cookie[1],self.id.pages as u64,1,K,self.stride() as u64].iter().enumerate() {
++                self.write(LOG+i*8,*value);
++            }
++        }
++        let epoch=self.header()?;
++        let next=epoch.checked_add(1).ok_or_else(||invalid("log epoch overflow"))?;
++        let slot=self.slot(epoch);
++        self.write(slot,epoch);
++        self.write(slot+8,0);
++        unsafe { std::ptr::copy_nonoverlapping(bitmap.as_ptr(),(self.address+slot+16) as *mut u64,bitmap.len()); }
++        self.log_lines=self.cache_metadata(slot,self.stride(),false); fence(false);
++        self.write(LOG+40,next);
++        self.log_lines+=self.cache_metadata(LOG,64,false); fence(false);
++        self.consume(epoch)?;
++        self.epoch=epoch;
++        Ok(epoch)
++    }
++    fn control(&mut self, invalidate: bool) -> u64 {
++        let bytes=4096;
++        let n=self.cache_metadata(0,bytes,invalidate); fence(invalidate);
++        n
++    }
++    fn mailbox_write(&self, bytes: &[u8], epoch: u64) -> io::Result<u64> {
++        if bytes.is_empty() || bytes.len()>=65536 { return Err(invalid("mailbox packet size")); }
++        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(),(self.address+MAILBOX+64) as *mut u8,bytes.len()); }
++        let emitted=self.cache_metadata(MAILBOX+64,bytes.len(),false); fence(false);
++        for (i,v) in [MAIL_MAGIC,epoch,bytes.len() as u64,self.id.cookie[0],self.id.cookie[1]].iter().enumerate() {
++            self.write(MAILBOX+i*8,*v);
++        }
++        let emitted=emitted+self.cache_metadata(MAILBOX,64,false); fence(false);
++        Ok(emitted)
++    }
++    fn mailbox_read(&self, bytes: &[u8], epoch: u64) -> io::Result<u64> {
++        let emitted=self.cache_metadata(MAILBOX,64,true); fence(true);
++        if epoch==0 || self.read(MAILBOX)!=MAIL_MAGIC || self.read(MAILBOX+8)!=epoch
++            || self.read(MAILBOX+16)!=bytes.len() as u64 || bytes.len()>=65536
++            || self.read(MAILBOX+24)!=self.id.cookie[0] || self.read(MAILBOX+32)!=self.id.cookie[1] {
++            return Err(invalid("stale/foreign handoff mailbox"));
++        }
++        let emitted=emitted+self.cache_metadata(MAILBOX+64,bytes.len(),true); fence(true);
++        Ok(emitted)
++    }
++    fn replay(&mut self, last: u64) -> io::Result<Vec<u64>> {
++        // A packet can arrive before a remote header becomes observable. Each
++        // retry discards the old line. Never resume on a future packet epoch.
++        let expected=last.checked_add(1).ok_or_else(||invalid("epoch overflow"))?;
++        let mut observed=0;
++        self.read_lines=0;
++        for _ in 0..4 {
++            self.read_lines+=self.cache_metadata(LOG,64,true); fence(true);
++            observed=self.header()?;
++            if observed>=expected { break; }
++            std::thread::yield_now();
++        }
++        if observed!=expected || self.consumed>last {
++            return Err(invalid("log epoch is not the handoff packet epoch after retries"));
++        }
++        replay_records(self.id.pages,self.consumed,last,|epoch| {
++            let slot=self.slot(epoch);
++            self.read_lines+=self.cache_metadata(slot,self.stride(),true); fence(true);
++            let words=unsafe { std::slice::from_raw_parts((self.address+slot+16) as *const u64,self.id.pages.div_ceil(64)) }.to_vec();
++            Ok((self.read(slot),words))
++        })
++    }
++    fn maintain(&self, bitmap: &[u64], invalidate: bool) -> io::Result<()> {
++        if bitmap.len()!=self.id.pages.div_ceil(64) { return Err(invalid("invalidate bitmap geometry")); }
++        let count=parallel_maintain(self.home.ptr as usize,&self.id,bitmap,invalidate)?;
++        if invalidate {self.ram_inv_lines.set(count);} else {self.ram_wb_lines.set(count);}
++        Ok(())
++    }
++
++}
++fn with_shared<T>(id: Identity, f: impl FnOnce(&mut Shared)->io::Result<T>) -> io::Result<T> {
++    static SHARED: OnceLock<Mutex<Option<Shared>>> = OnceLock::new();
++    let mut guard=SHARED.get_or_init(||Mutex::new(None)).lock().unwrap();
++    if guard.as_ref().is_none_or(|s| {
++        let mut geometry=id.clone();geometry.homes=s.id.homes.clone();s.id!=geometry
++    }) { *guard=Some(Shared::new(id.clone())?); }
++    guard.as_mut().unwrap().id=id;
++    f(guard.as_mut().unwrap())
++}
++fn identity() -> io::Result<Identity> {
++    crate::cxl_ram::manifest_for_profile().map(|m|m.noncoherent_identity()).ok_or_else(||invalid("shared RAM absent"))
++}
++
++pub(crate) fn send(_mem: &GuestMemoryMmap, ledger: &Ledger) -> io::Result<u64> {
++    if std::env::var("FC_CPU_ACCOUNTING").as_deref()!=Ok("0") {return send_saving(_mem,ledger)}
++
++    if !active() { return Ok(0); }
++    with_shared(identity()?,|s| {
++        let start=Instant::now();
++        s.maintain(&ledger.union,false)?;
++        s.wb_ns=start.elapsed().as_nanos() as u64;
++
++        let start=Instant::now(); let epoch=s.publish(&ledger.union,false)?;
++        s.log_ns=start.elapsed().as_nanos() as u64;
++        crate::ept_tier::published();
++        Ok(epoch)
++    })
++}
++static BULK_RESET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++pub(crate) fn take_bulk_reset() -> bool { BULK_RESET.swap(false,std::sync::atomic::Ordering::AcqRel) }
++pub(crate) fn initialize() -> io::Result<()> {
++    if !enabled() || !active() { return Ok(()); }
++    with_shared(identity()?,|s| {
++        let bitmap=full(s.id.pages);
++        let start=Instant::now(); s.maintain(&bitmap,false)?;
++        s.wb_ns=start.elapsed().as_nanos() as u64;
++        let start=Instant::now(); s.publish(&bitmap,true)?;
++        s.log_ns=start.elapsed().as_nanos() as u64;
++        s.control_lines=s.control(false);
++        Ok(())
++    })?;
++    BULK_RESET.store(true,std::sync::atomic::Ordering::Release);
++    Ok(())
++}
++pub(crate) fn prepare(manifest: &crate::cxl_ram::Manifest, bytes: &[u8], epoch: u64) -> io::Result<()> {
++    if !active() { return Ok(()); }
++    with_shared(manifest.noncoherent_identity(),|s| {
++        let start=Instant::now(); s.control_lines=s.mailbox_read(bytes,epoch)?; s.control_lines+=s.control(true);
++        s.control_ns=start.elapsed().as_nanos() as u64; Ok(())
++    })
++}
++pub(crate) fn receive_manifest(manifest:&crate::cxl_ram::Manifest,epoch: u64) -> io::Result<()> {
++    if std::env::var("FC_CPU_ACCOUNTING").as_deref()!=Ok("0") {return receive_manifest_saving(manifest,epoch)}
++
++    if !active() { return Ok(()); }
++    let stats=crate::ept_adopt::receipt();
++    let release_clean=take_release_clean()? && manifest.homes.is_empty();
++    with_shared(manifest.noncoherent_identity(),|s| {
++        s.kernel=stats;
++        s.inv_from=s.consumed; s.epoch=epoch;
++        let start=Instant::now(); let requested=s.replay(epoch)?;
++        s.read_ns=start.elapsed().as_nanos() as u64;
++        let start=Instant::now();
++        if release_clean {s.ram_inv_lines.set(0);}
++        else {s.maintain(&requested,true)?;}
++        s.inv_ns=start.elapsed().as_nanos() as u64;
++        let consumed_started=Instant::now(); s.consume(epoch)?;
++        s.read_ns+=consumed_started.elapsed().as_nanos() as u64;
++        crate::logger::info_unrestricted!("NONCOHERENT_JSON {}",serde_json::json!({
++            "event":"import","epoch":epoch,"release_clean":release_clean,"log_read_ns":s.read_ns,"invalidate_ns":s.inv_ns,
++            "lines":s.ram_inv_lines.get(),"kernel":s.kernel,"control_ns":s.control_ns,"read_lines":s.read_lines,"control_lines":s.control_lines}));
++        Ok(())
++    })?;
++    Ok(())
++}
++pub(crate) fn cleaned(ledger: &Ledger) -> io::Result<()> {
++    if std::env::var("FC_CPU_ACCOUNTING").as_deref()!=Ok("0") {return cleaned_saving(ledger)}
++
++    with_shared(identity()?,|s| {
++        crate::logger::info_unrestricted!("NONCOHERENT_JSON {}",serde_json::json!({
++            "event":"clean","epoch":s.epoch,"pages":ledger.union.iter().map(|b|b.count_ones() as u64).sum::<u64>(),
++            "collect_ns":ledger.collect_ns,"writeback_ns":s.wb_ns,"publish_ns":s.log_ns,
++            "ram_lines":s.ram_wb_lines.get(),"publish_lines":s.log_lines}));
++        Ok(())
++    })
++}
++fn preinvalidate_identity(id: Identity, premapped:usize) -> io::Result<()> {
++    if std::env::var("FC_CPU_ACCOUNTING").as_deref()!=Ok("0") {return preinvalidate_identity_saving(id,premapped)}
++
++    let release_clean=release_clean_ready()? && id.homes.is_empty();
++    with_shared(id,|s| {
++        let header_lines=s.cache_metadata(LOG,64,true); fence(true);
++        let epoch=s.header()?-1;
++        s.inv_from=s.consumed; s.epoch=epoch;
++        let start=Instant::now(); let requested=s.replay(epoch)?;
++        s.read_ns=start.elapsed().as_nanos() as u64;
++        let start=Instant::now();
++        if release_clean {s.ram_inv_lines.set(0);}
++        else {s.maintain(&requested,true)?;}
++        s.inv_ns=start.elapsed().as_nanos() as u64;
++        s.read_lines+=header_lines;
++        s.consume(epoch)?;
++        crate::logger::info_unrestricted!("NONCOHERENT_JSON {}",serde_json::json!({
++            "event":"preinvalidate","premapped":premapped,"epoch":epoch,"from":s.inv_from,"release_clean":release_clean,"lines":s.ram_inv_lines.get(),"log_read_ns":s.read_ns,"invalidate_ns":s.inv_ns,
++            "pages":requested.iter().map(|b|b.count_ones() as u64).sum::<u64>()}));
++        Ok(())
++    })
++}
++
++pub(crate) fn preinvalidate_cold(mem:&GuestMemoryMmap,manifest: &crate::cxl_ram::Manifest) -> io::Result<()> {
++    wait_release()?;
++    let (premapped,_)=crate::cxl_ram::premap(mem,manifest)?;
++    preinvalidate_identity(manifest.noncoherent_identity(),premapped)
++}
++pub(crate) fn complete(bytes: &[u8], epoch: u64, ledger: &Ledger) -> io::Result<()> {
++    if std::env::var("FC_CPU_ACCOUNTING").as_deref()!=Ok("0") {return complete_saving(bytes,epoch,ledger)}
++
++    if active() {
++        let stats=crate::ept_adopt::receipt();
++        with_shared(identity()?,|s| {
++            s.kernel=stats; let start=Instant::now(); s.control_lines=s.control(false); s.control_lines+=s.mailbox_write(bytes,epoch)?;
++            s.control_ns=start.elapsed().as_nanos() as u64;
++            crate::logger::info_unrestricted!("NONCOHERENT_JSON {}",serde_json::json!({
++                "event":"export","epoch":epoch,"collect_ns":ledger.collect_ns,"writeback_ns":s.wb_ns,
++                "publish_ns":s.log_ns,"lines":s.ram_wb_lines.get(),"kernel":s.kernel,
++                "control_ns":s.control_ns,"publish_lines":s.log_lines,"control_lines":s.control_lines}));
++            Ok(())
++        })?;
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn exactly_k_records_survive_wrap() {
++        let bits=replay_records(128,4,12,|e|Ok((e,vec![1<<e,0]))).unwrap();
++        assert_eq!(bits,vec![0x1fe0,0]);
++        assert_eq!(replay_records(128,12,12,|_|panic!("already consumed")).unwrap(),vec![0,0]);
++    }
++    #[test]
++    fn delayed_reader_invalidates_full_ram_without_reading_overwritten_records() {
++        assert_eq!(replay_records(65,3,12,|_|panic!("overwritten slot must not be trusted")).unwrap(),vec![u64::MAX,1]);
++    }
++    #[test]
++    fn stale_future_and_corrupt_records_fail_closed() {
++        assert!(replay_records(128,13,12,|_|panic!()).is_err());
++        assert!(replay_records(128,0,1,|e|Ok((e+1,vec![1,0]))).is_err());
++        assert!(replay_records(128,0,1,|e|Ok((e,vec![1]))).is_err());
++    }
++    #[test]
++    fn bitmap_tail_must_not_escape_guest_ram() {
++        assert!(replay_records(65,0,1,|e|Ok((e,vec![0,2]))).is_err());
++        assert_eq!(replay_records(65,0,1,|e|Ok((e,vec![0,1]))).unwrap(),vec![0,1]);
++    }
++}
++
++
++/// Promotion copies only paused, exclusively granted RAM.
++pub(crate) unsafe fn copy_non_temporal(source: *const u8, target: *mut u8, bytes: usize) {
++    unsafe {
++        stream_copy(source, target, bytes);
++        std::arch::x86_64::_mm_sfence();
++    }
++}
++
++// The caller must fence the whole batch before sharing the destination.
++pub(crate) unsafe fn stream_copy(source: *const u8, target: *mut u8, bytes: usize) {
++    debug_assert_eq!((target as usize | bytes) & 15, 0);
++    unsafe {
++        for i in (0..bytes).step_by(16) {
++            let value = std::arch::x86_64::_mm_loadu_si128(source.add(i).cast());
++            std::arch::x86_64::_mm_stream_si128(target.add(i).cast(), value);
++        }
++    }
++}
++
++fn cpu_list(spec:&str)->io::Result<Vec<usize>> {
++    let mut cpus=Vec::new();
++    if spec.is_empty() {return Ok(cpus)}
++    for part in spec.split(',') {
++        let (first,last)=part.split_once('-').unwrap_or((part,part));
++        let first=first.parse::<usize>().map_err(invalid)?;let last=last.parse::<usize>().map_err(invalid)?;
++        if first>last || last>=libc::CPU_SETSIZE as usize {return Err(invalid("flush CPU range"))}
++        for cpu in first..=last {
++            let node=std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{cpu}/node0")).exists();
++            if !node || cpus.contains(&cpu) {return Err(invalid("flush CPUs must be distinct NUMA0 CPUs"))}
++            cpus.push(cpu);
++        }
++    }
++    Ok(cpus)
++}
++#[cfg(test)]
++pub(crate) fn test_cpus() -> Vec<usize> {
++    let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
++    assert_eq!(unsafe { libc::sched_getaffinity(0, std::mem::size_of_val(&mask), &mut mask) }, 0);
++    (0..libc::CPU_SETSIZE as usize).filter(|&cpu| unsafe { libc::CPU_ISSET(cpu, &mask) }).collect()
++}
++
++pub(crate) fn pin_cpu(cpu:usize)->io::Result<()> {
++    let mut set:libc::cpu_set_t=unsafe {std::mem::zeroed()};
++    unsafe {libc::CPU_SET(cpu,&mut set);}
++    if unsafe {libc::sched_setaffinity(0,std::mem::size_of_val(&set),&set)}!=0 {return Err(io::Error::last_os_error())}
++    Ok(())
++}
++fn word_ranges(words:usize,n:usize)->Vec<std::ops::Range<usize>> {
++    (0..n).map(|i|words*i/n..words*(i+1)/n).collect()
++}
++fn maintain_words(base:usize,pages:usize,bitmap:&[u64],first:usize,invalidate:bool,ram_offset:u64,homes:&[u64])->io::Result<u64> {
++    let mut count=0;
++    for (index,&bits) in bitmap.iter().enumerate() {
++        let mut bits=bits;
++        while bits!=0 {
++            let bit=bits.trailing_zeros() as usize;bits&=bits-1;
++            let page=(first+index)*64+bit;
++            if page>=pages {return Err(invalid("cache page outside RAM"))}
++            if let Some(offset)=crate::cxl_ram::page_offset(ram_offset,homes,page) {count+=lines(base+offset as usize,4096,invalidate);}
++        }
++    }
++    fence(invalidate);Ok(count)
++}
++fn parallel_maintain(base:usize,id:&Identity,bitmap:&[u64],invalidate:bool)->io::Result<u64> {
++    static CPUS:OnceLock<Result<Vec<usize>,String>>=OnceLock::new();
++    let cpus=CPUS.get_or_init(||cpu_list(&std::env::var("FC_FLUSH_CPUS").unwrap_or_default()).map_err(|e|e.to_string())).as_ref().map_err(invalid)?;
++    maintain_on_cpus(base,id.pages,bitmap,invalidate,cpus,id.ram_offset,&id.homes)
++}
++fn maintain_on_cpus(base:usize,pages:usize,bitmap:&[u64],invalidate:bool,cpus:&[usize],ram_offset:u64,homes:&[u64])->io::Result<u64> {
++    if std::env::var("FC_CPU_ACCOUNTING").as_deref()!=Ok("0") {return maintain_on_cpus_saving(base,pages,bitmap,invalidate,cpus,ram_offset,homes)}
++
++    if cpus.is_empty() {return maintain_words(base,pages,bitmap,0,invalidate,ram_offset,homes)}
++    std::thread::scope(|scope| {
++        let handles=word_ranges(bitmap.len(),cpus.len()).into_iter().zip(cpus.iter().copied()).map(|(range,cpu)| {
++            let words=&bitmap[range.clone()];
++            scope.spawn(move || {pin_cpu(cpu)?;maintain_words(base,pages,words,range.start,invalidate,ram_offset,homes)})
++        }).collect::<Vec<_>>();
++        let mut total=0;
++        for handle in handles {total+=handle.join().map_err(|_|invalid("flush worker panic"))??;}
++        fence(invalidate);Ok(total)
++    })
++}
++
++// A local receipt only. Metadata/EPT/mailbox always follow their normal path.
++#[derive(Default)]
++struct ReleaseClean { worker:Option<std::thread::JoinHandle<io::Result<()>>>, clean:bool }
++static RELEASE_CLEAN:Mutex<ReleaseClean>=Mutex::new(ReleaseClean{worker:None,clean:false});
++pub(crate) fn wait_release_mapping()->io::Result<()> {wait_release()}
++fn wait_release()->io::Result<()> {
++    let mut state=RELEASE_CLEAN.lock().unwrap();
++    if let Some(worker)=state.worker.take() {worker.join().map_err(|_|invalid("release flush panic"))??;state.clean=true;}
++    Ok(())
++}
++// Preinvalidate may use the receipt, but only import consumes it.
++fn release_clean_ready()->io::Result<bool> {
++    wait_release()?;
++    Ok(RELEASE_CLEAN.lock().unwrap().clean)
++}
++fn take_release_clean()->io::Result<bool> {
++    wait_release()?;
++    let mut state=RELEASE_CLEAN.lock().unwrap();let clean=state.clean;state.clean=false;Ok(clean)
++}
++pub(crate) fn release_invalidate()->io::Result<()> {
++    if std::env::var("FC_CPU_ACCOUNTING").as_deref()!=Ok("0") {return release_invalidate_saving()}
++    if std::env::var("FC_RELEASE_INVALIDATE").as_deref()!=Ok("1") {return Ok(())}
++    let id=identity()?;let home=crate::cxl_ram::home_view()?;
++    let mut state=RELEASE_CLEAN.lock().unwrap();
++    if state.worker.is_some() || state.clean {return Err(invalid("release clean receipt already present"))}
++    state.worker=Some(std::thread::Builder::new().name("release_flush".into()).spawn(move || {
++        let started=crate::persist::monotonic_ns();
++        let count=parallel_maintain(home.ptr as usize,&id,&full(id.pages),true)?;
++        crate::logger::info_unrestricted!("RELEASE_INVALIDATE_JSON {}",serde_json::json!({"start_ns":started,"end_ns":crate::persist::monotonic_ns(),"lines":count}));
++        Ok(())
++    })?);
++    Ok(())
++}
++
++#[cfg(test)]
++mod fast_tests {
++    use super::*;
++    fn aligned_ram()->crate::cxl_ram::View {
++        let bytes=130*4096;
++        let ptr=unsafe {libc::mmap(std::ptr::null_mut(),bytes,libc::PROT_READ|libc::PROT_WRITE,
++            libc::MAP_PRIVATE|libc::MAP_ANONYMOUS|libc::MAP_POPULATE,-1,0)};
++        assert_ne!(ptr,libc::MAP_FAILED);
++        unsafe {std::ptr::write_bytes(ptr.cast::<u8>(),0,bytes);}
++        crate::cxl_ram::View{ptr,bytes}
++    }
++    #[test]
++    fn ranges_cover_every_bitmap_word_once() {
++        for words in [0,1,7,65,8192] {for n in [1,2,8,17] {
++            let covered=word_ranges(words,n).into_iter().flatten().collect::<Vec<_>>();
++            assert_eq!(covered,(0..words).collect::<Vec<_>>());
++        }}
++    }
++    #[test]
++    fn cache_workers_cover_sparse_pages_and_reject_padding() {
++        let data=aligned_ram();let base=data.ptr as usize;
++        assert_eq!(maintain_words(base,130,&[1,1,2],0,false,0,&[]).unwrap(),192);
++        assert_eq!(maintain_words(base,130,&[1,1,2],0,true,0,&[]).unwrap(),192);
++        assert!(maintain_words(base,130,&[0,0,4],0,true,0,&[]).is_err());
++    }
++    #[test]
++    fn cache_maintenance_uses_homes_and_ignores_local_node0() {
++        let bytes=10<<20;
++        let ptr=unsafe {libc::mmap(std::ptr::null_mut(),bytes,libc::PROT_READ|libc::PROT_WRITE,
++            libc::MAP_PRIVATE|libc::MAP_ANONYMOUS|libc::MAP_POPULATE,-1,0)};
++        assert_ne!(ptr,libc::MAP_FAILED);let data=crate::cxl_ram::View{ptr,bytes};
++        let homes=[8<<20,u64::MAX];
++        let mut bits=vec![0;1536/64];bits[0]=1;bits[8]=1;bits[16]=1;
++        for invalidate in [false,true] {
++            assert_eq!(maintain_words(data.ptr as usize,1536,&bits,0,invalidate,0,&homes).unwrap(),128);
++            // A translated-only mapping: the linear alias is intentionally unmapped.
++            assert_eq!(unsafe {libc::mprotect(data.ptr,2<<20,libc::PROT_NONE)},0);
++            assert_eq!(maintain_words(data.ptr as usize,1536,&bits,0,invalidate,0,&homes).unwrap(),128);
++        }
++    }
++    #[test]
++    fn actual_parallel_cache_workers_match_single_thread() {
++        let cpus=test_cpus();
++        let data=aligned_ram();let base=data.ptr as usize;
++        for invalidate in [false,true] {
++            for n in [1,2,8].map(|n| n.min(cpus.len())) {assert_eq!(maintain_on_cpus(base,130,&[1,1,2],invalidate,&cpus[..n],0,&[]).unwrap(),192);}
++        }
++    }
++    #[test]
++    fn clean_receipt_waits_and_is_consumed_once() {
++        let mut state=RELEASE_CLEAN.lock().unwrap();
++        state.clean=false;state.worker=Some(std::thread::spawn(||{std::thread::sleep(std::time::Duration::from_millis(5));Ok(())}));drop(state);
++        assert!(release_clean_ready().unwrap());assert!(release_clean_ready().unwrap());
++        assert!(take_release_clean().unwrap());assert!(!release_clean_ready().unwrap());assert!(!take_release_clean().unwrap());
++        RELEASE_CLEAN.lock().unwrap().worker=Some(std::thread::spawn(||Err(invalid("injected flush failure"))));
++        assert!(take_release_clean().is_err());assert!(!take_release_clean().unwrap());
++    }
++}
++
++pub(crate) fn send_saving(_mem: &GuestMemoryMmap, ledger: &Ledger) -> io::Result<u64> {
++    let cpu=crate::cpu_time::Timer::new();
++    if !active() { return Ok(0); }
++    let result=with_shared(identity()?,|s| {
++        let start=Instant::now();
++        s.maintain(&ledger.union,false)?;
++        s.wb_ns=start.elapsed().as_nanos() as u64;
++
++        let start=Instant::now(); let epoch=s.publish(&ledger.union,false)?;
++        s.log_ns=start.elapsed().as_nanos() as u64;
++        crate::ept_tier::published();
++        Ok(epoch)
++    });
++    SEND_CPU.with(|n|n.set(cpu.elapsed()));result
++}
++
++pub(crate) fn receive_manifest_saving(manifest:&crate::cxl_ram::Manifest,epoch: u64) -> io::Result<()> {
++    let cpu=crate::cpu_time::Timer::new();
++    if !active() { return Ok(()); }
++    let stats=crate::ept_adopt::receipt();
++    let release_clean=take_release_clean()? && manifest.homes.is_empty();
++    with_shared(manifest.noncoherent_identity(),|s| {
++        s.kernel=stats;
++        s.inv_from=s.consumed; s.epoch=epoch;
++        let start=Instant::now(); let requested=s.replay(epoch)?;
++        s.read_ns=start.elapsed().as_nanos() as u64;
++        let start=Instant::now();
++        if release_clean {s.ram_inv_lines.set(0);}
++        else {s.maintain(&requested,true)?;}
++        s.inv_ns=start.elapsed().as_nanos() as u64;
++        let consumed_started=Instant::now(); s.consume(epoch)?;
++        s.read_ns+=consumed_started.elapsed().as_nanos() as u64;
++        crate::logger::info_unrestricted!("NONCOHERENT_JSON {}",serde_json::json!({
++            "event":"import","cpu_ns":cpu.elapsed(),"epoch":epoch,"release_clean":release_clean,"log_read_ns":s.read_ns,"invalidate_ns":s.inv_ns,
++            "lines":s.ram_inv_lines.get(),"kernel":s.kernel,"control_ns":s.control_ns,"read_lines":s.read_lines,"control_lines":s.control_lines}));
++        Ok(())
++    })?;
++    Ok(())
++}
++
++pub(crate) fn cleaned_saving(ledger: &Ledger) -> io::Result<()> {
++    let cpu=crate::cpu_time::Timer::new();
++    with_shared(identity()?,|s| {
++        crate::logger::info_unrestricted!("NONCOHERENT_JSON {}",serde_json::json!({
++            "event":"clean","total_ns":crate::cpu_time::call_wall().unwrap_or(ledger.collect_ns+s.wb_ns+s.log_ns),"cpu_ns":crate::cpu_time::call_elapsed().unwrap_or_else(||cpu.elapsed()+SEND_CPU.with(std::cell::Cell::get)+ledger.collect_cpu_ns),"epoch":s.epoch,"pages":ledger.union.iter().map(|b|b.count_ones() as u64).sum::<u64>(),
++            "collect_ns":ledger.collect_ns,"writeback_ns":s.wb_ns,"publish_ns":s.log_ns,
++            "ram_lines":s.ram_wb_lines.get(),"publish_lines":s.log_lines}));
++        Ok(())
++    })
++}
++
++fn preinvalidate_identity_saving(id: Identity, premapped:usize) -> io::Result<()> {
++    let cpu=crate::cpu_time::Timer::new();
++    let release_clean=release_clean_ready()? && id.homes.is_empty();
++    with_shared(id,|s| {
++        let header_lines=s.cache_metadata(LOG,64,true); fence(true);
++        let epoch=s.header()?-1;
++        s.inv_from=s.consumed; s.epoch=epoch;
++        let start=Instant::now(); let requested=s.replay(epoch)?;
++        s.read_ns=start.elapsed().as_nanos() as u64;
++        let start=Instant::now();
++        if release_clean {s.ram_inv_lines.set(0);}
++        else {maintain_preinvalidate_saving(s,&requested)?;}
++        s.inv_ns=start.elapsed().as_nanos() as u64;
++        s.read_lines+=header_lines;
++        s.consume(epoch)?;
++        crate::logger::info_unrestricted!("NONCOHERENT_JSON {}",serde_json::json!({
++            "event":"preinvalidate","total_ns":crate::cpu_time::call_wall(),"cpu_ns":crate::cpu_time::call_elapsed().unwrap_or_else(||cpu.elapsed()),"premapped":premapped,"epoch":epoch,"from":s.inv_from,"release_clean":release_clean,"lines":s.ram_inv_lines.get(),"log_read_ns":s.read_ns,"invalidate_ns":s.inv_ns,
++            "pages":requested.iter().map(|b|b.count_ones() as u64).sum::<u64>()}));
++        Ok(())
++    })
++}
++
++pub(crate) fn complete_saving(bytes: &[u8], epoch: u64, ledger: &Ledger) -> io::Result<()> {
++    let cpu=crate::cpu_time::Timer::new();
++    if active() {
++        let stats=crate::ept_adopt::receipt();
++        with_shared(identity()?,|s| {
++            s.kernel=stats; let start=Instant::now(); s.control_lines=s.control(false); s.control_lines+=s.mailbox_write(bytes,epoch)?;
++            s.control_ns=start.elapsed().as_nanos() as u64;
++            crate::logger::info_unrestricted!("NONCOHERENT_JSON {}",serde_json::json!({
++                "event":"export","cpu_ns":cpu.elapsed() + SEND_CPU.with(std::cell::Cell::get) + ledger.collect_cpu_ns,"epoch":epoch,"collect_ns":ledger.collect_ns,"writeback_ns":s.wb_ns,
++                "publish_ns":s.log_ns,"lines":s.ram_wb_lines.get(),"kernel":s.kernel,
++                "control_ns":s.control_ns,"publish_lines":s.log_lines,"control_lines":s.control_lines}));
++            Ok(())
++        })?;
++    }
++    Ok(())
++}
++
++fn maintain_on_cpus_saving(base:usize,pages:usize,bitmap:&[u64],invalidate:bool,cpus:&[usize],ram_offset:u64,homes:&[u64])->io::Result<u64> {
++    if cpus.is_empty() {return maintain_words(base,pages,bitmap,0,invalidate,ram_offset,homes)}
++    std::thread::scope(|scope| {
++        let handles=word_ranges(bitmap.len(),cpus.len()).into_iter().zip(cpus.iter().copied()).map(|(range,cpu)| {
++            let words=&bitmap[range.clone()];
++            scope.spawn(move ||crate::cpu_time::worker_phase(if invalidate {"clflushopt"} else {"clwb"},|| {pin_cpu(cpu)?;maintain_words(base,pages,words,range.start,invalidate,ram_offset,homes)}))
++        }).collect::<Vec<_>>();
++        let mut total=0;
++        for handle in handles {total+=crate::cpu_time::joined(handle.join().map_err(|_|invalid("flush worker panic"))?)?;}
++        fence(invalidate);Ok(total)
++    })
++}
++
++thread_local! {static SEND_CPU:std::cell::Cell<u64>=const {std::cell::Cell::new(0)};}
++fn maintain_preinvalidate_saving(s:&Shared,bitmap:&[u64])->io::Result<()> {
++    if std::env::var("FC_FLUSH_ENGINE").as_deref()!=Ok("dsa") {return s.maintain(bitmap,true)}
++    if bitmap.len()!=s.id.pages.div_ceil(64) {return Err(invalid("invalidate bitmap geometry"))}
++    let mut ranges:Vec<(usize,usize)>=Vec::new();
++    for (word,&bits) in bitmap.iter().enumerate() {
++        let mut bits=bits;
++        while bits!=0 {
++            let bit=bits.trailing_zeros() as usize;bits&=bits-1;let page=word*64+bit;
++            if page>=s.id.pages {return Err(invalid("cache page outside RAM"))}
++            if let Some(off)=crate::cxl_ram::page_offset(s.id.ram_offset,&s.id.homes,page) {
++                let at=s.home.ptr as usize+off as usize;
++                if let Some((base,bytes))=ranges.last_mut() {if *base+*bytes==at {*bytes+=4096;continue}}
++                ranges.push((at,4096));
++            }
++        }
++    }
++    unsafe {crate::dsa::flush_saving(&ranges,"preinvalidate");}
++    s.ram_inv_lines.set(ranges.iter().map(|(_,n)|(*n/64) as u64).sum());Ok(())
++}
++
++pub(crate) fn collect_saving(vm: &KvmVm) -> io::Result<Ledger> {
++    let cpu=crate::cpu_time::Timer::new();
++    let _phase=crate::cpu_time::Phase::new("collect");
++    let start = Instant::now();
++    let (kvm, device) = dirty_slots(vm)?;
++    let (fresh,union)=harvest(&kvm,&device,crate::ept_tier::accumulate);
++    let collect_ns=start.elapsed().as_nanos() as u64;
++
++    Ok(Ledger { union, fresh, collect_ns,collect_cpu_ns:cpu.elapsed() })
++}
++
++pub(crate) fn release_invalidate_saving()->io::Result<()> {
++    if std::env::var("FC_RELEASE_INVALIDATE").as_deref()!=Ok("1") {return Ok(())}
++    let id=identity()?;let home=crate::cxl_ram::home_view()?;
++    let mut state=RELEASE_CLEAN.lock().unwrap();
++    if state.worker.is_some() || state.clean {return Err(invalid("release clean receipt already present"))}
++    state.worker=Some(std::thread::Builder::new().name("release_flush".into()).spawn(move || {
++        let cpu=crate::cpu_time::Timer::new();
++        let started=crate::persist::monotonic_ns();
++        let count=parallel_maintain(home.ptr as usize,&id,&full(id.pages),true)?;
++        crate::logger::info_unrestricted!("RELEASE_INVALIDATE_JSON {}",serde_json::json!({"tid":crate::cpu_time::tid(),"cpu_ns":cpu.elapsed(),"start_ns":started,"end_ns":crate::persist::monotonic_ns(),"lines":count}));
++        Ok(())
++    })?);
++    Ok(())
++}

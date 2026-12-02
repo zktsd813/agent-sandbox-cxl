@@ -1,0 +1,708 @@
+diff --git a/src/acpi-tables/src/lib.rs b/src/acpi-tables/src/lib.rs
+index d3b7df0..301e449 100644
+--- a/src/acpi-tables/src/lib.rs
++++ b/src/acpi-tables/src/lib.rs
+@@ -11,6 +11,7 @@ pub mod dsdt;
+ pub mod fadt;
+ pub mod madt;
+ pub mod mcfg;
++pub mod numa;
+ pub mod rsdp;
+ pub mod xsdt;
+ 
+@@ -19,6 +20,7 @@ pub use dsdt::Dsdt;
+ pub use fadt::Fadt;
+ pub use madt::Madt;
+ pub use mcfg::Mcfg;
++pub use numa::{Hmat, Slit, Srat};
+ pub use rsdp::Rsdp;
+ pub use xsdt::Xsdt;
+ use zerocopy::little_endian::{U32, U64};
+diff --git a/src/acpi-tables/src/numa.rs b/src/acpi-tables/src/numa.rs
+new file mode 100644
+index 0000000..517b575
+--- /dev/null
++++ b/src/acpi-tables/src/numa.rs
+@@ -0,0 +1,396 @@
++// SPDX-License-Identifier: Apache-2.0
++//! ACPI tables for a two-domain guest with CPUs in domain 0.
++
++use std::mem::size_of;
++
++use vm_memory::{Address, Bytes, GuestAddress, GuestMemory};
++use zerocopy::little_endian::{U16, U32, U64};
++use zerocopy::{Immutable, IntoBytes};
++
++use crate::{AcpiError, Result, Sdt, SdtHeader, checksum};
++
++#[derive(Debug)]
++struct NumaTable {
++    header: SdtHeader,
++    body: Vec<u8>,
++}
++
++impl NumaTable {
++    fn new(
++        signature: [u8; 4],
++        revision: u8,
++        oem_id: [u8; 6],
++        oem_table_id: [u8; 8],
++        oem_revision: u32,
++        body: Vec<u8>,
++    ) -> Self {
++        let mut header = SdtHeader::new(
++            signature,
++            (size_of::<SdtHeader>() + body.len()).try_into().unwrap(),
++            revision,
++            oem_id,
++            oem_table_id,
++            oem_revision,
++        );
++        header.checksum = checksum(&[header.as_bytes(), &body]);
++        Self { header, body }
++    }
++}
++
++impl Sdt for NumaTable {
++    fn len(&self) -> usize {
++        self.header.length.get() as usize
++    }
++
++    fn write_to_guest<M: GuestMemory>(&mut self, mem: &M, address: GuestAddress) -> Result<()> {
++        mem.write_slice(self.header.as_bytes(), address)?;
++        let body = address
++            .checked_add(size_of::<SdtHeader>() as u64)
++            .ok_or(AcpiError::InvalidGuestAddress)?;
++        mem.write_slice(&self.body, body)?;
++        Ok(())
++    }
++}
++
++#[repr(C, packed)]
++#[derive(Debug, IntoBytes, Immutable)]
++struct LocalApicAffinity {
++    kind: u8,
++    length: u8,
++    domain_low: u8,
++    apic_id: u8,
++    flags: U32,
++    sapic_eid: u8,
++    domain_high: [u8; 3],
++    clock_domain: U32,
++}
++
++#[repr(C, packed)]
++#[derive(Debug, IntoBytes, Immutable)]
++struct MemoryAffinity {
++    kind: u8,
++    length: u8,
++    domain: U32,
++    reserved1: [u8; 2],
++    base: U64,
++    length_bytes: U64,
++    reserved2: U32,
++    flags: U32,
++    reserved3: U64,
++}
++
++/// All CPUs belong to domain 0; two enabled, volatile memory ranges cover RAM.
++#[derive(Debug)]
++pub struct Srat(NumaTable);
++
++impl Srat {
++    /// The caller validates 0 < node0_bytes < ram_bytes and contiguous RAM at GPA 0.
++    /// APIC IDs match Firecracker's MADT Local APIC entries (0..nr_vcpus).
++    pub fn new(
++        oem_id: [u8; 6],
++        oem_table_id: [u8; 8],
++        oem_revision: u32,
++        nr_vcpus: u8,
++        node0_bytes: u64,
++        ram_bytes: u64,
++        movable_node0: bool,
++    ) -> Self {
++        let node1_bytes = ram_bytes - node0_bytes;
++        let ranges = if movable_node0 {
++            [(1, 0, node1_bytes, 1), (0, node1_bytes, node0_bytes, 3)]
++        } else {
++            [(0, 0, node0_bytes, 1), (1, node0_bytes, node1_bytes, 1)]
++        };
++        Self::from_ranges(oem_id, oem_table_id, oem_revision, nr_vcpus, &ranges)
++    }
++
++    /// Emit the actual RAM ranges, including discontiguous ranges in one domain.
++    pub fn from_ranges(oem_id: [u8;6], oem_table_id: [u8;8], oem_revision: u32,
++                       nr_vcpus: u8, ranges: &[(u32,u64,u64,u32)]) -> Self {
++        let mut affinities = Vec::new();
++        affinities.extend_from_slice(&1u32.to_le_bytes());
++        affinities.extend_from_slice(&0u64.to_le_bytes());
++        for apic_id in 0..nr_vcpus {
++            affinities.extend_from_slice(LocalApicAffinity {
++                kind: 0,
++                length: 16,
++                domain_low: 0,
++                apic_id,
++                flags: U32::new(1),
++                sapic_eid: 0,
++                domain_high: [0; 3],
++                clock_domain: U32::ZERO,
++            }.as_bytes());
++        }
++        for &(domain, base, length_bytes, flags) in ranges {
++            affinities.extend_from_slice(MemoryAffinity {
++                kind: 1,
++                length: 40,
++                domain: U32::new(domain),
++                reserved1: [0; 2],
++                base: U64::new(base),
++                length_bytes: U64::new(length_bytes),
++                reserved2: U32::ZERO,
++                flags: U32::new(flags),
++                reserved3: U64::ZERO,
++            }.as_bytes());
++        }
++        Self(NumaTable::new(
++            *b"SRAT", 3, oem_id, oem_table_id, oem_revision, affinities,
++        ))
++    }
++}
++
++impl Sdt for Srat {
++    fn len(&self) -> usize {
++        self.0.len()
++    }
++
++    fn write_to_guest<M: GuestMemory>(&mut self, mem: &M, address: GuestAddress) -> Result<()> {
++        self.0.write_to_guest(mem, address)
++    }
++}
++
++#[repr(C, packed)]
++#[derive(IntoBytes, Immutable)]
++struct HmatSubtable {
++    kind: U16,
++    reserved: U16,
++    length: U32,
++}
++
++impl HmatSubtable {
++    fn new<T>(kind: u16) -> Self {
++        Self {
++            kind: U16::new(kind),
++            reserved: U16::ZERO,
++            length: U32::new(size_of::<T>() as u32),
++        }
++    }
++}
++
++#[repr(C, packed)]
++#[derive(IntoBytes, Immutable)]
++struct HmatProximity {
++    header: HmatSubtable,
++    flags: U16,
++    reserved1: U16,
++    initiator: U32,
++    target: U32,
++    reserved2: [u8; 20],
++}
++
++#[repr(C, packed)]
++#[derive(IntoBytes, Immutable)]
++struct HmatLocality {
++    header: HmatSubtable,
++    hierarchy: u8,
++    data_type: u8,
++    reserved1: U16,
++    initiators: U32,
++    targets: U32,
++    reserved2: U32,
++    base_unit: U64,
++    initiator_pxm: U32,
++    target_pxms: [U32; 2],
++    entries: [U16; 2],
++}
++
++/// One CPU initiator (domain 0) and two volatile memory targets.
++/// The values describe the tiering policy to the guest.
++#[derive(Debug)]
++pub struct Hmat(NumaTable);
++
++impl Hmat {
++    pub fn new(oem_id: [u8; 6], oem_table_id: [u8; 8], oem_revision: u32) -> Self {
++        const PROCESSOR_DOMAIN_VALID: u16 = 1;
++        const ACCESS_LATENCY: u8 = 0;
++        const ACCESS_BANDWIDTH: u8 = 3;
++
++        let mut body = Vec::new();
++        body.extend_from_slice(&0u32.to_le_bytes());
++        for target in [0, 1] {
++            body.extend_from_slice(
++                HmatProximity {
++                    header: HmatSubtable::new::<HmatProximity>(0),
++                    flags: U16::new(PROCESSOR_DOMAIN_VALID),
++                    reserved1: U16::ZERO,
++                    initiator: U32::ZERO,
++                    target: U32::new(target),
++                    reserved2: [0; 20],
++                }
++                .as_bytes(),
++            );
++        }
++        // Revision 2 uses picoseconds for latency and MB/s for bandwidth.
++        for (data_type, base_unit, entries) in [
++            (ACCESS_LATENCY, 1000, [119, 661]),
++            (ACCESS_BANDWIDTH, 1024, [116, 10]),
++        ] {
++            body.extend_from_slice(
++                HmatLocality {
++                    header: HmatSubtable::new::<HmatLocality>(1),
++                    hierarchy: 0,
++                    data_type,
++                    reserved1: U16::ZERO,
++                    initiators: U32::new(1),
++                    targets: U32::new(2),
++                    reserved2: U32::ZERO,
++                    base_unit: U64::new(base_unit),
++                    initiator_pxm: U32::ZERO,
++                    target_pxms: [U32::ZERO, U32::new(1)],
++                    entries: entries.map(U16::new),
++                }
++                .as_bytes(),
++            );
++        }
++        Self(NumaTable::new(
++            *b"HMAT", 2, oem_id, oem_table_id, oem_revision, body,
++        ))
++    }
++}
++
++impl Sdt for Hmat {
++    fn len(&self) -> usize {
++        self.0.len()
++    }
++
++    fn write_to_guest<M: GuestMemory>(&mut self, mem: &M, address: GuestAddress) -> Result<()> {
++        self.0.write_to_guest(mem, address)
++    }
++}
++
++/// Symmetric two-locality distance matrix, with local distances normalized to 10.
++#[repr(C, packed)]
++#[derive(Debug, IntoBytes, Immutable)]
++pub struct Slit {
++    header: SdtHeader,
++    localities: U64,
++    distances: [u8; 4],
++}
++
++impl Slit {
++    pub fn new(oem_id: [u8; 6], oem_table_id: [u8; 8], oem_revision: u32, remote: u8) -> Self {
++        let mut slit = Self {
++            header: SdtHeader::new(
++                *b"SLIT",
++                size_of::<Self>() as u32,
++                1,
++                oem_id,
++                oem_table_id,
++                oem_revision,
++            ),
++            localities: U64::new(2),
++            distances: [10, remote, remote, 10],
++        };
++        slit.header.checksum = checksum(&[slit.as_bytes()]);
++        slit
++    }
++}
++
++impl Sdt for Slit {
++    fn len(&self) -> usize {
++        size_of::<Self>()
++    }
++
++    fn write_to_guest<M: GuestMemory>(&mut self, mem: &M, address: GuestAddress) -> Result<()> {
++        mem.write_slice(self.as_bytes(), address)?;
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use vm_memory::GuestMemoryMmap;
++
++    fn bytes(table: &mut impl Sdt) -> Vec<u8> {
++        let mem = GuestMemoryMmap::<()>::from_ranges(&[(GuestAddress(0), 8192)]).unwrap();
++        table.write_to_guest(&mem, GuestAddress(0)).unwrap();
++        let mut data = vec![0; table.len()];
++        mem.read_slice(&mut data, GuestAddress(0)).unwrap();
++        assert_eq!(
++            u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize,
++            data.len()
++        );
++        assert_eq!(
++            data.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)),
++            0
++        );
++        data
++    }
++
++    #[test]
++    fn srat_covers_ram_and_all_cpus() {
++        for cpus in [1, 2, 32, 255] {
++            for node0 in [4 << 20, 256 << 20, 1 << 30] {
++                let ram = 2 << 30;
++                let data = bytes(&mut Srat::new(*b"FIRECK", *b"FCVMSRAT", 0, cpus, node0, ram, false));
++                assert_eq!(&data[..4], b"SRAT");
++                assert_eq!(data[8], 3);
++                assert_eq!(data.len(), 48 + cpus as usize * 16 + 80);
++                assert_eq!(&data[36..48], &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
++                for (id, cpu) in data[48..48 + cpus as usize * 16]
++                    .chunks_exact(16)
++                    .enumerate()
++                {
++                    assert_eq!(
++                        cpu,
++                        &[0, 16, 0, id as u8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
++                    );
++                }
++                let mut end = 0;
++                for (domain, entry) in data[48 + cpus as usize * 16..]
++                    .chunks_exact(40)
++                    .enumerate()
++                {
++                    assert_eq!(&entry[..2], &[1, 40]);
++                    assert_eq!(
++                        u32::from_le_bytes(entry[2..6].try_into().unwrap()),
++                        domain as u32
++                    );
++                    let base = u64::from_le_bytes(entry[8..16].try_into().unwrap());
++                    let len = u64::from_le_bytes(entry[16..24].try_into().unwrap());
++                    assert_eq!(base, end);
++                    assert_eq!(len, if domain == 0 { node0 } else { ram - node0 });
++                    assert_eq!(&entry[28..32], &[1, 0, 0, 0]);
++                    assert!(entry[6..8]
++                        .iter()
++                        .chain(&entry[24..28])
++                        .chain(&entry[32..])
++                        .all(|b| *b == 0));
++                    end = base + len;
++                }
++                assert_eq!(end, ram);
++            }
++        }
++    }
++
++    #[test]
++    fn movable_srat_keeps_cpu_domain_zero_and_marks_only_high_ram_hotpluggable() {
++        let s = bytes(&mut Srat::new(*b"FIRECK", *b"FCVMSRAT", 0, 2, 192<<20, 512<<20, true));
++        for cpu in s[48..80].chunks_exact(16) {
++            assert_eq!(cpu[2], 0);
++        }
++        for (entry, (domain, start, size, flags)) in s[80..].chunks_exact(40).zip([
++            (1u32, 0u64, 320u64<<20, 1u32), (0, 320<<20, 192<<20, 3),
++        ]) {
++            assert_eq!(entry[2..6], domain.to_le_bytes());
++            assert_eq!(entry[8..16], start.to_le_bytes());
++            assert_eq!(entry[16..24], size.to_le_bytes());
++            assert_eq!(entry[28..32], flags.to_le_bytes());
++        }
++    }
++
++    #[test]
++    fn slit_length_checksum_and_distances() {
++        for remote in [11, 14, 20, 255] {
++            let data = bytes(&mut Slit::new(*b"FIRECK", *b"FCVMSLIT", 0, remote));
++            assert_eq!(&data[..4], b"SLIT");
++            assert_eq!(data[8], 1);
++            assert_eq!(data.len(), 48);
++            assert_eq!(&data[36..44], &2u64.to_le_bytes());
++            assert_eq!(&data[44..], &[10, remote, remote, 10]);
++        }
++    }
++}
+diff --git a/src/vmm/src/acpi/mod.rs b/src/vmm/src/acpi/mod.rs
+index 90936a8..c26fc29 100644
+--- a/src/vmm/src/acpi/mod.rs
++++ b/src/vmm/src/acpi/mod.rs
+@@ -2,8 +2,9 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ use acpi_tables::fadt::{FADT_F_HW_REDUCED_ACPI, FADT_F_PWR_BUTTON, FADT_F_SLP_BUTTON};
+-use acpi_tables::{Dsdt, Fadt, Madt, Mcfg, Rsdp, Sdt, Xsdt, aml};
++use acpi_tables::{Dsdt, Fadt, Hmat, Madt, Mcfg, Rsdp, Sdt, Slit, Srat, Xsdt, aml};
+ use vm_allocator::AllocPolicy;
++use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
+ 
+ use crate::Vcpu;
+ use crate::acpi::x86_64::{
+@@ -37,10 +38,50 @@ pub enum AcpiError {
+     VmAllocator(#[from] vm_allocator::Error),
+     /// ACPI tables error: {0}
+     AcpiTables(#[from] acpi_tables::AcpiError),
++    /// Invalid guest NUMA configuration: {0}
++    GuestNuma(String),
+     /// Error creating AML bytecode: {0}
+     AmlError(#[from] aml::AmlError),
+ }
+ 
++/// Parse the fixed guest NUMA interface before writing any ACPI tables.
++/// Absent/zero N0 deliberately ignores SLIT and all NUMA-only constraints.
++fn guest_numa_config(
++    node0: Option<&str>,
++    remote: Option<&str>,
++    ram_bytes: u64,
++) -> Result<Option<(u64, u8)>, AcpiError> {
++    let decimal = |name: &str, value: &str| -> Result<u64, AcpiError> {
++        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
++            return Err(AcpiError::GuestNuma(format!("{name} must be a decimal integer")));
++        }
++        value
++            .parse()
++            .map_err(|_| AcpiError::GuestNuma(format!("{name} is out of range")))
++    };
++    let node0_bytes = decimal("FC_GUEST_NODE0_BYTES", node0.unwrap_or("0"))?;
++    if node0_bytes == 0 {
++        return Ok(None);
++    }
++    if node0_bytes % (2 << 20) != 0
++        || node0_bytes < (4 << 20)
++        || node0_bytes >= ram_bytes
++        || ram_bytes > if crate::e2::enabled() { crate::e2::MAX_RAM } else { 3 << 30 }
++    {
++        return Err(AcpiError::GuestNuma(format!(
++            "FC_GUEST_NODE0_BYTES={node0_bytes}: require a 2 MiB multiple, >= 4 MiB and < RAM ({ram_bytes}); RAM must fit the configured layout"
++        )));
++    }
++    let remote = decimal("FC_GUEST_SLIT_REMOTE", remote.unwrap_or("14"))?;
++    // ACPI local distance is 10; Linux rejects a remote distance <= 10.
++    if !(11..=255).contains(&remote) {
++        return Err(AcpiError::GuestNuma(
++            "FC_GUEST_SLIT_REMOTE must be in 11..=255".into(),
++        ));
++    }
++    Ok(Some((node0_bytes, remote as u8)))
++}
++
+ /// Helper type that holds the guest memory in which we write the tables in and a resource
+ /// allocator for allocating space for the tables
+ struct AcpiTableWriter<'a> {
+@@ -134,23 +175,56 @@ impl AcpiTableWriter<'_> {
+ 
+     /// Build the XSDT table for the guest
+     ///
+-    /// Currently, we pass to the guest just FADT and MADT tables.
++    /// NUMA tables are appended only when the guest NUMA interface is enabled.
+     fn build_xsdt(
+         &mut self,
+         resource_allocator: &mut ResourceAllocator,
+         fadt_addr: u64,
+         madt_addr: u64,
+         mcfg_addr: u64,
++        numa_addrs: Vec<u64>,
+     ) -> Result<u64, AcpiError> {
++        let mut tables = vec![fadt_addr, madt_addr, mcfg_addr];
++        tables.extend(numa_addrs);
+         let mut xsdt = Xsdt::new(
+             OEM_ID,
+             *b"FCMVXSDT",
+             OEM_REVISION,
+-            vec![fadt_addr, madt_addr, mcfg_addr],
++            tables,
+         );
+         self.write_acpi_table(resource_allocator, &mut xsdt)
+     }
+ 
++    /// Build the NUMA tables and return their XSDT entries.
++    fn build_numa(
++        &mut self,
++        resource_allocator: &mut ResourceAllocator,
++        nr_vcpus: u8,
++        ram_bytes: u64,
++        config: Option<(u64, u8)>,
++        hmat: bool,
++    ) -> Result<Vec<u64>, AcpiError> {
++        let Some((node0_bytes, remote)) = config else {
++            return Ok(Vec::new());
++        };
++        let high = crate::e2::movable();
++        let ranges: Vec<_> = crate::e2::numa_ranges(ram_bytes,node0_bytes,high).into_iter()
++            .map(|(node,gpa,len,_)|(node,gpa,len,if high && node==0 {3} else {1})).collect();
++        let mut srat = Srat::from_ranges(
++            OEM_ID, *b"FCVMSRAT", OEM_REVISION, nr_vcpus, &ranges,
++        );
++        let mut slit = Slit::new(OEM_ID, *b"FCVMSLIT", OEM_REVISION, remote);
++        let mut tables = vec![
++            self.write_acpi_table(resource_allocator, &mut srat)?,
++            self.write_acpi_table(resource_allocator, &mut slit)?,
++        ];
++        if hmat {
++            let mut hmat = Hmat::new(OEM_ID, *b"FCVMHMAT", OEM_REVISION);
++            tables.push(self.write_acpi_table(resource_allocator, &mut hmat)?);
++        }
++        Ok(tables)
++    }
++
+     /// Build the MCFG table for the guest.
+     fn build_mcfg(
+         &mut self,
+@@ -190,13 +264,35 @@ pub(crate) fn create_acpi_tables(
+     resource_allocator: &mut ResourceAllocator,
+     vcpus: &[Vcpu],
+ ) -> Result<(), AcpiError> {
++    let read_env = |name| {
++        std::env::var(name).map(Some).or_else(|err| match err {
++            std::env::VarError::NotPresent => Ok(None),
++            _ => Err(AcpiError::GuestNuma(format!("{name} must be a decimal integer"))),
++        })
++    };
++    let node0 = read_env("FC_GUEST_NODE0_BYTES")?;
++    // Keep the disabled path independent of FC_GUEST_SLIT_REMOTE.
++    let remote = if node0.as_deref().is_some_and(|v| v.bytes().any(|b| b != b'0')) {
++        read_env("FC_GUEST_SLIT_REMOTE")?
++    } else {
++        None
++    };
++    let ram_bytes = mem.iter().map(|region| region.len()).sum();
++    let numa_config = guest_numa_config(node0.as_deref(), remote.as_deref(), ram_bytes)?;
+     let mut writer = AcpiTableWriter { mem };
+     let dsdt_addr = writer.build_dsdt(device_manager, resource_allocator)?;
+ 
+     let fadt_addr = writer.build_fadt(resource_allocator, dsdt_addr)?;
+     let madt_addr = writer.build_madt(resource_allocator, vcpus.len().try_into().unwrap())?;
+     let mcfg_addr = writer.build_mcfg(resource_allocator, layout::PCI_MMCONFIG_START)?;
+-    let xsdt_addr = writer.build_xsdt(resource_allocator, fadt_addr, madt_addr, mcfg_addr)?;
++    let numa_addrs = writer.build_numa(
++        resource_allocator,
++        vcpus.len().try_into().unwrap(),
++        ram_bytes,
++        numa_config,
++        std::env::var("FC_GUEST_HMAT").as_deref() == Ok("on"),
++    )?;
++    let xsdt_addr = writer.build_xsdt(resource_allocator, fadt_addr, madt_addr, mcfg_addr, numa_addrs)?;
+     writer.build_rsdp(xsdt_addr)
+ }
+ 
+@@ -212,6 +308,83 @@ mod tests {
+     use crate::vstate::resources::ResourceAllocator;
+     use crate::vstate::vm::tests::setup_vm_with_memory;
+ 
++    #[test]
++    fn test_guest_numa_validation() {
++        use super::guest_numa_config as config;
++        let ram = 2 << 30;
++        assert_eq!(config(None, Some("invalid"), 4 << 30).unwrap(), None);
++        assert_eq!(config(Some("0"), Some("invalid"), ram).unwrap(), None);
++        assert_eq!(
++            config(Some("1073741824"), None, ram).unwrap(),
++            Some((1 << 30, 14))
++        );
++        assert_eq!(
++            config(Some("268435456"), Some("20"), ram).unwrap(),
++            Some((256 << 20, 20))
++        );
++        assert!(config(Some("4194304"), None, 3 << 30).is_ok());
++        for value in [
++            "", "-1", "+4194304", "0x400000", " 4194304", "1", "2097152", "4194305",
++            "2147483648", "4294967296", "18446744073709551616",
++        ] {
++            let err = config(Some(value), None, ram).unwrap_err().to_string();
++            assert!(err.contains("FC_GUEST_NODE0_BYTES"), "{err}");
++        }
++        assert!(config(Some("4194304"), None, (3 << 30) + (2 << 20)).is_err());
++        for remote in ["0", "10", "256", "-1", "abc"] {
++            assert!(config(Some("4194304"), Some(remote), ram)
++                .unwrap_err()
++                .to_string()
++                .contains("FC_GUEST_SLIT_REMOTE"));
++        }
++    }
++
++    // Exercise the same writer and XSDT registration used by create_acpi_tables.
++    // No KVM or process-global env mutation is needed for ACPI serialization.
++    #[test]
++    fn test_guest_numa_tables_and_disabled_bytes() {
++        use super::guest_numa_config;
++        use crate::vstate::memory::GuestAddress;
++        use crate::test_utils::single_region_mem;
++        fn render(node0: Option<&str>) -> Vec<u8> {
++            let mem = single_region_mem(2 << 20);
++            let mut writer = AcpiTableWriter { mem: &mem };
++            let mut allocator = ResourceAllocator::new();
++            let config = guest_numa_config(node0, None, 2 << 30).unwrap();
++            let addrs = writer
++                .build_numa(&mut allocator, 2, 2 << 30, config, false)
++                .unwrap();
++            assert_eq!(addrs.len(), if config.is_some() { 2 } else { 0 });
++            for (addr, signature) in addrs.iter().zip([b"SRAT", b"SLIT"]) {
++                let mut actual = [0; 4];
++                mem.read_slice(&mut actual, GuestAddress(*addr)).unwrap();
++                assert_eq!(&actual, signature);
++            }
++            let xsdt = writer
++                .build_xsdt(&mut allocator, 1, 2, 3, addrs.clone())
++                .unwrap();
++            let mut header = [0; 36];
++            mem.read_slice(&mut header, GuestAddress(xsdt)).unwrap();
++            let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
++            assert_eq!(len, 36 + 8 * (3 + addrs.len()));
++            let mut table = vec![0; len];
++            mem.read_slice(&mut table, GuestAddress(xsdt)).unwrap();
++            assert_eq!(table.iter().fold(0u8, |sum, b| sum.wrapping_add(*b)), 0);
++            let entries: Vec<_> = table[36..]
++                .chunks_exact(8)
++                .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
++                .collect();
++            assert_eq!(&entries[..3], &[1, 2, 3]);
++            assert_eq!(&entries[3..], &addrs);
++            writer.build_rsdp(xsdt).unwrap();
++            let mut data = vec![0; (SYSTEM_MEM_SIZE + 36) as usize];
++            mem.read_slice(&mut data, GuestAddress(SYSTEM_MEM_START)).unwrap();
++            data
++        }
++        assert_eq!(render(None), render(Some("0")));
++        assert_ne!(render(None), render(Some("1073741824")));
++    }
++
+     struct MockSdt(Vec<u8>);
+ 
+     impl Sdt for MockSdt {
+diff --git a/src/vmm/src/arch/x86_64/mod.rs b/src/vmm/src/arch/x86_64/mod.rs
+index 1a6b848..5876ec9 100644
+--- a/src/vmm/src/arch/x86_64/mod.rs
++++ b/src/vmm/src/arch/x86_64/mod.rs
+@@ -166,7 +166,16 @@ pub fn get_kernel_start() -> u64 {
+ /// Returns the memory address where the initrd could be loaded.
+ pub fn initrd_load_addr(guest_mem: &GuestMemoryMmap, initrd_size: usize) -> Option<u64> {
+     let first_region = guest_mem.find_region(GuestAddress::new(0))?;
+-    let lowmem_size = u64_to_usize(first_region.len());
++    let mut limit = first_region.len();
++    if crate::e2::movable() {
++        let total: u64 = guest_mem.iter().map(|r| r.len()).sum();
++        limit = limit.min(total.checked_sub(crate::ept_adopt::number("FC_GUEST_NODE0_BYTES").ok()?)?);
++    }
++    initrd_below(limit, initrd_size)
++}
++
++fn initrd_below(limit: u64, initrd_size: usize) -> Option<u64> {
++    let lowmem_size = u64_to_usize(limit);
+ 
+     if lowmem_size < initrd_size {
+         return None;
+@@ -178,6 +187,17 @@ pub fn initrd_load_addr(guest_mem: &GuestMemoryMmap, initrd_size: usize) -> Opti
+     ))
+ }
+ 
++#[cfg(test)]
++#[test]
++fn e2_initrd_ends_on_the_boot_node() {
++    let limit = 320 << 20;
++    let len = (3 << 20) + 7;
++    let addr = initrd_below(limit, len).unwrap();
++    assert_eq!(addr % 4096, 0);
++    assert!(addr + len as u64 <= limit);
++    assert!(initrd_below(limit, limit as usize + 1).is_none());
++}
++
+ /// Configures the vCPUs for booting Linux.
+ ///
+ /// KVM determines support for CPUID-dependent MSRs from guest CPUID. Install
