@@ -14,14 +14,6 @@
   ka10           0.81   0.76   (counts 476 / 444)
   ka60           0.29   0.28   (counts 171 / 162)
 
-## suspend wall ms (median p90): total, pause, state, memory write, sync, process exit
-  ka10         total  1915.7  9654.5 | pause     1.2     3.8 | state     1.2     1.6 | write   217.9   805.6 | sync     0.4     1.1 | exit    71.3   151.9
-  ka60         total   451.8  3394.5 | pause     2.4     6.4 | state     1.1     1.6 | write   193.9   510.9 | sync     0.4     0.8 | exit    83.5   150.9
-
-## restore wall ms (median p90): total, room wait, process start, image read, state load, resume
-  ka10         total  8668.3 50504.0 | room  6952.5 48154.5 | start    24.8    61.8 | read   980.2  4178.8 | load    16.4    27.2 | resume     4.8     9.1
-  ka60         total  9635.0 85252.8 | room  7786.1 84039.9 | start    19.3    37.9 | read   864.6  2187.6 | load    15.5    25.8 | resume     5.6     7.9
-
 ## image MiB: written per suspend (median mean), read per restore (median mean)
   ka10             391     663 |     390     616
   ka60             373     574 |     373     461

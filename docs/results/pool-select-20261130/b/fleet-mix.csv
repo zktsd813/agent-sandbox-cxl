@@ -1,5 +1,0 @@
-split,slots,chain,swe4x4,tb2rec
-train,96,32,24,40
-holdout,96,42,,54
-holdout-mixed,96,32,24,40
-external5s,96,54,42,

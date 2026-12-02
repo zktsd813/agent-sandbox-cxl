@@ -1,5 +1,0 @@
-rule,condition,threshold,cold_s,min_idle_s,weight_s,view
-birth,all,0,5,,,
-after8,peak_prefix,0.25,5,,,
-yield,,,60,10,0,present
-node0,max_all,,,,,
