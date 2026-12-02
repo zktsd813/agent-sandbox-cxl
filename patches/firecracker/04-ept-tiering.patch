@@ -1,0 +1,505 @@
+diff --git a/src/vmm/src/ept_tier.rs b/src/vmm/src/ept_tier.rs
+new file mode 100644
+index 0000000..4db72e0
+--- /dev/null
++++ b/src/vmm/src/ept_tier.rs
+@@ -0,0 +1,499 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Stopped-owner 2 MiB overlays with node0 homes carried by the RAM manifest.
++use std::collections::{BTreeMap, BTreeSet};
++use std::io;
++use std::os::fd::AsRawFd;
++use std::sync::Mutex;
++use std::time::Instant;
++use serde::Deserialize;
++use crate::vstate::vm::KvmVm;
++use crate::snapshot::Persist;
++
++#[derive(Default)]
++struct Tiers { chunks: BTreeMap<u64, [u64;8]>, pending: Vec<u64> }
++static STATE: Mutex<Tiers> = Mutex::new(Tiers {chunks:BTreeMap::new(),pending:Vec::new()});
++fn invalid(s: impl ToString) -> io::Error {io::Error::other(s.to_string())}
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Request { chunks: BTreeSet<u64>, #[serde(default)] eager: bool }
++
++/// Called at every KVM/device harvest, including intermediate running cleans.
++pub(crate) fn accumulate(union: &mut [u64]) {
++    STATE.lock().unwrap().accumulate(union);
++}
++pub(crate) fn published() {STATE.lock().unwrap().pending.fill(0);}
++impl Tiers {
++    fn accumulate(&mut self,union:&mut [u64]) {
++        for (chunk,dirty) in &mut self.chunks {
++            for (a,b) in dirty.iter_mut().zip(&union[*chunk as usize*8..][..8]) {*a|=*b;}
++        }
++        for (a,b) in union.iter_mut().zip(&self.pending) {*a|=*b;}
++    }
++    fn retain(&mut self,words:&[u64]) {
++        self.pending.resize(words.len(),0);
++        for (pending,word) in self.pending.iter_mut().zip(words) {*pending|=*word;}
++    }
++    fn demoted(&mut self,chunk:u64,record:&[u64;8],pages:u64) {
++        self.chunks.remove(&chunk);
++        self.pending.resize(pages.div_ceil(64) as usize,0);
++        for (a,b) in self.pending[chunk as usize*8..][..8].iter_mut().zip(record) {*a|=*b;}
++    }
++}
++#[derive(Default,Debug)]
++struct DirectFill {success:u64,fallback_einval:u64,fallback_eagain:u64,eagain_retries:u64}
++static DIRECT_FILL:Mutex<DirectFill>=Mutex::new(DirectFill{success:0,fallback_einval:0,fallback_eagain:0,eagain_retries:0});
++impl DirectFill {
++    fn failure(&mut self,before:u64,after:u64,errno:Option<i32>) {
++        if before&4==0 {return}
++        match (after&4!=0,errno) {
++            (false,Some(libc::EINVAL))=>self.fallback_einval+=1,
++            (false,Some(libc::EAGAIN))=>self.fallback_eagain+=1,
++            (true,Some(libc::EAGAIN))=>self.eagain_retries+=1,
++            _=>(),
++        }
++    }
++}
++pub(crate) fn kernel(vm: &KvmVm, chunk: u64, dram: u64, eager: bool) -> io::Result<[u64;6]> {
++    let _cpu_phase=crate::cpu_time::Phase::new("kvm");
++    let flags=tier_flags(dram,eager,std::env::var_os("FC_COPY_CPUS").is_some());
++    let mut q=[chunk,dram,flags,0,0,0];
++    // Baseline retains ordinary local KVM EPT: MAP_FIXED's MMU notifier
++    // retires its leaves, and later guest faults populate them normally.
++    if crate::ept_adopt::enabled() && !crate::ept_adopt::retained() {return Ok(q)}
++    let mut retries=0;
++    while unsafe {libc::ioctl(vm.fd().as_raw_fd(),0xc030aefcu32 as _,q.as_mut_ptr())}<0 {
++        let error=io::Error::last_os_error();
++        let before=q[2];
++        if !fallback_request(&mut q,error.raw_os_error(),&mut retries) {return Err(error)}
++        DIRECT_FILL.lock().unwrap().failure(before,q[2],error.raw_os_error());
++        std::thread::yield_now();
++    }
++    if q[2]&4!=0 {DIRECT_FILL.lock().unwrap().success+=1;}
++    Ok(q)
++}
++fn tier_flags(dram:u64,eager:bool,direct:bool)->u64 {
++    u64::from(eager) | if eager && dram==0 && direct {4} else {0}
++
++}
++fn fallback_request(q:&mut [u64;6],errno:Option<i32>,retries:&mut u32)->bool {
++    if q[1]!=0 || q[2]&4==0 {return false}
++    match errno {
++        Some(libc::EAGAIN) if *retries<3 => {*retries+=1;}
++        Some(libc::EINVAL) | Some(libc::EAGAIN) => {q[2]&=!4;}
++        _ => return false,
++    }
++    q[3..].fill(0);true
++}
++fn publish(vm: &KvmVm) -> io::Result<()> {
++    let ledger=crate::noncoherent::collect(vm)?;
++    crate::noncoherent::send(vm.guest_memory(),&ledger)?;
++    crate::noncoherent::cleaned(&ledger)
++}
++fn change(vm: &KvmVm, target: &BTreeSet<u64>, eager: bool) -> io::Result<()> {
++    use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
++    let mem=vm.guest_memory();
++    let pages=mem.iter().next().ok_or_else(||invalid("RAM absent"))?.len()/4096;
++    if target.iter().any(|c|*c>=pages/512) {return Err(invalid("tier chunk outside RAM"));}
++    crate::cxl_ram::preflight_demote(target)?;
++    let cpu=crate::cpu_time::Timer::new();
++    let cpu_stages=crate::cpu_time::stages();
++    crate::cxl_ram::take_demote_fallbacks();
++    let started=Instant::now();
++    *DIRECT_FILL.lock().unwrap()=DirectFill::default();
++    let (mut copy_ns,mut map_ns,mut kvm_ns,mut eager_pages)=(0,0,0,0);
++    let (mut demoted,mut promoted,mut node0_demoted,mut node0_promoted)=(0,0,0,0);
++    let n0=crate::cxl_ram::node0_chunks() as u64;
++    publish(vm)?; // Preserve CXL dirty pages harvested at the stopped boundary.
++    let current: BTreeSet<_>=STATE.lock().unwrap().chunks.keys().copied().collect();
++    if std::env::var_os("FC_COPY_CPUS").is_none() && std::env::var("FC_DEMOTE_ENGINE").as_deref()!=Ok("dsa") {
++        for chunk in current.difference(target) {
++            let dirty=STATE.lock().unwrap().chunks[chunk];
++            let k=Instant::now();kernel(vm,*chunk,2,false)?;kvm_ns+=k.elapsed().as_nanos() as u64;
++            let mut copied=dirty;
++            let stats=crate::cxl_ram::tier_chunk(*chunk,false,&mut copied)?;
++            copy_ns+=stats[4];map_ns+=stats[5];
++            let k=Instant::now();let pt=kernel(vm,*chunk,0,*chunk<n0)?;kvm_ns+=k.elapsed().as_nanos() as u64;eager_pages+=pt[5];
++            crate::cxl_ram::tier_committed(*chunk,false,stats[2])?;
++            let record=if *chunk<n0 {[u64::MAX;8]} else {dirty};
++            STATE.lock().unwrap().demoted(*chunk,&record,pages);
++            demoted+=1;node0_demoted+=u64::from(*chunk<n0);
++        }
++    } else {
++        let mut demotions=Vec::new();
++        for chunk in current.difference(target) {
++            let dirty=STATE.lock().unwrap().chunks[chunk];
++            let k=Instant::now();kernel(vm,*chunk,2,false)?;kvm_ns+=k.elapsed().as_nanos() as u64;
++            demotions.push((*chunk,dirty));
++        }
++        let stats=if demotions.is_empty() {Vec::new()} else {crate::cxl_ram::demote_chunks(&demotions)?};
++        for stat in stats {
++            let chunk=stat[0];let dirty=STATE.lock().unwrap().chunks[&chunk];
++            copy_ns+=stat[4];map_ns+=stat[5];
++            let k=Instant::now();let pt=kernel(vm,chunk,0,true)?;kvm_ns+=k.elapsed().as_nanos() as u64;eager_pages+=pt[5];
++            crate::cxl_ram::tier_committed(chunk,false,stat[2])?;
++            let record=if chunk<n0 {[u64::MAX;8]} else {dirty};
++            STATE.lock().unwrap().demoted(chunk,&record,pages);
++            demoted+=1;node0_demoted+=u64::from(chunk<n0);
++        }
++    }
++    let mut dsa_fallbacks=0;
++    let mut prepare_ns=0;
++    let node0:Vec<_>=target.difference(&current).copied().filter(|c|*c<n0).collect();
++    let prepare=Instant::now();
++    let mut batch=node0.iter().map(|c|crate::cxl_ram::stage_promotion(*c)).collect::<io::Result<Vec<_>>>()?;
++    if !batch.is_empty() {prepare_ns=prepare.elapsed().as_nanos() as u64;}
++    let copied=crate::cxl_ram::copy_promotions(&mut batch);
++    copy_ns+=copied.copy_ns;dsa_fallbacks+=copied.dsa_fallbacks;
++    for staged in batch {
++        let chunk=staged.chunk;
++        let map=Instant::now();staged.install(&[0;8])?;map_ns+=map.elapsed().as_nanos() as u64;
++        let k=Instant::now();let pt=kernel(vm,chunk,1,eager)?;kvm_ns+=k.elapsed().as_nanos() as u64;eager_pages+=pt[5];
++        staged.commit()?;
++        STATE.lock().unwrap().chunks.insert(chunk,[0;8]);
++        staged.release_stopped()?;
++        promoted+=1;node0_promoted+=1;
++    }
++    for chunk in target.difference(&current).filter(|c|!node0.contains(c)) {
++        let mut bits=[0;8];
++        let stats=crate::cxl_ram::tier_chunk(*chunk,true,&mut bits)?;
++        copy_ns+=stats[4];map_ns+=stats[5];
++        let k=Instant::now();let pt=kernel(vm,*chunk,1,eager)?;kvm_ns+=k.elapsed().as_nanos() as u64;eager_pages+=pt[5];
++        crate::cxl_ram::tier_committed(*chunk,true,stats[2])?;
++        STATE.lock().unwrap().chunks.insert(*chunk,[0;8]);
++        promoted+=1;node0_promoted+=u64::from(*chunk<n0);
++    }
++    publish(vm)?;
++    // Eager faults mark new writable leaves dirty without changing RAM. All
++    // writers are still stopped; establish the post-copy baseline after harvest.
++    let mut s=STATE.lock().unwrap();
++    for chunk in target.difference(&current) {*s.chunks.get_mut(chunk).unwrap()=[0;8];}
++    drop(s);
++    let (homes,free)=crate::cxl_ram::pool_counts();
++    let direct=DIRECT_FILL.lock().unwrap();
++    crate::logger::info_unrestricted!("EPT_TIER_JSON {}",serde_json::json!({"cpu_ns":cpu.elapsed(),"stages_cpu_ns":crate::cpu_time::stage_delta(&cpu_stages),"demote_engine":std::env::var("FC_DEMOTE_ENGINE").unwrap_or_else(|_|"cpu".into()),"demoted":demoted,"promoted":promoted,
++        "node0_demoted":node0_demoted,"node0_promoted":node0_promoted,"homes":homes,"free":free,
++        "engine":if node0_promoted>0 {crate::dsa::engine()} else {"cpu"},"demote_dsa_fallbacks":crate::cxl_ram::take_demote_fallbacks(),"dsa_fallbacks":dsa_fallbacks,"prepare_ns":prepare_ns,
++        "direct_fill_success":direct.success,"direct_fill_fallback_einval":direct.fallback_einval,
++        "direct_fill_fallback_eagain":direct.fallback_eagain,"direct_fill_eagain_retries":direct.eagain_retries,
++        "copy_ns":copy_ns,"map_ns":map_ns,"kvm_ns":kvm_ns,"eager_pages":eager_pages,"total_ns":started.elapsed().as_nanos() as u64}));
++    Ok(())
++}
++pub(crate) fn initialize_node0(vm:&KvmVm)->io::Result<()> {
++    for chunk in 0..crate::cxl_ram::node0_chunks() as u64 {
++        kernel(vm,chunk,1,false)?;STATE.lock().unwrap().chunks.insert(chunk,[0;8]);
++    } Ok(())
++}
++pub(crate) fn demote_all(vm: &KvmVm) -> io::Result<()> {
++    if STATE.lock().unwrap().chunks.is_empty() {return Ok(());}
++    change(vm,&BTreeSet::new(),false)
++}
++impl crate::Vmm {
++    pub(crate) fn ept_tier_request(&mut self) -> io::Result<()> {
++        if !crate::ept_adopt::enabled() || self.worker_prepared.is_some() || self.worker_restore_failed
++            || self.instance_info.state!=crate::vmm_config::instance_info::VmState::Paused {
++            return Err(invalid("tier change requires a paused owning EPT VM"));
++        }
++        let path=std::env::var("FC_EPT_TIER_REQUEST").map_err(invalid)?;
++        let request:Request=serde_json::from_slice(&std::fs::read(&path)?).map_err(invalid)?;
++        std::fs::remove_file(path)?;
++        self.device_manager.save(); // Drain outstanding device I/O before remapping memory.
++        self.check_block_snapshot_preparation().map_err(invalid)?;
++        let vm=self.vm.as_kvm().unwrap();
++        self.device_manager.mark_virtio_queue_memory_dirty(vm.guest_memory());
++        // A failure after the first remap fences this worker until restart.
++        crate::cxl_ram::preflight_demote(&request.chunks)?;
++        self.worker_restore_failed=true;
++        change(vm,&request.chunks,request.eager)?;
++        // Publish the completed allocation plan before the runner overlaps peer preinvalidate.
++        crate::cxl_ram::checkpoint_ready(vm.guest_memory())?;
++        self.worker_restore_failed=false;
++        Ok(())
++    }
++}
++
++// Only copying and old-home flushing run on the promoter. Vmm event dispatch owns
++// pause, dirty harvest, remapping, KVM and resume, under the ordinary Vmm mutex.
++use std::sync::{Arc, mpsc};
++use std::thread::JoinHandle;
++use vmm_sys_util::eventfd::EventFd;
++type Batch=Vec<crate::cxl_ram::Promotion>;
++struct Pending {batch:Batch,reply:mpsc::Sender<(Batch,u64,u64)>}
++#[derive(Default)]
++struct Progress {cancelled:bool,finished:bool,pending:Option<Pending>}
++impl std::fmt::Debug for Promoter {
++    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {f.debug_struct("Promoter").finish_non_exhaustive()}
++}
++pub(crate) struct Promoter {progress:Arc<Mutex<Progress>>,handle:JoinHandle<io::Result<PromotionStats>>}
++#[derive(Default)]
++struct PromotionStats {chunks:usize,promoted:usize,batches:usize,copy_ns:u64,prepare_ns:u64,dsa_fallbacks:u64,recopy_pages:u64,pause_ns:Vec<u64>,start_mono_ns:u64,end_mono_ns:u64,cpu_ns:u64,copy_cpu_ns:u64,prepare_cpu_ns:u64,release_cpu_ns:u64,tid:i64}
++pub(crate) fn bg_enabled()->bool {std::env::var("FC_BG_PROMOTE").as_deref()==Ok("1")}
++pub(crate) fn bg_event()->&'static EventFd {
++    static EVENT:std::sync::OnceLock<EventFd>=std::sync::OnceLock::new();
++    EVENT.get_or_init(||EventFd::new(libc::EFD_NONBLOCK).expect("background promotion eventfd"))
++}
++fn batch_plan(chunks:&[u64],batch:usize)->io::Result<Vec<Vec<u64>>> {
++    if batch==0 {return Err(invalid("FC_BG_PROMOTE_BATCH must be positive"))}
++    Ok(chunks.chunks(batch).map(|c|c.to_vec()).collect())
++}
++fn bg_owner_ready(prepared:bool,failed:bool,state:&crate::vmm_config::instance_info::VmState)->io::Result<()> {
++    if prepared || failed || state!=&crate::vmm_config::instance_info::VmState::Running {
++        return Err(invalid("background promotion requires running owner"))
++    } Ok(())
++}
++fn run_promoter(progress:&Mutex<Progress>,plan:Vec<Vec<u64>>,mut stats:PromotionStats,cpu:Option<usize>)->io::Result<PromotionStats> {
++    if let Some(cpu)=cpu {crate::noncoherent::pin_cpu(cpu)?;}
++    for chunks in plan {
++        let prepare_cpu=crate::cpu_time::Timer::new();
++        let prepare=Instant::now();
++        let mut batch=Vec::new();
++        for chunk in chunks {
++            if progress.lock().unwrap().cancelled {return Ok(stats)}
++            let staged=crate::cxl_ram::stage_promotion(chunk)?;
++            batch.push(staged);
++        }
++        stats.prepare_ns+=prepare.elapsed().as_nanos() as u64;stats.prepare_cpu_ns+=prepare_cpu.elapsed();
++        if progress.lock().unwrap().cancelled {return Ok(stats)}
++        let copy_cpu=crate::cpu_time::Timer::new();
++        let copied=crate::cxl_ram::copy_promotions(&mut batch);
++        stats.copy_cpu_ns+=copy_cpu.elapsed();
++        stats.copy_ns+=copied.copy_ns;stats.dsa_fallbacks+=copied.dsa_fallbacks;
++        let Some(wait)=submit_batch(progress,batch) else {return Ok(stats)};
++        bg_event().write(1)?;
++        let Ok((committed,pages,pause))=wait.recv() else {return Ok(stats)};
++        stats.promoted+=committed.len();stats.batches+=1;stats.recopy_pages+=pages;stats.pause_ns.push(pause);
++        // Once committed, finish flushing/returning every home even when cancelled.
++        let release_cpu=crate::cpu_time::Timer::new();
++        for chunk in committed {chunk.release()?;}
++        stats.release_cpu_ns+=release_cpu.elapsed();
++    }
++    Ok(stats)
++}
++fn submit_batch(progress:&Mutex<Progress>,batch:Batch)->Option<mpsc::Receiver<(Batch,u64,u64)>> {
++    let (reply,wait)=mpsc::channel();let mut p=progress.lock().unwrap();
++    if p.cancelled {return None} // Drop uncommitted memfds; no homes/pool mutation.
++    p.pending=Some(Pending{batch,reply});Some(wait)
++}
++impl Progress {
++    fn cancel(&mut self) {
++        if !self.finished {self.cancelled=true;}
++        self.pending.take(); // Drop reply before join, waking an uncommitted waiter.
++    }
++}
++impl Promoter {
++    fn finish(self,cancel:bool)->io::Result<()> {
++        let caller_cpu=crate::cpu_time::Timer::new();
++        let cancelled={
++            let mut p=self.progress.lock().unwrap();
++            // A completed worker emits cancelled=false even if Pause arrives before
++            // its completion event is dispatched.
++            if cancel {p.cancel();}
++            p.cancelled
++        };
++        let stats=self.handle.join().map_err(|_|invalid("promoter panic"))??;
++        let end=stats.end_mono_ns;
++        // Publish the diagnostic state before the receipt wakes the runner.
++        crate::logger::info_unrestricted!("EPT_BGPROMOTE_JSON {}",serde_json::json!({
++            "promoter_tid":stats.tid,"caller_tid":crate::cpu_time::tid(),"caller_cpu_ns":caller_cpu.elapsed(),"cpu_ns":stats.cpu_ns,"copy_cpu_ns":stats.copy_cpu_ns,"prepare_cpu_ns":stats.prepare_cpu_ns,"release_cpu_ns":stats.release_cpu_ns,"chunks":stats.chunks,"promoted":stats.promoted,"batches":stats.batches,"cancelled":cancelled,
++            "engine":crate::dsa::engine(),"dsa_fallbacks":stats.dsa_fallbacks,"prepare_ns":stats.prepare_ns,
++            "copy_ns":stats.copy_ns,"recopy_pages":stats.recopy_pages,"pause_ns":stats.pause_ns,
++            "pause_max_ns":stats.pause_ns.iter().max().copied().unwrap_or(0),
++            "start_mono_ns":stats.start_mono_ns,"end_mono_ns":end,"total_ns":end-stats.start_mono_ns}));
++        Ok(())
++    }
++}
++impl crate::Vmm {
++    pub(crate) fn start_bg_promoter(&mut self,resume:u64)->io::Result<()> {
++        if !bg_enabled() {return Ok(())}
++        bg_owner_ready(self.worker_prepared.is_some(),self.worker_restore_failed,&self.instance_info.state)?;
++        crate::cxl_ram::check_execution_owner()?;
++        if self.bg_promoter.is_some() {return Err(invalid("background promotion already running"))}
++        let chunks=crate::cxl_ram::promotion_chunks();
++        let batch=std::env::var("FC_BG_PROMOTE_BATCH").unwrap_or_else(|_|"16".into()).parse().map_err(invalid)?;
++        let plan=batch_plan(&chunks,batch)?;
++        let cpu=std::env::var("FC_BG_PROMOTE_CPU").ok().map(|v|v.parse::<usize>().map_err(invalid)).transpose()?;
++        if cpu.is_some_and(|c|c>=libc::CPU_SETSIZE as usize) {return Err(invalid("FC_BG_PROMOTE_CPU range"))}
++        let progress=Arc::new(Mutex::new(Progress::default()));let work=progress.clone();
++        let stats=PromotionStats{chunks:chunks.len(),start_mono_ns:resume,..Default::default()};
++        let handle=std::thread::Builder::new().name("bg_promoter".into()).spawn(move || {
++            let thread_cpu=crate::cpu_time::Timer::new();
++            let mut result=run_promoter(&work,plan,stats,cpu);
++            if let Ok(stats)=&mut result {stats.end_mono_ns=crate::persist::monotonic_ns();stats.cpu_ns=thread_cpu.elapsed();stats.tid=crate::cpu_time::tid();}
++            work.lock().unwrap().finished=true;
++            // Notify on success and failure; the event loop joins and fences failures.
++            let _=bg_event().write(1);result
++        })?;
++        self.bg_promoter=Some(Promoter{progress,handle});Ok(())
++    }
++    pub(crate) fn stop_bg_promoter(&mut self)->io::Result<()> {
++        if let Some(promoter)=self.bg_promoter.take() {promoter.finish(true)?;}
++        Ok(())
++    }
++    pub(crate) fn bg_promote_event(&mut self)->io::Result<()> {
++        if crate::e2::enabled() {return crate::ept_adopt::sparse::promote(self);}
++        let _=bg_event().read();
++        let Some(promoter)=self.bg_promoter.as_ref() else {return Ok(())};
++        let pending=promoter.progress.lock().unwrap().pending.take();
++        if let Some(Pending{batch,reply})=pending {
++            bg_owner_ready(self.worker_prepared.is_some(),self.worker_restore_failed,&self.instance_info.state)?;
++            let cpu=crate::cpu_time::Timer::new();
++            let cpu_stages=crate::cpu_time::stages();
++            let start=Instant::now();
++            self.pause_vm_inner().map_err(invalid)?;
++            self.worker_restore_failed=true; // Every partial mapping error is fatal/fenced.
++            self.device_manager.prepare_memory_remap();
++            self.check_block_snapshot_preparation().map_err(invalid)?;
++            let vm=self.vm.as_kvm().unwrap();
++            self.device_manager.mark_virtio_queue_memory_dirty(vm.guest_memory());
++            // Use exactly the handoff harvest path, and retain *all* harvested bits.
++            let ledger=crate::noncoherent::collect(vm)?;
++            STATE.lock().unwrap().retain(&ledger.union);
++            let mut recopy=0;let mut install_ns=0;let mut kvm_ns=0;let mut commit_ns=0;
++            let mut previous_recopy_pages=0;
++            for chunk in &batch {
++                let at=chunk.chunk as usize*8;
++                previous_recopy_pages+=ledger.union[at..at+8].iter().map(|w|w.count_ones() as u64).sum::<u64>();
++                let install=Instant::now();recopy+=crate::cpu_time::measure("install",||chunk.install(&[u64::MAX;8]))?; // Recopy the whole chunk while stopped: another collect() (publish, running write-back) may have consumed dirty bits written during the copy.
++                install_ns+=install.elapsed().as_nanos() as u64;
++                let kvm=Instant::now();kernel(vm,chunk.chunk,1,false)?; // Lazy DRAM EPT.
++                kvm_ns+=kvm.elapsed().as_nanos() as u64;
++                let commit=Instant::now();crate::cpu_time::measure("commit",||chunk.commit())?;
++                STATE.lock().unwrap().chunks.insert(chunk.chunk,[0;8]);
++                commit_ns+=commit.elapsed().as_nanos() as u64;
++            }
++            self.worker_restore_failed=false;
++            self.resume_vm().map_err(invalid)?;
++            let pause=start.elapsed().as_nanos() as u64;
++            crate::logger::info_unrestricted!("EPT_BGPROMOTE_BATCH_JSON {}",serde_json::json!({
++                "cpu_ns":cpu.elapsed(),"stages_cpu_ns":crate::cpu_time::stage_delta(&cpu_stages),"chunks":batch.iter().map(|c|c.chunk).collect::<Vec<_>>(),"pause_ns":pause,
++                "collect_ns":ledger.collect_ns,"install_ns":install_ns,"kvm_ns":kvm_ns,
++                "commit_ns":commit_ns,"recopy_pages":recopy,
++                "previous_recopy_pages":previous_recopy_pages,
++                "harvest_pages":ledger.fresh.iter().map(|w|w.count_ones() as u64).sum::<u64>()}));
++            reply.send((batch,recopy,pause)).map_err(|_|invalid("promoter reply lost"))?;
++        }
++        let done=self.bg_promoter.as_ref().is_some_and(|p|p.progress.lock().unwrap().finished);
++        if done {
++            self.bg_promoter.take().unwrap().finish(false)?;
++        }
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn background_guard_and_optional_demotion_flags() {
++        use crate::vmm_config::instance_info::VmState::{Running,Paused};
++        assert!(bg_owner_ready(false,false,&Running).is_ok());
++        for (prepared,failed,state) in [(true,false,Running),(true,false,Paused),(false,true,Running),(false,false,Paused)] {
++            assert!(bg_owner_ready(prepared,failed,&state).is_err());
++        }
++        assert_eq!(tier_flags(0,true,true),5);
++        assert_eq!(tier_flags(0,true,false),1); // No FC_COPY_CPUS: previous flags.
++        assert_eq!(tier_flags(0,false,true),0);
++        assert_eq!(tier_flags(1,true,true),1);
++        assert_eq!(tier_flags(1,false,true),0); // Background promotion is lazy.
++        assert_eq!(tier_flags(2,false,true),0);
++    }
++    #[test]
++    fn background_batch_plan_is_ordered_bounded_and_rejects_zero() {
++        assert_eq!(batch_plan(&[0,2,3,7,8],2).unwrap(),vec![vec![0,2],vec![3,7],vec![8]]);
++        assert!(batch_plan(&[],16).unwrap().is_empty());
++        assert_eq!(batch_plan(&[1,4],16).unwrap(),vec![vec![1,4]]);
++        assert!(batch_plan(&[0],0).is_err());
++    }
++    #[test]
++    fn background_harvest_retains_unpromoted_and_node1_dirty_until_publish() {
++        let mut tiers=Tiers::default();
++        let mut first=vec![0;24];first[0]=1;first[8]=2;first[23]=1<<63;
++        tiers.accumulate(&mut first);tiers.retain(&first);
++        // Promoting chunk0 must not consume the saved bits of chunk1/node1.
++        tiers.chunks.insert(0,[0;8]);
++        let mut second=vec![0;24];second[8]=4;tiers.accumulate(&mut second);tiers.retain(&second);
++        assert_eq!(second[0],1);assert_eq!(second[8],6);assert_eq!(second[23],1<<63);
++        let mut handoff=vec![0;24];tiers.accumulate(&mut handoff);assert_eq!(handoff,second);
++        tiers.pending.fill(0); // Same operation as published(), only after send succeeds.
++        let mut after=vec![0;24];tiers.accumulate(&mut after);assert!(after.iter().all(|w|*w==0));
++    }
++    #[test]
++    fn background_fresh_recopy_excludes_pending_but_handoff_retains_every_harvest() {
++        let mut tiers=Tiers::default();
++        tiers.retain(&[1,0,0,0,0,0,0,0,8,0,0,0,0,0,0,0]);
++        let kvm=vec![2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
++        let mut device=vec![0;16];device[8]=4;
++        let (fresh,union)=crate::noncoherent::harvest(&kvm,&device,|u|tiers.accumulate(u));
++        tiers.retain(&union);
++        assert_eq!(fresh[0],2);assert_eq!(union[0],3);
++        assert_eq!(fresh[8],4);assert_eq!(union[8],12);
++        let (next,history)=crate::noncoherent::harvest(&[0;16],&[0;16],|u|tiers.accumulate(u));
++        assert_eq!(next,vec![0;16]);assert_eq!(history,union);
++    }
++    #[test]
++    fn direct_fill_receipt_distinguishes_retry_and_fallback() {
++        let mut stats=DirectFill::default();let mut q=[0,0,5,0,0,0];let mut retries=0;
++        for _ in 0..4 {
++            let before=q[2];assert!(fallback_request(&mut q,Some(libc::EAGAIN),&mut retries));
++            stats.failure(before,q[2],Some(libc::EAGAIN));
++        }
++        assert_eq!(stats.eagain_retries,3);assert_eq!(stats.fallback_eagain,1);
++        q[2]=5;let before=q[2];assert!(fallback_request(&mut q,Some(libc::EINVAL),&mut retries));
++        stats.failure(before,q[2],Some(libc::EINVAL));assert_eq!(stats.fallback_einval,1);
++    }
++    #[test]
++    fn background_cancel_drops_pending_reply_before_join_and_rejects_late_submit() {
++        let progress=Arc::new(Mutex::new(Progress::default()));
++        let receiver=submit_batch(&progress,Vec::new()).unwrap();
++        let work=progress.clone();
++        let handle=std::thread::spawn(move || {
++            assert!(receiver.recv().is_err());
++            assert!(submit_batch(&work,Vec::new()).is_none());
++        });
++        progress.lock().unwrap().cancel();handle.join().unwrap();
++        let p=progress.lock().unwrap();assert!(p.cancelled);assert!(p.pending.is_none());
++        let mut done=Progress{finished:true,..Default::default()};done.cancel();assert!(!done.cancelled);
++    }
++    #[test]
++    fn direct_fill_retry_is_bounded_and_fallback_preserves_eager() {
++        let mut retries=0;
++        let mut q=[3,0,5,0,9,512];
++        for attempt in 1..=3 {
++            assert!(fallback_request(&mut q,Some(libc::EAGAIN),&mut retries));
++            assert_eq!(q,[3,0,5,0,0,0]);assert_eq!(retries,attempt);
++        }
++        assert!(fallback_request(&mut q,Some(libc::EAGAIN),&mut retries));
++        assert_eq!(q,[3,0,1,0,0,0]);
++        assert!(!fallback_request(&mut q,Some(libc::EAGAIN),&mut retries));
++        q=[3,0,5,0,9,512];retries=0;
++        assert!(fallback_request(&mut q,Some(libc::EINVAL),&mut retries));
++        assert_eq!(q,[3,0,1,0,0,0]);assert_eq!(retries,0);
++        assert!(!fallback_request(&mut q,Some(libc::EINVAL),&mut retries));
++        for (dram,flags,errno) in [(0,5,libc::EIO),(1,5,libc::EINVAL),(0,1,libc::EINVAL),(1,5,libc::EAGAIN),(0,1,libc::EAGAIN)] {
++            let mut q=[7,dram,flags,0,0,0];let before=q;
++            assert!(!fallback_request(&mut q,Some(errno),&mut retries));assert_eq!(q,before);
++        }
++        let mut injected=[1,0,7,0,0,0];
++        assert!(fallback_request(&mut injected,Some(libc::EINVAL),&mut retries));
++        assert_eq!(injected[2],3); // Keep the existing lab skip-flush bit.
++    }
++    #[test]
++    fn full_node0_demote_stays_pending_until_publish() {
++        let mut t=Tiers{chunks:BTreeMap::from([(1,[0;8])]),pending:vec![]};
++        t.demoted(1,&[u64::MAX;8],1536);
++        let mut next=vec![0;24];t.accumulate(&mut next);
++        assert_eq!(next[..8],[0;8]);assert_eq!(next[8..16],[u64::MAX;8]);assert_eq!(next[16..],[0;8]);
++        let mut again=vec![0;24];t.accumulate(&mut again);assert_eq!(again,next);
++        t.pending.fill(0);let mut after=vec![0;24];t.accumulate(&mut after);assert_eq!(after,vec![0;24]);
++    }
++    #[test]
++    fn intermediate_harvest_keeps_chunk_writes_and_demote_record() {
++        let mut t=Tiers{chunks:BTreeMap::from([(0,[0;8])]),pending:vec![0;8]};
++        let mut first=[1,0,0,0,0,0,0,0];let mut second=[2,0,0,0,0,0,0,0];
++        t.accumulate(&mut first);t.pending.fill(0); // intermediate record published
++        t.accumulate(&mut second);
++        assert_eq!(t.chunks[&0][0],3);
++        let dirty=t.chunks[&0];t.demoted(0,&dirty,512);
++        let mut next=[0;8];t.accumulate(&mut next);assert_eq!(next[0],3);
++        t.pending.fill(0);assert!(t.pending.iter().all(|w|*w==0));
++    }
++}

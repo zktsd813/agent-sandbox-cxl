@@ -1,0 +1,877 @@
+diff --git a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
+index bcb0e02..762cfd5 100644
+--- a/src/vmm/src/builder.rs
++++ b/src/vmm/src/builder.rs
+@@ -135,6 +135,64 @@ impl std::convert::From<linux_loader::cmdline::Error> for StartMicrovmError {
+     }
+ }
+ 
++pub(crate) struct SnapshotMachine {
++    vm: KvmVm,
++    vcpus: Vec<crate::Vcpu>,
++}
++
++pub(crate) fn restore_snapshot_machine(
++    state: &MicrovmState,
++    count: u8,
++    guest_memory: Vec<GuestRegionMmap>,
++    clock_realtime: bool,
++) -> Result<SnapshotMachine, BuildMicrovmFromSnapshotError> {
++    debug!("event_start: build microvm from snapshot");
++    let kvm = Kvm::new(state.kvm_state.kvm_cap_modifiers.clone())
++        .map_err(StartMicrovmError::Kvm)?;
++    let mut vm = KvmVm::new(kvm).map_err(StartMicrovmError::KvmVm)?;
++    let mut vcpus = vm.create_vcpus(count).map_err(StartMicrovmError::KvmVm)?;
++    vm.restore_memory_regions(guest_memory, &state.vm_state.memory)
++        .map_err(StartMicrovmError::KvmVm)?;
++
++    #[cfg(target_arch = "x86_64")]
++    {
++        // Scale TSC to match, extract the TSC freq from the state if specified
++        if let Some(state_tsc) = state.vcpu_states[0].tsc_khz {
++            // Scale the TSC frequency for all VCPUs. If a TSC frequency is not specified in the
++            // snapshot, by default it uses the host frequency.
++            if vcpus[0].kvm_vcpu.is_tsc_scaling_required(state_tsc)? {
++                for vcpu in &vcpus {
++                    vcpu.kvm_vcpu.set_tsc_khz(state_tsc)?;
++                }
++            }
++        }
++    }
++
++    // Restore vcpus kvm state.
++    for (vcpu, state) in vcpus.iter_mut().zip(state.vcpu_states.iter()) {
++        vcpu.kvm_vcpu
++            .restore_state(state)
++            .map_err(VcpuError::VcpuResponse)
++            .map_err(BuildMicrovmFromSnapshotError::RestoreVcpus)?;
++    }
++
++    #[cfg(target_arch = "aarch64")]
++    {
++        if clock_realtime {
++            return Err(BuildMicrovmFromSnapshotError::UnsupportedClockRealtime);
++        }
++        let mpidrs = construct_kvm_mpidrs(&state.vcpu_states);
++        // Restore kvm vm state.
++        vm.restore_state(&mpidrs, &state.vm_state)?;
++    }
++
++    // Restore kvm vm state.
++    #[cfg(target_arch = "x86_64")]
++    vm.restore_state(&state.vm_state, clock_realtime)?;
++
++    Ok(SnapshotMachine { vm, vcpus })
++}
++
+ /// Builds and starts a microVM based on the current Firecracker VmResources configuration.
+ ///
+ /// The built microVM and all the created vCPUs start off in the paused state.
+@@ -325,6 +383,10 @@ pub fn build_microvm_for_boot(
+         machine_config: vm_resources.machine_config.clone(),
+         boot_source_config: vm_resources.boot_source.config.clone(),
+         shutdown_exit_code: None,
++        worker_restore_failed: false,
++        worker_prepared: None,
++            ept_retire_pending: false,
++            bg_promoter: None,
+         vm,
+         device_manager,
+     };
+@@ -434,58 +496,22 @@ pub fn build_microvm_from_snapshot(
+     vm_resources: &mut VmResources,
+     clock_realtime: bool,
+ ) -> Result<Arc<Mutex<Vmm>>, BuildMicrovmFromSnapshotError> {
+-    // Build Vmm.
+-    debug!("event_start: build microvm from snapshot");
+-
+-    let kvm = Kvm::new(microvm_state.kvm_state.kvm_cap_modifiers.clone())
+-        .map_err(StartMicrovmError::Kvm)?;
+-    // Set up KVM VM and register memory regions.
+-    // Build custom CPU config if a custom template is provided.
+-    let mut vm = KvmVm::new(kvm).map_err(StartMicrovmError::KvmVm)?;
+-
+-    let mut vcpus = vm
+-        .create_vcpus(vm_resources.machine_config.vcpu_count)
+-        .map_err(StartMicrovmError::KvmVm)?;
+-
+-    vm.restore_memory_regions(guest_memory, &microvm_state.vm_state.memory)
+-        .map_err(StartMicrovmError::KvmVm)?;
+-
+-    #[cfg(target_arch = "x86_64")]
+-    {
+-        // Scale TSC to match, extract the TSC freq from the state if specified
+-        if let Some(state_tsc) = microvm_state.vcpu_states[0].tsc_khz {
+-            // Scale the TSC frequency for all VCPUs. If a TSC frequency is not specified in the
+-            // snapshot, by default it uses the host frequency.
+-            if vcpus[0].kvm_vcpu.is_tsc_scaling_required(state_tsc)? {
+-                for vcpu in &vcpus {
+-                    vcpu.kvm_vcpu.set_tsc_khz(state_tsc)?;
+-                }
+-            }
+-        }
+-    }
+-
+-    // Restore vcpus kvm state.
+-    for (vcpu, state) in vcpus.iter_mut().zip(microvm_state.vcpu_states.iter()) {
+-        vcpu.kvm_vcpu
+-            .restore_state(state)
+-            .map_err(VcpuError::VcpuResponse)
+-            .map_err(BuildMicrovmFromSnapshotError::RestoreVcpus)?;
+-    }
+-
+-    #[cfg(target_arch = "aarch64")]
+-    {
+-        if clock_realtime {
+-            return Err(BuildMicrovmFromSnapshotError::UnsupportedClockRealtime);
+-        }
+-        let mpidrs = construct_kvm_mpidrs(&microvm_state.vcpu_states);
+-        // Restore kvm vm state.
+-        vm.restore_state(&mpidrs, &microvm_state.vm_state)?;
+-    }
+-
+-    // Restore kvm vm state.
+-    #[cfg(target_arch = "x86_64")]
+-    vm.restore_state(&microvm_state.vm_state, clock_realtime)?;
++    let machine = restore_snapshot_machine(
++        &microvm_state, vm_resources.machine_config.vcpu_count, guest_memory, clock_realtime,
++    )?;
++    finish_snapshot_machine(instance_info, event_manager, microvm_state, machine, uffd, seccomp_filters, vm_resources)
++}
+ 
++pub(crate) fn finish_snapshot_machine(
++    instance_info: &InstanceInfo,
++    event_manager: &mut EventManager,
++    microvm_state: MicrovmState,
++    machine: SnapshotMachine,
++    uffd: Option<Uffd>,
++    seccomp_filters: &BpfThreadMap,
++    vm_resources: &mut VmResources,
++) -> Result<Arc<Mutex<Vmm>>, BuildMicrovmFromSnapshotError> {
++    let SnapshotMachine { mut vm, vcpus } = machine;
+     // Restore the boot source config paths.
+     vm_resources.boot_source.config = microvm_state.vm_info.boot_source;
+ 
+@@ -515,6 +541,10 @@ pub fn build_microvm_from_snapshot(
+         machine_config: vm_resources.machine_config.clone(),
+         boot_source_config: vm_resources.boot_source.config.clone(),
+         shutdown_exit_code: None,
++        worker_restore_failed: false,
++        worker_prepared: None,
++            ept_retire_pending: false,
++            bg_promoter: None,
+         vm,
+         device_manager,
+     };
+@@ -853,6 +883,10 @@ pub(crate) mod tests {
+             machine_config: MachineConfig::default(),
+             boot_source_config: BootSourceConfig::default(),
+             shutdown_exit_code: None,
++        worker_restore_failed: false,
++        worker_prepared: None,
++            ept_retire_pending: false,
++            bg_promoter: None,
+             vm: Vm::Kvm(Arc::new(vm)),
+             device_manager: default_device_manager(),
+         }
+@@ -871,6 +905,10 @@ pub(crate) mod tests {
+             machine_config: MachineConfig::default(),
+             boot_source_config: BootSourceConfig::default(),
+             shutdown_exit_code: None,
++        worker_restore_failed: false,
++        worker_prepared: None,
++            ept_retire_pending: false,
++            bg_promoter: None,
+             vm: Vm::Kvm(vm),
+             device_manager,
+         }
+diff --git a/src/vmm/src/e2_clone.rs b/src/vmm/src/e2_clone.rs
+new file mode 100644
+index 0000000..bca904f
+--- /dev/null
++++ b/src/vmm/src/e2_clone.rs
+@@ -0,0 +1,684 @@
++// SPDX-License-Identifier: Apache-2.0
++//! E2 pre-mount templates and running DRAM and pool snapshots.
++use std::fs::{self, File, OpenOptions};
++use std::io::{self, BufRead, BufReader, BufWriter, IoSlice, Read, Write};
++use std::path::Path;
++use std::os::fd::AsRawFd;
++use std::os::unix::fs::{FileExt, OpenOptionsExt};
++use std::sync::{Arc, Mutex};
++use std::time::Instant;
++
++use serde_json::json;
++use vm_memory::{GuestMemoryBackend, GuestMemoryRegion, MemoryRegionAddress};
++
++use crate::device_manager::VirtioDevicesState;
++use crate::persist::{MicrovmState, VmInfo};
++use crate::vmm_config::instance_info::{InstanceInfo, VmState};
++use crate::{EventManager, Vmm};
++
++fn invalid(error: impl ToString) -> io::Error { io::Error::other(error.to_string()) }
++
++pub(crate) fn template() -> bool { std::env::var_os("FC_E2_TEMPLATE_OUT").is_some() }
++pub(crate) fn requested() -> bool { std::env::var_os("FC_E2_CLONE_STATE").is_some() }
++pub(crate) fn standby() -> bool {
++    requested() && std::env::var("FC_E2_STANDBY").as_deref() == Ok("1")
++}
++
++pub(crate) fn empty_standby() -> bool {
++    standby() && !crate::ept_adopt::sparse::initialized()
++}
++
++fn write_record(output: &mut impl Write, offset: u64, page: &[u8; 4096]) -> io::Result<bool> {
++    if page.iter().all(|byte| *byte == 0) { return Ok(false); }
++    output.write_all(&offset.to_le_bytes())?;
++    output.write_all(page)?;
++    Ok(true)
++}
++
++fn data_extents(ram: &File, total: u64) -> io::Result<Vec<(u64, u64)>> {
++    let mut extents = Vec::new();
++    let mut next = 0;
++    while next < total {
++        let data = unsafe { libc::lseek(ram.as_raw_fd(), next as libc::off_t, libc::SEEK_DATA) };
++        if data < 0 {
++            let error = io::Error::last_os_error();
++            if error.raw_os_error() == Some(libc::ENXIO) { break; }
++            return Err(error);
++        }
++        let hole = unsafe { libc::lseek(ram.as_raw_fd(), data, libc::SEEK_HOLE) };
++        if hole < 0 { return Err(io::Error::last_os_error()); }
++        next = (hole as u64).min(total);
++        extents.push((data as u64, next - data as u64));
++    }
++    Ok(extents)
++}
++
++fn write_memory_image(ram: &File, output: &mut impl Write, n0: u64, high: bool) -> io::Result<[u64; 2]> {
++    let total = ram.metadata()?.len();
++    let boundary = if high { total-n0 } else { n0 };
++    let mut counts = [0; 2];
++    let mut page = [0; 4096];
++    for (start, len) in data_extents(ram, total)? {
++        for offset in (start..start + len).step_by(4096) {
++            ram.read_exact_at(&mut page, offset)?;
++            if write_record(output, offset, &page)? {
++                counts[usize::from((offset < boundary) == high)] += 1;
++            }
++        }
++    }
++    Ok(counts)
++}
++
++pub(crate) fn save(vmm: &mut Vmm) -> io::Result<()> {
++    if vmm.instance_info.state != VmState::Paused || !template() {
++        return Err(invalid("template save requires a paused template guest"));
++    }
++    let root = std::env::var("FC_E2_TEMPLATE_OUT").map_err(invalid)?;
++    let root = Path::new(&root);
++    if crate::e2::enabled() {
++        crate::e2::registration(false)?;
++        if let crate::device_manager::VirtioDevices::Mmio(mmio) = &vmm.device_manager.virtio_devices {
++            mmio.e2_transport_reset().map_err(invalid)?;
++        }
++    }
++    let info = VmInfo::from(&*vmm);
++    let state = vmm.save_state(&info).map_err(invalid)?;
++    vmm.check_block_snapshot_preparation().map_err(invalid)?;
++    fs::write(root.join("state.bin"), bitcode::serialize(&state).map_err(invalid)?)?;
++    let mut output = BufWriter::new(File::create(root.join("memory.bin"))?);
++    let ram = crate::e2::file()?;
++    let total = ram.metadata()?.len();
++    let n0 = if crate::e2::enabled() { crate::ept_adopt::number("FC_GUEST_NODE0_BYTES")? } else { total };
++    // Allocated memfd extents include both vCPU and daemon writes. Holes stay
++    // absent while the snapshot writer omits zero pages inside those extents.
++    let counts = write_memory_image(ram, &mut output, n0, crate::e2::movable())?;
++    output.flush()?;
++    fs::write(root.join("image.json"), serde_json::to_vec(&json!({
++        "version":1,"pages":counts.iter().sum::<u64>(),"node0_pages":counts[0],
++        "node1_pages":counts[1],"image_bytes":counts.iter().sum::<u64>()*4104,
++        "ram_bytes":total,"vmgenid":true
++    }))?)?;
++    Ok(())
++}
++
++// The extents are packed in memory.bin. Their guest offsets live in image.json
++// so every disk operation and guest RAM destination can be page aligned.
++fn write_snapshot_ram(
++    ram: &File,
++    path: &Path,
++    extents: &[(u64, u64)],
++    direct: bool,
++) -> io::Result<(File, u64)> {
++    const PAGE: usize = 4096;
++    const CHUNK: usize = 1 << 20;
++    let mut output = OpenOptions::new()
++        .create(true)
++        .truncate(true)
++        .write(true)
++        .custom_flags(if direct { libc::O_DIRECT } else { 0 })
++        .open(path)?;
++    let mut buffer = vec![0u8; CHUNK + PAGE];
++    let aligned = buffer.as_ptr().align_offset(PAGE);
++    let buffer = &mut buffer[aligned..aligned + CHUNK];
++    let mut bytes = 0;
++    let mut used = 0;
++    for &(mut offset, len) in extents {
++        let end = offset + len;
++        while offset < end {
++            let count = (end - offset).min((CHUNK - used) as u64) as usize;
++            ram.read_exact_at(&mut buffer[used..used + count], offset)?;
++            offset += count as u64;
++            used += count;
++            if used == CHUNK {
++                output.write_all(buffer)?;
++                used = 0;
++            }
++        }
++        bytes += len;
++    }
++    output.write_all(&buffer[..used])?;
++    Ok((output, bytes))
++}
++
++pub(crate) fn save_snapshot(vmm: &mut Vmm) -> io::Result<()> {
++    if vmm.instance_info.state != VmState::Paused || crate::e2::enabled() {
++        return Err(invalid("snapshot save requires a paused DRAM guest"));
++    }
++    let root = std::env::var("FC_E2_SNAPSHOT_OUT").map_err(invalid)?;
++    let root = Path::new(&root);
++    let direct = std::env::var("FC_E2_SNAPSHOT_DIRECT").as_deref() == Ok("1");
++
++    let begin = Instant::now();
++    let info = VmInfo::from(&*vmm);
++    let state = vmm.save_state(&info).map_err(invalid)?;
++    vmm.check_block_snapshot_preparation().map_err(invalid)?;
++    let mut state_file = File::create(root.join("state.bin"))?;
++    state_file.write_all(&bitcode::serialize(&state).map_err(invalid)?)?;
++    let state_ns = begin.elapsed().as_nanos();
++
++    let begin = Instant::now();
++    let ram = crate::e2::file()?;
++    let ram_bytes = ram.metadata()?.len();
++    let extents = data_extents(ram, ram_bytes)?;
++    let (image, image_bytes) = write_snapshot_ram(ram, &root.join("memory.bin"), &extents, direct)?;
++    let memory_write_ns = begin.elapsed().as_nanos();
++
++    let begin = Instant::now();
++    // Cache mode leaves writeback to the host agent, like Substrate (no fsync on suspend).
++    if direct { state_file.sync_data()?; image.sync_data()?; }
++    let sync_ns = begin.elapsed().as_nanos();
++    fs::write(root.join("image.json"), serde_json::to_vec(&json!({
++        "ram_bytes":ram_bytes,"extents":extents,"image_bytes":image_bytes,
++        "state_ns":state_ns,"memory_write_ns":memory_write_ns,"sync_ns":sync_ns
++    }))?)?;
++    Ok(())
++}
++
++// E2 pool RAM is not a regular shmem file. Take the union of populated
++// VMM and daemon mappings; reading a mapper hole would allocate a new page.
++const PAGE: usize = 4096;
++type RamRegion = (*mut u8, usize, usize); // HVA, dense byte offset, length
++
++fn raw_region<R: GuestMemoryRegion>(region: &R) -> io::Result<RamRegion> {
++    let addr = region.get_host_address(MemoryRegionAddress(0)).map_err(invalid)?;
++    let offset = crate::e2::offset(region.start_addr().0).ok_or_else(|| invalid("RAM offset"))?;
++    Ok((addr, offset as usize, region.len() as usize))
++}
++
++fn populated(regions: &[RamRegion], daemon: &str, pages: usize) -> io::Result<Vec<u8>> {
++    if daemon.len() != pages.div_ceil(4) {
++        return Err(invalid("daemon RAM residency length"));
++    }
++    let mut resident = vec![0; pages];
++    for &(addr, offset, len) in regions {
++        let bits = &mut resident[offset / PAGE..(offset + len) / PAGE];
++        if unsafe { libc::mincore(addr.cast(), len, bits.as_mut_ptr()) } < 0 {
++            return Err(io::Error::last_os_error());
++        }
++    }
++    for (bits, b) in resident.chunks_mut(4).zip(daemon.bytes()) {
++        let nibble = (b as char).to_digit(16).ok_or_else(|| invalid("daemon RAM residency"))?;
++        for (j, bit) in bits.iter_mut().enumerate() {
++            *bit = (*bit & 1) | ((nibble >> j) & 1) as u8;
++        }
++    }
++    Ok(resident)
++}
++
++// A buffered file writev gathers sparse runs directly from guest RAM.
++fn write_pool_batch(output: &mut impl Write, mut buffers: &mut [IoSlice<'_>]) -> io::Result<()> {
++    while !buffers.is_empty() {
++        match output.write_vectored(buffers) {
++            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
++            Ok(written) => IoSlice::advance_slices(&mut buffers, written),
++            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
++            Err(error) => return Err(error),
++        }
++    }
++    Ok(())
++}
++
++fn write_pool_ram(regions: &[RamRegion], resident: &[u8], mut output: impl Write)
++    -> io::Result<Vec<(usize, usize)>>
++{
++    let mut extents = Vec::new();
++    const MAX_IOV: usize = 1024;
++    let mut buffers = Vec::with_capacity(MAX_IOV);
++    for &(addr, offset, len) in regions {
++        let bits = &resident[offset / PAGE..(offset + len) / PAGE];
++        let mut end = 0;
++        while let Some(hole) = bits[end..].iter().position(|&page| page != 0) {
++            let first = end + hole;
++            end = bits[first..].iter().position(|&page| page == 0)
++                .map_or(bits.len(), |n| first + n);
++            let start = first * PAGE;
++            let bytes = (end - first) * PAGE;
++            // The paused guest and drained daemon cannot modify these pages.
++            buffers.push(IoSlice::new(unsafe { std::slice::from_raw_parts(addr.add(start), bytes) }));
++            extents.push((offset + start, bytes));
++            if buffers.len() == MAX_IOV {
++                write_pool_batch(&mut output, &mut buffers)?;
++                buffers.clear();
++            }
++        }
++    }
++    write_pool_batch(&mut output, &mut buffers)?;
++    output.flush()?;
++    Ok(extents)
++}
++
++pub(crate) fn save_disk(vmm: &mut Vmm) -> io::Result<()> {
++    if vmm.instance_info.state != VmState::Running || !crate::ept_adopt::sparse::initialized() {
++        return Err(invalid("disk save requires a running E2 pool owner"));
++    }
++    crate::ept_adopt::sparse::owner()?;
++    let root = std::env::var("FC_E2_DISK_OUT").map_err(invalid)?;
++    let root = Path::new(&root);
++    let begin = Instant::now();
++    vmm.pause_vm().map_err(invalid)?;
++    let pause_ns = begin.elapsed().as_nanos();
++    let result = (|| {
++        let daemon_cpu = crate::e2::daemon_cpu();
++        let begin = Instant::now();
++        let daemon = crate::e2::snapshot_residency()?;
++        let unregister_ns = begin.elapsed().as_nanos();
++        let daemon_cpu_ns = crate::e2::daemon_cpu() - daemon_cpu;
++        let begin = Instant::now();
++        if let crate::device_manager::VirtioDevices::Mmio(mmio) = &vmm.device_manager.virtio_devices {
++            mmio.e2_transport_reset().map_err(invalid)?;
++        }
++        let state = vmm.save_state(&VmInfo::from(&*vmm)).map_err(invalid)?;
++        vmm.check_block_snapshot_preparation().map_err(invalid)?;
++        fs::write(root.join("state.bin"), bitcode::serialize(&state).map_err(invalid)?)?;
++        let state_ns = begin.elapsed().as_nanos();
++
++        let begin = Instant::now();
++        let ram = crate::e2::file()?;
++        let ram_bytes = ram.metadata()?.len() as usize;
++        let mem = vmm.vm.as_kvm().unwrap().guest_memory();
++        let regions = mem.iter().map(raw_region).collect::<io::Result<Vec<_>>>()?;
++        let resident = populated(&regions, &daemon, ram_bytes / PAGE)?;
++        let mut usage = [0u64; 5];
++        // If the mapper has a home outside the observed aliases, stop
++        // before copying or retiring the guest.
++        let dram = unsafe { libc::ioctl(ram.as_raw_fd(), 0x4518) };
++        let homes = unsafe { libc::ioctl(ram.as_raw_fd(), 0x80284509u32 as _, usage.as_mut_ptr()) };
++        if dram < 0 || homes < 0 { return Err(io::Error::last_os_error()); }
++        let pages = resident.iter().map(|&bit| u64::from(bit)).sum::<u64>();
++        if pages != dram as u64 + usage[0] + usage[1] {
++            return Err(invalid(format!("RAM residency {pages} differs from mapper: DRAM {dram}, CXL {}, {}",
++                                       usage[0], usage[1])));
++        }
++        let residency_ns = begin.elapsed().as_nanos();
++        let begin = Instant::now();
++        let extents = write_pool_ram(&regions, &resident, File::create(root.join("memory.bin"))?)?;
++        let memory_write_ns = begin.elapsed().as_nanos();
++        fs::write(root.join("image.json"), serde_json::to_vec(&json!({
++            "ram_bytes":ram_bytes,"extents":extents,"image_bytes":pages * PAGE as u64,
++            "pause_ns":pause_ns,"unregister_ns":unregister_ns,"state_ns":state_ns,
++            "residency_ns":residency_ns,"memory_write_ns":memory_write_ns,"daemon_cpu_ns":daemon_cpu_ns,
++            "dram_pages":dram,"cxl_node0_pages":usage[0],"cxl_node1_pages":usage[1]
++        }))?)?;
++        Ok(())
++    })();
++    if result.is_err() {
++        crate::e2::registration(true)?;
++        vmm.resume_vm().map_err(invalid)?;
++    }
++    result
++}
++
++pub(crate) fn disk_dram_chunks() -> io::Result<Option<Vec<u64>>> {
++    std::env::var("FC_E2_DISK_DRAM_CHUNKS").ok().map(|raw| {
++        raw.split(',').filter(|s| !s.is_empty()).map(|s| s.parse().map_err(invalid)).collect()
++    }).transpose()
++}
++
++fn populate(addr: *mut u8, len: usize) -> io::Result<()> {
++    if unsafe { libc::madvise(addr.cast(), len, libc::MADV_POPULATE_WRITE) } < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(())
++}
++
++fn restore_pool_ram(regions: &[RamRegion], root: &Path, ram: Option<&File>) -> io::Result<()> {
++    let meta: serde_json::Value = serde_json::from_reader(File::open(root.join("image.json"))?)?;
++    let extents: Vec<(usize, usize)> = serde_json::from_value(meta["extents"].clone())?;
++    let mut image = File::open(root.join("memory.bin"))?;
++    let mut remaining = image.metadata()?.len();
++    let mut targets = Vec::with_capacity(extents.len());
++    let mut end = 0;
++    for (offset, len) in extents {
++        let &(base, start, _) = regions.iter()
++            .find(|&&(_, start, size)| offset >= start && offset - start <= size && len <= size - (offset - start))
++            .ok_or_else(|| invalid("disk RAM extent outside memslot"))?;
++        if offset < end || len == 0 || (offset | len) % PAGE != 0 {
++            return Err(invalid("invalid disk RAM extents"));
++        }
++        if let Some(ram) = ram {
++            // Skip zeroing virgin CXL homes the image will overwrite in full.
++            // Holes still use the mapper's normal zero-on-first-fault path.
++            let range = [offset as u64, len as u64];
++            if unsafe { libc::ioctl(ram.as_raw_fd(), 0x40104521u32 as _, range.as_ptr()) } < 0 {
++                return Err(io::Error::last_os_error());
++            }
++        }
++        // The mapper has reserved the backing. The NT copy faults in PTEs
++        // as it fills each page, without a separate populate pass.
++        targets.push((unsafe { base.add(offset - start) }, len));
++        end = offset + len;
++    }
++    if remaining != targets.iter().map(|&(_, len)| len as u64).sum::<u64>() {
++        return Err(invalid("disk RAM image length differs from extents"));
++    }
++
++    let mut buffer = vec![0; 1 << 20];
++    let mut buffered = 0;
++    let mut used = 0;
++    for (addr, len) in targets {
++        let mut written = 0;
++        while written < len {
++            if used == buffered {
++                // Complete NT stores before the next blocking read. The
++                // last batch is fenced before KVM or the daemon can read it.
++                unsafe { std::arch::x86_64::_mm_sfence(); }
++                buffered = remaining.min(buffer.len() as u64) as usize;
++                image.read_exact(&mut buffer[..buffered])?;
++                remaining -= buffered as u64;
++                used = 0;
++            }
++            let bytes = (len - written).min(buffered - used);
++            unsafe {
++                crate::noncoherent::stream_copy(buffer.as_ptr().add(used), addr.add(written), bytes);
++            }
++            used += bytes;
++            written += bytes;
++        }
++    }
++    unsafe { std::arch::x86_64::_mm_sfence(); }
++    Ok(())
++}
++
++fn seed_pool_ram(regions: &[RamRegion], root: &Path) -> io::Result<()> {
++    let mut image = BufReader::with_capacity(1 << 20, File::open(root.join("memory.bin"))?);
++    let mut page = [0u8; PAGE + 8];
++    while !image.fill_buf()?.is_empty() {
++        image.read_exact(&mut page)?;
++        let offset = u64::from_le_bytes(page[..8].try_into().unwrap()) as usize;
++        let &(base, start, _) = regions.iter()
++            .find(|&&(_, start, size)| offset % PAGE == 0 && offset >= start && offset - start <= size - PAGE)
++            .ok_or_else(|| invalid("template RAM record outside memslot"))?;
++        let addr = unsafe { base.add(offset - start) };
++        populate(addr, PAGE)?;
++        unsafe { std::ptr::copy_nonoverlapping(page[8..].as_ptr(), addr, PAGE); }
++    }
++    Ok(())
++}
++
++// The paused machine has the template's CPU state and empty private memslots.
++// Restore of the block and vsock devices waits for the selected VM's identity.
++pub(crate) struct Shell {
++    state: MicrovmState,
++    machine: crate::builder::SnapshotMachine,
++}
++
++fn template_state() -> io::Result<MicrovmState> {
++    let path = std::env::var("FC_E2_CLONE_STATE").map_err(invalid)?;
++    bitcode::deserialize(&fs::read(path)?).map_err(invalid)
++}
++
++impl Shell {
++    pub(crate) fn new(resources: &crate::resources::VmResources) -> io::Result<Self> {
++        let state = template_state()?;
++        let daemon_cpu = crate::e2::daemon_cpu();
++        let placement = disk_dram_chunks()?;
++        if let Some(chunks) = &placement {
++            crate::ept_adopt::sparse::prepare_disk_ram(chunks)?;
++        }
++        let memory = resources.allocate_guest_memory().map_err(invalid)?;
++        if placement.is_some() {
++            let root = std::env::var("FC_E2_DISK_IN").map_err(invalid)?;
++            let begin = Instant::now();
++            let regions = memory.iter().map(|r| raw_region(&**r)).collect::<io::Result<Vec<_>>>()?;
++            restore_pool_ram(&regions, Path::new(&root), Some(crate::e2::file()?))?;
++            fs::write("disk-restore.json", serde_json::to_vec(&json!({
++                "image_read_ns":begin.elapsed().as_nanos(),
++                "daemon_cpu_ns":crate::e2::daemon_cpu() - daemon_cpu
++            }))?)?;
++        } else if let Ok(seed) = std::env::var("FC_E2_DISK_SEED") {
++            let regions = memory.iter().map(|r| raw_region(&**r)).collect::<io::Result<Vec<_>>>()?;
++            seed_pool_ram(&regions, Path::new(&seed))?;
++        }
++        let machine = crate::builder::restore_snapshot_machine(
++            &state, resources.machine_config.vcpu_count, memory, false,
++        ).map_err(invalid)?;
++        Ok(Self { state, machine })
++    }
++}
++
++// The agent writes the selected VM's fields before issuing the one-shot bind.
++// Publish them together without mutating the multithreaded process environment.
++static IDENTITY: std::sync::OnceLock<std::collections::BTreeMap<String, String>> =
++    std::sync::OnceLock::new();
++
++pub(crate) fn setting(name: &str) -> Result<String, std::env::VarError> {
++    if let Some(value) = IDENTITY.get().and_then(|identity| identity.get(name)) {
++        return Ok(value.clone());
++    }
++    std::env::var(name)
++}
++
++pub(crate) fn build(
++    shell: Option<Shell>,
++    info: &InstanceInfo,
++    resources: &mut crate::resources::VmResources,
++    events: &mut EventManager,
++    filters: &crate::seccomp::BpfThreadMap,
++) -> io::Result<Arc<Mutex<Vmm>>> {
++    let Shell { mut state, machine } = match shell {
++        Some(shell) => {
++            let identity = serde_json::from_slice(&fs::read("receiver.json")?)?;
++            IDENTITY.set(identity).map_err(|_| invalid("receiver already bound"))?;
++            shell
++        }
++        None => Shell::new(resources)?,
++    };
++    if let VirtioDevicesState::Mmio(devices) = &mut state.device_states.virtio_state {
++        if let Some(vsock) = &mut devices.vsock_device {
++            vsock.device_state.frontend.cid = crate::ept_adopt::number("FC_E2_CID")?;
++            vsock.device_state.backend.uds_path = setting("FC_E2_VSOCK").map_err(invalid)?;
++        }
++    }
++    // A second decode supplies the semantic state to the resident worker restore path.
++    let semantic = if standby() || !crate::e2::enabled() { None } else {
++        Some(bitcode::deserialize(&bitcode::serialize(&state).map_err(invalid)?).map_err(invalid)?)
++    };
++    let vmm = crate::builder::finish_snapshot_machine(
++        info, events, state, machine, None, filters, resources,
++    ).map_err(invalid)?;
++    let mut worker = vmm.lock().unwrap();
++    if let Some(semantic) = semantic {
++        worker.memory_tier().map_err(invalid)?;
++        worker.prepare_worker().map_err(invalid)?;
++        worker.restore_worker_state(semantic).map_err(invalid)?;
++        if disk_dram_chunks()?.is_none() {
++            worker.device_manager.acpi_devices.do_post_restore_vmgenid().map_err(invalid)?;
++        }
++    } else if standby() {
++        // No KVM_RUN and no RAM image. The regular first import installs the actual
++        // owner's CPU/device state, page table and slot table into this prepared worker.
++        worker.ept_prepare(events)?;
++        if let Ok(epoch) = setting("FC_E2_PREVIOUS_EXPORT") {
++            crate::ept_adopt::sparse::previous_export(epoch.parse().map_err(invalid)?);
++        }
++    }
++    drop(worker);
++    Ok(vmm)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn sparse_records_preserve_dense_offsets_and_skip_zero_pages() {
++        let mut output = Vec::new();
++        assert!(!write_record(&mut output, 0, &[0; 4096]).unwrap());
++        let mut page = [0; 4096];
++        page[4095] = 7;
++        let offset = 3u64 << 30;
++        assert!(write_record(&mut output, offset, &page).unwrap());
++        assert_eq!(output.len(), 4104);
++        assert_eq!(&output[..8], &offset.to_le_bytes());
++        assert_eq!(&output[8..], &page);
++        assert!(!write_record(&mut output, offset+4096, &[0;4096]).unwrap());
++        assert_eq!(output.len(), 4104);
++    }
++    #[test]
++    fn allocated_memory_captures_host_writes_and_both_numa_orders() {
++        let ram = vmm_sys_util::tempfile::TempFile::new().unwrap().into_file();
++        ram.set_len(16<<20).unwrap();
++        for (offset, byte) in [(0,1), (4<<20,2), (12<<20,3)] {
++            ram.write_all_at(&[byte], offset).unwrap();
++        }
++        ram.write_all_at(&[0;4096], 8<<20).unwrap();
++        let mut output = Vec::new();
++        assert_eq!(write_memory_image(&ram, &mut output, 8<<20, false).unwrap(), [2,1]);
++        assert_eq!(output.len(), 3*4104);
++        for (record, offset) in output.chunks_exact(4104).zip([0u64,4<<20,12<<20]) {
++            assert_eq!(&record[..8], &offset.to_le_bytes());
++        }
++        output.clear();
++        assert_eq!(write_memory_image(&ram, &mut output, 4<<20, true).unwrap(), [1,2]);
++        assert_eq!(output.len(), 3*4104);
++    }
++
++    #[test]
++    fn snapshot_packs_populated_memfd_extents() {
++        use vmm_sys_util::tempfile::TempFile;
++
++        let ram = memfd::MemfdOptions::default().create("snapshot-test").unwrap().into_file();
++        ram.set_len(4 << 20).unwrap();
++        let bytes = vec![7u8; (1 << 20) + 4096];
++        ram.write_all_at(&bytes, 4096).unwrap();
++        ram.write_all_at(&[0; 4096], 3 << 20).unwrap();
++        let extents = data_extents(&ram, 4 << 20).unwrap();
++        assert_eq!(extents, [(4096, bytes.len() as u64), (3 << 20, 4096)]);
++
++        let image = TempFile::new().unwrap();
++        image.as_file().set_len(4 << 20).unwrap();
++        let direct = std::env::var_os("FC_SNAPSHOT_TEST_DIRECT").is_some();
++        let (output, written) = write_snapshot_ram(&ram, image.as_path(), &extents, direct).unwrap();
++        output.sync_data().unwrap();
++        assert_eq!(written, (bytes.len() + 4096) as u64);
++
++        let length = written as usize;
++        let mut resident = vec![0u8; length / 4096];
++        let mapping = unsafe {
++            libc::mmap(std::ptr::null_mut(), length, libc::PROT_READ, libc::MAP_PRIVATE,
++                       image.as_file().as_raw_fd(), 0)
++        };
++        assert_ne!(mapping, libc::MAP_FAILED);
++        assert_eq!(unsafe { libc::mincore(mapping, length, resident.as_mut_ptr()) }, 0);
++        assert_eq!(unsafe { libc::munmap(mapping, length) }, 0);
++        assert!(resident.iter().all(|page| (page & 1 == 0) == direct));
++
++        let saved = fs::read(image.as_path()).unwrap();
++        assert_eq!(&saved[..bytes.len()], bytes);
++        assert_eq!(&saved[bytes.len()..], &[0; 4096]);
++    }
++
++    #[test]
++    fn pool_disk_image_round_trip_preserves_resident_zeroes_and_holes() {
++        use crate::vstate::memory::GuestRegionMmap;
++        use vm_memory::GuestAddress;
++
++        let make_region = || GuestRegionMmap::allocate_at(GuestAddress(0), 4 * PAGE,
++            libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++            None, false, None).unwrap();
++        let low = make_region();
++        let high = make_region();
++        let (lo, _, len) = raw_region(&*low).unwrap();
++        let (hi, _, _) = raw_region(&*high).unwrap();
++        unsafe {
++            lo.write(7);
++            hi.add(2 * PAGE).write(11);
++        }
++        let regions = [(lo, 0, len), (hi, len, len)];
++        // The daemon alone observed a populated zero page at offset PAGE.
++        let resident = populated(&regions, "20", 8).unwrap();
++        assert_eq!(resident, [1, 1, 0, 0, 0, 0, 1, 0]);
++        let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
++        let path = dir.as_path().join("memory.bin");
++        let extents = write_pool_ram(&regions, &resident, File::create(&path).unwrap()).unwrap();
++        let image = fs::read(&path).unwrap();
++        assert_eq!(extents, [(0, 2 * PAGE), (6 * PAGE, PAGE)]);
++        assert_eq!(image.len(), 3 * PAGE);
++        assert_eq!(image[0], 7);
++        assert_eq!(image[PAGE..2 * PAGE], [0; PAGE]);
++        assert_eq!(image[2 * PAGE], 11);
++
++        fs::write(dir.as_path().join("image.json"),
++                  serde_json::to_vec(&json!({"extents":extents})).unwrap()).unwrap();
++        let low = make_region();
++        let high = make_region();
++        let (lo, _, _) = raw_region(&*low).unwrap();
++        let (hi, _, _) = raw_region(&*high).unwrap();
++        let target = [(lo, 0, len), (hi, len, len)];
++        restore_pool_ram(&target, dir.as_path(), None).unwrap();
++        assert_eq!(populated(&target, "00", 8).unwrap(), resident);
++        unsafe {
++            assert_eq!(lo.read(), 7);
++            assert_eq!(lo.add(PAGE).read(), 0);
++            assert_eq!(hi.add(2 * PAGE).read(), 11);
++        }
++    }
++
++    #[test]
++    #[ignore = "CPU-only benchmark"]
++    fn pool_disk_restore_benchmark() {
++        use crate::vstate::memory::GuestRegionMmap;
++        use vm_memory::GuestAddress;
++
++        const BYTES: usize = 140 << 20;
++        let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
++        let root = dir.as_path();
++        let image_path = root.join("memory.bin");
++        fs::write(&image_path, vec![7; BYTES]).unwrap();
++        for run in [PAGE, 2 << 20] {
++            let extents = (0..BYTES / run).map(|i| (2 * i * run, run)).collect::<Vec<_>>();
++            fs::write(root.join("image.json"),
++                      serde_json::to_vec(&json!({"extents": extents})).unwrap()).unwrap();
++            let mut times = [Vec::new(), Vec::new(), Vec::new()];
++            for _ in 0..5 {
++                for (mode, times) in times.iter_mut().enumerate() {
++                    let memory = GuestRegionMmap::allocate_at(GuestAddress(0), 2 * BYTES,
++                        libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++                        None, false, None).unwrap();
++                    let region = raw_region(&*memory).unwrap();
++                    let start = Instant::now();
++                    if mode < 2 {
++                        let mut image = BufReader::with_capacity(1 << 20, File::open(&image_path).unwrap());
++                        let meta: serde_json::Value =
++                            serde_json::from_reader(File::open(root.join("image.json")).unwrap()).unwrap();
++                        let runs: Vec<(usize, usize)> = serde_json::from_value(meta["extents"].clone()).unwrap();
++                        for (offset, len) in runs {
++                            let target = unsafe { region.0.add(offset) };
++                            populate(target, len).unwrap();
++                            // Model the old CPU first-use scrub on ordinary memory.
++                            // The hardware run can also scrub through the kernel DSA queue.
++                            if mode == 1 {
++                                let zero = [0u8; PAGE];
++                                for page in (0..len).step_by(PAGE) {
++                                    unsafe {
++                                        use std::arch::x86_64::{_mm_clflush, _mm_mfence};
++                                        let base = target.add(page);
++                                        crate::noncoherent::copy_non_temporal(zero.as_ptr(), base, PAGE);
++                                        for line in (0..PAGE).step_by(64) { _mm_clflush(base.add(line)); }
++                                        _mm_mfence();
++                                    }
++                                }
++                            }
++                            image.read_exact(unsafe { std::slice::from_raw_parts_mut(target, len) }).unwrap();
++                        }
++                    } else {
++                        restore_pool_ram(&[region], root, None).unwrap();
++                    }
++                    times.push(start.elapsed().as_secs_f64() * 1000.);
++                }
++            }
++            for samples in &mut times { samples.sort_by(f64::total_cmp); }
++            println!("140 MiB, {} KiB extents: cached copy {:.2} ms, cached + CPU scrub {:.2} ms, staged NT {:.2} ms",
++                     run / 1024, times[0][2], times[1][2], times[2][2]);
++        }
++    }
++
++    #[test]
++    fn record_write_errors_propagate() {
++        struct Broken;
++        impl Write for Broken {
++            fn write(&mut self, _: &[u8]) -> io::Result<usize> { Err(io::ErrorKind::WriteZero.into()) }
++            fn flush(&mut self) -> io::Result<()> { Ok(()) }
++        }
++        assert!(write_record(&mut Broken, 0, &[1;4096]).is_err());
++    }
++}

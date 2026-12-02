@@ -1,0 +1,1614 @@
+diff --git a/src/vmm/src/arch/x86_64/vm.rs b/src/vmm/src/arch/x86_64/vm.rs
+index c480164..d2c0f85 100644
+--- a/src/vmm/src/arch/x86_64/vm.rs
++++ b/src/vmm/src/arch/x86_64/vm.rs
+@@ -2,7 +2,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ use std::fmt;
+-use std::sync::{Arc, Mutex};
++use std::sync::Arc;
+ 
+ use kvm_bindings::{
+     KVM_CLOCK_REALTIME, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE,
+@@ -135,7 +135,7 @@ impl KvmVm {
+     /// - [`kvm_ioctls::VmFd::set_irqchip`] errors.
+     /// - [`kvm_ioctls::VmFd::set_irqchip`] errors.
+     pub fn restore_state(
+-        &mut self,
++        &self,
+         state: &VmState,
+         clock_realtime: bool,
+     ) -> Result<(), KvmVmError> {
+@@ -162,11 +162,16 @@ impl KvmVm {
+         self.fd()
+             .set_irqchip(&state.ioapic)
+             .map_err(KvmVmError::SetIrqChipIoAPIC)?;
+-        self.common.resource_allocator =
+-            Mutex::new(ResourceAllocator::restore((), &state.resource_allocator)?);
++        *self.resource_allocator() = ResourceAllocator::restore((), &state.resource_allocator)?;
+         Ok(())
+     }
+ 
++    pub(crate) fn quiesce_worker_pit(&self) -> Result<(), KvmVmError> {
++        let mut pit = kvm_pit_state2::default();
++        for channel in &mut pit.channels { channel.mode = 0xff; }
++        self.fd().set_pit2(&pit).map_err(KvmVmError::SetPit2)
++    }
++
+     /// Creates the irq chip and an in-kernel device model for the PIT.
+     pub fn setup_irqchip(&self) -> Result<(), KvmVmError> {
+         self.fd()
+diff --git a/src/vmm/src/device_manager/acpi.rs b/src/vmm/src/device_manager/acpi.rs
+index 53aba9b..a099590 100644
+--- a/src/vmm/src/device_manager/acpi.rs
++++ b/src/vmm/src/device_manager/acpi.rs
+@@ -32,6 +32,19 @@ pub struct ACPIDeviceManager {
+ }
+ 
+ impl ACPIDeviceManager {
++    pub(crate) fn restore_worker(&mut self, state: &super::persist::ACPIDeviceManagerState, mem: &GuestMemoryMmap) -> Result<(), ACPIDeviceError> {
++        use vm_memory::Bytes;
++        let genid = self.vmgenid.as_mut().unwrap();
++        let mut bytes = [0u8; 16];
++        mem.read_slice(&mut bytes, crate::vstate::memory::GuestAddress(state.vmgenid.addr)).expect("validated VMGenID");
++        genid.gen_id = u128::from_le_bytes(bytes);
++        let clock = self.vmclock.as_mut().unwrap();
++        clock.restore_worker(&state.vmclock);
++        clock.activate(mem)?;
++        Ok(())
++    }
++
++
+     /// Create a new ACPIDeviceManager object
+     pub fn new(vmgenid: VmGenId, vmclock: VmClock) -> Self {
+         ACPIDeviceManager {
+diff --git a/src/vmm/src/device_manager/mmio.rs b/src/vmm/src/device_manager/mmio.rs
+index 689a446..37af4ed 100644
+--- a/src/vmm/src/device_manager/mmio.rs
++++ b/src/vmm/src/device_manager/mmio.rs
+@@ -136,6 +136,41 @@ pub struct MMIOVirtioDevices {
+ }
+ 
+ impl MMIOVirtioDevices {
++    pub(crate) fn suspend_events(&mut self, events: &mut EventManager) {
++        for device in self.virtio_devices.values_mut() {
++            if let Some(id) = device.sub_id.take() { events.remove_subscriber(id).expect("resident subscriber missing"); }
++        }
++    }
++    pub(crate) fn resume_events(&mut self, vm: &KvmVm, events: &mut EventManager) -> Result<(), MmioError> {
++        for device in self.virtio_devices.values_mut() {
++            let transport = device.inner.lock().unwrap();
++            {
++                let backend = transport.locked_device();
++                let addr = IoEventAddress::Mmio(device.resources.addr + u64::from(crate::devices::virtio::NOTIFY_REG_OFFSET));
++                for (i, event) in backend.queue_events().iter().enumerate() {
++                    vm.fd().register_ioevent(event, &addr, u32::try_from(i).unwrap()).map_err(MmioError::RegisterIoEvent)?;
++                }
++            }
++            device.sub_id = Some(events.add_subscriber(transport.device()));
++        }
++        Ok(())
++    }
++
++    /// Remove node-local eventfd bindings after vCPUs and device I/O are quiesced.
++    /// Device objects remain frozen in the source process until it is retired.
++    pub(crate) fn unbind_worker_ioevents(&self, vm: &KvmVm) -> Result<(), MmioError> {
++        for device in self.virtio_devices.values() {
++            let transport = device.inner.lock().expect("Poisoned lock");
++            let backend = transport.locked_device();
++            let addr = IoEventAddress::Mmio(device.resources.addr + u64::from(crate::devices::virtio::NOTIFY_REG_OFFSET));
++            for (i, event) in backend.queue_events().iter().enumerate() {
++                vm.fd().unregister_ioevent(event, &addr, u32::try_from(i).unwrap())
++                    .map_err(MmioError::RegisterIoEvent)?;
++            }
++        }
++        Ok(())
++    }
++
+     /// Create a new manager for virtio devices using the MMIO transport.
+     pub fn new() -> MMIOVirtioDevices {
+         Default::default()
+diff --git a/src/vmm/src/device_manager/persist.rs b/src/vmm/src/device_manager/persist.rs
+index 82518eb..32ad2d2 100644
+--- a/src/vmm/src/device_manager/persist.rs
++++ b/src/vmm/src/device_manager/persist.rs
+@@ -171,8 +171,8 @@ impl fmt::Debug for MMIODevManagerConstructorArgs<'_> {
+ 
+ #[derive(Default, Debug, Clone, Serialize, Deserialize)]
+ pub struct ACPIDeviceManagerState {
+-    vmgenid: VMGenIDState,
+-    vmclock: VmClockState,
++    pub(crate) vmgenid: VMGenIDState,
++    pub(crate) vmclock: VmClockState,
+ }
+ 
+ /// Holds the states of the non-virtio (platform) devices connected over the MMIO transport.
+@@ -206,6 +206,12 @@ impl<'a> Persist<'a> for ACPIDeviceManager {
+ 
+         acpi_devices.replay_gsi_allocations(vm)?;
+ 
++        if crate::e2_clone::standby() {
++            // Prepared receivers retain IRQ bindings while the owner's RAM is absent.
++            vm.register_irq(&acpi_devices.vmgenid().interrupt_evt, acpi_devices.vmgenid().gsi)?;
++            vm.register_irq(&acpi_devices.vmclock().interrupt_evt, acpi_devices.vmclock().gsi)?;
++            return Ok(acpi_devices);
++        }
+         acpi_devices.activate_vmgenid(vm)?;
+         acpi_devices.do_post_restore_vmgenid()?;
+ 
+@@ -266,6 +272,40 @@ impl<'a> Persist<'a> for MMIOPlatformDevices {
+     }
+ }
+ 
++impl MMIOVirtioDevices {
++    pub(crate) fn e2_transport_reset(&self) -> Result<(), String> {
++        let dev = self.virtio_devices.iter().find(|((kind,_),_)|*kind == VirtioDeviceType::Vsock)
++            .ok_or("missing E2 vsock")?.1;
++        let t = dev.inner.lock().unwrap();
++        let mut backend = t.locked_device();
++        let vsock = backend.as_mut_any().downcast_mut::<Vsock<VsockUnixBackend>>().ok_or("vsock type")?;
++        if !vsock.pending_event_ack { vsock.send_transport_reset_event().map_err(|e|e.to_string())?; }
++        Ok(())
++    }
++    pub(crate) fn restore_worker(&mut self, mem: &GuestMemoryMmap, state: &DeviceStates) -> Result<(), String> {
++        if let Some(s) = &state.vsock_device {
++            let dev = self.virtio_devices.get(&(VirtioDeviceType::Vsock,s.device_id.clone())).ok_or("resident vsock missing")?;
++            if !crate::e2::enabled() { return Err("resident vsock requires E2".into()); }
++            let mut transport = dev.inner.lock().unwrap();
++            transport.locked_device().as_mut_any().downcast_mut::<Vsock<VsockUnixBackend>>()
++                .ok_or("resident vsock type")?.restore_worker(mem,&s.device_state)?;
++            transport.restore_worker(&s.transport_state);
++        }
++        for s in &state.block_devices {
++            let device = self.virtio_devices.get(&(VirtioDeviceType::Block, s.device_id.clone())).ok_or("resident block missing")?;
++            let mut transport = device.inner.lock().unwrap();
++            {
++                let mut backend = transport.locked_device();
++                let Block::Virtio(block) = backend.as_mut_any().downcast_mut::<Block>().ok_or("resident block type")? else { return Err("vhost unsupported".into()); };
++                let BlockState::Virtio(saved) = &s.device_state else { return Err("vhost unsupported".into()); };
++                block.restore_worker(mem, saved)?;
++            }
++            transport.restore_worker(&s.transport_state);
++        }
++        Ok(())
++    }
++}
++
+ impl<'a> Persist<'a> for MMIOVirtioDevices {
+     type State = DeviceStates;
+     type ConstructorArgs = MMIODevManagerConstructorArgs<'a>;
+diff --git a/src/vmm/src/devices/acpi/vmclock.rs b/src/vmm/src/devices/acpi/vmclock.rs
+index a480d90..dcaaa24 100644
+--- a/src/vmm/src/devices/acpi/vmclock.rs
++++ b/src/vmm/src/devices/acpi/vmclock.rs
+@@ -73,6 +73,10 @@ pub struct VmClock {
+ }
+ 
+ impl VmClock {
++    /// Replace the guest-visible state while retaining the registered IRQ eventfd.
++    pub(crate) fn restore_worker(&mut self, state: &VmClockState) {
++        self.inner = state.inner;
++    }
+     /// Create a new [`VmClock`] device for a newly booted VM
+     pub fn new(resource_allocator: &mut ResourceAllocator) -> Result<VmClock, VmClockError> {
+         let addr = resource_allocator
+diff --git a/src/vmm/src/devices/legacy/i8042.rs b/src/vmm/src/devices/legacy/i8042.rs
+index 2f1b6b9..41970b9 100644
+--- a/src/vmm/src/devices/legacy/i8042.rs
++++ b/src/vmm/src/devices/legacy/i8042.rs
+@@ -118,6 +118,16 @@ pub struct I8042Device {
+ }
+ 
+ impl I8042Device {
++    /// Match fresh snapshot restoration while retaining existing eventfds.
++    pub(crate) fn reset_worker(&mut self) {
++        self.control = CB_POST_OK | CB_KBD_INT;
++        self.cmd = 0;
++        self.outp = 0;
++        self.status = SB_KBD_ENABLED;
++        self.buf = [0; BUF_SIZE];
++        self.bhead = Wrapping(0);
++        self.btail = Wrapping(0);
++    }
+     /// Constructs an i8042 device that will signal the given event when the guest requests it.
+     pub fn new(reset_evt: EventFd) -> Result<I8042Device, std::io::Error> {
+         Ok(I8042Device {
+diff --git a/src/vmm/src/devices/virtio/block/virtio/persist.rs b/src/vmm/src/devices/virtio/block/virtio/persist.rs
+index 493c487..e981c90 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/persist.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/persist.rs
+@@ -66,6 +66,17 @@ pub struct VirtioBlockState {
+     discard_sector_alignment: u32,
+ }
+ 
++impl VirtioBlock {
++    pub(crate) fn restore_worker(&mut self, mem: &crate::vstate::memory::GuestMemoryMmap, state: &VirtioBlockState) -> Result<(), String> {
++        let queues = state.virtio_state.build_queues_checked(mem, VirtioDeviceType::Block,
++            BLOCK_NUM_QUEUES, FIRECRACKER_MAX_QUEUE_SIZE).map_err(|e| e.to_string())?;
++        for event in &self.queue_evts { while event.read().is_ok() {} }
++        self.queues = queues;
++        self.is_io_engine_throttled = false;
++        Ok(())
++    }
++}
++
+ impl Persist<'_> for VirtioBlock {
+     type State = VirtioBlockState;
+     type ConstructorArgs = BlockConstructorArgs;
+@@ -144,6 +155,7 @@ impl Persist<'_> for VirtioBlock {
+             disk: disk_properties,
+             rate_limiter,
+             is_io_engine_throttled: false,
++            snapshot_prepare_error: None,
+             metrics: BlockMetricsPerDevice::alloc(state.id.clone()),
+         })
+     }
+diff --git a/src/vmm/src/devices/virtio/persist.rs b/src/vmm/src/devices/virtio/persist.rs
+index 2a75945..711244d 100644
+--- a/src/vmm/src/devices/virtio/persist.rs
++++ b/src/vmm/src/devices/virtio/persist.rs
+@@ -216,6 +216,18 @@ pub struct MmioTransportConstructorArgs {
+     pub is_vhost_user: bool,
+ }
+ 
++impl MmioTransport {
++    pub(crate) fn restore_worker(&mut self, state: &MmioTransportState) {
++        self.features_select = state.features_select;
++        self.acked_features_select = state.acked_features_select;
++        self.queue_select = state.queue_select;
++        self.device_status = state.device_status;
++        self.config_generation = state.config_generation;
++        while self.interrupt.irq_evt.read().is_ok() {}
++        self.interrupt.irq_status.store(state.interrupt_status, Ordering::SeqCst);
++    }
++}
++
+ impl Persist<'_> for MmioTransport {
+     type State = MmioTransportState;
+     type ConstructorArgs = MmioTransportConstructorArgs;
+diff --git a/src/vmm/src/devices/virtio/vsock/device.rs b/src/vmm/src/devices/virtio/vsock/device.rs
+index 8df7fd4..c3097b5 100644
+--- a/src/vmm/src/devices/virtio/vsock/device.rs
++++ b/src/vmm/src/devices/virtio/vsock/device.rs
+@@ -467,7 +467,7 @@ where
+     fn prepare_save(&mut self) {
+         // Send Transport event to reset connections if device
+         // is activated.
+-        if self.is_activated() {
++        if self.is_activated() && !crate::e2::enabled() {
+             self.send_transport_reset_event().unwrap_or_else(|err| {
+                 error!("Failed to send reset transport event: {:?}", err);
+             });
+diff --git a/src/vmm/src/devices/virtio/vsock/persist.rs b/src/vmm/src/devices/virtio/vsock/persist.rs
+index d099020..500d533 100644
+--- a/src/vmm/src/devices/virtio/vsock/persist.rs
++++ b/src/vmm/src/devices/virtio/vsock/persist.rs
+@@ -83,6 +83,24 @@ impl Persist<'_> for VsockUnixBackend {
+     }
+ }
+ 
++impl Vsock<VsockUnixBackend> {
++    pub(crate) fn restore_worker(&mut self, mem: &GuestMemoryMmap, saved: &VsockState) -> Result<(), String> {
++        let front = &saved.frontend;
++        let state = &front.virtio_state;
++        if !state.activated || !front.pending_event_ack {
++            return Err("invalid vsock transport reset state".into());
++        }
++        self.queues = state.build_queues_checked(mem, VirtioDeviceType::Vsock,
++            defs::VSOCK_NUM_QUEUES, FIRECRACKER_MAX_QUEUE_SIZE).map_err(|e|e.to_string())?;
++        for event in &self.queue_events { while event.read().is_ok() {} }
++        self.backend.reset();
++        self.backend.local_port_last = saved.backend.local_port_last;
++        self.backend.activate().map_err(|e|e.to_string())?;
++        self.pending_event_ack = true;
++        Ok(())
++    }
++}
++
+ impl<B> Persist<'_> for Vsock<B>
+ where
+     B: VsockBackend + 'static + Debug,
+diff --git a/src/vmm/src/e2_handoff.rs b/src/vmm/src/e2_handoff.rs
+new file mode 100644
+index 0000000..2b6b2e9
+--- /dev/null
++++ b/src/vmm/src/e2_handoff.rs
+@@ -0,0 +1,829 @@
++// SPDX-License-Identifier: Apache-2.0
++//! The sparse RAM file owns all guest and daemon aliases. Its slot table travels
++//! in the VM's private metadata extent. The small semantic packet names the table.
++use super::*;
++use crate::e2;
++use crate::vstate::vm::KvmVm;
++use std::ops::Range;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::OnceLock;
++
++const PRECOPY: u64 = 0x4502;
++const FINISH: u64 = 0x4503;
++const DELTA_TABLE: u64 = 0x451e;
++const STAGE_TABLE: u64 = 0x451f;
++const IMPORT_DELTA: u64 = 0x4520;
++const ARM_DIRTY: u64 = 0x4513;
++const HOST_DIRTY: u64 = 0x4512;
++const COPY_DONE: u64 = 0x4516;
++const WRITEBACK: u64 = 0x4519;
++const ACQUIRE: u64 = 0x451a;
++const PRELOG: u64 = 0x451b;
++const LATE: u64 = 0x451c;
++const INVAL_SLOTS: u64 = 0x451d;
++const SIDE_PRE: u64 = 1;
++const SIDE_LATE: u64 = 2;
++const REVOKE: u64 = 0x4517;
++const DETACH: u64 = 0x4505;
++const IMPORT: u64 = 0x4515;
++const PROMOTE: u64 = 0x4507;
++const STANDBY: u64 = 0x4508;
++const MAGIC: u64 = 0x4532504f4f4c3437;
++const PACKET_VERSION: u32 = 60;
++const NONE: u32 = u32::MAX;
++// Private to this worker. Only the owner publishes records in the VM's
++// metadata. A receiver never acknowledges by writing into the log.
++static CONSUMED: AtomicU64 = AtomicU64::new(0);
++const LOG_DEPTH: u64 = 8;
++static EPOCH: AtomicU64 = AtomicU64::new(0);
++static PENDING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
++// Source: epoch whose running snapshot (PRE) was published. Destination: the
++// PRE bitmap it already invalidated while the source was still running.
++static PRE_EPOCH: AtomicU64 = AtomicU64::new(0);
++struct PreparedTable {
++    epoch: u64,
++    pre: Vec<u64>,
++    slots: Vec<u32>,
++    occupied: Vec<u16>,
++}
++static PREINV: Mutex<Option<PreparedTable>> = Mutex::new(None);
++// One record per operation. Wall uses CLOCK_MONOTONIC, CPU is the VMM
++// thread plus joined work. No process-wide sampling across concurrent VMs.
++struct Phases {
++    wall: Instant,
++    cpu: crate::cpu_time::Timer,
++    daemon: u64,
++    stages: Vec<(&'static str, u64, u64, u64)>,
++}
++impl Phases {
++    fn new() -> Self {
++        Self {wall: Instant::now(), cpu: crate::cpu_time::Timer::new(), daemon: e2::daemon_cpu(), stages: Vec::new()}
++    }
++    fn mark(&mut self, name: &'static str) {
++        let daemon = e2::daemon_cpu()-self.daemon;
++        self.stages.push((name, self.wall.elapsed().as_nanos() as u64, self.cpu.elapsed()+daemon, daemon));
++        self.daemon += daemon;
++        self.wall = Instant::now();
++        self.cpu = crate::cpu_time::Timer::new();
++    }
++    fn emit(&self, epoch: u64, side: &str, operation: &str) {
++        crate::logger::info_unrestricted!("E2_PHASES_JSON {}", serde_json::json!({
++            "epoch":epoch, "side":side,"operation":operation,"stages":self.stages}));
++    }
++}
++#[derive(PartialEq, Eq)]
++enum Phase { Idle, Armed, Copied }
++static PHASE: Mutex<Phase> = Mutex::new(Phase::Idle);
++
++fn memop(op:u64, arg:usize) -> io::Result<usize> {
++    let result=unsafe { libc::ioctl(e2::file()?.as_raw_fd(),op as _,arg) };
++    if result < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(result as usize)
++}
++fn n0() -> io::Result<Range<usize>> {
++    let total = number("FC_EPT_DATA_BYTES")? as usize / 4096;
++    let pages = number("FC_GUEST_NODE0_BYTES")? as usize / 4096;
++    if pages == 0 || pages >= total || total > e2::MAX_RAM as usize/4096 || (pages|total)%512 != 0 {
++        return Err(invalid("E2 NUMA geometry"));
++    }
++    let start = if e2::movable() { total-pages } else { 0 };
++    Ok(start..start+pages)
++}
++fn gfn(page: usize) -> usize { (e2::gpa(page as u64 * 4096) / 4096) as usize }
++fn guest_chunk(dense: u64) -> u64 { e2::gpa(dense << 21) >> 21 }
++fn chunks() -> io::Result<Range<u64>> {
++    let n = n0()?;
++    Ok(n.start as u64/512..n.end as u64/512)
++}
++// The dense range can cross the x86 MMIO hole.
++fn set_tier(vm: &KvmVm, chunks: impl IntoIterator<Item = u64>, dram: bool) -> io::Result<()> {
++    for chunk in chunks {
++        crate::ept_tier::kernel(vm, guest_chunk(chunk), u64::from(dram), false)?;
++    }
++    Ok(())
++}
++
++fn fnv(bytes: impl IntoIterator<Item=u8>) -> u64 {
++    bytes.into_iter().fold(0xcbf29ce484222325,|h,b|(h^u64::from(b)).wrapping_mul(0x100000001b3))
++}
++fn meta() -> io::Result<&'static crate::cxl_ram::View> {
++    static META: OnceLock<crate::cxl_ram::View> = OnceLock::new();
++    if let Some(v) = META.get() {return Ok(v);}
++    let offset = number("FC_E2_META_OFFSET")?;
++    let size = number("FC_E2_META_BYTES")?;
++    let ram = number("FC_EPT_DATA_BYTES")?;
++    if ram == 0 || ram > e2::MAX_RAM || ram % (2 << 20) != 0 ||
++        (size != 4096 && size != table_bytes((ram / 4096) as usize) as u64) ||
++        number("FC_EPT_OFFSET")?.checked_add(ept_bytes()?) != Some(offset) {
++        return Err(invalid("sparse metadata extent geometry"));
++    }
++    let (_,dev_size) = crate::cxl_ram::dax_device_geometry(&device())?;
++    if offset % 4096 != 0 || offset.checked_add(size).is_none_or(|end|end>dev_size) {
++        return Err(invalid("sparse metadata outside EPT device"));
++    }
++    let f = OpenOptions::new().read(true).write(true).open(device())?;
++    let view = crate::cxl_ram::View::map(&f, offset, size as usize, libc::MAP_SHARED)?;
++    let _ = META.set(view);
++    Ok(META.get().unwrap())
++}
++fn table_bytes(pages: usize) -> usize {
++    // Marker page, u32 slots, epoch ring, PRE/LATE, then slot delta.
++    let bitmap = pages.div_ceil(64) * 8;
++    (4096 + pages * 4 + (LOG_DEPTH as usize + 1) * (64 + bitmap) + bitmap).next_multiple_of(4096)
++}
++fn transfer_meta() -> io::Result<&'static crate::cxl_ram::View> {
++    let view = meta()?;
++    if view.bytes == 4096 {
++        return Err(invalid("handoff requires shared transfer tables"));
++    }
++    Ok(view)
++}
++fn marker() -> io::Result<[u64;8]> {
++    let p=meta()?.ptr.cast::<u64>();
++    crate::cxl_ram::cache(p as usize,64,true);
++    Ok(std::array::from_fn(|i|unsafe {p.add(i).read_volatile()}))
++}
++fn publish(words:[u64;8]) -> io::Result<()> {
++    let p=meta()?.ptr.cast::<u64>();
++    for (i,word) in words.into_iter().enumerate() {unsafe {p.add(i).write_volatile(word);}}
++    crate::cxl_ram::cache(p as usize,64,false);
++    Ok(())
++}
++// The epoch ring follows the marker page and dense slot table.
++fn log_record(view:&crate::cxl_ram::View,epoch:u64, pages:usize) -> io::Result<(*mut u64,usize)> {
++    let words = pages.div_ceil(64);
++    let stride = (words+8)*8;
++    let offset = 4096+pages*4+(epoch%LOG_DEPTH) as usize*stride;
++    if offset%64!=0 || offset+stride>view.bytes {return Err(invalid("sparse write log outside extent"));}
++    Ok((unsafe {view.ptr.cast::<u8>().add(offset).cast()}, words))
++}
++fn publish_log(view:&crate::cxl_ram::View,epoch:u64, pages:usize, bits:&[u64]) -> io::Result<()> {
++    let (ptr,words)=log_record(view,epoch,pages)?;
++    if bits.len()!=words {return Err(invalid("sparse write log geometry"));}
++    unsafe {
++        ptr.write_volatile(epoch);
++        std::ptr::copy_nonoverlapping(bits.as_ptr(),ptr.add(8),words);
++    }
++    crate::cxl_ram::cache(ptr as usize,(words+8)*8,false);
++    Ok(())
++}
++fn consume_log(view:&crate::cxl_ram::View,last:u64,epoch:u64,pages:usize) -> io::Result<Vec<u64>> {
++    // Initialization invalidates both hosts' physical windows. Epoch 1 is
++    // the initial ownership marker, epoch 2 the first export.
++    let last=last.max(1);
++    if epoch<=last {return Err(invalid("replayed write log"));}
++    if epoch-last>LOG_DEPTH {return Ok(vec![u64::MAX;pages.div_ceil(64)]);}
++    let mut union=vec![0;pages.div_ceil(64)];
++    for seq in last+1..=epoch {
++        let (ptr,words)=log_record(view,seq,pages)?;
++        crate::cxl_ram::cache(ptr as usize,(words+8)*8,true);
++        let bits=unsafe {std::slice::from_raw_parts(ptr.add(8),words)};
++        if unsafe {ptr.read_volatile()!=seq} {return Err(invalid("sparse write log epoch"));}
++        for (u,w) in union.iter_mut().zip(bits) {*u |= *w;}
++    }
++    Ok(union)
++}
++// One side record after the epoch ring: PRE (running snapshot) and later LATE
++// (pages changed after it) for the epoch in flight.
++fn side_record(view:&crate::cxl_ram::View, pages:usize) -> io::Result<(*mut u64,usize)> {
++    let words = pages.div_ceil(64);
++    let stride = (words+8)*8;
++    let offset = 4096+pages*4+LOG_DEPTH as usize*stride;
++    if offset%64!=0 || offset+stride>view.bytes {return Err(invalid("sparse side record outside extent"));}
++    Ok((unsafe {view.ptr.cast::<u8>().add(offset).cast()}, words))
++}
++fn publish_side(view:&crate::cxl_ram::View, epoch:u64, kind:u64, pages:usize, bits:&[u64]) -> io::Result<()> {
++    let (ptr,words)=side_record(view,pages)?;
++    if bits.len()!=words {return Err(invalid("sparse side record geometry"));}
++    unsafe {
++        ptr.write_volatile(epoch);
++        ptr.add(1).write_volatile(kind);
++        std::ptr::copy_nonoverlapping(bits.as_ptr(),ptr.add(8),words);
++    }
++    crate::cxl_ram::cache(ptr as usize,(words+8)*8,false);
++    Ok(())
++}
++// Returns the record if its epoch is at least `min` and its kind matches.
++fn read_side(view:&crate::cxl_ram::View, min:u64, kind:u64, pages:usize) -> io::Result<Option<(u64,Vec<u64>)>> {
++    let (ptr,words)=side_record(view,pages)?;
++    crate::cxl_ram::cache(ptr as usize,64,true);
++    let epoch=unsafe {ptr.read_volatile()};
++    if epoch<min || unsafe {ptr.add(1).read_volatile()}!=kind {return Ok(None);}
++    crate::cxl_ram::cache(ptr as usize,(words+8)*8,true);
++    Ok(Some((epoch,unsafe {std::slice::from_raw_parts(ptr.add(8),words)}.to_vec())))
++}
++// One more bitmap after the side record names logical slots (including removals).
++// Data dirtiness and slot identity have different lifetimes on a discard.
++fn remap_record(view: &crate::cxl_ram::View, pages: usize) -> io::Result<*mut u64> {
++    let (side, words) = side_record(view, pages)?;
++    let ptr = unsafe { side.add(8 + words) };
++    if ptr as usize - view.ptr as usize + words * 8 > view.bytes {
++        return Err(invalid("slot delta outside metadata extent"));
++    }
++    Ok(ptr)
++}
++fn set_pages(bits: &[u64]) -> impl Iterator<Item=usize> + '_ {
++    bits.iter().enumerate().flat_map(|(word, &value)| {
++        let mut b = value;
++        std::iter::from_fn(move || {
++            if b == 0 { return None; }
++            let page = word * 64 + b.trailing_zeros() as usize;
++            b &= b - 1;
++            Some(page)
++        })
++    })
++}
++// One cache operation per touched 64-byte line, one fence for the set.
++fn cache_slots(ptr: *mut u32, remapped: &[u64], invalidate: bool) -> usize {
++    let mut previous = None;
++    let mut lines = 0;
++    for page in set_pages(remapped) {
++        let line = page / 16;
++        if previous == Some(line) { continue; }
++        previous = Some(line);
++        let address = unsafe { ptr.add(line * 16) };
++        unsafe {
++            if invalidate { std::arch::asm!("clflushopt [{p}]", p=in(reg)address, options(nostack,preserves_flags)); }
++            else { std::arch::asm!("clwb [{p}]", p=in(reg)address, options(nostack,preserves_flags)); }
++        }
++        lines += 1;
++    }
++    unsafe {
++        if invalidate { std::arch::asm!("mfence", options(nostack,preserves_flags)); }
++        else { std::arch::asm!("sfence", options(nostack,preserves_flags)); }
++    }
++    lines
++}
++fn chunk_counts(slots: &[u32], range: Range<usize>) -> Vec<u16> {
++    slots[range].chunks_exact(512).map(|chunk| chunk.iter().filter(|s| **s != NONE).count() as u16).collect()
++}
++impl PreparedTable {
++    fn apply(&mut self, ptr: *const u32, bits: &[u64], n: &Range<usize>) -> Vec<[u32;2]> {
++        let mut edits = Vec::new();
++        for page in set_pages(bits) {
++            let slot = unsafe { ptr.add(page).read_volatile() };
++            let old = std::mem::replace(&mut self.slots[page], slot);
++            if n.contains(&page) {
++                let count = &mut self.occupied[(page-n.start)/512];
++                *count = *count - u16::from(old != NONE) + u16::from(slot != NONE);
++            }
++            edits.push([page as u32, slot]);
++        }
++        edits
++    }
++}
++fn words(epoch:u64,host:u64,state:u64) -> io::Result<[u64;8]> {
++    let id=crate::e2_clone::setting("FC_POOL_VM_ID").map_err(invalid)?;
++    Ok([MAGIC,number("FC_E2_GENERATION")?,fnv(id.bytes()),epoch,host,state,
++        number("FC_EPT_DATA_BYTES")?,0])
++}
++pub(crate) fn owner() -> io::Result<()> {
++    let epoch=EPOCH.load(Ordering::Acquire);
++    if epoch==0 || marker()? != words(epoch,number("FC_NONCOHERENT_NODE")?,1)? {
++        return Err(invalid("sparse owner generation mismatch"));
++    }
++    Ok(())
++}
++// This host last detached these physical slots at export, even if that FC exited.
++pub(crate) fn previous_export(epoch: u64) { CONSUMED.store(epoch, Ordering::Release); }
++pub(crate) fn initialized() -> bool { EPOCH.load(Ordering::Acquire)!=0 }
++pub(crate) fn check_resume() -> io::Result<()> {
++    if EPOCH.load(Ordering::Acquire) != 0 { owner()?; }
++    Ok(())
++}
++pub(crate) fn boot(vm:&KvmVm) -> io::Result<()> {
++    if EPOCH.load(Ordering::Acquire)!=0 || marker()? != [0;8] || !retained() || !crate::noncoherent::active() {
++        return Err(invalid("sparse boot requires an empty owner marker and retained EPT"));
++    }
++    init(vm,false)?;
++    if let Some(dram) = crate::e2_clone::disk_dram_chunks()? {
++        set_tier(vm, dram, true)?;
++    } else {
++        set_tier(vm, chunks()?, true)?;
++    }
++    publish(words(1,number("FC_NONCOHERENT_NODE")?,1)?)?;
++    EPOCH.store(1,Ordering::Release);
++    Ok(())
++}
++pub(crate) fn standby() -> io::Result<()> { memop(STANDBY,0).map(|_| ()) }
++
++pub(crate) fn prepare_disk_ram(dram: &[u64]) -> io::Result<()> {
++    // Acquire a fresh empty CXL slot table. Only selected node-0 chunks
++    // use the mapper's DRAM fault path when the image is filled.
++    standby()?;
++    let pages = e2::file()?.metadata()?.len() as usize / 4096;
++    let slots = vec![NONE; pages];
++    let changed = vec![0u64; pages.div_ceil(64)];
++    let table = [slots.as_ptr() as u64, changed.as_ptr() as u64];
++    memop(IMPORT, table.as_ptr() as usize)?;
++    memop(ACQUIRE, 0)?;
++    let node0 = chunks()?;
++    for &chunk in dram {
++        if !node0.contains(&chunk) { return Err(invalid("disk restore DRAM chunk outside node 0")); }
++        memop(PROMOTE, chunk as usize)?;
++    }
++    Ok(())
++}
++
++#[derive(Deserialize)]
++struct Snapshot {version:u64, #[serde(rename="gen")] generation:u64, bitmap_gpa:u64, base_pfn:u64, nbits:u64, bytes:u64, pages:u64}
++fn node0_mask(range:Range<usize>, start:usize, bits:usize, data:&[u8], pages:usize) -> io::Result<Vec<u64>> {
++    let end=start.checked_add(bits).ok_or_else(||invalid("bitmap overflow"))?;
++    if bits==0 || start<gfn(range.start) || end>gfn(range.end-1)+1 || data.len()!=bits.div_ceil(8) ||
++        data.iter().map(|b|b.count_ones() as usize).sum::<usize>()!=pages {
++        return Err(invalid("guest bitmap geometry or popcount"));
++    }
++    let mut mask=vec![0u64;range.len().div_ceil(64)];
++    for (j,page) in range.enumerate() {
++        let pfn = gfn(page);
++        // Legacy x86 firmware and boot data can occupy holes in memblock RAM.
++        if pfn<256 || pfn<start || pfn>=end || data[(pfn-start)/8] & (1<<((pfn-start)%8))!=0 {
++            mask[j/64]|=1<<(j%64);
++        }
++    }
++    Ok(mask)
++}
++fn snapshot(vm:&KvmVm) -> io::Result<Option<Vec<u64>>> {
++    let path=std::env::var("FC_E2_BITMAP").map_err(invalid)?;
++    let raw=std::fs::read(&path)?;
++    let s:Option<Snapshot>=serde_json::from_slice(&raw)?;
++    std::fs::remove_file(&path)?;
++    let Some(s)=s else {return Ok(None)};
++    let n=n0()?;
++    let end=s.bitmap_gpa.checked_add(s.bytes).ok_or_else(||invalid("bitmap GPA overflow"))?;
++    let first=e2::offset(s.bitmap_gpa).ok_or_else(||invalid("bitmap in MMIO hole"))?;
++    let last=end.checked_sub(1).and_then(e2::offset).ok_or_else(||invalid("invalid bitmap end"))?;
++    if s.version!=1 || s.generation==0 || s.bytes==0 || s.bytes!=s.nbits.div_ceil(8)
++        || s.bytes>(gfn(n.end-1)+1-gfn(n.start)).div_ceil(8) as u64
++        || s.bitmap_gpa%4096!=0 || last>=number("FC_EPT_DATA_BYTES")? || last-first+1!=s.bytes
++        || (first<(n.end*4096) as u64 && last>=(n.start*4096) as u64) {
++        return Err(invalid("47b bitmap must reside in guest node 1"));
++    }
++    let mut bytes=vec![0;s.bytes as usize];
++    vm.guest_memory().read_slice(&mut bytes,GuestAddress(s.bitmap_gpa)).map_err(invalid)?;
++    Ok(Some(node0_mask(n,s.base_pfn as usize,s.nbits as usize,&bytes,s.pages as usize)?))
++}
++pub(crate) fn clean(vmm:&mut Vmm) -> io::Result<()> {
++    transfer_meta()?;
++    owner()?;
++    if vmm.instance_info.state!=VmState::Running {return Err(invalid("sparse precopy requires running owner"));}
++    let mut times=Phases::new();
++    let mut phase=PHASE.lock().unwrap();
++    match *phase {
++        Phase::Idle => {
++            vmm.pause_vm_inner().map_err(invalid)?;
++            times.mark("arm_pause");
++            vmm.worker_restore_failed=true;
++            e2::registration(false)?;
++            vmm.device_manager.prepare_memory_remap();
++            vmm.check_block_snapshot_preparation().map_err(invalid)?;
++            let vm=vmm.vm.as_kvm().unwrap();
++            PENDING.lock().unwrap().clear();
++            vmm.device_manager.mark_virtio_queue_memory_dirty(vm.guest_memory());
++            let ledger=crate::noncoherent::collect(vm)?;
++            memop(ARM_DIRTY,ledger.fresh.as_ptr() as usize)?;
++            *phase=Phase::Armed;
++            vmm.worker_restore_failed=false;
++            times.mark("arm_drain_ledger");
++            vmm.resume_vm().map_err(invalid)?;
++            times.mark("arm_resume");
++            times.emit(EPOCH.load(Ordering::Acquire)+1,"source","arm");
++            Ok(())
++        }
++        Phase::Armed => {
++            let vm=vmm.vm.as_kvm().unwrap();
++            let bitmap=snapshot(vm)?;
++            times.mark("bitmap_read");
++            let start=Instant::now();
++            let cpu=crate::cpu_time::Timer::new();
++            let copied=memop(PRECOPY,bitmap.as_ref().map_or(0,|b|b.as_ptr() as usize))?;
++            times.mark("precopy_plan");
++            let (daemon_cpu,dsa_pages)=e2::copy_homes(copied,n0()?.len())?;
++            times.mark("precopy_daemon");
++            memop(COPY_DONE,0)?;
++            // Harvest writes made during the running copy. Local DRAM remains in
++            // the final recopy set; CXL homes can already be written back now.
++            // The stopped harvest still covers all later vCPU and device writes.
++            let running=crate::noncoherent::collect(vm)?;
++            memop(HOST_DIRTY,running.fresh.as_ptr() as usize)?;
++            times.mark("running_dirty_harvest");
++            let wb_pages=memop(WRITEBACK,0)?;
++            times.mark("running_writeback");
++            // Publish what changed so far; the destination invalidates it
++            // while this VM still runs, leaving only later changes for the stop.
++            let pages=number("FC_EPT_DATA_BYTES")? as usize/4096;
++            let mut slots=vec![NONE;pages];
++            let mut pre=vec![0u64;pages.div_ceil(64)];
++            let table=[slots.as_mut_ptr() as u64,pre.as_mut_ptr() as u64];
++            memop(PRELOG,table.as_ptr() as usize)?;
++            let ptr=unsafe {meta()?.ptr.cast::<u32>().add(1024)};
++            unsafe {std::ptr::copy_nonoverlapping(slots.as_ptr(),ptr,pages);}
++            crate::cxl_ram::cache(ptr as usize,pages*4,false);
++            let pending=EPOCH.load(Ordering::Acquire)+1;
++            publish_side(meta()?,pending,SIDE_PRE,pages,&pre)?;
++            PRE_EPOCH.store(pending,Ordering::Release);
++            times.mark("prelog");
++            crate::logger::info_unrestricted!("E2_PRECOPY_JSON {}",serde_json::json!({
++                "epoch":EPOCH.load(Ordering::Acquire)+1,"source":if bitmap.is_some() {"0010"} else {"faulted"},
++                "selected_pages":bitmap.as_ref().map(|b|b.iter().map(|x|x.count_ones() as u64).sum::<u64>()),
++                "wall_ns":start.elapsed().as_nanos(),"cpu_ns":cpu.elapsed(),"daemon_cpu_ns":daemon_cpu,"wb_pages":wb_pages,"dsa_pages":dsa_pages,"copied_pages":copied}));
++            times.mark("precopy_done");
++            times.emit(EPOCH.load(Ordering::Acquire)+1,"source","precopy");
++            *phase=Phase::Copied;
++            Ok(())
++        }
++        Phase::Copied => Err(invalid("duplicate sparse precopy")),
++    }
++}
++#[derive(Serialize,Deserialize)]
++struct Packet { version:u32, marker:[u64;8], node0_start:u64,node0_pages:u64, ept:Ept,state:MicrovmState }
++
++pub(super) fn send(vmm:&mut Vmm,events:&mut EventManager,timing:&mut RestoreTiming) -> io::Result<Vec<u8>> {
++    transfer_meta()?;
++    owner()?;
++    if *PHASE.lock().unwrap()!=Phase::Copied || vmm.worker_prepared.is_some() || vmm.worker_restore_failed {
++        return Err(invalid("sparse export requires completed precopy"));
++    }
++    let cpu=crate::cpu_time::Timer::new();
++    let start=Instant::now();
++    let mut times=Phases::new();
++    let pause_request=crate::persist::monotonic_ns();
++    vmm.pause_vm().map_err(invalid)?;
++    let paused=crate::persist::monotonic_ns();
++    times.mark("pause");
++    vmm.worker_restore_failed=true;
++    timing.mark("pause");
++    e2::registration(false)?;
++    let VirtioDevices::Mmio(mmio)=&mut vmm.device_manager.virtio_devices else {return Err(invalid("E2 requires MMIO"));};
++    mmio.e2_transport_reset().map_err(invalid)?;
++    let devices=vmm.device_manager.save();
++    vmm.check_block_snapshot_preparation().map_err(invalid)?;
++    if !devices_ok(&devices) {return Err(invalid("sparse export device contract"));}
++    let vm=vmm.vm.as_kvm().unwrap();
++    // Complete every vCPU ioctl while this host still owns its RAM. Kernel
++    // PV writes from state access must precede the final dirty harvest and WB.
++    let state=MicrovmState {vm_info:VmInfo::from(&*vmm),device_states:devices,
++        vcpu_states:vm.save_vcpu_states_without_kick().map_err(invalid)?,
++        kvm_state:vm.kvm().save_state(),vm_state:vm.save_state().map_err(invalid)?};
++    times.mark("save_vcpu_state");
++    vmm.device_manager.mark_virtio_queue_memory_dirty(vm.guest_memory());
++    times.mark("device_drain");
++    let n=n0()?;
++    let chunk_count=n.len()/512;
++    let mut local_chunks=vec![0u64;chunk_count.div_ceil(64)];
++    memop(REVOKE,local_chunks.as_mut_ptr() as usize)?;
++    // Kernel bitmap_fill may set padding bits in the final machine word.
++    if chunk_count%64!=0 {
++        *local_chunks.last_mut().unwrap() &= (1u64 << (chunk_count%64))-1;
++    }
++    times.mark("finish_revoke_local");
++    let ledger=crate::noncoherent::collect(vm)?;
++    times.mark("dirty_log");
++    let dirty_pages=ledger.fresh[n.start/64..n.end/64].iter().map(|w|w.count_ones() as u64).sum::<u64>();
++    let recopied=memop(FINISH,ledger.fresh.as_ptr() as usize)?;
++    times.mark("finish_plan");
++    let (daemon_cpu,dsa_pages)=e2::copy_homes(recopied,n.len())?;
++    times.mark("finish_daemon");
++    memop(COPY_DONE,0)?;
++    times.mark("finish_drop_dram");
++    set_tier(vm,set_pages(&local_chunks).map(|i| (n.start/512+i) as u64),false)?;
++    times.mark("remove_local_ept");
++    timing.mark("dirty_recopy");
++    let VirtioDevices::Mmio(mmio)=&mut vmm.device_manager.virtio_devices else {unreachable!()};
++    mmio.suspend_events(events);
++    let pages=number("FC_EPT_DATA_BYTES")? as usize/4096;
++    let wb_pages=memop(WRITEBACK,0)?;
++    times.mark("final_home_writeback");
++    let pending=EPOCH.load(Ordering::Acquire)+1;
++    if PRE_EPOCH.swap(0,Ordering::AcqRel)!=pending {return Err(invalid("missing source PRE table"));}
++    let view=meta()?;
++    let ptr=unsafe {view.ptr.cast::<u32>().add(1024)};
++    let mut changed=vec![0u64;pages.div_ceil(64)];
++    let mut remapped=vec![0u64;changed.len()];
++    let q=[ptr as u64,changed.as_mut_ptr() as u64,remapped.as_mut_ptr() as u64];
++    let node0_pages=memop(DELTA_TABLE,q.as_ptr() as usize)?;
++    times.mark("table_delta_copy");
++    let lines=cache_slots(ptr,&remapped,false);
++    let record=remap_record(view,pages)?;
++    unsafe {std::ptr::copy_nonoverlapping(remapped.as_ptr(),record,remapped.len());}
++    crate::cxl_ram::cache(record as usize,remapped.len()*8,false);
++    times.mark("table_delta_publish");
++    let mut late=vec![0u64;changed.len()];
++    memop(LATE,late.as_mut_ptr() as usize)?;
++    publish_side(view,pending,SIDE_LATE,pages,&late)?;
++    times.mark("late_log");
++    let mut ept=Ept {window_bytes:window_bytes()?,..Default::default()};
++    ioctl(vm,RELEASE,&mut ept)?;
++    ept.flags=0;
++    maintain(&ept,false)?;
++    times.mark("ept_release_writeback");
++    timing.mark("ept_release");
++    let epoch=EPOCH.load(Ordering::Acquire).checked_add(1).ok_or_else(||invalid("epoch overflow"))?;
++    publish_log(meta()?,epoch,pages,&changed)?;
++    times.mark("publish_log");
++    let marker=words(epoch,number("FC_NONCOHERENT_NODE")?,2)?;
++    let root=ept.base+ept.root;
++    let mapping_pages=ept.pages;
++    let packet=bitcode::serialize(&Packet{version:PACKET_VERSION,marker,node0_start:n.start as u64,
++        node0_pages:n.len() as u64,ept,state}).map_err(invalid)?;
++    if packet.len()>=1 << 20 {return Err(invalid("sparse semantic packet exceeds RPC limit"));}
++    times.mark("serialize");
++    memop(DETACH,0)?;
++    publish(marker)?;
++    CONSUMED.store(epoch,Ordering::Release);
++    EPOCH.store(epoch,Ordering::Release);
++    times.mark("detach_publish");
++    vmm.ept_retire_pending = true;
++    if std::env::var("FC_E2_SYNC_RETIRE").as_deref()==Ok("1") {
++        vmm.ept_retire(events)?;
++        times.mark("sync_retire");
++    }
++    times.emit(epoch,"source","export");
++    *PHASE.lock().unwrap()=Phase::Idle;
++    crate::logger::info_unrestricted!("E2_EXPORT_JSON {}",serde_json::json!({
++        "epoch":epoch,"pause_request_ns":pause_request,"paused_ns":paused,"packet_ready_ns":crate::persist::monotonic_ns(),"ept_root":root,"mapping_pages":mapping_pages,"node0_pages":node0_pages,
++        "local_chunks":local_chunks.iter().map(|w|w.count_ones()).sum::<u32>(),"wb_pages":wb_pages,"logged_pages":changed.iter().map(|w|w.count_ones() as u64).sum::<u64>(),
++        "dsa_pages":dsa_pages,"daemon_cpu_ns":daemon_cpu,"dirty_pages":dirty_pages,"recopied_pages":recopied,"cpu_ns":cpu.elapsed(),
++        "stopped_wall_ns":start.elapsed().as_nanos(),"table_bytes":lines*64,"remap_bitmap_bytes":remapped.len()*8,"packet_bytes":packet.len()}));
++    Ok(packet)
++}
++// Destination standby worker, while the source still runs the VM.
++pub(super) fn preinvalidate(vmm:&mut Vmm) -> io::Result<()> {
++    transfer_meta()?;
++    let mut times=Phases::new();
++    *PREINV.lock().unwrap()=None;
++    if vmm.worker_prepared.is_none() {return Err(invalid("pre-invalidation needs a standby receiver"));}
++    e2::stage_registration()?;
++    times.mark("prepare_daemon");
++    if std::env::var("FC_E2_FULL_INVALIDATE").as_deref()==Ok("1") {return Ok(());}
++    let pages=number("FC_EPT_DATA_BYTES")? as usize/4096;
++    // Any snapshot newer than what this host last saw; a standby that never
++    // held the VM has epoch 0 and the first export is epoch 2.
++    let Some((epoch,pre))=read_side(meta()?,EPOCH.load(Ordering::Acquire)+1,SIDE_PRE,pages)? else {
++        times.mark("preinvalidate_skip");
++        times.emit(EPOCH.load(Ordering::Acquire)+1,"dest","preinvalidate");
++        return Ok(());
++    };
++    let ptr=unsafe {meta()?.ptr.cast::<u32>().add(1024)};
++    crate::cxl_ram::cache(ptr as usize,pages*4,true);
++    let table=unsafe {std::slice::from_raw_parts(ptr,pages)}.to_vec();
++    let occupied=chunk_counts(&table,n0()?);
++    memop(STAGE_TABLE,table.as_ptr() as usize)?;
++    times.mark("prestage_table");
++    let mut list=Vec::new();
++    for (w,bits) in pre.iter().enumerate() {
++        let mut b=*bits;
++        while b!=0 {
++            let i=w*64+b.trailing_zeros() as usize;
++            b&=b-1;
++            if i<pages && table[i]!=NONE {list.push(table[i]);}
++        }
++    }
++    times.mark("preinvalidate_plan");
++    let q=[list.as_ptr() as u64,list.len() as u64];
++    memop(INVAL_SLOTS,q.as_ptr() as usize)?;
++    times.mark("preinvalidate");
++    *PREINV.lock().unwrap()=Some(PreparedTable {epoch,pre,slots:table,occupied});
++    times.emit(epoch,"dest","preinvalidate");
++    crate::logger::info_unrestricted!("E2_PREINV_JSON {}",serde_json::json!({"epoch":epoch,"pages":list.len()}));
++    Ok(())
++}
++pub(super) fn receive(vmm:&mut Vmm,events:&mut EventManager,bytes:&[u8]) -> io::Result<()> {
++    transfer_meta()?;
++    let import_start=crate::persist::monotonic_ns();
++    let mut times=Phases::new();
++    vmm.ept_retire(events)?;
++    times.mark("retire_pending");
++    if vmm.worker_prepared.is_none() || vmm.worker_restore_failed || bytes.len()>=1 << 20 {
++        return Err(invalid("sparse receiver is not ready"));
++    }
++    let mut p:Packet=bitcode::deserialize(bytes).map_err(invalid)?;
++    let n=n0()?;
++    let host=number("FC_NONCOHERENT_NODE")?;
++    let epoch=p.marker[3];
++    let published=marker()?;
++    if p.version != PACKET_VERSION || !(1..=2).contains(&host) || epoch<=EPOCH.load(Ordering::Acquire)
++        || p.marker!=words(epoch,3-host,2)? || published!=p.marker
++        || (p.node0_start,p.node0_pages)!=(n.start as u64,n.len() as u64)
++        || p.ept.base!=number("FC_EPT_PHYS")? || p.ept.data_base!=number("FC_EPT_DATA_BASE")?
++        || p.ept.data_bytes!=e2::span(number("FC_EPT_DATA_BYTES")?) || p.ept.window_bytes!=window_bytes()? {
++        return Err(invalid("sparse packet, owner or geometry mismatch"));
++    }
++    let pages=number("FC_EPT_DATA_BYTES")? as usize/4096;
++    let ptr=unsafe {meta()?.ptr.cast::<u32>().add(1024)};
++    let vm=vmm.vm.as_kvm().unwrap();
++    times.mark("deserialize_marker");
++    let last=CONSUMED.load(Ordering::Acquire);
++    let full=std::env::var("FC_E2_FULL_INVALIDATE").as_deref()==Ok("1");
++    let mut changed=if full {vec![u64::MAX;pages.div_ceil(64)]}
++        else {consume_log(meta()?,last,epoch,pages)?};
++    let prepared=PREINV.lock().unwrap().take().filter(|t| !full && t.epoch==epoch);
++    let occupied;
++    let late=if prepared.is_some() {
++        read_side(meta()?,epoch,SIDE_LATE,pages)?.filter(|(seq,_)| *seq==epoch)
++    } else { None };
++    if let Some((mut table,(_,late)))=prepared.zip(late) {
++        if epoch==last.max(1)+1 {
++            for ((c,p),l) in changed.iter_mut().zip(&table.pre).zip(&late) { *c=(*c & !*p)|*l; }
++        }
++        let record=remap_record(meta()?,pages)?;
++        crate::cxl_ram::cache(record as usize,changed.len()*8,true);
++        let bits=unsafe {std::slice::from_raw_parts(record,changed.len())};
++        cache_slots(ptr,bits,true);
++        let edits=table.apply(ptr,bits,&n);
++        times.mark("table_delta_read");
++        let q=[edits.as_ptr() as u64,edits.len() as u64,changed.as_ptr() as u64];
++        memop(IMPORT_DELTA,q.as_ptr() as usize)?;
++        occupied=table.occupied;
++        times.mark("import_delta_claim");
++    } else {
++        crate::cxl_ram::cache(ptr as usize,pages*4,true);
++        let slots=unsafe {std::slice::from_raw_parts(ptr,pages)};
++        occupied=chunk_counts(slots,n.clone());
++        let q=[ptr as u64,changed.as_ptr() as u64];
++        memop(IMPORT,q.as_ptr() as usize)?;
++        times.mark("import_full_table_claim");
++    }
++    let inv_pages=memop(ACQUIRE,0)?;
++    times.mark("home_invalidate");
++    maintain(&p.ept,true)?;
++    ioctl(vm,ADOPT,&mut p.ept)?;
++    times.mark("ept_adopt");
++    let mut pending=Vec::new();
++    let mut empty=Vec::new();
++    for (c,count) in chunks()?.zip(occupied) {
++        if count!=0 { pending.push(c); }
++        else {memop(PROMOTE,c as usize)?; empty.push(c);}
++    }
++    set_tier(vm,empty,true)?;
++    publish(words(epoch,host,1)?)?;
++    CONSUMED.store(epoch,Ordering::Release);
++    EPOCH.store(epoch,Ordering::Release);
++    times.mark("promote_empty_publish");
++    vmm.restore_worker_state(p.state).map_err(invalid)?;
++    times.mark("restore_vcpus");
++    vmm.worker_restore_failed=true;
++    block_irqs(vmm,true)?;
++    let vm=vmm.vm.as_kvm().unwrap();
++    let VirtioDevices::Mmio(mmio)=&mut vmm.device_manager.virtio_devices else {unreachable!()};
++    times.mark("bind_mmio_irqfds");
++    mmio.resume_events(vm,events).map_err(invalid)?;
++    times.mark("bind_ioevents_subscribers");
++    e2::registration(true)?;
++    vmm.worker_restore_failed=false;
++    times.mark("activate_daemon");
++    let count=pending.len();
++    let resume_request=crate::persist::monotonic_ns();
++    vmm.resume_vm().map_err(invalid)?;
++    let resumed=crate::persist::monotonic_ns();
++    times.mark("resume");
++    times.emit(epoch,"dest","import");
++    *PENDING.lock().unwrap()=pending;
++    if count!=0 {crate::ept_tier::bg_event().write(1)?;}
++    crate::logger::info_unrestricted!("E2_IMPORT_JSON {}",serde_json::json!({"epoch":epoch,"import_start_ns":import_start,"resume_request_ns":resume_request,"resumed_ns":resumed,"inv_pages":inv_pages,"ept_root":p.ept.base+p.ept.root,"mapping_pages":p.ept.pages,"promote_chunks":count}));
++    Ok(())
++}
++pub(crate) fn promote(vmm:&mut Vmm) -> io::Result<()> {
++    let _=crate::ept_tier::bg_event().read();
++    let mut pending=PENDING.lock().unwrap();
++    if pending.is_empty() {return Ok(());}
++    owner()?;
++    let batch=std::env::var("FC_BG_PROMOTE_BATCH").unwrap_or_else(|_|"16".into()).parse::<usize>().map_err(invalid)?;
++    if batch==0 {return Err(invalid("zero sparse promotion batch"));}
++    let count=pending.len().min(batch);
++    let cpu=crate::cpu_time::Timer::new();
++    let start=Instant::now();
++    let daemon=e2::daemon_cpu();
++    vmm.pause_vm_inner().map_err(invalid)?;
++    vmm.worker_restore_failed=true;
++    e2::registration(false)?;
++    vmm.device_manager.prepare_memory_remap();
++    vmm.check_block_snapshot_preparation().map_err(invalid)?;
++    let vm=vmm.vm.as_kvm().unwrap();
++    let batch:Vec<_>=pending.drain(..count).collect();
++    for &c in &batch {
++        memop(PROMOTE,c as usize)?;
++    }
++    set_tier(vm,batch.iter().copied(),true)?;
++    e2::registration(true)?;
++    vmm.worker_restore_failed=false;
++    vmm.resume_vm().map_err(invalid)?;
++    crate::logger::info_unrestricted!("E2_PROMOTE_JSON {}",serde_json::json!({
++        "epoch":EPOCH.load(Ordering::Acquire),"chunks":count,"remaining":pending.len(),"daemon_cpu_ns":e2::daemon_cpu()-daemon,"cpu_ns":cpu.elapsed()+e2::daemon_cpu()-daemon,"wall_ns":start.elapsed().as_nanos()}));
++    if !pending.is_empty() {crate::ept_tier::bg_event().write(1)?;}
++    Ok(())
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn delta_applies_removal_reassignment_and_new_home() {
++        let mut slots = vec![NONE;1024];
++        slots[63] = 11;
++        slots[511] = 12;
++        let range=0..1024;
++        let mut table=PreparedTable {epoch:2, pre:vec![0;16], occupied:chunk_counts(&slots,range.clone()), slots:slots.clone()};
++        let mut changes=vec![0;16];
++        for (page, slot) in [(63,NONE),(511,11),(512,12),(1023,99)] {
++            changes[page/64] |= 1 << (page%64);
++            slots[page]=slot;
++        }
++        #[repr(align(64))]
++        struct Aligned([u32; 1024]);
++        let mut shared=Aligned(slots.as_slice().try_into().unwrap());
++        let ptr=shared.0.as_mut_ptr();
++        assert_eq!(cache_slots(ptr,&changes,false),4);
++        assert_eq!(cache_slots(ptr,&changes,true),4);
++        let edits=table.apply(ptr,&changes,&range);
++        assert_eq!(edits,[[63,NONE],[511,11],[512,12],[1023,99]]);
++        assert_eq!(table.occupied,[1,2]);
++        assert_eq!(table.slots,slots);
++        assert!(table.apply(slots.as_ptr(),&[0;16],&range).is_empty());
++    }
++    #[test]
++    fn sparse_tables_stay_inside_each_extent() {
++        use std::os::unix::fs::FileExt;
++        let file = vmm_sys_util::tempfile::TempFile::new().unwrap().into_file();
++        file.set_len(128 << 20).unwrap();
++        let mut base = 4096;
++        for (ram, ept_pages, table_pages) in [(2048,1061,674), (3072,1574,1010),
++                                              (7168,4139,2354), (16384,8756,5378)] {
++            let pages = ram * 256;
++            let size = table_bytes(pages) as u64;
++            let ept = sparse_ept_bytes((ram as u64) << 20);
++            assert_eq!(size, table_pages * 4096);
++            assert_eq!(ept, ept_pages * 4096);
++            let offset = base + ept;
++            let end = offset + size;
++            base = end;
++            file.write_all_at(&[0x5a], offset-1).unwrap();
++            file.write_all_at(&[0xa5], end).unwrap();
++            let ptr = unsafe {libc::mmap(std::ptr::null_mut(),size as usize,libc::PROT_READ|libc::PROT_WRITE,
++                libc::MAP_SHARED,file.as_raw_fd(),offset as libc::off_t)};
++            assert_ne!(ptr,libc::MAP_FAILED);
++            let view = crate::cxl_ram::View {ptr,bytes:size as usize};
++            unsafe {ptr.cast::<u64>().write_volatile(MAGIC);}
++            let tail = unsafe {ptr.cast::<u8>().add(4096).cast::<u32>().add(pages-1)};
++            unsafe {tail.write_volatile(91);}
++            for epoch in 0..LOG_DEPTH {
++                let (record,words) = log_record(&view,epoch,pages).unwrap();
++                unsafe {record.add(8+words-1).write_volatile(epoch);}
++            }
++            let delta=remap_record(&view,pages).unwrap();
++            unsafe {delta.add(pages.div_ceil(64)-1).write_volatile(123);}
++            assert_eq!(unsafe {tail.read_volatile()},91);
++            drop(view);
++            for (position,want) in [(offset-1,0x5a),(end,0xa5)] {
++                let mut byte=[0];
++                file.read_exact_at(&mut byte,position).unwrap();
++                assert_eq!(byte,[want]);
++            }
++        }
++    }
++    #[test]
++    fn owner_log_replay_return_wrap_and_corruption() {
++        let bytes=12<<20;
++        let ptr=unsafe { libc::mmap(std::ptr::null_mut(),bytes,libc::PROT_READ|libc::PROT_WRITE,
++            libc::MAP_PRIVATE|libc::MAP_ANONYMOUS,-1,0) };
++        assert_ne!(ptr,libc::MAP_FAILED);
++        let view=crate::cxl_ram::View{ptr,bytes};
++        let pages=512;
++        for seq in 2..=12 {
++            let mut bits=vec![0;8];
++            bits[0]=1<<seq;
++            publish_log(&view,seq,pages,&bits).unwrap();
++            assert_eq!(consume_log(&view,seq-1,seq,pages).unwrap(),bits);
++        }
++        assert_eq!(consume_log(&view,10,12,pages).unwrap()[0],(1<<11)|(1<<12));
++        assert_eq!(consume_log(&view,1,12,pages).unwrap(),vec![u64::MAX;8]);
++        assert!(consume_log(&view,12,12,pages).is_err());
++        let (record,_)=log_record(&view,12,pages).unwrap();
++        unsafe {record.write_volatile(99);}
++        assert!(consume_log(&view,11,12,pages).is_err());
++        assert!(log_record(&view,7,8<<18).is_ok());
++    }
++    #[test]
++    fn bitmap_uses_guest_pfns_on_each_side_of_mmio() {
++        let low=3usize<<18;
++        let upper=4usize<<18;
++        let width=upper+3-(low-2);
++        let mut bitmap=vec![0; width.div_ceil(8)];
++        for bit in [1, upper-(low-2)+2] { bitmap[bit/8] |= 1<<(bit%8); }
++        let mask=node0_mask(low-2..low+3,low-2,width,&bitmap,2).unwrap();
++        assert_eq!(mask,[0b10010]);
++        let mask=node0_mask(low+100..low+105,upper+100,5,&[0b10010],2).unwrap();
++        assert_eq!(mask,[0b10010]);
++        assert_eq!(guest_chunk((low/512) as u64),(upper/512) as u64);
++    }
++    #[test]
++    fn bitmap_offsets_popcount_and_low_firmware() {
++        let n=512..1024;
++        let b=node0_mask(n.clone(),513,8,&[0x81],2).unwrap();
++        assert_eq!(b[0]&0x3ff,0x303); // outside span and bits 0,7
++        assert!(node0_mask(n.clone(),511,8,&[1],1).is_err());
++        assert!(node0_mask(n,512,8,&[0],1).is_err());
++        assert_eq!(node0_mask(0..512,0,512,&[0;64],0).unwrap()[..4],[u64::MAX;4]);
++    }
++}
+diff --git a/src/vmm/src/vstate/vcpu.rs b/src/vmm/src/vstate/vcpu.rs
+index 5af0b76..54b3161 100644
+--- a/src/vmm/src/vstate/vcpu.rs
++++ b/src/vmm/src/vstate/vcpu.rs
+@@ -193,11 +193,12 @@ impl Vcpu {
+         let vcpu_thread = thread::Builder::new()
+             .name(format!("fc_vcpu {}", self.kvm_vcpu.index))
+             .spawn(move || {
++                let mut vcpu = Box::new(self);
+                 let filter = &*seccomp_filter;
+-                self.register_kick_signal_handler();
++                vcpu.register_kick_signal_handler();
+                 // Synchronization to make sure thread local data is initialized.
+                 barrier.wait();
+-                self.run(filter);
++                vcpu.run(filter);
+             })
+             .map_err(StartThreadedError::Spawn)?;
+ 
+@@ -215,6 +216,16 @@ impl Vcpu {
+     /// Note that the state of the VCPU and associated VM must be setup first for this to do
+     /// anything useful.
+     pub fn run(&mut self, seccomp_filter: BpfProgramRef) {
++        if let Ok(cpu) = std::env::var("FC_VCPU_CPU") {
++            let cpu: usize = cpu.parse::<usize>().expect("vCPU CPU") + self.kvm_vcpu.index as usize;
++            assert!(cpu < libc::CPU_SETSIZE as usize);
++            // SAFETY: initialized cpu_set_t and a checked CPU index.
++            unsafe {
++                let mut mask: libc::cpu_set_t = std::mem::zeroed();
++                libc::CPU_SET(cpu, &mut mask);
++                assert_eq!(libc::sched_setaffinity(0, std::mem::size_of_val(&mask), &mask), 0);
++            }
++        }
+         // Load seccomp filters for this vCPU thread.
+         // Execution panics if filters cannot be loaded, use --no-seccomp if skipping filters
+         // altogether is the desired behaviour.
+@@ -269,14 +280,39 @@ impl Vcpu {
+         match self.event_receiver.try_recv() {
+             // Running ---- Pause ----> Paused
+             Ok(VcpuEvent::Pause) => {
+-                // Nothing special to do.
++                #[cfg(target_arch = "x86_64")]
++                if std::env::var("FC_EPT_ADOPT").as_deref() == Ok("1") {
++                    match self.kvm_vcpu.fd.get_sregs() {
++                        Ok(sregs) if sregs.cr4 & (1 << 13) == 0 && sregs.efer & (1 << 12) == 0 => (),
++                        result => {
++                            self.response_sender.send(VcpuResponse::NotAllowed(format!(
++                                "worker pause found unsupported nested state: {result:?}")))
++                                .expect("vcpu channel unexpectedly closed");
++                            return VcpuRunState::Paused;
++                        }
++                    }
++                    // Drain before releasing ownership: the next guest may overwrite RAM
++                    // immediately after Paused is acknowledged (including the seed worker).
++                    self.kvm_vcpu.fd.set_kvm_immediate_exit(1);
++                    match self.kvm_vcpu.fd.run() {
++                        Err(err) if err.errno() == libc::EINTR => (),
++                        result => {
++                            self.response_sender.send(VcpuResponse::NotAllowed(format!(
++                                "worker pause could not drain userspace IO: {result:?}")))
++                                .expect("vcpu channel unexpectedly closed");
++                            return VcpuRunState::Paused;
++                        }
++                    }
++                }
++                // Finish the final kernel access before acknowledging Pause:
++                // the EPT owner may release immediately after the reply.
++                #[cfg(target_arch = "x86_64")]
++                self.kvm_vcpu.kvmclock_ctrl();
++
+                 self.response_sender
+                     .send(VcpuResponse::Paused)
+                     .expect("vcpu channel unexpectedly closed");
+ 
+-                #[cfg(target_arch = "x86_64")]
+-                self.kvm_vcpu.kvmclock_ctrl();
+-
+                 // Move to 'paused' state.
+                 state = VcpuRunState::Paused;
+             }
+@@ -293,6 +329,11 @@ impl Vcpu {
+                     )))
+                     .expect("vcpu channel unexpectedly closed");
+             }
++            #[cfg(target_arch = "x86_64")]
++            Ok(VcpuEvent::RestoreState(_) | VcpuEvent::PrepareWorker) => {
++                self.response_sender.send(VcpuResponse::NotAllowed(
++                    "restore unavailable while running".into())).expect("vcpu channel unexpectedly closed");
++            }
+             // DumpCpuConfig cannot be performed on a running Vcpu.
+             Ok(VcpuEvent::DumpCpuConfig) => {
+                 self.response_sender
+@@ -355,6 +396,40 @@ impl Vcpu {
+ 
+                 VcpuRunState::Paused
+             }
++            #[cfg(target_arch = "x86_64")]
++            Ok(VcpuEvent::PrepareWorker) => {
++                let result = self.invalidate_worker_translation();
++                self.response_sender.send(match result {
++                    Ok(()) => VcpuResponse::PreparedWorker,
++                    Err(err) => VcpuResponse::Error(err),
++                }).expect("vcpu channel unexpectedly closed");
++                VcpuRunState::Paused
++            }
++            #[cfg(target_arch = "x86_64")]
++            Ok(VcpuEvent::RestoreState(state)) => {
++                let result = (|| {
++                    // E2 workers drain userspace IO before acknowledging Pause.
++                    // Their incoming RAM is already installed here. Re-entering
++                    // KVM with the previous CPU state would use that RAM for any
++                    // remaining old instruction completion.
++                    if !crate::e2::enabled() || !crate::ept_adopt::retained() {
++                        self.kvm_vcpu.fd.set_kvm_immediate_exit(1);
++                        match self.kvm_vcpu.fd.run() {
++                            Err(err) if err.errno() == libc::EINTR => (),
++                            Err(err) => return Err(VcpuError::FaultyKvmExit(format!("worker drain: {err}"))),
++                            Ok(exit) => return Err(VcpuError::FaultyKvmExit(format!("worker drain: {exit:?}"))),
++                        }
++                    }
++                    self.kvm_vcpu.restore_state(&state).map_err(VcpuError::VcpuResponse)?;
++                    self.kvm_vcpu.retain_snapshot_msr_indices(&state);
++                    Ok(())
++                })();
++                self.response_sender.send(match result {
++                    Ok(()) => VcpuResponse::RestoredState,
++                    Err(err) => VcpuResponse::Error(err),
++                }).expect("vcpu channel unexpectedly closed");
++                VcpuRunState::Paused
++            }
+             Ok(VcpuEvent::DumpCpuConfig) => {
+                 self.kvm_vcpu
+                     .dump_cpu_config()
+@@ -380,6 +455,27 @@ impl Vcpu {
+         }
+     }
+ 
++    /// Retire the old CPU translation context without KVM_RUN or any shared-RAM access.
++    /// set_efer() resets KVM's MMU context. Final SREGS/MSRs restore EFER before entry;
++    /// the next kvm_mmu_load flushes the context even when the EPT allocation is retained.
++    #[cfg(target_arch = "x86_64")]
++    fn invalidate_worker_translation(&mut self) -> Result<(), VcpuError> {
++        let mut efer = self.kvm_vcpu.get_msr_chunk(std::iter::once(
++            crate::arch::x86_64::generated::msr_index::MSR_EFER), 1)
++            .map_err(VcpuError::VcpuResponse)?;
++        if efer.as_slice()[0].data & (1 << 10) == 0 || efer.as_slice()[0].data & (1 << 12) != 0 {
++            return Err(VcpuError::FaultyKvmExit(
++                "worker translation preparation requires long mode without SVM".into()));
++        }
++        efer.as_mut_slice()[0].data ^= 1 << 11;
++        let count = self.kvm_vcpu.fd.set_msrs(&efer)
++            .map_err(KvmVcpuError::VcpuSetMsrs).map_err(VcpuError::VcpuResponse)?;
++        if count != 1 {
++            return Err(VcpuError::VcpuResponse(KvmVcpuError::VcpuSetMsrsIncomplete));
++        }
++        Ok(())
++    }
++
+     // Transition to the exited state and finish on command.
+     // Note that this function isn't called when the guest asks for a CPU
+     // reset via the i8042 controller on x86.
+@@ -530,7 +626,7 @@ fn handle_kvm_exit(
+ }
+ 
+ /// List of events that the Vcpu can receive.
+-#[derive(Debug, Clone)]
++#[derive(Debug)]
+ pub enum VcpuEvent {
+     /// The vCPU thread will end when receiving this message.
+     Finish,
+@@ -540,6 +636,12 @@ pub enum VcpuEvent {
+     Resume,
+     /// Event to save the state of a paused Vcpu.
+     SaveState,
++    /// Apply semantic state to an already-used, paused vCPU (experimental x86 pool).
++    #[cfg(target_arch = "x86_64")]
++    RestoreState(Box<VcpuState>),
++    /// Retire a paused worker's old translation context before EPT state arrives.
++    #[cfg(target_arch = "x86_64")]
++    PrepareWorker,
+     /// Event to dump CPU configuration of a paused Vcpu.
+     DumpCpuConfig,
+ }
+@@ -558,6 +660,10 @@ pub enum VcpuResponse {
+     Resumed,
+     /// Vcpu state is saved.
+     SavedState(Box<VcpuState>),
++    /// Existing vCPU accepted its replacement state.
++    RestoredState,
++    /// The paused worker's old translation context has been invalidated.
++    PreparedWorker,
+     /// Vcpu is in the state where CPU config is dumped.
+     DumpedCpuConfig(Box<CpuConfiguration>),
+ }
+@@ -570,6 +676,8 @@ impl fmt::Debug for VcpuResponse {
+             Resumed => write!(f, "VcpuResponse::Resumed"),
+             Exited(code) => write!(f, "VcpuResponse::Exited({:?})", code),
+             SavedState(_) => write!(f, "VcpuResponse::SavedState"),
++            RestoredState => write!(f, "VcpuResponse::RestoredState"),
++            PreparedWorker => write!(f, "VcpuResponse::PreparedWorker"),
+             Error(err) => write!(f, "VcpuResponse::Error({:?})", err),
+             NotAllowed(reason) => write!(f, "VcpuResponse::NotAllowed({})", reason),
+             DumpedCpuConfig(_) => write!(f, "VcpuResponse::DumpedCpuConfig"),
+@@ -636,6 +744,24 @@ impl VcpuHandle {
+         Ok(())
+     }
+ 
++    /// Queue work for a vCPU known to be blocked in its Paused receive loop.
++    #[cfg(target_arch = "x86_64")]
++    pub(crate) fn restore_without_kick(&mut self, state: VcpuState) {
++        self.event_sender.send(VcpuEvent::RestoreState(Box::new(state)))
++            .expect("vcpu event channel closed");
++    }
++
++    /// One coarse preparation event, sent only after the paused response was acknowledged.
++    #[cfg(target_arch = "x86_64")]
++    pub(crate) fn prepare_worker_without_kick(&mut self) {
++        self.event_sender.send(VcpuEvent::PrepareWorker).expect("vcpu event channel closed");
++    }
++
++    /// Save command for an already acknowledged Paused thread: recv wakes on the channel.
++    pub(crate) fn save_without_kick(&mut self) {
++        self.event_sender.send(VcpuEvent::SaveState).expect("vcpu event channel closed");
++    }
++
+     /// Returns a reference to the [`Received`] from which the vcpu's responses can be read.
+     pub fn response_receiver(&self) -> &Receiver<VcpuResponse> {
+         &self.response_receiver
+@@ -841,11 +967,12 @@ pub(crate) mod tests {
+             use crate::VcpuResponse::*;
+             // Guard match with no wildcard to make sure we catch new enum variants.
+             match self {
+-                Paused | Resumed | Exited(_) => (),
++                Paused | Resumed | RestoredState | PreparedWorker | Exited(_) => (),
+                 Error(_) | NotAllowed(_) | SavedState(_) | DumpedCpuConfig(_) => (),
+             };
+             match (self, other) {
+-                (Paused, Paused) | (Resumed, Resumed) => true,
++                (Paused, Paused) | (Resumed, Resumed) | (RestoredState, RestoredState)
++                | (PreparedWorker, PreparedWorker) => true,
+                 (Exited(code), Exited(other_code)) => code == other_code,
+                 (NotAllowed(_), NotAllowed(_))
+                 | (SavedState(_), SavedState(_))
+diff --git a/src/vmm/src/vstate/vm.rs b/src/vmm/src/vstate/vm.rs
+index dfedd64..5f93ebb 100644
+--- a/src/vmm/src/vstate/vm.rs
++++ b/src/vmm/src/vstate/vm.rs
+@@ -329,10 +329,25 @@ impl KvmVm {
+     pub fn save_vcpu_states(
+         &self,
+     ) -> Result<Vec<crate::vstate::vcpu::VcpuState>, crate::persist::MicrovmStateError> {
++        self.save_vcpu_states_impl(false)
++    }
++
++    pub(crate) fn save_vcpu_states_without_kick(
++        &self,
++    ) -> Result<Vec<crate::vstate::vcpu::VcpuState>, crate::persist::MicrovmStateError> {
++        self.save_vcpu_states_impl(true)
++    }
++
++    fn save_vcpu_states_impl(&self, paused: bool)
++        -> Result<Vec<crate::vstate::vcpu::VcpuState>, crate::persist::MicrovmStateError> {
+         use crate::persist::MicrovmStateError;
+ 
+         let mut handles = self.vcpus_handles();
+         for handle in handles.iter_mut() {
++            if paused {
++                handle.save_without_kick();
++                continue;
++            }
+             handle
+                 .send_event(crate::VcpuEvent::SaveState)
+                 .map_err(MicrovmStateError::SignalVcpu)?;
+diff --git a/src/vmm/src/worker.rs b/src/vmm/src/worker.rs
+new file mode 100644
+index 0000000..d1291e3
+--- /dev/null
++++ b/src/vmm/src/worker.rs
+@@ -0,0 +1,189 @@
++// Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
++// SPDX-License-Identifier: Apache-2.0
++
++//! Opt-in, deliberately narrow semantic restore into an already-used KVM worker.
++//! RAM stays at the same DAX offset; this does not import kernel pointers or VMCS bytes.
++
++use crate::device_manager::VirtioDevicesState;
++use crate::devices::legacy::EventFdTrigger;
++use crate::persist::MicrovmState;
++use crate::vmm_config::instance_info::VmState;
++use crate::vmm_config::machine_config::HugePageConfig;
++use crate::{VcpuResponse, Vmm};
++
++/// A single outstanding local preparation. Eventfd clones retain kernel identity across UART
++/// replacement. No snapshot bytes, guest RAM, or remote pointers are stored here.
++#[derive(Debug)]
++pub(crate) struct Prepared {
++    pub(crate) irqfds: [(EventFdTrigger, u32); 4],
++}
++
++fn ensure(ok: bool, reason: &str) -> Result<(), String> {
++    ok.then_some(()).ok_or_else(|| reason.to_owned())
++}
++
++impl Vmm {
++    pub(crate) fn worker_irqfds(&self) -> Result<[(EventFdTrigger, u32); 4], String> {
++        let legacy = self
++            .device_manager
++            .legacy_devices
++            .as_ref()
++            .ok_or("worker needs legacy UART")?;
++        Ok([
++            (
++                legacy
++                    .stdio_serial
++                    .lock()
++                    .unwrap()
++                    .serial
++                    .interrupt_evt()
++                    .try_clone()
++                    .map_err(|e| e.to_string())?,
++                4,
++            ),
++            (
++                EventFdTrigger::new(
++                    legacy
++                        .i8042
++                        .lock()
++                        .unwrap()
++                        .kbd_interrupt_evt
++                        .try_clone()
++                        .map_err(|e| e.to_string())?,
++                ),
++                1,
++            ),
++            (
++                self.device_manager
++                    .acpi_devices
++                    .vmgenid()
++                    .interrupt_evt
++                    .try_clone()
++                    .map_err(|e| e.to_string())?,
++                self.device_manager.acpi_devices.vmgenid().gsi,
++            ),
++            (
++                self.device_manager
++                    .acpi_devices
++                    .vmclock()
++                    .interrupt_evt
++                    .try_clone()
++                    .map_err(|e| e.to_string())?,
++                self.device_manager.acpi_devices.vmclock().gsi,
++            ),
++        ])
++    }
++
++    /// Coarse preparation can overlap source execution/save. It only retires local worker state:
++    /// no KVM_RUN, snapshot decode, guest-memory writes, or incoming CPU state are involved.
++    pub(crate) fn prepare_worker(&mut self) -> Result<(), String> {
++        ensure(
++            crate::ept_adopt::enabled(),
++            "worker not enabled",
++        )?;
++        ensure(
++            self.instance_info.state == VmState::Paused && !self.worker_restore_failed,
++            "worker preparation requires a healthy paused worker",
++        )?;
++        // A duplicate never toggles EFER back or queues another vCPU event.
++        if self.worker_prepared.is_some() {
++            return Ok(());
++        }
++        ensure(
++            crate::ept_adopt::enabled()
++                && (1..=8).contains(&self.machine_config.vcpu_count)
++                && self.machine_config.track_dirty_pages
++                && self.machine_config.huge_pages == HugePageConfig::None,
++            "worker preparation requires the dirty-logged local worker without nested guests",
++        )?;
++        let vm = self.vm.as_kvm().ok_or("worker requires KVM")?;
++        let irqfds = self.worker_irqfds()?;
++        self.worker_restore_failed = true;
++        vm.quiesce_worker_pit().map_err(|e| e.to_string())?;
++        {
++            for (event, gsi) in &irqfds {
++                vm.fd()
++                    .unregister_irqfd(event, *gsi)
++                    .map_err(|e| e.to_string())?;
++            }
++        }
++        for (event, _) in &irqfds {
++            while event.read().is_ok() {}
++        }
++        {
++            let mut handles = vm.vcpus_handles();
++            for handle in handles.iter_mut() {
++                handle.prepare_worker_without_kick();
++                match handle.response_receiver().recv_timeout(crate::RECV_TIMEOUT_SEC) {
++                    Ok(VcpuResponse::PreparedWorker) => (),
++                    response => return Err(format!("worker vCPU preparation failed: {response:?}")),
++                }
++            }
++        }
++        self.worker_prepared = Some(Prepared { irqfds });
++        self.worker_restore_failed = false;
++        Ok(())
++    }
++
++    pub(crate) fn restore_worker_state(&mut self,
++        mut state: MicrovmState) -> Result<(), String> {
++        ensure(self.instance_info.state == VmState::Paused && !self.worker_restore_failed,
++            "worker restore requires a healthy paused worker")?;
++        if crate::e2::enabled() {
++            crate::ept_adopt::sparse::owner().map_err(|e| e.to_string())?;
++        } else {
++            ensure(crate::cxl_ram::active(), "EPT worker has no imported RAM")?;
++            crate::cxl_ram::check_execution_owner().map_err(|e| e.to_string())?;
++        }
++        let prepared=self.worker_prepared.take().ok_or("EPT receiver is not prepared")?;
++        let irqfds=prepared.irqfds;
++        let legacy = self.device_manager.legacy_devices.as_ref().unwrap();
++        // Any subsequent failure leaves the worker paused and permanently blocks Resume.
++        self.worker_restore_failed = true;
++        let vm = self.vm.as_kvm().unwrap();
++
++        {
++            let mut handles = vm.vcpus_handles();
++            ensure(handles.len() == state.vcpu_states.len(), "invalid worker vCPU count")?;
++            for (handle, incoming) in handles.iter_mut().zip(state.vcpu_states.drain(..)) {
++                handle.restore_without_kick(incoming);
++                match handle.response_receiver().recv_timeout(crate::RECV_TIMEOUT_SEC) {
++                    Ok(VcpuResponse::RestoredState) => (),
++                    response => return Err(format!("worker vCPU restore failed: {response:?}")),
++                }
++            }
++        }
++        vm.restore_state(&state.vm_state, false)
++            .map_err(|e| e.to_string())?;
++        self.device_manager
++            .acpi_devices
++            .replay_gsi_allocations(vm)
++            .map_err(|e| e.to_string())?;
++        {
++            for (event, gsi) in &irqfds {
++                vm.fd()
++                    .register_irqfd(event, *gsi)
++                    .map_err(|e| e.to_string())?;
++            }
++        }
++        legacy
++            .stdio_serial
++            .lock()
++            .unwrap()
++            .restore_worker(&state.device_states.serial_state.as_ref().ok_or("missing worker UART state")?.into())
++            .map_err(|e| e.to_string())?;
++        legacy.i8042.lock().unwrap().reset_worker();
++
++            // CPU-neutral device queue/clock restore, used by EPT workers.
++            self.device_manager.acpi_devices.restore_worker(
++                &state.device_states.acpi_state, vm.guest_memory()).map_err(|e| e.to_string())?;
++            let (crate::device_manager::VirtioDevices::Mmio(mmio),
++                VirtioDevicesState::Mmio(saved)) = (&mut self.device_manager.virtio_devices,
++                    &state.device_states.virtio_state) else { return Err("worker needs MMIO device state".into()); };
++            mmio.restore_worker(vm.guest_memory(), saved)?;
++
++        self.boot_source_config = state.vm_info.boot_source;
++        self.worker_restore_failed = false;
++        Ok(())
++    }
++}

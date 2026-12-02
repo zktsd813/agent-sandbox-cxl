@@ -1,0 +1,391 @@
+diff --git a/src/firecracker/src/main.rs b/src/firecracker/src/main.rs
+index 8baa66a..b192661 100644
+--- a/src/firecracker/src/main.rs
++++ b/src/firecracker/src/main.rs
+@@ -331,6 +331,8 @@ fn main_exec() -> Result<(), MainError> {
+         })
+         .map_err(MainError::LoggerInitialization)?;
+     info_unrestricted!("Running Firecracker v{FIRECRACKER_VERSION}");
++    // Open the dedicated SVA WQ in the owning mm, before sandbox/thread startup.
++    vmm::dsa::init();
+ 
+     #[cfg(feature = "fuzzing")]
+     warn_unrestricted!(
+diff --git a/src/vmm/src/dsa.rs b/src/vmm/src/dsa.rs
+new file mode 100644
+index 0000000..fd10dab
+--- /dev/null
++++ b/src/vmm/src/dsa.rs
+@@ -0,0 +1,372 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Dedicated SVA DSA batches: legacy promotion plus configured demotion/flush/wait additions.
++use std::fs::{File, OpenOptions};
++use std::io;
++use std::os::fd::AsRawFd;
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant};
++const CHUNK:usize=2<<20;
++const SUCCESS:u8=1;
++const COMPLETION:u32=0x0c; // CRAV | RCR; CC=0
++const BOF:u32=2;
++
++#[repr(C,align(64))]
++#[derive(Clone)]
++struct Descriptor([u8;64]);
++#[repr(C,align(64))]
++struct Completion(std::cell::UnsafeCell<[u8;64]>);
++impl Completion {
++    fn reset(&self) {unsafe {self.0.get().write([0;64]);}}
++    fn completed(&self)->u32 {
++        unsafe {self.0.get().cast::<u8>().add(4).cast::<u32>().read_volatile()}
++    }
++    fn status(&self)->u8 {
++        // Device writes are external to Rust; status is written last by hardware.
++        let status=unsafe {self.0.get().cast::<u8>().read_volatile()} & 0x7f;
++        if status!=0 {std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);}
++        status
++    }
++}
++fn descriptor(op:u8,done:&Completion,source:u64,target:u64,count:u32)->Descriptor {
++    let mut d=Descriptor([0;64]);
++    let flags=COMPLETION|if op==3 {BOF} else {0};
++    d.0[4..8].copy_from_slice(&(flags|((op as u32)<<24)).to_le_bytes());
++    d.0[8..16].copy_from_slice(&(done as *const _ as u64).to_le_bytes());
++    d.0[16..24].copy_from_slice(&source.to_le_bytes());
++    d.0[24..32].copy_from_slice(&target.to_le_bytes());
++    d.0[32..36].copy_from_slice(&count.to_le_bytes());d
++}
++// Stable allocations also avoid recycling descriptor/completion VAs between batches.
++struct Scratch {done:Completion,completions:Vec<Completion>,leaves:Vec<Descriptor>}
++impl Scratch {
++    fn new(n:usize)->Box<Self> {Box::new(Self{done:Completion(std::cell::UnsafeCell::new([0;64])),
++        completions:(0..n).map(|_|Completion(std::cell::UnsafeCell::new([0;64]))).collect(),
++        leaves:vec![Descriptor([0;64]);n]})}
++}
++struct Queue {file:Option<File>,portal:usize,max_batch:usize,scratch:Box<Scratch>}
++impl Drop for Queue {
++    fn drop(&mut self) {
++        // VMA holds a file reference: unmap AND close before backing buffers die.
++        // idxd_file_dev_release disables/drains the dedicated PASID WQ before
++        // iommu_sva_unbind_device. Also used on timeout/batch errors before CPU.
++        if self.portal!=0 {unsafe {libc::munmap(self.portal as *mut _,4096);}}
++        drop(self.file.take());
++    }
++}
++fn invalid(s:impl ToString)->io::Error {io::Error::other(s.to_string())}
++fn attr(base:&str,name:&str)->io::Result<String> {Ok(std::fs::read_to_string(format!("{base}/{name}"))?.trim().into())}
++fn require(base:&str,name:&str,value:&str)->io::Result<()> {
++    if attr(base,name)?!=value {return Err(invalid(format!("DSA {base}/{name} requires {value}")))} Ok(())
++}
++impl Queue {
++    fn open(path:&str)->io::Result<Self> {
++        let name=path.strip_prefix("/dev/dsa/").ok_or_else(||invalid("FC_DSA_WQ path"))?;
++        let suffix=name.strip_prefix("wq0.").ok_or_else(||invalid("DSA0 WQ required"))?;
++        if suffix.is_empty() || !suffix.bytes().all(|c|c.is_ascii_digit()) {return Err(invalid("DSA WQ number"))}
++        if std::arch::x86_64::__cpuid_count(7,0).ecx&(1<<28)==0 {return Err(invalid("MOVDIR64B unavailable"))}
++        let dev="/sys/bus/dsa/devices/dsa0";
++        require(dev,"numa_node","0")?;require(dev,"state","enabled")?;require(dev,"pasid_enabled","1")?;
++        let base=format!("/sys/bus/dsa/devices/{name}");
++        for (field,value) in [("mode","dedicated"),("type","user"),("state","enabled"),("block_on_fault","1")] {require(&base,field,value)?;}
++        let max_batch=attr(&base,"max_batch_size")?.parse::<usize>().map_err(invalid)?.min(1024);
++        let max_transfer=attr(&base,"max_transfer_size")?.parse::<usize>().map_err(invalid)?;
++        if max_batch<2 || max_transfer<CHUNK {return Err(invalid("DSA WQ transfer/batch limit"))}
++        let file=OpenOptions::new().read(true).write(true).open(path)?;
++        let portal=unsafe {libc::mmap(std::ptr::null_mut(),4096,libc::PROT_WRITE,libc::MAP_SHARED,file.as_raw_fd(),0)};
++        if portal==libc::MAP_FAILED {return Err(io::Error::last_os_error())}
++        Ok(Self{file:Some(file),portal:portal as usize,max_batch,scratch:Scratch::new(max_batch)})
++    }
++    fn submit(&self,top:&Descriptor) {
++        unsafe {
++            std::arch::x86_64::_mm_sfence();
++            std::arch::asm!("movdir64b {portal}, [{desc}]",portal=in(reg) self.portal,desc=in(reg) top.0.as_ptr(),options(nostack));
++        }
++    }
++}
++struct Engine {requested:bool,queue:Option<Queue>}
++static ENGINE:OnceLock<Mutex<Engine>>=OnceLock::new();
++fn state()->&'static Mutex<Engine> {
++    if saving_requested() {return saving_state()}
++    ENGINE.get_or_init(|| {
++        let requested=std::env::var("FC_COPY_ENGINE").as_deref()==Ok("dsa");
++        let queue=if requested {
++            let result=std::env::var("FC_DSA_WQ").map_err(invalid).and_then(|path|Queue::open(&path));
++            match result {Ok(q)=>Some(q),Err(e)=>{crate::logger::warn_unrestricted!("DSA unavailable; promotion CPU fallback: {e}");None}}
++        } else {None};
++        Mutex::new(Engine{requested,queue})
++    })
++}
++/// Called by Firecracker before sandbox/thread startup. CPU default opens nothing.
++pub fn init() {let _=state();init_saving();}
++pub(crate) fn engine()->&'static str {
++    if saving_requested() {return if std::env::var("FC_COPY_ENGINE").as_deref()==Ok("dsa") {"dsa"} else {"cpu"}}
++    if state().lock().unwrap().requested {"dsa"} else {"cpu"}
++}
++pub(crate) struct CopyRange {pub source:*const u8,pub target:*mut u8,pub populated:bool}
++#[derive(Default)]
++pub(crate) struct CopyStats {pub copy_ns:u64,pub dsa_fallbacks:u64}
++// Intel DSA 8.2.4: fully completed memmove reports ZERO bytes_completed.
++// Partial/page-fault statuses are always rejected, including BOF failures; never
++// interpret bytes_completed==CHUNK as success or resume an incomplete DMA here.
++fn needs_fallback(parent:u8,leaf:u8,bytes:u32)->bool {parent!=SUCCESS || leaf!=SUCCESS || bytes!=0}
++fn batch_ok(done:&Completion,leaves:&[Completion],descriptors:&[Descriptor],n:usize)->bool {
++    done.status()==SUCCESS && done.completed()==n as u32
++        && leaves[..n].iter().zip(&descriptors[..n]).all(|(c,d)| {
++            let status=c.status();
++            // NOOP has no bytes_completed contract; its unused fields may hold
++            // any value. Only MEMMOVE's successful byte count must be zero.
++            status==SUCCESS && (d.0[7]!=3 || !needs_fallback(SUCCESS,status,c.completed()))
++        })
++}
++unsafe fn cpu(range:&CopyRange) {unsafe {std::ptr::copy_nonoverlapping(range.source,range.target,CHUNK);}}
++/// Caller owns populated, disjoint source/destination ranges through completion.
++/// No DMA can outlive this function, including error and timeout fallback.
++pub(crate) unsafe fn copy(ranges:&[CopyRange])->CopyStats {
++    if configured_wait().is_some() {return unsafe {copy_saving(ranges)}}
++    if ranges.is_empty() {return CopyStats::default()}
++    unsafe {copy_with_engine(&mut state().lock().unwrap(),ranges)}
++}
++unsafe fn copy_with_engine(engine:&mut Engine,ranges:&[CopyRange])->CopyStats {
++    let start=Instant::now();let mut fallbacks=0;
++    let mut at=0;
++    while at<ranges.len() {
++        let Some(queue)=engine.queue.as_mut() else {
++            for range in &ranges[at..] {unsafe {cpu(range);}}
++            if engine.requested {fallbacks+=(ranges.len()-at) as u64;}
++            break
++        };
++        let count=(ranges.len()-at).min(queue.max_batch);let n=count.max(2);
++        let scratch=&mut queue.scratch;
++        scratch.done.reset();
++        for i in 0..n {
++            scratch.completions[i].reset();
++            scratch.leaves[i]=if i<count && ranges[at+i].populated {
++                let r=&ranges[at+i];descriptor(3,&scratch.completions[i],r.source as u64,r.target as u64,CHUNK as u32)
++            } else {descriptor(0,&scratch.completions[i],0,0,0)};
++        }
++        let top=descriptor(1,&scratch.done,scratch.leaves.as_ptr() as u64,0,n as u32);
++        queue.submit(&top);
++        let deadline=Instant::now()+Duration::from_secs(30);
++        let scratch=&queue.scratch;
++        while scratch.done.status()==0 && Instant::now()<deadline {std::hint::spin_loop();}
++        let parent=scratch.done.status();
++        let bad=!batch_ok(&scratch.done,&scratch.completions,&scratch.leaves,n);
++        // Close and drain the queue before falling back or releasing DMA buffers.
++        if bad {
++            crate::logger::warn_unrestricted!("DSA batch failed status={parent}; draining WQ before CPU fallback");
++            drop(engine.queue.take());
++        }
++        for i in 0..count {
++            if bad || !ranges[at+i].populated {
++                unsafe {cpu(&ranges[at+i]);} fallbacks+=1;
++            }
++        }
++        at+=count;
++    }
++    CopyStats{copy_ns:start.elapsed().as_nanos() as u64,dsa_fallbacks:fallbacks}
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn descriptor_abi_and_error_policy() {
++        assert_eq!(std::mem::size_of::<Descriptor>(),64);assert_eq!(std::mem::align_of::<Descriptor>(),64);
++        assert_eq!(std::mem::size_of::<Completion>(),64);
++        let done=Completion(std::cell::UnsafeCell::new([0;64]));let d=descriptor(3,&done,0x1234,0x5678,CHUNK as u32);
++        assert_eq!(u32::from_le_bytes(d.0[4..8].try_into().unwrap()),0x0300000e);
++        assert_eq!(u64::from_le_bytes(d.0[8..16].try_into().unwrap()),&done as *const _ as u64);
++        assert_eq!(u64::from_le_bytes(d.0[16..24].try_into().unwrap()),0x1234);
++        assert_eq!(u64::from_le_bytes(d.0[24..32].try_into().unwrap()),0x5678);
++        assert_eq!(u32::from_le_bytes(d.0[32..36].try_into().unwrap()),CHUNK as u32);
++        let batch=descriptor(1,&done,0x1000,0,2);
++        assert_eq!(u32::from_le_bytes(batch.0[4..8].try_into().unwrap()),0x0100000c);
++        assert!(!needs_fallback(1,1,0));
++        assert!(needs_fallback(1,1,CHUNK as u32));
++        for (parent,leaf) in [(0,0),(3,1),(1,3),(1,0),(6,0)] {assert!(needs_fallback(parent,leaf,0));}
++    }
++    #[test]
++    fn actual_batch_validation_checks_every_leaf_and_success_zero_byte_contract() {
++        let mut scratch=Scratch::new(3);
++        let set=|c:&Completion,status:u8,bytes:u32|unsafe {
++            let raw=c.0.get().cast::<u8>();raw.write(status);raw.add(4).cast::<u32>().write(bytes);
++        };
++        set(&scratch.done,1,3);
++        for (i,c) in scratch.completions.iter().enumerate() {
++            set(c,1,0);scratch.leaves[i]=descriptor(3,c,0,0,CHUNK as u32);
++        }
++        assert!(batch_ok(&scratch.done,&scratch.completions,&scratch.leaves,3));
++        for status in [0,3,4,6,0x1f,0x83] {
++            set(&scratch.completions[2],status,4096);
++            assert!(!batch_ok(&scratch.done,&scratch.completions,&scratch.leaves,3));
++            assert_eq!(scratch.completions[2].completed(),4096);
++        }
++        set(&scratch.completions[2],1,CHUNK as u32);
++        assert!(!batch_ok(&scratch.done,&scratch.completions,&scratch.leaves,3));
++        set(&scratch.completions[2],1,0);set(&scratch.done,1,2);
++        assert!(!batch_ok(&scratch.done,&scratch.completions,&scratch.leaves,3));
++        set(&scratch.done,1,3);
++        scratch.leaves[2]=descriptor(0,&scratch.completions[2],0,0,0);
++        set(&scratch.completions[2],1,0xdeadbeef);
++        assert!(batch_ok(&scratch.done,&scratch.completions,&scratch.leaves,3));
++        set(&scratch.completions[2],3,0);
++        assert!(!batch_ok(&scratch.done,&scratch.completions,&scratch.leaves,3));
++        scratch.done.reset();assert_eq!(scratch.done.status(),0);assert_eq!(scratch.done.completed(),0);
++    }
++    #[test]
++    fn actual_cpu_copy_and_no_queue_fallback() {
++        let source=vec![0x5au8;CHUNK];let mut target=vec![0u8;CHUNK];
++        let range=CopyRange{source:source.as_ptr(),target:target.as_mut_ptr(),populated:true};
++        unsafe {cpu(&range);};assert_eq!(source,target);
++        // Exercise the real copy entrypoint, without env mutation or DSA access.
++        assert!(!state().lock().unwrap().requested);
++        target.fill(0);let stats=unsafe {copy(&[range])};
++        assert_eq!(source,target);assert_eq!(stats.dsa_fallbacks,0);assert!(stats.copy_ns>0);
++        target.fill(0);
++        let mut unavailable=Engine{requested:true,queue:None};
++        let stats=unsafe {copy_with_engine(&mut unavailable,&[CopyRange{source:source.as_ptr(),target:target.as_mut_ptr(),populated:true}])};
++        assert_eq!(source,target);assert_eq!(stats.dsa_fallbacks,1);
++    }
++}
++
++// 38: independent additions; existing diagnostic/spin path remains available above.
++fn configured_wait()->Option<bool> {
++    match std::env::var("FC_DSA_WAIT").as_deref() {
++        Ok("spin")=>Some(false),Ok("sleep")|Err(_)=>Some(true),
++        _=>panic!("FC_DSA_WAIT must be spin or sleep"),
++    }
++}
++fn sleep_ns(ns:u64) {
++    let mut req=libc::timespec{tv_sec:(ns/1_000_000_000) as _,tv_nsec:(ns%1_000_000_000) as _};
++    loop {let mut rem=req;if unsafe {libc::nanosleep(&req,&mut rem)}==0 {break}
++        if io::Error::last_os_error().raw_os_error()!=Some(libc::EINTR) {break} req=rem;}
++}
++fn wait_saving(mut ready:impl FnMut()->bool,deadline:Instant,bytes:usize,phase:&str) {
++    let t=Instant::now();let cpu=crate::cpu_time::Timer::new();
++    // bud05 measured 1 GiB: promotion 105ms, demotion/flush 271ms.
++    let expected=bytes as u64*if phase=="promotion" {105_000_000} else {271_000_000}/(1<<30);
++    let sleeping=configured_wait().unwrap_or(true);
++    if sleeping && !ready() {
++        let budget=deadline.saturating_duration_since(Instant::now()).as_nanos() as u64;
++        sleep_ns((expected*4/5).min(budget));
++    }
++    while !ready() && Instant::now()<deadline {
++        if sleeping {sleep_ns(50_000)} else {std::hint::spin_loop();}
++    }
++    let wall=t.elapsed().as_nanos() as u64;
++    crate::logger::info_unrestricted!("DSA_WAIT_JSON {}",serde_json::json!({"phase":phase,"mode":if sleeping {"sleep"} else {"spin"},
++        "bytes":bytes,"expected_ns":expected,"wait_ns":wall,"over_expected_ns":wall.saturating_sub(expected),"cpu_ns":cpu.elapsed()}));
++}
++struct Transfer {source:*const u8,target:*mut u8,bytes:usize,op:u8,populated:bool}
++fn saving_descriptor(r:&Transfer,done:&Completion)->Descriptor {
++    let mut d=if r.op==0x20 {descriptor(r.op,done,0,r.source as u64,r.bytes as u32)} else {descriptor(r.op,done,r.source as u64,r.target as u64,r.bytes as u32)};
++    if r.op==0x20 {d.0[4]|=BOF as u8;} // CACHE_FLUSH: writeback AND invalidate.
++    d
++}
++unsafe fn transfer_cpu(r:&Transfer,phase:&str) {
++    if r.op==3 {unsafe {if phase=="promotion" {std::ptr::copy_nonoverlapping(r.source,r.target,r.bytes);} else {crate::noncoherent::copy_non_temporal(r.source,r.target,r.bytes);}}}
++    else {
++        for offset in (0..r.bytes).step_by(64) {unsafe {std::arch::asm!("clflushopt [{p}]",p=in(reg)r.source.add(offset),options(nostack,preserves_flags));}}
++        unsafe {std::arch::x86_64::_mm_mfence();}
++    }
++}
++static SAVING:OnceLock<Mutex<Engine>>=OnceLock::new();
++fn saving_requested()->bool {["FC_DEMOTE_ENGINE","FC_FLUSH_ENGINE"].iter().any(|k|std::env::var(k).as_deref()==Ok("dsa"))}
++fn saving_state()->&'static Mutex<Engine> {
++    SAVING.get_or_init(|| {
++        let requested=saving_requested() || std::env::var("FC_COPY_ENGINE").as_deref()==Ok("dsa");
++        let queue=if requested {std::env::var("FC_DSA_WQ").map_err(invalid).and_then(|p|Queue::open(&p)).map_err(|e| {
++            crate::logger::warn_unrestricted!("DSA demotion/flush unavailable; single-thread CPU fallback: {e}");e
++        }).ok()} else {None};
++        Mutex::new(Engine{requested,queue})
++    })
++}
++fn init_saving() {if saving_requested() {let _=saving_state();} let _=configured_wait();}
++unsafe fn copy_saving(ranges:&[CopyRange])->CopyStats {
++    let ranges=ranges.iter().map(|r|Transfer{source:r.source,target:r.target,bytes:CHUNK,op:3,populated:r.populated}).collect::<Vec<_>>();
++    if engine()=="dsa" {unsafe {transfer_saving(&mut state().lock().unwrap(),&ranges,"promotion")}}
++    else {unsafe {transfer_saving(&mut Engine{requested:false,queue:None},&ranges,"promotion")}}
++}
++/// Caller proves target contains no dirty local cache lines, owns disjoint ranges,
++/// and keeps every mapping alive through completion/drain and CPU fallback.
++pub(crate) unsafe fn demote_saving(ranges:&[CopyRange])->CopyStats {
++    let ranges=ranges.iter().map(|r|Transfer{source:r.source,target:r.target,bytes:CHUNK,op:3,populated:true}).collect::<Vec<_>>();
++    unsafe {transfer_saving(&mut saving_state().lock().unwrap(),&ranges,"demotion")}
++}
++/// Same cache semantics as CLFLUSHOPT+MFENCE; no writeback-only capability assumed.
++pub(crate) unsafe fn flush_saving(ranges:&[(usize,usize)],phase:&str)->CopyStats {
++    let ranges=ranges.iter().flat_map(|&(base,bytes)|(0..bytes).step_by(CHUNK).map(move |off|Transfer{
++        source:(base+off) as *const u8,target:std::ptr::null_mut(),bytes:(bytes-off).min(CHUNK),op:0x20,populated:true})).collect::<Vec<_>>();
++    unsafe {transfer_saving(&mut saving_state().lock().unwrap(),&ranges,phase)}
++}
++unsafe fn transfer_saving(engine:&mut Engine,ranges:&[Transfer],phase:&str)->CopyStats {
++    let cpu=crate::cpu_time::Timer::new();
++    let start=Instant::now();let mut fallbacks=0;
++    let mut at=0;
++    while at<ranges.len() {
++        let Some(queue)=engine.queue.as_mut() else {
++            for range in &ranges[at..] {unsafe {transfer_cpu(range,phase);}}
++            if engine.requested {fallbacks+=(ranges.len()-at) as u64;}
++            break
++        };
++        let count=(ranges.len()-at).min(queue.max_batch);let n=count.max(2);
++        let scratch=&mut queue.scratch;
++        scratch.done.reset();
++        for i in 0..n {
++            scratch.completions[i].reset();
++            scratch.leaves[i]=if i<count && ranges[at+i].populated {
++                let r=&ranges[at+i];saving_descriptor(r,&scratch.completions[i])
++            } else {descriptor(0,&scratch.completions[i],0,0,0)};
++        }
++        let top=descriptor(1,&scratch.done,scratch.leaves.as_ptr() as u64,0,n as u32);
++        queue.submit(&top);
++        let deadline=Instant::now()+Duration::from_secs(30);
++        let scratch=&queue.scratch;
++        let bytes=ranges[at..at+count].iter().map(|r|r.bytes).sum::<usize>();
++        wait_saving(||scratch.done.status()!=0,deadline,bytes,phase);
++        let parent=scratch.done.status();
++        let bad=!batch_ok_saving(&scratch.done,&scratch.completions,&scratch.leaves,n);
++        // Close and drain the queue before falling back or releasing DMA buffers.
++        if bad {
++            crate::logger::warn_unrestricted!("DSA batch failed status={parent}; draining WQ before CPU fallback");
++            drop(engine.queue.take());
++        }
++        for i in 0..count {
++            if bad || !ranges[at+i].populated {
++                unsafe {transfer_cpu(&ranges[at+i],phase);} fallbacks+=1;
++            }
++        }
++        at+=count;
++    }
++    let copy_ns=start.elapsed().as_nanos() as u64;
++    crate::logger::info_unrestricted!("DSA_OPERATION_JSON {}",serde_json::json!({"phase":phase,"cpu_ns":cpu.elapsed(),"total_ns":copy_ns,"dsa_fallbacks":fallbacks}));
++    CopyStats{copy_ns,dsa_fallbacks:fallbacks}
++}
++
++#[cfg(test)] mod saving_tests {
++    use super::*;
++    #[test] fn actual_sleep_wait_and_transfer_fallback_without_device() {
++        let mut engine=Engine{requested:true,queue:None};
++        let source=vec![0x73;CHUNK];let mut target=vec![0;CHUNK];
++        let range=Transfer{source:source.as_ptr(),target:target.as_mut_ptr(),bytes:CHUNK,op:3,populated:true};
++        let d=saving_descriptor(&range,&Completion(std::cell::UnsafeCell::new([0;64])));
++        assert_eq!(d.0[4],14);assert_eq!(d.0[7],3); // BOF, CC=0
++        let stats=unsafe {transfer_saving(&mut engine,&[range],"demotion")};
++        assert_eq!(target,source);assert_eq!(stats.dsa_fallbacks,1);
++        let range=Transfer{source:target.as_ptr(),target:std::ptr::null_mut(),bytes:CHUNK,op:0x20,populated:true};
++        let d=saving_descriptor(&range,&Completion(std::cell::UnsafeCell::new([0;64])));
++        assert_eq!(d.0[4],14);assert_eq!(d.0[7],0x20);
++        assert_eq!(u64::from_le_bytes(d.0[16..24].try_into().unwrap()),0);
++        assert_eq!(u64::from_le_bytes(d.0[24..32].try_into().unwrap()),target.as_ptr() as u64);
++        assert_eq!(unsafe {transfer_saving(&mut engine,&[range],"preinvalidate")}.dsa_fallbacks,1);
++        let at=Instant::now();let cpu=crate::cpu_time::Timer::new();
++        wait_saving(||at.elapsed()>=Duration::from_millis(10),at+Duration::from_secs(1),1<<26,"demotion");
++        assert!(cpu.elapsed()<at.elapsed().as_nanos() as u64/2);
++        let at=Instant::now();wait_saving(||false,at+Duration::from_millis(2),0,"promotion");
++        assert!(at.elapsed()<Duration::from_millis(100));
++    }
++}
++
++fn batch_ok_saving(done:&Completion,leaves:&[Completion],descriptors:&[Descriptor],n:usize)->bool {
++    batch_ok(done,leaves,descriptors,n) && leaves[..n].iter().zip(&descriptors[..n]).all(|(c,d)|d.0[7]!=0x20 || c.completed()==0)
++}

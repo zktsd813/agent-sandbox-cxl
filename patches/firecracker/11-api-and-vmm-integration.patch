@@ -1,0 +1,917 @@
+diff --git a/src/firecracker/src/api_server/request/actions.rs b/src/firecracker/src/api_server/request/actions.rs
+index a3b3f3f..aaf8f45 100644
+--- a/src/firecracker/src/api_server/request/actions.rs
++++ b/src/firecracker/src/api_server/request/actions.rs
+@@ -16,6 +16,20 @@ use super::StatusCode;
+ #[derive(Debug, Deserialize, Serialize)]
+ enum ActionType {
+     FlushMetrics,
++    MemoryTier,
++    E2TemplateSave,
++    E2SnapshotSave,
++    E2DiskSave,
++    E2CloneStart,
++    E2PrepareShell,
++    VcpuDiagnostics,
++    EptAdoptInit,
++    EptAdoptExport,
++    EptAdoptImport,
++    EptAdoptClean,
++    EptAdoptRetire,
++    EptAdoptPreinvalidate,
++
+     InstanceStart,
+     SendCtrlAltDel,
+ }
+@@ -35,6 +49,20 @@ pub(crate) fn parse_put_actions(body: &Body) -> Result<ParsedRequest, RequestErr
+     })?;
+ 
+     match action_body.action_type {
++        ActionType::VcpuDiagnostics => Ok(ParsedRequest::new_sync(VmmAction::VcpuDiagnostics)),
++        ActionType::E2PrepareShell => Ok(ParsedRequest::new_sync(VmmAction::E2PrepareShell)),
++        ActionType::E2CloneStart => Ok(ParsedRequest::new_sync(VmmAction::E2CloneStart)),
++        ActionType::E2TemplateSave => Ok(ParsedRequest::new_sync(VmmAction::E2TemplateSave)),
++        ActionType::E2SnapshotSave => Ok(ParsedRequest::new_sync(VmmAction::E2SnapshotSave)),
++        ActionType::E2DiskSave => Ok(ParsedRequest::new_sync(VmmAction::E2DiskSave)),
++        ActionType::MemoryTier => Ok(ParsedRequest::new_sync(VmmAction::MemoryTier)),
++        ActionType::EptAdoptInit => Ok(ParsedRequest::new_sync(VmmAction::EptAdoptInit)),
++        ActionType::EptAdoptExport => Ok(ParsedRequest::new_sync(VmmAction::EptAdoptExport)),
++        ActionType::EptAdoptImport => Ok(ParsedRequest::new_sync(VmmAction::EptAdoptImport)),
++        ActionType::EptAdoptRetire => Ok(ParsedRequest::new_sync(VmmAction::EptAdoptRetire)),
++        ActionType::EptAdoptPreinvalidate => Ok(ParsedRequest::new_sync(VmmAction::EptAdoptPreinvalidate)),
++        ActionType::EptAdoptClean => Ok(ParsedRequest::new_sync(VmmAction::EptAdoptClean)),
++
+         ActionType::FlushMetrics => Ok(ParsedRequest::new_sync(VmmAction::FlushMetrics)),
+         ActionType::InstanceStart => Ok(ParsedRequest::new_sync(VmmAction::StartMicroVm)),
+         ActionType::SendCtrlAltDel => {
+@@ -55,8 +83,23 @@ pub(crate) fn parse_put_actions(body: &Body) -> Result<ParsedRequest, RequestErr
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn test_e2_clone_start_action() {
++        for (name, action) in [("E2PrepareShell", VmmAction::E2PrepareShell),
++                               ("E2CloneStart", VmmAction::E2CloneStart),
++                               ("E2SnapshotSave", VmmAction::E2SnapshotSave),
++                               ("E2DiskSave", VmmAction::E2DiskSave)] {
++            let parsed = parse_put_actions(&Body::new(format!(r#"{{"action_type":"{name}"}}"#))).unwrap();
++            assert_eq!(parsed, ParsedRequest::new_sync(action));
++        }
++    }
++
+     #[test]
+     fn test_parse_put_actions_request() {
++        for action in ["VcpuDiagnostics", "EptAdoptInit", "EptAdoptExport", "EptAdoptImport", "EptAdoptClean", "EptAdoptRetire", "EptAdoptPreinvalidate"] {
++            parse_put_actions(&Body::new(format!("{{\"action_type\":\"{action}\"}}"))).unwrap();
++        }
++
+         {
+             parse_put_actions(&Body::new("invalid_body")).unwrap_err();
+ 
+diff --git a/src/firecracker/src/api_server_adapter.rs b/src/firecracker/src/api_server_adapter.rs
+index 70abff4..d9b95f7 100644
+--- a/src/firecracker/src/api_server_adapter.rs
++++ b/src/firecracker/src/api_server_adapter.rs
+@@ -2,6 +2,8 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ use std::os::unix::io::AsRawFd;
++use std::io::{Read, Write};
++use std::os::unix::net::{UnixListener, UnixStream};
+ use std::path::PathBuf;
+ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+ use std::sync::{Arc, Mutex};
+@@ -48,6 +50,131 @@ struct ApiServerAdapter {
+     request: Option<ApiRequest>,
+ }
+ 
++/// A bounded local command channel serviced by the VMM event loop itself.
++/// Only resident send/receive are exposed; boot/configuration retain the API.
++const RESIDENT_LIMIT: usize = 1 << 20;
++
++struct ResidentControl {
++    listener: UnixListener,
++    stream: Option<UnixStream>,
++    request: Option<(u8, Vec<u8>)>,
++    input: Vec<u8>,
++    reply: Vec<u8>,
++    sent: usize,
++}
++
++impl ResidentControl {
++    fn new() -> Option<Self> {
++        if std::env::var("FC_RESIDENT_NATIVE").as_deref() != Ok("1") { return None; }
++        let path = PathBuf::from(std::env::var_os("FC_RESIDENT_SOCK").unwrap());
++        let listener = UnixListener::bind(path).unwrap();
++        listener.set_nonblocking(true).unwrap();
++        Some(Self { listener, stream: None, request: None, input: Vec::new(), reply: Vec::new(), sent: 0 })
++    }
++
++    fn dispatch(&mut self, events: &mut EventManager, vmm: &Arc<Mutex<Vmm>>, id: event_manager::SubscriberId) {
++        let Some((command, input)) = self.request.take() else { return; };
++        let mut status = 0;
++        let result = match command {
++            9 => vmm.lock().unwrap().ept_send_memory(events),
++            10 => vmm.lock().unwrap().ept_receive_memory(events, &input).map(|()| Vec::new()),
++            _ => {
++                status = libc::EINVAL as u64;
++                Ok(Vec::new())
++            }
++        };
++        let mut payload = result.unwrap_or_else(|error| {
++            error_unrestricted!("EPT handoff failed: {error}");
++            std::process::abort();
++        });
++        self.reply.extend_from_slice(&status.to_le_bytes());
++        self.reply.extend_from_slice(&(payload.len() as u64).to_le_bytes());
++        self.reply.append(&mut payload);
++        self.flush_reply(&mut events.event_ops(id).unwrap(), false);
++    }
++
++    fn flush_reply(&mut self, ops: &mut EventOps, writable_event: bool) {
++        let stream = self.stream.as_mut().unwrap();
++        while self.sent < self.reply.len() {
++            match stream.write(&self.reply[self.sent..]) {
++                Ok(n) if n > 0 => self.sent += n,
++                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
++                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
++                    if !writable_event { ops.modify(Events::new(stream, EventSet::OUT)).unwrap(); }
++                    return;
++                }
++                _ => {
++                    // The caller sees an ambiguous reply. The operation has
++                    // already committed; never dispatch it again on reconnect.
++                    ops.remove(Events::new(stream, EventSet::IN)).unwrap();
++                    self.stream = None;
++                    self.reply.clear();
++                    self.sent = 0;
++                    return;
++                }
++            }
++        }
++        if writable_event { ops.modify(Events::new(stream, EventSet::IN)).unwrap(); }
++        self.reply.clear();
++        self.sent = 0;
++    }
++}
++
++impl MutEventSubscriber for ResidentControl {
++    fn init(&mut self, ops: &mut EventOps) {
++        ops.add(Events::new(&self.listener, EventSet::IN)).unwrap();
++    }
++
++    fn process(&mut self, event: Events, ops: &mut EventOps) {
++        if event.fd() == self.listener.as_raw_fd() {
++            if let Ok((stream, _)) = self.listener.accept() {
++                if self.stream.is_some() { return; }
++                stream.set_nonblocking(true).unwrap();
++                ops.add(Events::new(&stream, EventSet::IN)).unwrap();
++                self.stream = Some(stream);
++            }
++            return;
++        }
++        if !self.reply.is_empty() {
++            self.flush_reply(ops, true);
++            return;
++        }
++        let Some(stream) = self.stream.as_mut() else { return; };
++        if event.fd() != stream.as_raw_fd() || self.request.is_some() { return; }
++        let mut buffer = [0u8; 8192];
++        let mut closed = false;
++        loop {
++            match stream.read(&mut buffer) {
++                Ok(0) => { closed = true; break; }
++                Ok(n) => {
++                    self.input.extend_from_slice(&buffer[..n]);
++                    if self.input.len() > RESIDENT_LIMIT + 4 { closed = true; break; }
++                }
++                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
++                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
++                Err(_) => { closed = true; break; }
++            }
++        }
++        if !closed && !self.input.is_empty() {
++            let command = self.input[0];
++            let (header, length) = if command!=10 { (1, 0) }
++                else if self.input.len() < 5 { return; }
++                else { (5, u32::from_le_bytes(self.input[1..5].try_into().unwrap()) as usize) };
++            if length >= RESIDENT_LIMIT || (command==10 && length == 0) || self.input.len() > header + length {
++                closed = true;
++            } else if self.input.len() == header + length {
++                self.request = Some((command, self.input[header..].to_vec()));
++                self.input.clear();
++            }
++        }
++        if closed {
++            ops.remove(Events::new(stream, EventSet::IN)).unwrap();
++            self.stream = None;
++            self.input.clear();
++        }
++    }
++}
++
+ impl ApiServerAdapter {
+     /// Runs the vmm to completion, while any arising control events are deferred
+     /// to a `RuntimeApiController`.
+@@ -58,6 +185,7 @@ impl ApiServerAdapter {
+         vmm: Arc<Mutex<Vmm>>,
+         event_manager: &mut EventManager,
+     ) -> Result<(), ApiServerError> {
++
+         let api_adapter = Arc::new(Mutex::new(Self {
+             api_event_fd,
+             from_api,
+@@ -66,10 +194,20 @@ impl ApiServerAdapter {
+             request: None,
+         }));
+         event_manager.add_subscriber(api_adapter.clone());
++        let resident_control = ResidentControl::new().map(|control| {
++            let control = Arc::new(Mutex::new(control));
++            let id = event_manager.add_subscriber(control.clone());
++            (id, control)
++        });
++
+         loop {
+             event_manager
+                 .run()
+                 .expect("EventManager events driver fatal error");
++            if let Some((id, control)) = &resident_control {
++                control.lock().unwrap().dispatch(
++                    event_manager, &vmm, *id);
++            }
+             api_adapter
+                 .lock()
+                 .expect("Poisoned lock")
+@@ -84,33 +222,37 @@ impl ApiServerAdapter {
+         Ok(())
+     }
+ 
+-    fn _handle_request(&mut self, req_action: VmmAction, event_manager: &mut EventManager) {
++    fn _handle_request(&mut self, req_action: VmmAction, event_manager: &mut EventManager) -> bool {
+         let response = self.controller.handle_request(req_action, event_manager);
++        let succeeded = response.is_ok();
+         // Send back the result.
+         self.to_api
+             .send(Box::new(response))
+             .map_err(|_| ())
+             .expect("one-shot channel closed");
++        succeeded
+     }
+ 
+     fn handle_request(&mut self, event_manager: &mut EventManager) {
+         if let Some(api_request) = self.request.take() {
+             let request_is_pause = *api_request == VmmAction::Pause;
+-            self._handle_request(*api_request, event_manager);
++            let request_succeeded = self._handle_request(*api_request, event_manager);
+ 
+-            // If the latest req is a pause request, temporarily switch to a mode where we
++            // After an accepted pause request, temporarily switch to a mode where we
+             // do blocking `recv`s on the `from_api` receiver in a loop, until we get
+             // unpaused. The device emulation is implicitly paused since we do not
+             // relinquish control to the event manager because we're not returning from
+-            // `process`.
+-            if request_is_pause {
++            // `handle_request`.
++            // A rejected pause must leave UART and block event dispatch running.
++            if request_is_pause && request_succeeded
++                && std::env::var("FC_EPT_ADOPT").as_deref()!=Ok("1") {
+                 // This loop only attempts to process API requests, so things like the
+                 // metric flush timerfd handling are frozen as well.
+                 loop {
+                     let req = self.from_api.recv().expect("Error receiving API request.");
+                     let req_is_resume = *req == VmmAction::Resume;
+-                    self._handle_request(*req, event_manager);
+-                    if req_is_resume {
++                    let request_succeeded = self._handle_request(*req, event_manager);
++                    if req_is_resume && request_succeeded {
+                         break;
+                     }
+                 }
+@@ -272,3 +414,64 @@ pub(crate) fn run_with_api(
+ 
+     result
+ }
++
++#[cfg(all(test, target_arch = "x86_64"))]
++mod tests {
++
++    use super::*;
++
++    #[test]
++    fn resident_control_reassembles_fragments_and_rejects_oversized_frames() {
++        let directory = vmm_sys_util::tempdir::TempDir::new().unwrap();
++        let path = directory.as_path().join("resident.sock");
++        let listener = UnixListener::bind(&path).unwrap();
++        listener.set_nonblocking(true).unwrap();
++        let control = Arc::new(Mutex::new(ResidentControl {
++            listener, stream: None, request: None, input: Vec::new(), reply: Vec::new(), sent: 0,
++        }));
++        let mut events = EventManager::new().unwrap();
++        let id = events.add_subscriber(control.clone());
++        let mut client = UnixStream::connect(path).unwrap();
++        events.run_with_timeout(100).unwrap();
++        client.write_all(&[10, 3]).unwrap();
++        events.run_with_timeout(100).unwrap();
++        assert!(control.lock().unwrap().request.is_none());
++        client.write_all(&[0, 0, 0, b'x', b'y']).unwrap();
++        events.run_with_timeout(100).unwrap();
++        assert!(control.lock().unwrap().request.is_none());
++        client.write_all(b"z").unwrap();
++        events.run_with_timeout(100).unwrap();
++        assert_eq!(control.lock().unwrap().request.take(), Some((10, b"xyz".to_vec())));
++        // Exercise a legal reply larger than the nonblocking send buffer.
++        let response = vec![0x7a; RESIDENT_LIMIT-1];
++        {
++            let mut c = control.lock().unwrap();
++            let size: libc::c_int = 4096;
++            assert_eq!(unsafe { libc::setsockopt(c.stream.as_ref().unwrap().as_raw_fd(),
++                libc::SOL_SOCKET, libc::SO_SNDBUF, (&size as *const libc::c_int).cast(), 4) }, 0);
++            c.reply.extend_from_slice(&response);
++            c.flush_reply(&mut events.event_ops(id).unwrap(), false);
++            assert!(c.sent > 0 && c.sent < c.reply.len());
++        }
++        client.set_nonblocking(true).unwrap();
++        let mut received = Vec::new();
++        let mut buf = [0u8;16384];
++        while received.len() < response.len() {
++            match client.read(&mut buf) {
++                Ok(0) => panic!("resident EOF"),
++                Ok(n) => received.extend_from_slice(&buf[..n]),
++                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
++                    assert!(events.run_with_timeout(1000).unwrap() > 0);
++                }
++                Err(e) => panic!("resident read: {e}"),
++            }
++        }
++        assert_eq!(received, response);
++        client.write_all(&[10, 0, 0, 16, 0]).unwrap(); // 1 MiB exceeds the bound.
++        events.run_with_timeout(100).unwrap();
++        assert!(control.lock().unwrap().stream.is_none());
++        assert!(control.lock().unwrap().request.is_none());
++    }
++
++
++}
+diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
+index 41b7b8d..c9eef8f 100644
+--- a/src/vmm/src/lib.rs
++++ b/src/vmm/src/lib.rs
+@@ -81,6 +81,15 @@ pub(crate) mod device_manager;
+ /// Emulates virtual and hardware devices.
+ #[allow(missing_docs)]
+ pub mod devices;
++pub(crate) mod noncoherent;
++pub(crate) mod cxl_ram;
++pub mod dsa;
++pub(crate) mod cpu_time;
++mod e2;
++mod e2_clone;
++pub(crate) mod worker;
++pub(crate) mod ept_adopt;
++pub(crate) mod ept_tier;
+ /// minimalist HTTP/TCP/IPv4 stack named DUMBO
+ pub mod dumbo;
+ /// Support for GDB debugging the guest
+@@ -217,6 +226,12 @@ pub const HTTP_MAX_PAYLOAD_SIZE: usize = 51200;
+ /// have permissions to open the KVM fd).
+ #[derive(Debug, thiserror::Error, displaydoc::Display)]
+ pub enum VmmError {
++    /// Invalid or failed CXL memory promotion: {0}
++    MemoryTier(io::Error),
++    /// Prepared worker cannot run before state restore.
++    WorkerPrepared,
++    /// A failed worker restore requires restarting this process.
++    WorkerRestoreFailed,
+     #[cfg(target_arch = "aarch64")]
+     /// Invalid command line error.
+     Cmdline,
+@@ -303,6 +318,10 @@ pub struct Vmm {
+     pub machine_config: MachineConfig,
+     boot_source_config: BootSourceConfig,
+     shutdown_exit_code: Option<FcExitCode>,
++    pub(crate) worker_restore_failed: bool,
++    pub(crate) ept_retire_pending: bool,
++    pub(crate) bg_promoter: Option<ept_tier::Promoter>,
++    pub(crate) worker_prepared: Option<worker::Prepared>,
+ 
+     /// VM object.
+     pub vm: Vm,
+@@ -459,8 +478,98 @@ impl Vmm {
+         }
+     }
+ 
++    fn check_block_snapshot_preparation(&self) -> Result<(), MicrovmStateError> {
++        let mut failures = Vec::new();
++        self.device_manager.for_each_virtio_device(|_, device| {
++            if let Some(Block::Virtio(block)) = device.as_any().downcast_ref::<Block>()
++                && let Some(error) = &block.snapshot_prepare_error
++            {
++                failures.push(format!("{}: {}", block.id, error));
++            }
++        });
++        if failures.is_empty() {
++            Ok(())
++        } else {
++            Err(MicrovmStateError::NotAllowed(format!(
++                "block snapshot drain/flush failed: {}", failures.join(", "))))
++        }
++    }
++
++    /// Promote the paused private DRAM guest into its CXL RAM grant.
++    pub fn memory_tier(&mut self) -> Result<(), VmmError> {
++        self.stop_bg_promoter().map_err(VmmError::MemoryTier)?;
++        if cxl_ram::mapping_failed() || self.worker_restore_failed {
++            return Err(VmmError::MemoryTier(io::Error::other("failed pool mapping: restart from the last valid snapshot")));
++        }
++        if self.instance_info.state != VmState::Paused {
++            return Err(VmmError::MemoryTier(io::Error::other("MemoryTier requires a paused VM")));
++        }
++        if crate::ept_adopt::enabled() && cxl_ram::active()
++            && std::env::var("FC_EPT_TIER_REQUEST").is_ok_and(|p|std::path::Path::new(&p).is_file()) {
++            return self.ept_tier_request().map_err(VmmError::MemoryTier);
++        }
++        let mut unsupported_memory_device = false;
++        self.device_manager.for_each_virtio_device(|kind, _| {
++            unsupported_memory_device |= matches!(kind, VirtioDeviceType::Mem | VirtioDeviceType::Pmem | VirtioDeviceType::Balloon);
++        });
++        if unsupported_memory_device {
++            return Err(VmmError::MemoryTier(io::Error::other(
++                "MemoryTier forbids balloon, memory hotplug and pmem")));
++        }
++        // Preparing devices drains asynchronous block writes and publishes completion
++        // rings before any host address is remapped. The main event loop is locked
++        // throughout this action, so no net/balloon event can mutate RAM here.
++        self.check_unsnapshottable_devices()
++            .map_err(|e| VmmError::MemoryTier(io::Error::other(e.to_string())))?;
++        self.device_manager.prepare_memory_remap();
++        self.check_block_snapshot_preparation()
++            .map_err(|e| VmmError::MemoryTier(io::Error::other(e.to_string())))?;
++        let vm = self.vm.as_kvm()
++            .ok_or_else(|| VmmError::MemoryTier(io::Error::other("MemoryTier requires KVM")))?;
++        #[cfg(target_arch = "x86_64")]
++
++        if e2::enabled() {
++            self.worker_restore_failed=true;
++            if crate::ept_adopt::sparse::initialized() {
++                crate::ept_adopt::sparse::owner().map_err(VmmError::MemoryTier)?;
++            } else {
++                crate::ept_adopt::sparse::boot(vm).map_err(VmmError::MemoryTier)?;
++            }
++            self.worker_restore_failed=false;
++            return Ok(());
++        }
++        let was_active=cxl_ram::active();
++        self.worker_restore_failed=true;
++        cxl_ram::apply(vm.guest_memory()).map_err(VmmError::MemoryTier)?;
++        if !was_active && cxl_ram::active() {
++            crate::ept_adopt::init(vm,false).map_err(VmmError::MemoryTier)?;
++            crate::ept_tier::initialize_node0(vm).map_err(VmmError::MemoryTier)?;
++        }
++        if crate::noncoherent::take_bulk_reset() {
++            crate::noncoherent::require(vm.get_dirty_bitmap().map_err(|e|io::Error::other(e.to_string())));
++            for region in vm.guest_memory().iter() {
++                if let Some(bitmap)=(**region).bitmap() { bitmap.reset(); }
++            }
++        }
++
++        self.worker_restore_failed=false;
++        #[cfg(target_arch = "x86_64")]
++
++        Ok(())
++    }
++
+     /// Sends a resume command to the vCPUs.
+     pub fn resume_vm(&mut self) -> Result<(), VmmError> {
++        #[cfg(target_arch = "x86_64")]
++        if e2::enabled() {
++            ept_adopt::sparse::check_resume().map_err(VmmError::MemoryTier)?;
++        }
++        crate::cxl_ram::check_execution_owner().map_err(VmmError::MemoryTier)?;
++        if crate::cxl_ram::mapping_failed() || self.worker_restore_failed {
++            return Err(VmmError::WorkerRestoreFailed);
++        }
++        if self.worker_prepared.is_some() {return Err(VmmError::WorkerPrepared);}
++
+         let kvm_vm = self
+             .vm
+             .as_kvm()
+@@ -468,11 +577,71 @@ impl Vmm {
+         self.device_manager.kick_virtio_devices();
+         kvm_vm.resume_vcpus()?;
+         self.instance_info.state = VmState::Running;
++        // Also covers background promotion's pause_vm_inner()/resume_vm() commit.
++        // Take the UART lock after resume ACK, so guest PIO cannot race the check.
++        #[cfg(target_arch = "x86_64")]
++        if let Some(legacy) = self.device_manager.legacy_devices.as_ref() {
++            legacy.stdio_serial.lock().expect("Poisoned serial lock")
++                .kick_after_resume().map_err(VmmError::Serial)?;
++        }
++        Ok(())
++    }
++
++    /// Lab-only timeout snapshot. Registers and kvm_run are read only after pause ACK.
++    pub fn vcpu_diagnostics(&mut self)->Result<(),VmmError> {
++        #[cfg(target_arch = "x86_64")]
++        let uart = self.device_manager.legacy_devices.as_ref().map(|legacy| {
++            legacy.stdio_serial.lock().expect("Poisoned serial lock").diagnostics()
++        });
++        #[cfg(not(target_arch = "x86_64"))]
++        let uart: Option<serde_json::Value> = None;
++        crate::logger::info_unrestricted!("VCPU_DIAGNOSTICS_JSON {}",serde_json::json!({
++            "uart":uart,"phase":"requested","state":format!("{:?}",self.instance_info.state),
++            "prepared":self.worker_prepared.is_some(),"failed":self.worker_restore_failed}));
++        if let Err(error)=self.pause_vm() {
++            crate::logger::error_unrestricted!("VCPU_DIAGNOSTICS_JSON {}",serde_json::json!({
++                "phase":"pause_failed","error":error.to_string()}));
++            return Err(error)
++        }
++        #[cfg(target_arch = "x86_64")]
++        if let Some(legacy) = self.device_manager.legacy_devices.as_ref() {
++            crate::logger::info_unrestricted!("VCPU_DIAGNOSTICS_JSON {}",serde_json::json!({
++                "phase":"uart_stopped",
++                "uart":legacy.stdio_serial.lock().expect("Poisoned serial lock").diagnostics()}));
++        }
++        #[cfg(target_arch = "x86_64")]
++        if let Some(vm)=self.vm.as_kvm() {
++            for (index,handle) in vm.vcpus_handles().iter_mut().enumerate() {
++                let fd=&mut handle.vcpu_fd;
++                let regs=fd.get_regs();let sregs=fd.get_sregs();let lapic=fd.get_lapic();
++                let lapic_words=lapic.as_ref().ok().map(|s| {
++                    let word=|at:usize|u32::from_le_bytes(std::array::from_fn(|i|s.regs[at+i] as u8));
++                    serde_json::json!({"timer_lvt":word(0x320),"timer_initial":word(0x380),
++                        "timer_current":word(0x390),"timer_divide":word(0x3e0),
++                        "irr":std::array::from_fn::<_,8,_>(|i|word(0x200+i*16)),
++                        "isr":std::array::from_fn::<_,8,_>(|i|word(0x100+i*16))})
++                });
++                let mut msrs=kvm_bindings::Msrs::from_entries(&[kvm_bindings::kvm_msr_entry{index:0x6e0,..Default::default()}]).unwrap();
++                let deadline=fd.get_msrs(&mut msrs).ok().filter(|n|*n==1).map(|_|msrs.as_slice()[0].data);
++                crate::logger::info_unrestricted!("VCPU_DIAGNOSTICS_JSON {}",serde_json::json!({
++                    "phase":"stopped","vcpu":index,"state":format!("{:?}",self.instance_info.state),
++                    "exit_reason":fd.get_kvm_run().exit_reason,"exit_reason_scope":"last KVM_RUN, including pause drain",
++                    "immediate_exit":fd.get_kvm_run().immediate_exit,
++                    "rip":regs.as_ref().ok().map(|r|r.rip),"rsp":regs.as_ref().ok().map(|r|r.rsp),
++                    "rflags":regs.as_ref().ok().map(|r|r.rflags),"regs":format!("{regs:?}"),"sregs":format!("{sregs:?}"),
++                    "mp_state":format!("{:?}",fd.get_mp_state()),"events":format!("{:?}",fd.get_vcpu_events()),
++                    "lapic":lapic_words,"tsc_deadline":deadline}));
++            }
++        }
+         Ok(())
+     }
+ 
+     /// Sends a pause command to the vCPUs.
+     pub fn pause_vm(&mut self) -> Result<(), VmmError> {
++        self.stop_bg_promoter().map_err(VmmError::MemoryTier)?;
++        self.pause_vm_inner()
++    }
++    pub(crate) fn pause_vm_inner(&mut self) -> Result<(), VmmError> {
+         let kvm_vm = self
+             .vm
+             .as_kvm()
+@@ -764,6 +933,7 @@ fn construct_kvm_mpidrs(vcpu_states: &[VcpuState]) -> Vec<u64> {
+ 
+ impl Drop for Vmm {
+     fn drop(&mut self) {
++        crate::noncoherent::require(self.stop_bg_promoter());
+         if let Some(kvm_vm) = self.vm.as_kvm() {
+             info!("Killing vCPU threads");
+             kvm_vm.shutdown_vcpus();
+@@ -791,6 +961,10 @@ impl MutEventSubscriber for Vmm {
+     fn process(&mut self, event: Events, _: &mut EventOps) {
+         let source = event.fd();
+         let event_set = event.event_set();
++        if ept_tier::bg_enabled() && source == ept_tier::bg_event().as_raw_fd() && event_set == EventSet::IN {
++            crate::noncoherent::require(self.bg_promote_event());
++            return;
++        }
+ 
+         match &self.vm {
+             Vm::Kvm(kvm_vm) => {
+@@ -828,6 +1002,9 @@ impl MutEventSubscriber for Vmm {
+     }
+ 
+     fn init(&mut self, ops: &mut EventOps) {
++        if ept_tier::bg_enabled() {
++            ops.add(Events::new(ept_tier::bg_event(),EventSet::IN)).expect("register promoter event");
++        }
+         match &self.vm {
+             Vm::Kvm(kvm_vm) => {
+                 if let Err(err) = ops.add(Events::new(kvm_vm.vcpus_exit_evt(), EventSet::IN)) {
+@@ -837,3 +1014,5 @@ impl MutEventSubscriber for Vmm {
+         }
+     }
+ }
++
++mod metal;
+diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
+index ca743fa..8726548 100644
+--- a/src/vmm/src/rpc_interface.rs
++++ b/src/vmm/src/rpc_interface.rs
+@@ -100,6 +100,38 @@ pub enum VmmAction {
+     PatchMMDS(Value),
+     /// Pause the guest, by pausing the microVM VCPUs.
+     Pause,
++    /// Move all VM-private RAM between DRAM and CXL while paused.
++    MemoryTier,
++    /// Save a paused E2 pre-mount template.
++    E2TemplateSave,
++    /// Save the state and populated RAM of a paused DRAM worker.
++    E2SnapshotSave,
++    /// Suspend an idle E2 worker into a buffered disk image.
++    E2DiskSave,
++    /// Restore a pre-mount E2 template into a paused worker.
++    E2CloneStart,
++    /// Allocate an identity-free KVM receiver from a template.
++    E2PrepareShell,
++    /// Lab timeout snapshot; pauses the owner and leaves it stopped.
++    VcpuDiagnostics,
++    #[cfg(target_arch = "x86_64")]
++    /// Prepare a local EPT-only receiver.
++    EptAdoptInit,
++    #[cfg(target_arch = "x86_64")]
++    /// Export semantic state and release shared EPT tables.
++    EptAdoptExport,
++    #[cfg(target_arch = "x86_64")]
++    /// Adopt shared EPT tables before semantic state restore.
++    EptAdoptImport,
++    #[cfg(target_arch = "x86_64")]
++    /// Publish running-owner RAM writes without pausing.
++    EptAdoptClean,
++    #[cfg(target_arch = "x86_64")]
++    /// Retire the stopped source after the packet has been sent.
++    EptAdoptRetire,
++    #[cfg(target_arch = "x86_64")]
++    /// Destination: invalidate homes the running source already published.
++    EptAdoptPreinvalidate,
+     /// Repopulate the MMDS contents.
+     PutMMDS(Value),
+     /// Configure the guest vCPU features.
+@@ -155,6 +187,23 @@ pub enum VmmAction {
+     HotUnplugDevice(VirtioDeviceId),
+ }
+ 
++// Keep the runtime admission check independent of KVM so every allowed request
++// can be tested without constructing a VM. Handler state checks still apply.
++#[cfg(target_arch = "x86_64")]
++fn check_prepared_worker_request(request: &VmmAction, prepared: bool) -> Result<(), VmmActionError> {
++    use VmmAction::*;
++    if prepared
++        && !matches!(request, EptAdoptImport | EptAdoptClean | EptAdoptRetire | EptAdoptPreinvalidate | FlushMetrics
++            | GetVmInstanceInfo | GetVmMachineConfig | GetFullVmConfig | GetVmmVersion)
++    {
++        return Err(VmmActionError::NotSupported(
++            "prepared EPT worker only accepts EPT import/clean/retire and read-only metadata".into(),
++        ));
++    }
++    // Retire is idempotent: a seed or already retired worker has no retire epoch.
++    Ok(())
++}
++
+ /// Wrapper for all errors associated with VMM actions.
+ #[derive(Debug, thiserror::Error, displaydoc::Display)]
+ pub enum VmmActionError {
+@@ -287,6 +336,7 @@ pub struct PrebootApiController<'a> {
+     event_manager: &'a mut EventManager,
+     /// The [`Vmm`] object constructed through requests
+     pub built_vmm: Option<Arc<Mutex<Vmm>>>,
++    shell: Option<crate::e2_clone::Shell>,
+     // Configuring boot specific resources will set this to true.
+     // Loading from snapshot will not be allowed once this is true.
+     boot_path: bool,
+@@ -353,6 +403,7 @@ impl<'a> PrebootApiController<'a> {
+             vm_resources,
+             event_manager,
+             built_vmm: None,
++            shell: None,
+             boot_path: false,
+             fatal_error: None,
+         }
+@@ -495,7 +546,16 @@ impl<'a> PrebootApiController<'a> {
+             SetBalloonDevice(config) => self.set_balloon_device(config),
+             SetVsockDevice(config) => self.set_vsock_device(config),
+             SetMmdsConfiguration(config) => self.set_mmds_config(config),
++
+             StartMicroVm => self.start_microvm(),
++            E2CloneStart => self.start_e2_clone(),
++            E2PrepareShell => {
++                self.shell = Some(crate::e2_clone::Shell::new(self.vm_resources)
++                    .map_err(|error| VmmActionError::InternalVmm(VmmError::MemoryTier(error)))?);
++                Ok(VmmData::Empty)
++            }
++
++
+             UpdateMachineConfiguration(config) => self.update_machine_config(config),
+             SetEntropyDevice(config) => self.set_entropy_device(config),
+             SetMemoryHotplugDevice(config) => self.set_memory_hotplug_device(config),
+@@ -503,6 +563,14 @@ impl<'a> PrebootApiController<'a> {
+             CreateSnapshot(_)
+             | FlushMetrics
+             | Pause
++            | VcpuDiagnostics
++            | E2TemplateSave
++            | E2SnapshotSave
++            | E2DiskSave
++            | MemoryTier
++
++
++
+             | Resume
+             | GetBalloonStats
+             | GetMemoryHotplugStatus
+@@ -518,6 +586,8 @@ impl<'a> PrebootApiController<'a> {
+             | HotUnplugDevice(_) => Err(VmmActionError::OperationNotSupportedPreBoot),
+             #[cfg(target_arch = "x86_64")]
+             SendCtrlAltDel => Err(VmmActionError::OperationNotSupportedPreBoot),
++            #[cfg(target_arch = "x86_64")]
++            EptAdoptInit | EptAdoptExport | EptAdoptImport | EptAdoptClean | EptAdoptRetire | EptAdoptPreinvalidate => Err(VmmActionError::OperationNotSupportedPreBoot),
+         }
+     }
+ 
+@@ -625,6 +695,9 @@ impl<'a> PrebootApiController<'a> {
+     // On success, this command will end the pre-boot stage and this controller
+     // will be replaced by a runtime controller.
+     fn start_microvm(&mut self) -> Result<VmmData, VmmActionError> {
++        if crate::e2_clone::requested() {
++            return self.start_e2_clone();
++        }
+         build_and_boot_microvm(
+             &self.instance_info,
+             self.vm_resources,
+@@ -638,6 +711,14 @@ impl<'a> PrebootApiController<'a> {
+         .map_err(VmmActionError::StartMicrovm)
+     }
+ 
++    fn start_e2_clone(&mut self) -> Result<VmmData, VmmActionError> {
++        let vmm = crate::e2_clone::build(self.shell.take(), &self.instance_info, self.vm_resources,
++            self.event_manager, self.seccomp_filters)
++            .map_err(|error| VmmActionError::InternalVmm(VmmError::MemoryTier(error)))?;
++        self.built_vmm = Some(vmm);
++        Ok(VmmData::Empty)
++    }
++
+     // On success, this command will end the pre-boot stage and this controller
+     // will be replaced by a runtime controller.
+     fn load_snapshot(
+@@ -700,6 +781,12 @@ impl RuntimeApiController {
+         event_manager: &mut EventManager,
+     ) -> Result<VmmData, VmmActionError> {
+         use self::VmmAction::*;
++
++        #[cfg(target_arch = "x86_64")]
++        check_prepared_worker_request(
++            &request,
++            self.vmm.lock().expect("Poisoned lock").worker_prepared.is_some(),
++        )?;
+         match request {
+             // Supported operations allowed post-boot.
+             CreateSnapshot(snapshot_create_cfg) => self.create_snapshot(&snapshot_create_cfg),
+@@ -786,6 +873,75 @@ impl RuntimeApiController {
+                 .hot_unplug_device(device_id, event_manager)
+                 .map(|()| VmmData::Empty),
+             Pause => self.pause(),
++            VcpuDiagnostics => {
++                self.vmm.lock().expect("Poisoned lock").vcpu_diagnostics()?;
++                Ok(VmmData::Empty)
++            }
++            E2TemplateSave => {
++                crate::e2_clone::save(&mut self.vmm.lock().expect("Poisoned lock"))
++                    .map_err(|error| VmmActionError::InternalVmm(VmmError::MemoryTier(error)))?;
++                Ok(VmmData::Empty)
++            }
++            E2SnapshotSave => {
++                crate::e2_clone::save_snapshot(&mut self.vmm.lock().expect("Poisoned lock"))
++                    .map_err(|error| VmmActionError::InternalVmm(VmmError::MemoryTier(error)))?;
++                Ok(VmmData::Empty)
++            }
++            E2DiskSave => {
++                crate::e2_clone::save_disk(&mut self.vmm.lock().expect("Poisoned lock"))
++                    .map_err(|error| VmmActionError::InternalVmm(VmmError::MemoryTier(error)))?;
++                Ok(VmmData::Empty)
++            }
++            MemoryTier => {
++                self.vmm.lock().expect("Poisoned lock").memory_tier()?;
++                Ok(VmmData::Empty)
++            }
++
++
++            #[cfg(target_arch = "x86_64")]
++            EptAdoptInit => {
++                let mut vmm=self.vmm.lock().expect("Poisoned lock");
++                crate::noncoherent::require(vmm.ept_prepare(event_manager));
++                Ok(VmmData::Empty)
++            }
++            #[cfg(target_arch = "x86_64")]
++            EptAdoptClean => {
++                let mut vmm=self.vmm.lock().expect("Poisoned lock");
++                crate::noncoherent::require(vmm.ept_clean());
++                Ok(VmmData::Empty)
++            }
++            #[cfg(target_arch = "x86_64")]
++            EptAdoptExport => {
++                let mut vmm=self.vmm.lock().expect("Poisoned lock");
++                crate::noncoherent::require(vmm.ept_export(event_manager));
++                Ok(VmmData::Empty)
++            }
++            #[cfg(target_arch = "x86_64")]
++            EptAdoptRetire => {
++                let mut vmm=self.vmm.lock().expect("Poisoned lock");
++                crate::noncoherent::require(vmm.ept_retire(event_manager));
++                Ok(VmmData::Empty)
++            }
++            #[cfg(target_arch = "x86_64")]
++            EptAdoptPreinvalidate => {
++                let mut vmm=self.vmm.lock().expect("Poisoned lock");
++                crate::noncoherent::require(vmm.ept_preinvalidate(event_manager));
++                Ok(VmmData::Empty)
++            }
++            #[cfg(target_arch = "x86_64")]
++            EptAdoptImport => {
++                let mut vmm=self.vmm.lock().expect("Poisoned lock");
++                crate::noncoherent::require(vmm.ept_import(event_manager));
++                Ok(VmmData::Empty)
++            }
++
++
++
++
++            #[cfg(target_arch = "x86_64")]
++
++            #[cfg(target_arch = "x86_64")]
++
+             PutMMDS(value) => mmds_put_data(
+                 self.vmm
+                     .lock()
+@@ -857,6 +1013,8 @@ impl RuntimeApiController {
+             | SetEntropyDevice(_)
+             | SetMemoryHotplugDevice(_)
+             | StartMicroVm
++            | E2CloneStart
++            | E2PrepareShell
+             | UpdateMachineConfiguration(_) => Err(VmmActionError::OperationNotSupportedPostBoot),
+         }
+     }
+@@ -1041,6 +1199,49 @@ mod tests {
+         MemBackendConfig, MemBackendType, SnapshotLoadHugePageConfig,
+     };
+ 
++    #[cfg(target_arch = "x86_64")]
++    #[test]
++    fn test_prepared_worker_allowed_requests() {
++        use VmmAction::*;
++        for request in [EptAdoptImport, EptAdoptClean, EptAdoptRetire, EptAdoptPreinvalidate, FlushMetrics,
++            GetVmInstanceInfo, GetVmMachineConfig, GetFullVmConfig, GetVmmVersion]
++        {
++            assert!(check_prepared_worker_request(&request, true).is_ok(), "{request:?}");
++            assert!(check_prepared_worker_request(&request, false).is_ok(), "{request:?}");
++        }
++        // The first preclean sends Retire then Clean to the prepared seed.
++        // Later precleans use exactly the same admission path on retired workers.
++        for request in [EptAdoptRetire, EptAdoptClean, EptAdoptImport] {
++            check_prepared_worker_request(&request, true).unwrap();
++        }
++    }
++
++    #[cfg(target_arch = "x86_64")]
++    #[test]
++    fn test_prepared_worker_rejected_requests() {
++        use VmmAction::*;
++        for request in [EptAdoptInit, EptAdoptExport, Pause, Resume, MemoryTier,
++            StartMicroVm, SendCtrlAltDel, StopFreePageHinting,
++            GetBalloonConfig, GetBalloonStats, GetMemoryHotplugStatus,
++            GetFreePageHintingStatus, GetMMDS,
++            PutMMDS(serde_json::json!({})), PatchMMDS(serde_json::json!({})),
++            ConfigureBootSource(BootSourceConfig::default()),
++            UpdateMachineConfiguration(MachineConfigUpdate::default()),
++            UpdateBlockDevice(BlockDeviceUpdateConfig::default()),
++            CreateSnapshot(CreateSnapshotParams {
++                snapshot_type: SnapshotType::Full,
++                snapshot_path: PathBuf::new(), mem_file_path: PathBuf::new(),
++                sync_snapshot_files: true,
++            })]
++        {
++            assert!(matches!(check_prepared_worker_request(&request, true),
++                Err(VmmActionError::NotSupported(message))
++                    if message.contains("import/clean/retire")), "{request:?}");
++            // Admission remains unchanged for owners and sources pending retirement.
++            assert!(check_prepared_worker_request(&request, false).is_ok(), "{request:?}");
++        }
++    }
++
+     fn default_preboot<'a>(
+         vm_resources: &'a mut VmResources,
+         event_manager: &'a mut EventManager,
+@@ -1073,6 +1274,15 @@ mod tests {
+         preboot.handle_preboot_request(request)
+     }
+ 
++    #[test]
++    fn test_e2_clone_start_loads_state_before_vm_construction() {
++        // Run with FC_E2_CLONE_STATE unset. A cold start would return MissingKernelConfig.
++        for action in [VmmAction::E2PrepareShell, VmmAction::E2CloneStart] {
++            assert!(matches!(preboot_request(action),
++                Err(VmmActionError::InternalVmm(VmmError::MemoryTier(_)))));
++        }
++    }
++
+     #[test]
+     fn test_preboot_get_vm_config() {
+         assert_eq!(

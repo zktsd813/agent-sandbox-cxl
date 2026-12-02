@@ -1,0 +1,970 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 38616a3..6ff0af8 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -418,12 +418,6 @@ dependencies = [
+  "libc",
+ ]
+ 
+-[[package]]
+-name = "crc64"
+-version = "2.0.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "2707e3afba5e19b75d582d88bc79237418f2a2a2d673d01cf9b03633b46e98f3"
+-
+ [[package]]
+ name = "criterion"
+ version = "0.8.2"
+@@ -1654,7 +1648,6 @@ dependencies = [
+  "bitflags 2.13.1",
+  "bitvec",
+  "byteorder",
+- "crc64",
+  "criterion",
+  "derive_more",
+  "device_tree",
+diff --git a/src/vmm/Cargo.toml b/src/vmm/Cargo.toml
+index 2d4ae76..1752266 100644
+--- a/src/vmm/Cargo.toml
++++ b/src/vmm/Cargo.toml
+@@ -24,7 +24,6 @@ bitcode = { version = "0.6.9", features = ["serde"] }
+ bitflags = "2.12.1"
+ bitvec = { version = "1.0.1", features = ["atomic", "serde"] }
+ byteorder = "1.5.0"
+-crc64 = "2.0.0"
+ derive_more = { version = "2.1.1", default-features = false, features = [
+   "from",
+   "display",
+diff --git a/src/vmm/src/cpu_time.rs b/src/vmm/src/cpu_time.rs
+new file mode 100644
+index 0000000..bf75cd2
+--- /dev/null
++++ b/src/vmm/src/cpu_time.rs
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Per-thread user + kernel CPU, plus explicitly joined work; never wall time.
++use std::cell::Cell;
++thread_local! {static CHILD:Cell<u64>=const {Cell::new(0)};}
++pub(crate) fn now()->u64 {
++    let mut t:libc::timespec=unsafe {std::mem::zeroed()};
++    assert_eq!(unsafe {libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID,&mut t)},0);
++    t.tv_sec as u64*1_000_000_000+t.tv_nsec as u64
++}
++pub(crate) struct Timer {cpu:u64,children:u64}
++impl Timer {
++    pub(crate) fn new()->Self {Self{cpu:now(),children:CHILD.with(Cell::get)}}
++    pub(crate) fn elapsed(&self)->u64 {now()-self.cpu+CHILD.with(Cell::get)-self.children}
++}
++pub(crate) fn joined<T>((r,cpu):(T,u64))->T {CHILD.with(|n|n.set(n.get()+cpu));r}
++#[cfg(test)] mod tests {
++    use super::*;
++    #[test] fn measures_joined_cpu_but_excludes_sleep() {
++        let t=Timer::new();let wall=std::time::Instant::now();
++        std::thread::sleep(std::time::Duration::from_millis(25));
++        assert!(t.elapsed()<wall.elapsed().as_nanos() as u64/2);
++        let before=t.elapsed();
++        let result=std::thread::spawn(||worker_phase("cpu_test",|| {let begin=now();while now()-begin<2_000_000 {std::hint::black_box(13*17);} 42})).join().unwrap();
++        assert_eq!(joined(result),42);assert!(t.elapsed()-before>=2_000_000);
++    }
++}
++
++thread_local! {static STAGES:std::cell::RefCell<std::collections::BTreeMap<&'static str,u64>>=const {std::cell::RefCell::new(std::collections::BTreeMap::new())};}
++pub(crate) fn stages()->std::collections::BTreeMap<&'static str,u64> {STAGES.with(|s|s.borrow().clone())}
++pub(crate) fn stage_delta(before:&std::collections::BTreeMap<&'static str,u64>)->std::collections::BTreeMap<&'static str,u64> {
++    stages().into_iter().map(|(k,v)|(k,v-before.get(k).copied().unwrap_or(0))).collect()
++}
++pub(crate) struct Phase {name:&'static str,timer:Timer}
++impl Phase {pub(crate) fn new(name:&'static str)->Self {Self{name,timer:Timer::new()}}}
++impl Drop for Phase {fn drop(&mut self) {let ns=self.timer.elapsed();STAGES.with(|s|*s.borrow_mut().entry(self.name).or_default()+=ns);}}
++pub(crate) fn measure<T>(name:&'static str,f:impl FnOnce()->T)->T {let _phase=Phase::new(name);f()}
++
++// VMM Clean includes checkpoint/premap and caller work, in addition to workers.
++struct CallState {cpu:Timer,wall:std::time::Instant}
++thread_local! {static CALL:std::cell::RefCell<Option<CallState>>=const {std::cell::RefCell::new(None)};}
++pub(crate) struct Call {previous:Option<CallState>}
++impl Call {pub(crate) fn new()->Self {Self{previous:CALL.with(|c|c.replace(Some(CallState{cpu:Timer::new(),wall:std::time::Instant::now()})))}}}
++impl Drop for Call {fn drop(&mut self) {CALL.with(|c|c.replace(self.previous.take()));}}
++pub(crate) fn call_elapsed()->Option<u64> {CALL.with(|c|c.borrow().as_ref().map(|s|s.cpu.elapsed()))}
++pub(crate) fn call_wall()->Option<u64> {CALL.with(|c|c.borrow().as_ref().map(|s|s.wall.elapsed().as_nanos() as u64))}
++pub(crate) fn tid()->i64 {unsafe {libc::syscall(libc::SYS_gettid) as i64}}
++pub(crate) fn worker_phase<T>(phase:&str,f:impl FnOnce()->T)->(T,u64) {
++    let t=Timer::new();let started=crate::persist::monotonic_ns();let r=f();
++    crate::logger::info_unrestricted!("THREAD_CPU_JSON {}",serde_json::json!({"phase":phase,"tid":tid(),
++        "cpu_ns":t.elapsed(),"start_ns":started,"end_ns":crate::persist::monotonic_ns()}));(r,t.elapsed())
++}
+diff --git a/src/vmm/src/device_manager/mod.rs b/src/vmm/src/device_manager/mod.rs
+index 37d00db..7e38a1a 100644
+--- a/src/vmm/src/device_manager/mod.rs
++++ b/src/vmm/src/device_manager/mod.rs
+@@ -431,6 +431,11 @@ impl DeviceManager {
+     }
+ 
+     /// Run fn `f()` on all virtio devices
++    /// Quiesce memory-writing devices without allocating serialized device state.
++    pub(crate) fn prepare_memory_remap(&mut self) {
++        self.for_each_virtio_device_mut(|_, device| device.prepare_save());
++    }
++
+     pub fn for_each_virtio_device(&self, mut f: impl FnMut(VirtioDeviceType, &dyn VirtioDevice)) {
+         match &self.virtio_devices {
+             VirtioDevices::Mmio(mmio_devices) => mmio_devices.for_each_virtio_device(&mut f),
+diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/devices/virtio/block/virtio/device.rs
+index 78c1add..0cbd5c4 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/device.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/device.rs
+@@ -5,6 +5,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the THIRD-PARTY file.
+ 
++#[cfg(test)]
+ use std::cmp;
+ use std::convert::From;
+ use std::fs::{File, OpenOptions};
+@@ -65,7 +66,11 @@ pub struct DiskProperties {
+     pub image_id: [u8; VIRTIO_BLK_ID_BYTES as usize],
+ }
+ 
++
++
+ impl DiskProperties {
++
++
+     // Helper function that opens the file with the proper access permissions
+     fn open_file(disk_image_path: &str, is_disk_read_only: bool) -> Result<File, VirtioBlockError> {
+         OpenOptions::new()
+@@ -101,13 +106,25 @@ impl DiskProperties {
+         file_engine_type: FileEngineType,
+     ) -> Result<Self, VirtioBlockError> {
+         let mut disk_image = Self::open_file(&disk_image_path, is_disk_read_only)?;
+-        let disk_size = Self::file_size(&disk_image_path, &mut disk_image)?;
+-        let image_id = Self::build_disk_image_id(&disk_image);
++        // A regular image needs only one fstat for size and ID. SEEK_END can
++        // revalidate NFS attributes, then the old ID path did another fstat.
++        // Keep SEEK_END for raw block devices (st_size is not their capacity).
++        let metadata = disk_image.metadata().map_err(VirtioBlockError::GetFileMetadata)?;
++        let disk_size = if metadata.is_file() {
++            if metadata.len() % u64::from(SECTOR_SIZE) != 0 {
++                warn!("Disk size {} is not a multiple of sector size {}; the remainder will not be visible to the guest.", metadata.len(), SECTOR_SIZE);
++            }
++            metadata.len()
++        } else {
++            Self::file_size(&disk_image_path, &mut disk_image)?
++        };
++        let image_id = Self::image_id_from_metadata(&metadata);
++        let file_engine = FileEngine::from_file(disk_image, file_engine_type)
++            .map_err(VirtioBlockError::FileEngine)?;
+ 
+         Ok(Self {
+             file_path: disk_image_path,
+-            file_engine: FileEngine::from_file(disk_image, file_engine_type)
+-                .map_err(VirtioBlockError::FileEngine)?,
++            file_engine,
+             nsectors: disk_size >> SECTOR_SHIFT,
+             image_id,
+         })
+@@ -132,35 +149,22 @@ impl DiskProperties {
+         Ok(())
+     }
+ 
+-    fn build_device_id(disk_file: &File) -> Result<String, VirtioBlockError> {
+-        let blk_metadata = disk_file
+-            .metadata()
+-            .map_err(VirtioBlockError::GetFileMetadata)?;
+-        // This is how kvmtool does it.
+-        let device_id = format!(
+-            "{}{}{}",
+-            blk_metadata.st_dev(),
+-            blk_metadata.st_rdev(),
+-            blk_metadata.st_ino()
+-        );
+-        Ok(device_id)
+-    }
+-
+     fn build_disk_image_id(disk_file: &File) -> [u8; VIRTIO_BLK_ID_BYTES as usize] {
+-        let mut default_id = [0; VIRTIO_BLK_ID_BYTES as usize];
+-        match Self::build_device_id(disk_file) {
++        match disk_file.metadata() {
++            Ok(metadata) => Self::image_id_from_metadata(&metadata),
+             Err(_) => {
+                 warn!("Could not generate device id. We'll use a default.");
+-            }
+-            Ok(disk_id_string) => {
+-                // The kernel only knows to read a maximum of VIRTIO_BLK_ID_BYTES.
+-                // This will also zero out any leftover bytes.
+-                let disk_id = disk_id_string.as_bytes();
+-                let bytes_to_copy = cmp::min(disk_id.len(), VIRTIO_BLK_ID_BYTES as usize);
+-                default_id[..bytes_to_copy].copy_from_slice(&disk_id[..bytes_to_copy]);
++                [0; VIRTIO_BLK_ID_BYTES as usize]
+             }
+         }
+-        default_id
++    }
++
++    fn image_id_from_metadata(metadata: &std::fs::Metadata) -> [u8; VIRTIO_BLK_ID_BYTES as usize] {
++        let id = format!("{}{}{}", metadata.st_dev(), metadata.st_rdev(), metadata.st_ino());
++        let mut bytes = [0; VIRTIO_BLK_ID_BYTES as usize];
++        let count = bytes.len().min(id.len());
++        bytes[..count].copy_from_slice(&id.as_bytes()[..count]);
++        bytes
+     }
+ }
+ 
+@@ -403,6 +407,8 @@ pub struct VirtioBlock {
+     pub disk: DiskProperties,
+     pub rate_limiter: RateLimiter,
+     pub is_io_engine_throttled: bool,
++    // Host-only outcome of the latest snapshot preparation, never serialized.
++    pub(crate) snapshot_prepare_error: Option<String>,
+     pub metrics: Arc<BlockDeviceMetrics>,
+ }
+ 
+@@ -504,6 +510,7 @@ impl VirtioBlock {
+             disk: disk_properties,
+             rate_limiter,
+             is_io_engine_throttled: false,
++            snapshot_prepare_error: None,
+             metrics: BlockMetricsPerDevice::alloc(config.drive_id),
+         })
+     }
+@@ -744,13 +751,31 @@ impl VirtioBlock {
+ 
+     /// Prepare device for being snapshotted.
+     pub fn prepare_save(&mut self) {
+-        if !self.is_activated() {
++        self.snapshot_prepare_error = None;
++        if !self.is_activated() || crate::e2_clone::empty_standby() {
++            // A fresh template receiver has empty host I/O queues and absent guest RAM.
+             return;
+         }
+ 
+-        self.drain_and_flush(false);
++        // Persist::save is infallible. Retain a failure so Vmm::save_state can
++        // reject the checkpoint before serializing it or collecting CPU state.
++        let prepared = if self.read_only {
++            // Complete reads and publish used rings; an immutable disk has no data to flush.
++            self.disk.file_engine.drain(false)
++        } else {
++            self.disk.file_engine.drain_and_flush(false)
++        };
++        if let Err(err) = prepared {
++            self.snapshot_prepare_error = Some(err.to_string());
++            return;
++        }
+         if let FileEngine::Async(ref _engine) = self.disk.file_engine {
+             self.process_async_completion_queue();
++            if let FileEngine::Async(ref engine)=self.disk.file_engine {
++                if engine.pending_ops()!=0 {
++                    self.snapshot_prepare_error=Some("async CQ reap incomplete before memory remap".into());
++                }
++            }
+         }
+     }
+ }
+@@ -985,8 +1010,9 @@ mod tests {
+ 
+             assert_eq!(size, u64::from(SECTOR_SIZE) * num_sectors);
+             assert_eq!(disk_properties.nsectors, num_sectors);
+-            // Testing `backing_file.virtio_block_disk_image_id()` implies
+-            // duplicating that logic in tests, so skipping it.
++            // The single-metadata path must preserve the ID exposed by the
++            // existing disk-update path, including truncation to virtio's ID.
++            assert_eq!(disk_properties.image_id, DiskProperties::build_disk_image_id(f.as_file()));
+ 
+             let res = DiskProperties::new("invalid-disk-path".to_string(), true, engine);
+             assert!(
+@@ -1968,6 +1994,58 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn test_prepare_save_read_publishes_data_dirty_bit_and_used_ring() {
++        use std::os::unix::fs::FileExt;
++        use vm_memory::{GuestMemoryBackend, GuestMemoryRegion, bitmap::Bitmap};
++        use crate::vstate::memory::{anonymous, test_utils::into_region_ext, GuestMemoryExtension};
++        use crate::vmm_config::machine_config::HugePageConfig;
++        let mut block=default_block(FileEngineType::Async);
++        block.read_only=true;
++        block.disk.file_engine.file().write_all_at(&[0x5a;4096],0).unwrap();
++        let mem=into_region_ext(anonymous([(GuestAddress(0),0x10000)].into_iter(),true,HugePageConfig::None).unwrap());
++        let vq=VirtQueue::new(GuestAddress(0),&mem,16);
++        block.queues[0]=vq.create_queue();
++        block.activate(mem.clone(),default_interrupt()).unwrap();
++        read_blk_req_descriptors(&vq);
++        mem.write_obj::<u32>(VIRTIO_BLK_T_IN,GuestAddress(0x1000)).unwrap();
++        mem.reset_dirty();
++        simulate_queue_event(&mut block,None);
++        // Completion is deliberately not dispatched via the event manager.
++        assert_eq!(vq.used.idx.get(),0);
++        block.prepare_save();
++        assert!(block.snapshot_prepare_error.is_none());
++        assert_eq!(vq.used.idx.get(),1);
++        assert_eq!(mem.read_obj::<u8>(GuestAddress(0x3000)).unwrap(),0);
++        let mut data=[0;4096];mem.read_slice(&mut data,GuestAddress(0x2000)).unwrap();
++        assert_eq!(data,[0x5a;4096]);
++        assert!(mem.find_region(GuestAddress(0x2000)).unwrap().bitmap().dirty_at(0x2000));
++        if let FileEngine::Async(ref engine)=block.disk.file_engine {assert_eq!(engine.pending_ops(),0);}
++    }
++
++    #[test]
++    fn test_prepare_save_flush_failure_is_reported_and_retryable() {
++        for engine in [FileEngineType::Sync, FileEngineType::Async] {
++            let mut block = default_block(engine);
++            let mem = default_mem();
++            let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
++            block.queues[0] = vq.create_queue();
++            block.activate(mem, default_interrupt()).unwrap();
++            let good_file = block.disk.file_engine.file().try_clone().unwrap();
++            // An actual fsync(/dev/null) fails with EINVAL, exercising the real
++            // sync and io_uring engines rather than a fabricated result flag.
++            block.disk.file_engine = FileEngine::from_file(
++                File::open("/dev/null").unwrap(), engine).unwrap();
++            block.prepare_save();
++            assert!(block.snapshot_prepare_error.is_some());
++            block.prepare_save();
++            assert!(block.snapshot_prepare_error.is_some());
++            block.disk.file_engine = FileEngine::from_file(good_file, engine).unwrap();
++            block.prepare_save();
++            assert!(block.snapshot_prepare_error.is_none());
++        }
++    }
++
+     #[test]
+     fn test_prepare_save() {
+         for engine in [FileEngineType::Sync, FileEngineType::Async] {
+@@ -1983,6 +2061,7 @@ mod tests {
+             add_flush_requests_batch(&mut block, &vq, 5);
+             simulate_queue_event(&mut block, None);
+             block.prepare_save();
++            assert!(block.snapshot_prepare_error.is_none());
+ 
+             // Check that all the pending flush requests were processed during `prepare_save()`.
+             check_flush_requests_batch(5, &vq);
+diff --git a/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs b/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs
+index 26a1f9a..0d6a6cd 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs
+@@ -235,6 +235,8 @@ impl AsyncFileEngine {
+         Ok(())
+     }
+ 
++    pub(crate) fn pending_ops(&self) -> u32 { self.ring.num_ops() }
++
+     fn do_pop(&mut self) -> Result<Option<Cqe<WrappedRequest>>, AsyncIoError> {
+         self.ring.pop().map_err(AsyncIoError::IoUring)
+     }
+diff --git a/src/vmm/src/io_uring/mod.rs b/src/vmm/src/io_uring/mod.rs
+index 3d8ec44..7e9bd08 100644
+--- a/src/vmm/src/io_uring/mod.rs
++++ b/src/vmm/src/io_uring/mod.rs
+@@ -65,6 +65,29 @@ pub enum IoUringError {
+     UnsupportedOperation(&'static str),
+ }
+ 
++fn drain_complete(ops: u32, pending: u32, ready: u32) -> bool {
++    pending == 0 && ready == ops
++}
++
++// io-wq defaults to cpu_possible_mask, independently of taskset. Initialize
++// the submitting thread's context without SQEs, then constrain its workers.
++// Used at ring creation for metal and tests, never on a promotion boundary.
++fn constrain_iowq(num_entries:u32)->std::io::Result<()> {
++    let mut params=io_uring_params::default();
++    let fd=SyscallReturnCode(unsafe {libc::syscall(libc::SYS_io_uring_setup,num_entries,&mut params)})
++        .into_result()? as RawFd;
++    let file=unsafe {File::from_raw_fd(fd)};
++    // Empty SQ: to_submit=1 initializes io_uring_task/io_wq, submits no work.
++    SyscallReturnCode(unsafe {libc::syscall(libc::SYS_io_uring_enter,fd,1u32,0u32,0u32,
++        std::ptr::null::<libc::sigset_t>(),0usize)}).into_result()?;
++    let mut mask:libc::cpu_set_t=unsafe {std::mem::zeroed()};
++    let size=std::mem::size_of_val(&mask);
++    SyscallReturnCode(unsafe {libc::sched_getaffinity(0,size,&mut mask)}).into_empty_result()?;
++    SyscallReturnCode(unsafe {libc::syscall(libc::SYS_io_uring_register,fd,
++        io_uring_register_op::IORING_REGISTER_IOWQ_AFF,&mask,size)}).into_empty_result()?;
++    drop(file);Ok(())
++}
++
+ impl IoUringError {
+     /// Return true if this error is caused by a full submission or completion queue.
+     pub fn is_throttling_err(&self) -> bool {
+@@ -109,6 +132,9 @@ impl<T: Debug> IoUring<T> {
+         restrictions: Vec<Restriction>,
+         eventfd: Option<RawFd>,
+     ) -> Result<Self, IoUringError> {
++        if cfg!(test) || crate::cxl_ram::enabled() || crate::e2::enabled() {
++            constrain_iowq(num_entries).map_err(IoUringError::Setup)?;
++        }
+         let mut params = io_uring_params {
+             // Create the ring as disabled, so that we may register restrictions.
+             flags: generated::IORING_SETUP_R_DISABLED,
+@@ -229,7 +255,22 @@ impl<T: Debug> IoUring<T> {
+ 
+     /// Submit all operations and wait for their completion.
+     pub fn submit_and_wait_all(&mut self) -> Result<u32, IoUringError> {
+-        self.do_submit(self.num_ops)
++        // A positive io_uring_enter result counts submitted SQEs, not CQEs.
++        // Linux can hide an interrupted completion wait behind that result.
++        // Check kernel-published CQEs as well as the remaining SQ before remap.
++        let mut submitted = 0;
++        loop {
++            let ready = self.cqueue.ready().map_err(IoUringError::CQueue)?;
++            if drain_complete(self.num_ops, self.pending_sqes()?, ready) {
++                return Ok(submitted);
++            }
++            match self.do_submit(self.num_ops) {
++                Ok(n) => submitted += n,
++                Err(IoUringError::SQueue(SQueueError::Submit(ref e)))
++                    if e.kind() == std::io::ErrorKind::Interrupted => continue,
++                Err(e) => return Err(e),
++            }
++        }
+     }
+ 
+     /// Return the number of operations currently on the submission queue.
+@@ -395,6 +436,88 @@ mod tests {
+     use super::*;
+     use crate::vstate::memory::{Bytes, MmapRegion};
+ 
++    #[test]
++    fn test_drain_retries_interrupted_wait_with_partial_cq() {
++        for legacy in [true,false] {
++            use std::io::Write;
++            use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
++            use std::time::Duration;
++            static SIGNALED:AtomicBool=AtomicBool::new(false);
++            extern "C" fn handler(_:libc::c_int) {SIGNALED.store(true,Ordering::Relaxed);}
++            struct RestoreSignal(libc::sigaction);
++            impl Drop for RestoreSignal {
++                fn drop(&mut self) {unsafe {libc::sigaction(libc::SIGUSR1,&self.0,std::ptr::null_mut());}}
++            }
++            let mut action:libc::sigaction=unsafe {std::mem::zeroed()};
++            let mut old:libc::sigaction=unsafe {std::mem::zeroed()};
++            action.sa_sigaction=handler as *const () as usize;
++            unsafe {libc::sigemptyset(&mut action.sa_mask);}
++            assert_eq!(unsafe {libc::sigaction(libc::SIGUSR1,&action,&mut old)},0);
++            let _restore=RestoreSignal(old);
++            SIGNALED.store(false,Ordering::Relaxed);
++            let mut fds=[-1;2];assert_eq!(unsafe {libc::pipe2(fds.as_mut_ptr(),libc::O_CLOEXEC)},0);
++            let reader=unsafe {File::from_raw_fd(fds[0])};
++            let mut writer=unsafe {File::from_raw_fd(fds[1])};
++            let file=TempFile::new().unwrap();file.as_file().write_all_at(&[0x5a;4096],0).unwrap();
++            let mut ring=IoUring::new(8,vec![file.as_file(),&reader],vec![],None).unwrap();
++            let mut data=[0u8;4096];let mut byte=[0u8;1];
++            ring.push(Operation::read(0,data.as_mut_ptr() as usize,4096,0,0u32)).unwrap();
++            ring.push(Operation::read(1,byte.as_mut_ptr() as usize,1,0,1u32)).unwrap();
++            let target=unsafe {libc::pthread_self()} as usize;
++            let returned=Arc::new(AtomicBool::new(false));let observed=returned.clone();
++            let helper=std::thread::spawn(move || {
++                // The pipe cannot complete before this helper writes. The
++                // single-enter control below must return early after this signal.
++                std::thread::sleep(Duration::from_millis(100));
++                let signal_result=unsafe {libc::pthread_kill(target as libc::pthread_t,libc::SIGUSR1)};
++                std::thread::sleep(Duration::from_millis(100));
++                let early=observed.load(Ordering::Acquire);
++                let mut allowed:libc::cpu_set_t=unsafe {std::mem::zeroed()};
++                assert_eq!(unsafe {libc::sched_getaffinity(0,std::mem::size_of_val(&allowed),&mut allowed)},0);
++                let mut affinity_ok=true;
++                for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
++                    if !std::fs::read_to_string(task.path().join("comm")).unwrap_or_default().starts_with("iou-wrk") {continue}
++                    let tid=task.file_name().to_string_lossy().parse::<libc::pid_t>().unwrap();
++                    let mut worker:libc::cpu_set_t=unsafe {std::mem::zeroed()};
++                    if unsafe {libc::sched_getaffinity(tid,std::mem::size_of_val(&worker),&mut worker)}!=0 {continue}
++                    for cpu in 0..libc::CPU_SETSIZE as usize {
++                        if unsafe {libc::CPU_ISSET(cpu,&worker)} && !unsafe {libc::CPU_ISSET(cpu,&allowed)} {affinity_ok=false;}
++                    }
++                }
++                // Always unblock the pipe, even if a regression returned early.
++                writer.write_all(&[0x7b]).unwrap();
++                (signal_result,early,affinity_ok)
++            });
++            let drain=if legacy {ring.do_submit(ring.num_ops)} else {ring.submit_and_wait_all()};returned.store(true,Ordering::Release);
++            let (signal_result,early,affinity_ok)=helper.join().unwrap();
++            // Ensure even a regressed implementation leaves no live buffer access.
++            ring.submit_and_wait_all().unwrap();
++            assert!(affinity_ok,"io-wq escaped the test CPU mask");
++            assert_eq!(signal_result,0);assert!(SIGNALED.load(Ordering::Relaxed));
++            assert!(drain.is_ok(),"{drain:?}");assert_eq!(early,legacy,"single-enter control must return early; fixed drain must wait");
++            assert_eq!(ring.cqueue.ready().unwrap(),2);assert_eq!(data,[0x5a;4096]);assert_eq!(byte,[0x7b]);
++            while let Some(cqe)=ring.pop().unwrap() {cqe.result().unwrap();}
++        }
++    }
++
++    #[test]
++    fn test_drain_real_reads_publish_all_cqes_before_return() {
++        let file=TempFile::new().unwrap();
++        file.as_file().write_all_at(&[0x5a;4096],0).unwrap();
++        let mut ring=IoUring::new(8,vec![file.as_file()],vec![],None).unwrap();
++        let mut buffers=vec![vec![0u8;4096];8];
++        for (i,buf) in buffers.iter_mut().enumerate() {
++            ring.push(Operation::read(0,buf.as_mut_ptr() as usize,4096,0,i)).unwrap();
++        }
++        assert_eq!(ring.submit_and_wait_all().unwrap(),8);
++        assert_eq!(ring.pending_sqes().unwrap(),0);
++        assert_eq!(ring.cqueue.ready().unwrap(),8);
++        for buf in &buffers {assert!(buf.iter().all(|b|*b==0x5a));}
++        for _ in 0..8 {assert_eq!(ring.pop().unwrap().unwrap().result().unwrap(),4096);}
++        assert_eq!(ring.num_ops(),0);
++        assert_eq!(ring.submit_and_wait_all().unwrap(),0);
++    }
++
+     fn drain_cqueue(ring: &mut IoUring<u32>) {
+         while let Some(entry) = ring.pop().unwrap() {
+             entry.result().unwrap();
+diff --git a/src/vmm/src/io_uring/queue/completion.rs b/src/vmm/src/io_uring/queue/completion.rs
+index 1af8ef3..f2e1676 100644
+--- a/src/vmm/src/io_uring/queue/completion.rs
++++ b/src/vmm/src/io_uring/queue/completion.rs
+@@ -75,6 +75,12 @@ impl CompletionQueue {
+         self.count
+     }
+ 
++    /// CQEs published by the kernel, without consuming user_data.
++    pub(crate) fn ready(&self) -> Result<u32, CQueueError> {
++        let tail = self.cqes.as_volatile_slice().load::<u32>(self.tail_off, Ordering::Acquire)?;
++        Ok((Wrapping(tail) - self.unmasked_head).0)
++    }
++
+     pub(crate) fn pop<T: Debug>(
+         &mut self,
+         slab: &mut slab::Slab<T>,
+diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
+index 71a0345..d7215e4 100644
+--- a/src/vmm/src/persist.rs
++++ b/src/vmm/src/persist.rs
+@@ -852,3 +852,68 @@ mod tests {
+         assert_eq!(uffd_regions, deserialized);
+     }
+ }
++
++pub(crate) struct RestoreTiming {
++    scope: &'static str,
++    cpu:crate::cpu_time::Timer,
++    cpu_last:u64,
++    stages_cpu_ns:std::collections::BTreeMap<&'static str,u64>,
++    pub(crate) homes:usize, pub(crate) map_calls:usize,
++    start: Option<Instant>,
++    last: Option<Instant>,
++    pub(crate) start_ns: u64,
++    stamps_ns: Vec<(&'static str,u64)>,
++    stages: Vec<(&'static str, f64)>,
++}
++impl RestoreTiming {
++    pub(crate) fn new(scope: &'static str) -> Self {
++        let start = (std::env::var("FC_RESTORE_TIMING").as_deref() == Ok("1")).then(Instant::now);
++        Self {
++            scope,homes:0,map_calls:0,cpu:crate::cpu_time::Timer::new(),cpu_last:0,stages_cpu_ns:Default::default(),
++            start_ns: monotonic_ns(),
++            stamps_ns: Vec::new(),
++            start,
++            last: start,
++            stages: Vec::new(),
++        }
++    }
++
++    pub(crate) fn mark(&mut self, stage: &'static str) {
++        if let Some(last) = self.last {
++            let cpu=self.cpu.elapsed();self.stages_cpu_ns.insert(stage,cpu-self.cpu_last);self.cpu_last=cpu;
++            let now = Instant::now();
++            self.stamps_ns.push((stage,monotonic_ns()));
++            self.stages
++                .push((stage, now.duration_since(last).as_secs_f64() * 1e6));
++            self.last = Some(now);
++        }
++    }
++
++    pub(crate) fn finish(self) {
++        if let Some(start) = self.start {
++            let total_us = start.elapsed().as_secs_f64() * 1e6;
++            let stages_us: serde_json::Map<String, serde_json::Value> = self
++                .stages
++                .into_iter()
++                .map(|(name, us)| (name.to_owned(), serde_json::json!(us)))
++                .collect();
++            crate::logger::info_unrestricted!(
++                "RESTORE_TIMING {}",
++                serde_json::json!({
++                    "tid":crate::cpu_time::tid(),"cpu_ns":self.cpu.elapsed(),"stages_cpu_ns":self.stages_cpu_ns,"scope": self.scope,"homes":self.homes,"map_calls":self.map_calls, "total_us": total_us, "stages_us": stages_us,
++                    "start_ns":self.start_ns,"end_ns":monotonic_ns(),
++                    "stamps_ns":self.stamps_ns.into_iter().collect::<std::collections::BTreeMap<_,_>>(),
++                })
++            );
++        }
++    }
++}
++
++use std::time::Instant;
++
++/// Linux CLOCK_MONOTONIC, shared with Python time.monotonic_ns() on this host.
++pub(crate) fn monotonic_ns()->u64 {
++    let mut t:libc::timespec=unsafe {std::mem::zeroed()};
++    assert_eq!(unsafe {libc::clock_gettime(libc::CLOCK_MONOTONIC,&mut t)},0);
++    t.tv_sec as u64*1_000_000_000+t.tv_nsec as u64
++}
+diff --git a/src/vmm/src/resources.rs b/src/vmm/src/resources.rs
+index 55f784a..ac0b33d 100644
+--- a/src/vmm/src/resources.rs
++++ b/src/vmm/src/resources.rs
+@@ -500,7 +500,7 @@ impl VmResources {
+         // because that would require running a backend process. If in the future we converge to
+         // a single way of backing guest memory for vhost-user and non-vhost-user cases,
+         // that would not be worth the effort.
+-        if vhost_user_device_used {
++        if vhost_user_device_used || std::env::var("FC_DRAM_MEMFD").as_deref() == Ok("1") {
+             memory::memfd_backed(
+                 regions,
+                 self.machine_config.track_dirty_pages,
+diff --git a/src/vmm/src/snapshot/crc.rs b/src/vmm/src/snapshot/crc.rs
+deleted file mode 100644
+index 46189bc..0000000
+--- a/src/vmm/src/snapshot/crc.rs
++++ /dev/null
+@@ -1,92 +0,0 @@
+-// Copyright 2020 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+-// SPDX-License-Identifier: Apache-2.0
+-
+-//! Implements readers and writers that compute the CRC64 checksum of the bytes
+-//! read/written.
+-
+-use std::io::Write;
+-
+-use crc64::crc64;
+-
+-/// Computes the CRC64 checksum of the written bytes.
+-///
+-/// ```
+-/// use std::io::Write;
+-///
+-/// use vmm::snapshot::crc::CRC64Writer;
+-///
+-/// let mut buf = vec![0; 16];
+-/// let write_buf = vec![123; 16];
+-/// let mut slice = buf.as_mut_slice();
+-///
+-/// // Create a new writer from slice.
+-/// let mut crc_writer = CRC64Writer::new(&mut slice);
+-///
+-/// crc_writer.write_all(&write_buf.as_slice()).unwrap();
+-/// assert_eq!(crc_writer.checksum(), 0x29D5_3572_1632_6566);
+-/// assert_eq!(write_buf, buf);
+-/// ```
+-#[derive(Debug)]
+-pub struct CRC64Writer<T> {
+-    /// The underlying raw writer. Using this directly will bypass CRC computation!
+-    pub writer: T,
+-    crc64: u64,
+-}
+-
+-impl<T> CRC64Writer<T>
+-where
+-    T: Write,
+-{
+-    /// Create a new writer.
+-    pub fn new(writer: T) -> Self {
+-        CRC64Writer { crc64: 0, writer }
+-    }
+-
+-    /// Returns the current checksum value.
+-    pub fn checksum(&self) -> u64 {
+-        self.crc64
+-    }
+-}
+-
+-impl<T> Write for CRC64Writer<T>
+-where
+-    T: Write,
+-{
+-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+-        let bytes_written = self.writer.write(buf)?;
+-        self.crc64 = crc64(self.crc64, &buf[..bytes_written]);
+-        Ok(bytes_written)
+-    }
+-
+-    fn flush(&mut self) -> std::io::Result<()> {
+-        self.writer.flush()
+-    }
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::{CRC64Writer, Write};
+-
+-    #[test]
+-    fn test_crc_new() {
+-        let mut buf = vec![0; 5];
+-        let mut slice = buf.as_mut_slice();
+-        let crc_writer = CRC64Writer::new(&mut slice);
+-        assert_eq!(crc_writer.crc64, 0);
+-        assert_eq!(crc_writer.writer, &[0; 5]);
+-        assert_eq!(crc_writer.checksum(), 0);
+-    }
+-
+-    #[test]
+-    fn test_crc_write() {
+-        let mut buf = vec![0; 16];
+-        let write_buf = vec![123; 16];
+-
+-        let mut slice = buf.as_mut_slice();
+-        let mut crc_writer = CRC64Writer::new(&mut slice);
+-        crc_writer.write_all(write_buf.as_slice()).unwrap();
+-        crc_writer.flush().unwrap();
+-        assert_eq!(crc_writer.checksum(), 0x29D5_3572_1632_6566);
+-        assert_eq!(crc_writer.checksum(), crc_writer.crc64);
+-    }
+-}
+diff --git a/src/vmm/src/snapshot/mod.rs b/src/vmm/src/snapshot/mod.rs
+index e993aa5..f975991 100644
+--- a/src/vmm/src/snapshot/mod.rs
++++ b/src/vmm/src/snapshot/mod.rs
+@@ -17,24 +17,21 @@
+ //!  |-----------------------------|
+ //!  |            State            |
+ //!  |-----------------------------|
+-//!  |        optional CRC64       |
++//!  |    reserved 64 bit trailer  |
+ //!  |-----------------------------|
+ //!
+ //!
+ //! The snapshot format uses a version value in the form of `MAJOR.MINOR.PATCH`. The version is
+ //! provided by the library clients (it is not tied to this crate).
+-pub mod crc;
+ mod persist;
+ use std::fmt::Debug;
+ use std::io::{Read, Write};
+ 
+-use crc64::crc64;
+ use semver::Version;
+ use serde::de::DeserializeOwned;
+ use serde::{Deserialize, Serialize};
+ 
+ use crate::persist::SNAPSHOT_VERSION;
+-use crate::snapshot::crc::CRC64Writer;
+ pub use crate::snapshot::persist::Persist;
+ 
+ #[cfg(target_arch = "x86_64")]
+@@ -51,8 +48,6 @@ const SNAPSHOT_DESERIALIZATION_BYTES_LIMIT: usize = 10_000_000;
+ /// Error definitions for the Snapshot API.
+ #[derive(Debug, thiserror::Error, displaydoc::Display)]
+ pub enum SnapshotError {
+-    /// CRC64 validation failed
+-    Crc64,
+     /// Invalid data version: {0}
+     InvalidFormatVersion(Version),
+     /// Magic value does not match arch: {0}
+@@ -94,15 +89,15 @@ pub fn get_format_version<R: Read>(reader: &mut R) -> Result<Version, SnapshotEr
+         ));
+     }
+ 
+-    // The last 8 bytes are the CRC, so we need to separate them for deserialization
++    // The last 8 bytes are reserved for compatibility with existing snapshots.
+     if buf.len() < 8 {
+         return Err(SnapshotError::Io(std::io::Error::new(
+             std::io::ErrorKind::UnexpectedEof,
+-            "File too short to contain CRC",
++            "File too short to contain the trailer",
+         )));
+     }
+ 
+-    let (data_buf, _crc_buf) = buf.split_at(buf.len() - 8);
++    let (data_buf, _trailer) = buf.split_at(buf.len() - 8);
+ 
+     // Since bitcode requires exact type matching, we need to try deserializing
+     // as the specific snapshot type we know about. In practice, all snapshots
+@@ -151,7 +146,7 @@ impl<Data> Snapshot<Data> {
+ }
+ 
+ impl<Data: DeserializeOwned> Snapshot<Data> {
+-    pub(crate) fn load_without_crc_check(buf: &[u8]) -> Result<Self, SnapshotError> {
++    pub(crate) fn deserialize(buf: &[u8]) -> Result<Self, SnapshotError> {
+         // Check size limit to prevent DOS attacks
+         if buf.len() > SNAPSHOT_DESERIALIZATION_BYTES_LIMIT {
+             return Err(SnapshotError::SizeLimitExceeded(
+@@ -177,8 +172,7 @@ impl<Data: DeserializeOwned> Snapshot<Data> {
+         Ok(snapshot)
+     }
+ 
+-    /// Loads a snapshot from the given [`Read`] instance, performing all validations
+-    /// (CRC, snapshot magic value, snapshot version).
++    /// Loads a snapshot from the given [`Read`] instance.
+     pub fn load<R: Read>(reader: &mut R) -> Result<Self, SnapshotError> {
+         // Check size limit before reading the full file to prevent DOS attacks
+         let mut buf = Vec::new();
+@@ -192,39 +186,23 @@ impl<Data: DeserializeOwned> Snapshot<Data> {
+             ));
+         }
+ 
+-        // The last 8 bytes are the CRC, so we need to separate them
++        // The last 8 bytes are reserved for compatibility with existing snapshots.
+         if buf.len() < 8 {
+             return Err(SnapshotError::Io(std::io::Error::new(
+                 std::io::ErrorKind::UnexpectedEof,
+-                "File too short to contain CRC",
++                "File too short to contain the trailer",
+             )));
+         }
+ 
+-        let (data_buf, _crc_buf) = buf.split_at(buf.len() - 8);
+-        let snapshot = Self::load_without_crc_check(data_buf)?;
+-
+-        let computed_checksum = crc64(0, buf.as_slice());
+-        // When we read the entire file, we also read the checksum into the buffer. The CRC has the
+-        // property that crc(0, buf.as_slice()) == 0 iff the last 8 bytes of buf are the checksum
+-        // of all the preceding bytes, and this is the property we are using here.
+-        if computed_checksum != 0 {
+-            return Err(SnapshotError::Crc64);
+-        }
+-        Ok(snapshot)
++        Self::deserialize(&buf[..buf.len() - 8])
+     }
+ }
+ 
+ impl<Data: Serialize> Snapshot<Data> {
+-    /// Saves `self` to the given [`Write`] instance, computing the CRC of the written data,
+-    /// and then writing the CRC into the `Write` instance, too.
++    /// Saves the state followed by the reserved trailer.
+     pub fn save<W: Write>(&self, writer: &mut W) -> Result<(), SnapshotError> {
+-        let mut crc_writer = CRC64Writer::new(writer);
+-        serialize(self, &mut crc_writer)?;
+-        // Write the CRC as raw bytes, not bitcode-serialized
+-        crc_writer
+-            .writer
+-            .write_all(&crc_writer.checksum().to_le_bytes())
+-            .map_err(SnapshotError::Io)
++        serialize(self, writer)?;
++        writer.write_all(&[0; 8]).map_err(SnapshotError::Io)
+     }
+ }
+ 
+@@ -281,34 +259,23 @@ mod tests {
+         let mut bad_snapshot = Snapshot::new(());
+         bad_snapshot.header.magic = 0xDEADBEEF;
+ 
+-        // Serialize the bad snapshot (without CRC for load_without_crc_check)
++        // Serialize the bad snapshot (without the trailer for deserialize)
+         let corrupted_data = bitcode::serialize(&bad_snapshot).unwrap();
+ 
+         assert!(matches!(
+-            Snapshot::<()>::load_without_crc_check(&corrupted_data),
++            Snapshot::<()>::deserialize(&corrupted_data),
+             Err(SnapshotError::InvalidMagic(_))
+         ));
+     }
+ 
+     #[test]
+-    fn test_bad_crc() {
+-        let snapshot = Snapshot::new(());
+-
+-        // Use a Vec<u8> that can grow as needed
+-        let mut valid_data = Vec::new();
+-        snapshot.save(&mut valid_data).unwrap();
+-
+-        // Corrupt the CRC by changing the last 8 bytes (where CRC is stored)
+-        if valid_data.len() >= 8 {
+-            for i in (valid_data.len() - 8)..valid_data.len() {
+-                valid_data[i] ^= 0xFF; // Corrupt the CRC by flipping bits
+-            }
+-        }
+-
+-        assert!(matches!(
+-            Snapshot::<()>::load(&mut std::io::Cursor::new(&valid_data)),
+-            Err(SnapshotError::Crc64)
+-        ));
++    fn test_reserved_trailer() {
++        let mut data = Vec::new();
++        Snapshot::new(()).save(&mut data).unwrap();
++        let end = data.len();
++        assert_eq!(&data[end - 8..], &[0; 8]);
++        data[end - 8..].fill(0xff);
++        Snapshot::<()>::load(&mut data.as_slice()).unwrap();
+     }
+ 
+     #[test]
+@@ -319,7 +286,7 @@ mod tests {
+         let data = bitcode::serialize(&bad_snapshot).unwrap();
+ 
+         assert!(matches!(
+-            Snapshot::<()>::load_without_crc_check(&data),
++            Snapshot::<()>::deserialize(&data),
+             Err(SnapshotError::InvalidFormatVersion(v)) if v.major == SNAPSHOT_VERSION.major + 1
+         ));
+ 
+@@ -328,7 +295,7 @@ mod tests {
+         bad_snapshot.header.version.minor = SNAPSHOT_VERSION.minor + 1;
+         let data = bitcode::serialize(&bad_snapshot).unwrap();
+         assert!(matches!(
+-            Snapshot::<()>::load_without_crc_check(&data),
++            Snapshot::<()>::deserialize(&data),
+             Err(SnapshotError::InvalidFormatVersion(v)) if v.minor == SNAPSHOT_VERSION.minor + 1
+         ));
+ 
+@@ -336,28 +303,28 @@ mod tests {
+         // all patch versions within our supported major.minor version.
+         let snapshot = Snapshot::new(());
+         let data = bitcode::serialize(&snapshot).unwrap();
+-        Snapshot::<()>::load_without_crc_check(&data).unwrap();
++        Snapshot::<()>::deserialize(&data).unwrap();
+ 
+         if SNAPSHOT_VERSION.minor != 0 {
+             let mut snapshot = Snapshot::new(());
+             snapshot.header.version.minor = SNAPSHOT_VERSION.minor - 1;
+             let data = bitcode::serialize(&snapshot).unwrap();
+-            Snapshot::<()>::load_without_crc_check(&data).unwrap();
++            Snapshot::<()>::deserialize(&data).unwrap();
+         }
+ 
+         let mut snapshot = Snapshot::new(());
+         snapshot.header.version.patch = 0;
+         let data = bitcode::serialize(&snapshot).unwrap();
+-        Snapshot::<()>::load_without_crc_check(&data).unwrap();
++        Snapshot::<()>::deserialize(&data).unwrap();
+ 
+         let mut snapshot = Snapshot::new(());
+         snapshot.header.version.patch = SNAPSHOT_VERSION.patch + 1;
+         let data = bitcode::serialize(&snapshot).unwrap();
+-        Snapshot::<()>::load_without_crc_check(&data).unwrap();
++        Snapshot::<()>::deserialize(&data).unwrap();
+ 
+         let mut snapshot = Snapshot::new(());
+         snapshot.header.version.patch = 1024;
+         let data = bitcode::serialize(&snapshot).unwrap();
+-        Snapshot::<()>::load_without_crc_check(&data).unwrap();
++        Snapshot::<()>::deserialize(&data).unwrap();
+     }
+ }
+diff --git a/src/vmm/src/vmm_config/boot_source.rs b/src/vmm/src/vmm_config/boot_source.rs
+index 7a16fdd..52b4cd2 100644
+--- a/src/vmm/src/vmm_config/boot_source.rs
++++ b/src/vmm/src/vmm_config/boot_source.rs
+@@ -154,7 +154,7 @@ pub(crate) mod tests {
+ 
+         // Also test with Snapshot wrapper
+         let snapshot_data = bitcode::serialize(&Snapshot::new(boot_src_cfg.clone())).unwrap();
+-        let restored_snapshot = Snapshot::load_without_crc_check(&snapshot_data).unwrap();
++        let restored_snapshot = Snapshot::deserialize(&snapshot_data).unwrap();
+         assert_eq!(boot_src_cfg, restored_snapshot.data);
+     }
+ }
+diff --git a/src/vmm/src/vstate/memory.rs b/src/vmm/src/vstate/memory.rs
+index bb05b8f..ed10ead 100644
+--- a/src/vmm/src/vstate/memory.rs
++++ b/src/vmm/src/vstate/memory.rs
+@@ -1586,7 +1586,7 @@ mod tests {
+ 
+         // Test with Snapshot wrapper
+         let snapshot_data = bitcode::serialize(&Snapshot::new(original_state.clone())).unwrap();
+-        let restored_snapshot = Snapshot::load_without_crc_check(&snapshot_data).unwrap();
++        let restored_snapshot = Snapshot::deserialize(&snapshot_data).unwrap();
+         assert_eq!(original_state, restored_snapshot.data);
+     }
+ 
+diff --git a/src/vmm/tests/devices.rs b/src/vmm/tests/devices.rs
+index cfa8470..353f404 100644
+--- a/src/vmm/tests/devices.rs
++++ b/src/vmm/tests/devices.rs
+@@ -29,7 +29,7 @@ fn create_serial(
+         serial: Serial::with_events(
+             EventFdTrigger::new(EventFd::new(EFD_NONBLOCK).unwrap()),
+             SerialEventsWrapper {
+-                buffer_ready_event_fd: Some(kick_stdin_evt.try_clone().unwrap()),
++                buffer_ready_event_fd: Some(Arc::new(kick_stdin_evt.try_clone().unwrap())),
+             },
+             SerialOut::new(SerialOutInner::Stdout(std::io::stdout()), None),
+         ),

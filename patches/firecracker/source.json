@@ -1,5 +1,4 @@
 {
   "firecracker_base_commit": "95f868c8e345b1cc8faccd1a3c910b4989dc3f58",
-  "firecracker_patch": "firecracker.patch",
   "archive_url": "https://codeload.github.com/firecracker-microvm/firecracker/tar.gz/95f868c8e345b1cc8faccd1a3c910b4989dc3f58"
 }
