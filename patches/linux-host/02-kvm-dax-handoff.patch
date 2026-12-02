@@ -1,24 +1,5 @@
-diff --git a/arch/x86/kvm/mmu/mmu.c b/arch/x86/kvm/mmu/mmu.c
-index d518c08..0d4ab38 100644
---- a/arch/x86/kvm/mmu/mmu.c
-+++ b/arch/x86/kvm/mmu/mmu.c
-@@ -7162,0 +7163,14 @@ void kvm_mmu_pre_destroy_vm(struct kvm *kvm)
-+
-+#ifdef CONFIG_KVM_EPT_ADOPT
-+/* Nested lab only: L0 shadows L1 EPT writes made by the other L1. */
-+static bool dax_nested_root_sync;
-+module_param(dax_nested_root_sync, bool, 0600);
-+MODULE_PARM_DESC(dax_nested_root_sync, "LAB only: notify outer KVM of adopted EPT; default off");
-+void kvm_ept_adopt_nested_sync(u64 root)
-+{
-+    if (dax_nested_root_sync) {
-+        u8 *byte = (u8 *)__va(root) + 1;
-+        WRITE_ONCE(*byte, READ_ONCE(*byte));
-+    }
-+}
-+#endif
 diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
-index 01758aa..99947e3 100644
+index 01758aa..51a609b 100644
 --- a/arch/x86/kvm/mmu/tdp_mmu.c
 +++ b/arch/x86/kvm/mmu/tdp_mmu.c
 @@ -165,0 +166,10 @@ static void tdp_mmu_free_sp(struct kvm_mmu_page *sp)
@@ -75,7 +56,7 @@ index 01758aa..99947e3 100644
 +    return 0;
 +}
 +
-@@ -2075 +2127,119 @@ bad:
+@@ -2075 +2127,118 @@ bad:
 -int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg)
 +static int ept_adopt_release(struct kvm *kvm, struct kvm_ept_adopt *q)
 +{
@@ -186,7 +167,6 @@ index 01758aa..99947e3 100644
 +    for (i = 0; i < KVM_NR_PAGE_SIZES; i++)
 +        atomic64_set(&kvm->stat.pages[i], q->pages[i]);
 +    write_unlock(&kvm->mmu_lock);
-+    kvm_ept_adopt_nested_sync(s->base + q->root);
 +    s->released = false;
 +    return 0;
 +fail:
@@ -196,15 +176,15 @@ index 01758aa..99947e3 100644
 +}
 +
 +int kvm_ept_adopt_ioctl(struct kvm *kvm, unsigned int cmd, unsigned long arg)
-@@ -2078,0 +2249 @@ int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg)
+@@ -2078,0 +2248 @@ int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg)
 +    struct kvm_ept_adopt_state *s;
-@@ -2086,5 +2256,0 @@ int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg)
+@@ -2086,5 +2255,0 @@ int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg)
 -    if (!(q.flags & KVM_EPT_ADOPT_INIT) ||
 -        q.flags & ~(KVM_EPT_ADOPT_INIT | KVM_EPT_ADOPT_WAIT |
 -                    KVM_EPT_ADOPT_SPARSE | KVM_EPT_ADOPT_COMPACT) ||
 -        (!!(q.flags & KVM_EPT_ADOPT_SPARSE) != !!(q.flags & KVM_EPT_ADOPT_COMPACT)))
 -        return -EINVAL;
-@@ -2107,0 +2274,19 @@ int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg)
+@@ -2107,0 +2273,19 @@ int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg)
 +    s = kvm->arch.ept_adopt;
 +    if (cmd == KVM_EPT_ADOPT && q.flags & KVM_EPT_ADOPT_INIT) {
 +        if (q.flags & ~(KVM_EPT_ADOPT_INIT | KVM_EPT_ADOPT_WAIT | KVM_EPT_ADOPT_SPARSE | KVM_EPT_ADOPT_COMPACT) ||
@@ -224,7 +204,7 @@ index 01758aa..99947e3 100644
 +            if (vcpus[i]->arch.root_mmu.root_role.word != q.role)
 +                goto out;
 +    }
-@@ -2114 +2299,23 @@ int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg)
+@@ -2114 +2298,23 @@ int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg)
 -    ret = ept_adopt_init(kvm, &q);
 +    if (cmd == KVM_EPT_ADOPT && q.flags & KVM_EPT_ADOPT_INIT) {
 +        ret = ept_adopt_init(kvm, &q);
@@ -249,7 +229,7 @@ index 01758aa..99947e3 100644
 +    s = kvm->arch.ept_adopt;
 +    if (ret && s)
 +        s->failed = true;
-@@ -2118 +2325 @@ int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg)
+@@ -2118 +2324 @@ int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg)
 -        kvm->arch.ept_adopt->failed = true;
 +        if (s) s->failed = true;
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
@@ -262,11 +242,9 @@ index 8790238..a0e4ccf 100644
 -        return kvm_ept_init_ioctl(kvm, arg);
 +        return kvm_ept_adopt_ioctl(kvm, ioctl, arg);
 diff --git a/include/linux/kvm_dax.h b/include/linux/kvm_dax.h
-index f83e775..a6c04df 100644
+index f83e775..1cf98ce 100644
 --- a/include/linux/kvm_dax.h
 +++ b/include/linux/kvm_dax.h
 @@ -9 +9 @@ struct kvm_ept_adopt_state;
 -int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg);
 +int kvm_ept_adopt_ioctl(struct kvm *kvm, unsigned int cmd, unsigned long arg);
-@@ -11,0 +12 @@ int kvm_ept_adopt_mapped(struct kvm *kvm, u64 bytes, bool sparse);
-+void kvm_ept_adopt_nested_sync(u64 root);

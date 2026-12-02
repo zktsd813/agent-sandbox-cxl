@@ -20,8 +20,7 @@
       "KVM_EPT_ADOPT",
       "KVM_EPT_TIER"
     ],
-    "extent_bytes": 16777216,
-    "nested_lab_option": "dax_nested_root_sync (default off)"
+    "extent_bytes": 16777216
   },
   "sparse_abi": "INIT|16: fixed HVA=0x400000000000+GPA, one or two RAM slots around x86 MMIO."
 }

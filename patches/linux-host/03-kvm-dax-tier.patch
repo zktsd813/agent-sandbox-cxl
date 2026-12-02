@@ -1,8 +1,8 @@
 diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
-index 99947e3..5eb5a46 100644
+index 51a609b..4c02e66 100644
 --- a/arch/x86/kvm/mmu/tdp_mmu.c
 +++ b/arch/x86/kvm/mmu/tdp_mmu.c
-@@ -2244,0 +2245,236 @@ fail:
+@@ -2243,0 +2244,236 @@ fail:
 +static int ept_tier_fill_pt(struct kvm_vcpu *vcpu,
 +                            struct kvm_memory_slot *slot,
 +                            struct kvm_mmu_page *sp,
@@ -247,7 +247,7 @@ index a0e4ccf..d91dbc5 100644
 +    case KVM_EPT_TIER:
 +        return kvm_ept_tier_ioctl(kvm, arg);
 diff --git a/include/linux/kvm_dax.h b/include/linux/kvm_dax.h
-index a6c04df..164f130 100644
+index 1cf98ce..3097266 100644
 --- a/include/linux/kvm_dax.h
 +++ b/include/linux/kvm_dax.h
 @@ -11,0 +12 @@ int kvm_ept_adopt_mapped(struct kvm *kvm, u64 bytes, bool sparse);
