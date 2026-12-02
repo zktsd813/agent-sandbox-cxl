@@ -1,9 +1,9 @@
 diff --git a/src/vmm/src/cxl_ram.rs b/src/vmm/src/cxl_ram.rs
 new file mode 100644
-index 0000000..7c18138
+index 0000000..bfb4975
 --- /dev/null
 +++ b/src/vmm/src/cxl_ram.rs
-@@ -0,0 +1,976 @@
+@@ -0,0 +1,973 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Linear node1 RAM and process-local node0 CXL homes. Ownership is a cooperative stopped-worker protocol.
 +use std::fs::{File, OpenOptions};
@@ -116,13 +116,22 @@ index 0000000..7c18138
 +    }
 +}
 +fn pool()-> &'static Mutex<Option<Pool>> {static P:OnceLock<Mutex<Option<Pool>>>=OnceLock::new();P.get_or_init(||Mutex::new(None))}
-+fn init_pool(m:&Manifest)->io::Result<()> {
-+    if std::env::var("FC_DEMOTE_ENGINE").as_deref()==Ok("dsa") {return init_pool_saving(m)}
-+    init_staging(m.ram_bytes as usize)?;
-+    let mut p=pool().lock().unwrap();
-+    if p.is_none() {*p=Some(if m.node0_bytes==0 {Pool::default()} else {
-+        Pool::parse(&std::env::var("FC_POOL_FREE").unwrap_or_default(),m,crate::ept_adopt::window_bytes()?)?
-+    });} Ok(())
++fn init_pool(manifest: &Manifest) -> io::Result<()> {
++    init_staging(manifest.ram_bytes as usize)?;
++    let mut slot = pool().lock().unwrap();
++    if slot.is_none() {
++        let new = Pool::parse(&std::env::var("FC_POOL_FREE").unwrap_or_default(),
++            manifest, crate::ept_adopt::window_bytes()?)?;
++        if std::env::var("FC_DEMOTE_ENGINE").as_deref() == Ok("dsa") {
++            let home = home_view()?;
++            for &offset in &new.free {
++                cache(home.ptr as usize + (manifest.ram_offset + offset) as usize, CHUNK, true);
++            }
++            *clean_credits().lock().unwrap() = new.free.clone();
++        }
++        *slot = Some(new);
++    }
++    Ok(())
 +}
 +pub(crate) fn pool_counts()->(usize,usize) {
 +    let homes=manifest_for_profile().map_or(0,|m|m.homes.iter().filter(|h|**h!=u64::MAX).count());
@@ -865,18 +874,6 @@ index 0000000..7c18138
 +// 38: credits are granted only after local writeback+invalidate. Initial free
 +// ranges are invalidated once at pool construction, before they can be allocated.
 +fn clean_credits()->&'static Mutex<BTreeSet<u64>> {static C:OnceLock<Mutex<BTreeSet<u64>>>=OnceLock::new();C.get_or_init(||Mutex::new(BTreeSet::new()))}
-+fn init_pool_saving(m:&Manifest)->io::Result<()> {
-+    init_staging(m.ram_bytes as usize)?;
-+    let mut p=pool().lock().unwrap();
-+    if p.is_none() {
-+        let new=Pool::parse(&std::env::var("FC_POOL_FREE").unwrap_or_default(),m,crate::ept_adopt::window_bytes()?)?;
-+        let home=home_view()?;let t=crate::cpu_time::Timer::new();let start=std::time::Instant::now();
-+        for &offset in &new.free {cache(home.ptr as usize+(m.ram_offset+offset) as usize,CHUNK,true);}
-+        *clean_credits().lock().unwrap()=new.free.clone();
-+        crate::logger::info_unrestricted!("POOL_INITIAL_CLEAN_JSON {}",serde_json::json!({"cpu_ns":t.elapsed(),"total_ns":start.elapsed().as_nanos() as u64,"chunks":new.free.len()}));
-+        *p=Some(new);
-+    } Ok(())
-+}
 +fn consume_clean_credit(offset:u64)->io::Result<()> {
 +    if !clean_credits().lock().unwrap().remove(&offset) {return Err(invalid("DSA demotion requires a locally invalidated free home"))} Ok(())
 +}
