@@ -5,7 +5,7 @@ index dc69a9d..3ad2f2a 100644
 @@ -12,0 +13 @@ bool kvm_ept_adopt_can_run(struct kvm *kvm);
 +int kvm_ept_tier_ioctl(struct kvm *kvm, unsigned long arg);
 diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
-index 697ce6b..3b8184d 100644
+index 71223f3..93cb01c 100644
 --- a/arch/x86/kvm/mmu/tdp_mmu.c
 +++ b/arch/x86/kvm/mmu/tdp_mmu.c
 @@ -2260,0 +2261,235 @@ fail:
@@ -178,7 +178,7 @@ index 697ce6b..3b8184d 100644
 +        read_lock(&kvm->mmu_lock);
 +        list_for_each_entry(sp, &s->pages, ept_adopt_link)
 +            if (sp->role.level == PG_LEVEL_4K && (sp->gfn >> 9) == q.chunk) {
-+                if (__pa(sp->spt) >= s->base && __pa(sp->spt) - s->base < s->extent)
++                if (ept_cxl_page(sp))
 +                    q.cxl_pt++;
 +                else q.local_pt++;
 +            }

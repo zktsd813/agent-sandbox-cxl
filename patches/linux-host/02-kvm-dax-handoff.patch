@@ -6,10 +6,10 @@ index 1a5bae1..dc69a9d 100644
 -int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg);
 +int kvm_ept_adopt_ioctl(struct kvm *kvm, unsigned int cmd, unsigned long arg);
 diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
-index af28a51..697ce6b 100644
+index 32c8713..71223f3 100644
 --- a/arch/x86/kvm/mmu/tdp_mmu.c
 +++ b/arch/x86/kvm/mmu/tdp_mmu.c
-@@ -159,0 +160,10 @@ static void tdp_mmu_free_sp(struct kvm_mmu_page *sp)
+@@ -167,0 +168,10 @@ static void tdp_mmu_free_sp(struct kvm_mmu_page *sp)
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +static void ept_header_free_rcu(struct rcu_head *head)
 +{
@@ -20,7 +20,7 @@ index af28a51..697ce6b 100644
 +
 +#endif
 +
-@@ -1984,0 +1995,42 @@ u64 *kvm_tdp_mmu_fast_pf_get_last_sptep(struct kvm_vcpu *vcpu, u64 addr,
+@@ -1987,0 +1998,42 @@ u64 *kvm_tdp_mmu_fast_pf_get_last_sptep(struct kvm_vcpu *vcpu, u64 addr,
 +/* Walk only non-leaf tables. Leaf contents never participate in adoption. */
 +static int ept_adopt_walk(struct kvm_ept_adopt_state *s, u64 offset,
 +                         union kvm_mmu_page_role role, gfn_t gfn,
