@@ -311,7 +311,7 @@ index d099020..500d533 100644
      B: VsockBackend + 'static + Debug,
 diff --git a/src/vmm/src/e2_handoff.rs b/src/vmm/src/e2_handoff.rs
 new file mode 100644
-index 0000000..2eae6c5
+index 0000000..be00cb2
 --- /dev/null
 +++ b/src/vmm/src/e2_handoff.rs
 @@ -0,0 +1,828 @@
@@ -851,7 +851,7 @@ index 0000000..2eae6c5
 +    CONSUMED.store(epoch,Ordering::Release);
 +    EPOCH.store(epoch,Ordering::Release);
 +    times.mark("detach_publish");
-+    vmm.ept_retire_epoch=Some(epoch);
++    vmm.ept_retire_pending = true;
 +    if std::env::var("FC_E2_SYNC_RETIRE").as_deref()==Ok("1") {
 +        vmm.ept_retire(events)?;
 +        times.mark("sync_retire");

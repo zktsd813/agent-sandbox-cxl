@@ -1,5 +1,5 @@
 diff --git a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
-index bcb0e02..c55fba8 100644
+index bcb0e02..762cfd5 100644
 --- a/src/vmm/src/builder.rs
 +++ b/src/vmm/src/builder.rs
 @@ -135,6 +135,64 @@ impl std::convert::From<linux_loader::cmdline::Error> for StartMicrovmError {
@@ -73,7 +73,7 @@ index bcb0e02..c55fba8 100644
          shutdown_exit_code: None,
 +        worker_restore_failed: false,
 +        worker_prepared: None,
-+            ept_retire_epoch: None,
++            ept_retire_pending: false,
 +            bg_promoter: None,
          vm,
          device_manager,
@@ -158,7 +158,7 @@ index bcb0e02..c55fba8 100644
          shutdown_exit_code: None,
 +        worker_restore_failed: false,
 +        worker_prepared: None,
-+            ept_retire_epoch: None,
++            ept_retire_pending: false,
 +            bg_promoter: None,
          vm,
          device_manager,
@@ -169,7 +169,7 @@ index bcb0e02..c55fba8 100644
              shutdown_exit_code: None,
 +        worker_restore_failed: false,
 +        worker_prepared: None,
-+            ept_retire_epoch: None,
++            ept_retire_pending: false,
 +            bg_promoter: None,
              vm: Vm::Kvm(Arc::new(vm)),
              device_manager: default_device_manager(),
@@ -180,7 +180,7 @@ index bcb0e02..c55fba8 100644
              shutdown_exit_code: None,
 +        worker_restore_failed: false,
 +        worker_prepared: None,
-+            ept_retire_epoch: None,
++            ept_retire_pending: false,
 +            bg_promoter: None,
              vm: Vm::Kvm(vm),
              device_manager,

@@ -1,6 +1,6 @@
 diff --git a/src/vmm/src/ept_adopt.rs b/src/vmm/src/ept_adopt.rs
 new file mode 100644
-index 0000000..d9edf19
+index 0000000..9eecb36
 --- /dev/null
 +++ b/src/vmm/src/ept_adopt.rs
 @@ -0,0 +1,373 @@
@@ -160,7 +160,7 @@ index 0000000..d9edf19
 +        if crate::e2::enabled() {return sparse::clean(self);}
 +        let _cpu_call=crate::cpu_time::Call::new();
 +        self.stop_bg_promoter()?;
-+        if self.ept_retire_epoch.is_some() {return Err(invalid("retire source before preinvalidate"));}
++        if self.ept_retire_pending {return Err(invalid("retire source before preinvalidate"));}
 +        if !enabled() || self.worker_restore_failed {return Err(invalid("EPT clean unavailable"));}
 +        if self.worker_prepared.is_some() {
 +            let bytes=std::fs::read(std::env::var("FC_POOL_MEMORY_MANIFEST").map_err(invalid)?)?;
@@ -250,13 +250,13 @@ index 0000000..d9edf19
 +        timing.mark("serialize");
 +        crate::noncoherent::require(crate::noncoherent::complete(&bytes,epoch,&ledger));
 +        timing.mark("mailbox_publish");
-+        self.ept_retire_epoch=Some(epoch);
++        self.ept_retire_pending = true;
 +        Ok(bytes)
 +    }
 +
 +    /// No guest RAM access: paused vCPUs, drained I/O and sealed ownership.
 +    pub(crate) fn ept_retire(&mut self, events:&mut EventManager)->io::Result<()> {
-+        if self.ept_retire_epoch.take().is_none() { return Ok(()); }
++        if !std::mem::take(&mut self.ept_retire_pending) { return Ok(()); }
 +        let mut timing=RestoreTiming::new("ept_retire");
 +        let vm=self.vm.as_kvm().unwrap();
 +        // Only the local-EPT comparison retires its old translation context.

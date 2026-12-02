@@ -353,7 +353,7 @@ index 70abff4..d9b95f7 100644
 +
 +}
 diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
-index 41b7b8d..1b9b8fe 100644
+index 41b7b8d..c9eef8f 100644
 --- a/src/vmm/src/lib.rs
 +++ b/src/vmm/src/lib.rs
 @@ -81,6 +81,15 @@ pub(crate) mod device_manager;
@@ -390,7 +390,7 @@ index 41b7b8d..1b9b8fe 100644
      boot_source_config: BootSourceConfig,
      shutdown_exit_code: Option<FcExitCode>,
 +    pub(crate) worker_restore_failed: bool,
-+    pub(crate) ept_retire_epoch: Option<u64>,
++    pub(crate) ept_retire_pending: bool,
 +    pub(crate) bg_promoter: Option<ept_tier::Promoter>,
 +    pub(crate) worker_prepared: Option<worker::Prepared>,
  
