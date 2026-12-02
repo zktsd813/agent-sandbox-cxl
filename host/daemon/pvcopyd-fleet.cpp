@@ -52,6 +52,11 @@ constexpr u64 backed_refresh_ns = 100000000;
 constexpr unsigned long e2pool_dram_pages = _IO('E',24); // 0x4518, also used by the harness
 static u64 dram_budget, budget_low = 32*pages_per_mib, budget_chunk = 64*pages_per_mib,
            budget_headroom = 32*pages_per_mib;
+// A denied DRAM grant is issued anyway when the VM's CXL node has less room than this
+// (free plus balloon-held pages): with neither node able to grow, the guest stalls in
+// reclaim. -1 means one budget chunk; 0 turns the exception off.
+static long long budget_starve_arg = -1;
+static u64 budget_starve;
 static FILE *logfile = stdout;
 static u64 clock_ns(clockid_t id = CLOCK_MONOTONIC) {
     timespec ts;
@@ -319,6 +324,7 @@ class Server {
     std::thread discard_thread;
     u64 retired_queue{}, retired_copy_queue{}, retired_wait{}, max_waiting{}, mixed_rounds{}, mixed_dsa_batches{};
     u64 granted_pages{}, pending_pages{}, budget_grants{}, budget_denies{}, budget_returns{}, budget_over_max{};
+    u64 budget_starved{};
     u64 backed_pages{}, reported_free_pages{}, backed_over_max{};
     std::map<string, u64> disk_restores;
     u64 disk_restore_pages{};
@@ -1013,10 +1019,17 @@ class Server {
             u64 room = excess(dram_budget,charge);
             // Grants issued but not yet deflated are in neither backed nor reported free pages.
             u64 reserved = other_pending + disk_restore_pages;
+            const auto &slow = g.memory.nodes[1];
+            bool starved = budget_starve && (g.memory.nnodes < 2 || slow.free_pages+slow.held_pages < budget_starve);
             if (charge <= dram_budget && reserved <= room && budget_chunk <= room-reserved) {
                 g.budget_target = excess(n.held_pages,budget_chunk);
                 ++budget_grants;
                 kind = "budget_grant";
+            } else if (starved) {
+                // Over budget, but the CXL node cannot take the allocation either.
+                g.budget_target = excess(n.held_pages,budget_chunk);
+                ++budget_starved;
+                kind = "budget_starved_grant";
             } else {
                 ++budget_denies;
                 t = clock_ns();
@@ -1041,6 +1054,8 @@ class Server {
                 row["backed_pages"] = backed_pages;
                 row["overshoot_pages"] = overshoot;
             }
+            if (!strcmp(kind,"budget_starved_grant"))
+                row["node1_room_pages"] = g.memory.nodes[1].free_pages+g.memory.nodes[1].held_pages;
             log_row(row);
         }
     }
@@ -1326,6 +1341,7 @@ public:
         total["budget_grants"] = budget_grants;
         total["budget_denies"] = budget_denies;
         total["budget_returns"] = budget_returns;
+        total["budget_starved_grants"] = budget_starved;
         total["budget_over_max_pages"] = budget_over_max;
         if (budget_backed) total["budget_backed_over_max_pages"] = backed_over_max;
         return total;
@@ -1347,6 +1363,7 @@ int main(int argc,char **argv) {
         {"account-ms",1,nullptr,'a'},{"priority",0,nullptr,'p'},
         {"dram-budget-mib",1,nullptr,'b'},{"budget-low-mib",1,nullptr,'L'},
         {"budget-chunk-mib",1,nullptr,'C'},{"budget-headroom-mib",1,nullptr,'H'},
+        {"budget-starve-mib",1,nullptr,'S'},
         {"help",0,nullptr,'h'},{nullptr,0,nullptr,0}};
     try {
         if (const char *account = std::getenv("PVCP_BUDGET_ACCOUNT")) {
@@ -1377,14 +1394,16 @@ int main(int argc,char **argv) {
             case 'L': budget_low=mib_pages(optarg); break;
             case 'C': budget_chunk=mib_pages(optarg); break;
             case 'H': budget_headroom=mib_pages(optarg); break;
+            case 'S': budget_starve_arg=static_cast<long long>(mib_pages(optarg)); break;
             case 'h': puts("pvcopyd-fleet [--control PATH] [--engine cpu|dsa] [--wq /dev/dsa/wq0.N] "
                            "[--log FILE] [--account-ms N] [--quantum-kib 1024] [--reuse-populated] [--priority] "
                            "[--dram-budget-mib 0] [--budget-low-mib 32] [--budget-chunk-mib 64] "
-                           "[--budget-headroom-mib 32]\nBudget accounting: PVCP_BUDGET_ACCOUNT=guest|backed"); return 0;
+                           "[--budget-headroom-mib 32] [--budget-starve-mib CHUNK]\nBudget accounting: PVCP_BUDGET_ACCOUNT=guest|backed"); return 0;
             default: return 2;
             }
         }
         check(optind == argc && (engine=="cpu" || engine=="dsa"),"invalid arguments");
+        budget_starve = budget_starve_arg < 0 ? budget_chunk : static_cast<u64>(budget_starve_arg);
         // Linux nice is per thread; set it before starting the discard worker.
         const char *n = std::getenv("PVCP_NICE");
         if (setpriority(PRIO_PROCESS,0,n ? atoi(n) : -10) != 0) {

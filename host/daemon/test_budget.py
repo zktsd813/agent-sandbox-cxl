@@ -62,12 +62,13 @@ def sync(guest, seq, free, held, expected, flags=0):
 
 
 @contextlib.contextmanager
-def fleet(stack, binary, account=None):
+def fleet(stack, binary, account=None, starve="0"):
     root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
     ctl, log = root / "ctl", root / "fleet.log"
     daemon = subprocess.Popen([binary, "--control", ctl, "--log", log, "--account-ms", "50",
                                "--dram-budget-mib", "12", "--budget-low-mib", "2",
-                               "--budget-chunk-mib", "2", "--budget-headroom-mib", "2"],
+                               "--budget-chunk-mib", "2", "--budget-headroom-mib", "2"]
+                              + ([] if starve is None else ["--budget-starve-mib", starve]),
                               stderr=subprocess.PIPE,
                               env=None if account is None else dict(os.environ, PVCP_BUDGET_ACCOUNT=account))
     stack.callback(daemon.stderr.close)
@@ -149,7 +150,7 @@ def run(binary):
             assert times and all(t1-t0 >= 100_000_000 for t0, t1 in zip(times, times[1:])), denies
         total, = rows("daemon_total")
         counters = {k: v for k, v in total.items() if k.startswith("budget_")}
-        assert counters == dict(budget_grants=5, budget_denies=5, budget_returns=3,
+        assert counters == dict(budget_grants=5, budget_denies=5, budget_returns=3, budget_starved_grants=0,
                                 budget_over_max_pages=4*PAGES), counters
         print(f"Start and explicit returns at syncs {[r['seq'] for r in returns]}")
         print(f"Chunk grants at syncs {[r['seq'] for r in grants]}")
@@ -387,12 +388,37 @@ def backed_budget(binary, account):
         snapshot(16, 15, 19)
 
 
+def starved(binary):
+    """Over budget, a VM whose CXL node is nearly full still gets a DRAM chunk (default threshold)."""
+    with contextlib.ExitStack() as stack:
+        with fleet(stack, binary, starve=None) as (root, rows, _):
+            ctl = root / "ctl"
+            a = register(stack, root, "a")
+            control(ctl, dict(op="set", vm="a", node=0, pages=17))
+            control(ctl, dict(op="set", vm="a", node=1, pages=23))
+            sync(a, 1, 10, 0, 8)
+            b = register(stack, root, "b")
+            control(ctl, dict(op="set", vm="b", node=1, pages=23))
+            sync(b, 2, 10, 0, 8)
+            sync(b, 3, 2, 8, 8)      # B's start return is reported; the budget is back under 12 MiB
+            sync(a, 4, 1, 8, 6)
+            sync(a, 5, 1, 6, 4)      # A now holds the rest of the budget
+            sync(b, 6, 1, 8, 6)      # B is over budget, but its CXL node has 57 pages of room
+        starved_rows = rows("budget_starved_grant")
+        assert [(r["seq"], r["node1_room_pages"]) for r in starved_rows] == [(6, 57)], starved_rows
+        assert not rows("budget_deny"), rows("budget_deny")
+        total, = rows("daemon_total")
+        assert total["budget_starved_grants"] == 1, total
+        print(f"Starved grant at sync 6 with {starved_rows[0]['node1_room_pages']} CXL pages of room")
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else HERE / ".local/pvcopyd-fleet"
     if "--measure-burst" in sys.argv:
         discard_burst(binary, measure_only=True)
     else:
         run(binary)
+        starved(binary)
         with contextlib.ExitStack() as stack, fleet(stack, binary) as (root, rows, _):
             sparse_sync(stack, root, rows)
             large_discard(stack, root, rows)
