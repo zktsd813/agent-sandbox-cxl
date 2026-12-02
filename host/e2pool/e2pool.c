@@ -929,9 +929,16 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 		begin = range[0] >> PAGE_SHIFT;
 		end = begin + (range[1] >> PAGE_SHIFT);
 		for (i = begin; i < end; i++) {
-			if (node0(r, i) && test_bit((i - r->n0)/512, r->local_chunks))
-				continue;
-			ret = allocate(r, i, true);
+			if (node0(r, i) && test_bit((i - r->n0)/512, r->local_chunks)) {
+				struct page **page = &r->dram[i - r->n0];
+
+				if (*page) continue;
+				*page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+				if (!*page) { ret = -ENOMEM; break; }
+				r->dram_count++;
+			} else {
+				ret = allocate(r, i, true);
+			}
 			if (ret) break;
 			if (!(i & 1023)) cond_resched();
 		}

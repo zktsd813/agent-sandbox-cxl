@@ -4942,9 +4942,9 @@
 +                return Err(io::Error::last_os_error());
 +            }
 +        }
-+        let addr = unsafe { base.add(offset - start) };
-+        populate(addr, len)?;
-+        targets.push((addr, len));
++        // The mapper has reserved the backing. The NT copy faults in PTEs
++        // as it fills each page, without a separate populate pass.
++        targets.push((unsafe { base.add(offset - start) }, len));
 +        end = offset + len;
 +    }
 +    if remaining != targets.iter().map(|&(_, len)| len as u64).sum::<u64>() {
