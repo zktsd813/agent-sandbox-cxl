@@ -1,9 +1,9 @@
 diff --git a/src/vmm/src/cxl_ram.rs b/src/vmm/src/cxl_ram.rs
 new file mode 100644
-index 0000000..40b4d6d
+index 0000000..4b678d3
 --- /dev/null
 +++ b/src/vmm/src/cxl_ram.rs
-@@ -0,0 +1,1029 @@
+@@ -0,0 +1,970 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Linear node1 RAM and process-local node0 CXL homes. Ownership is a cooperative stopped-worker protocol.
 +use std::fs::{File, OpenOptions};
@@ -220,15 +220,6 @@ index 0000000..40b4d6d
 +// Replaces only reserved guest VMAs. Device boundaries do not create memslots.
 +fn map_ram(m:&Manifest,start:usize,bytes:usize)->io::Result<usize> {
 +    map_span(m.ram_offset+start as u64,start,bytes)
-+}
-+fn map_span(offset:u64,start:usize,bytes:usize)->io::Result<usize> {
-+    if std::env::var("FC_CPU_ACCOUNTING").as_deref()!=Ok("0") {return map_span_saving(offset,start,bytes)}
-+    let ds=crate::metal::devices().ok_or_else(||invalid("explicit DAX devices required"))?;
-+    let segments=ds.iter().map(|d|Ok((OpenOptions::new().read(true).write(true).open(d)?,dax_device_geometry(d)?.1)))
-+        .collect::<io::Result<Vec<_>>>()?;
-+    let calls=map_segments(&segments,offset,HVA+start,bytes)?;
-+    reclaim_staging(HVA+start,bytes);
-+    Ok(calls)
 +}
 +fn map_segments(segments:&[(File,u64)],mut offset:u64,mut dest:usize,mut left:usize)->io::Result<usize> {
 +    let mut calls=0;
@@ -489,21 +480,17 @@ index 0000000..40b4d6d
 +        FAILED.store(false,std::sync::atomic::Ordering::Release);Ok(())
 +    }
 +    pub(crate) fn release_stopped(self)->io::Result<()> {
-+        if std::env::var("FC_DEMOTE_ENGINE").as_deref()==Ok("dsa") {return return_home_saving(pool().lock().unwrap().as_mut().unwrap(),&self.home,self.span,self.offset,false)}
++        if std::env::var("FC_DEMOTE_ENGINE").as_deref()==Ok("dsa") {return return_home(pool().lock().unwrap().as_mut().unwrap(),&self.home,self.span,self.offset,false)}
 +        // change() published/writebacked the dirty ledger with every writer
 +        // stopped before this copy. No post-copy guest write can dirty this home.
 +        // Preserve the existing stopped path: return the already clean home.
 +        pool().lock().unwrap().as_mut().unwrap().put(self.offset)
 +    }
 +    pub(crate) fn release(self)->io::Result<()> {
-+        if std::env::var("FC_FLUSH_ENGINE").as_deref()==Ok("dsa") {return self.release_saving()}
 +        // The guest has resumed on DRAM. Flush before another allocation can use this home.
-+        return_home(pool().lock().unwrap().as_mut().unwrap(),&self.home,self.span,self.offset)
++        let dsa = std::env::var("FC_FLUSH_ENGINE").as_deref() == Ok("dsa");
++        return_home(pool().lock().unwrap().as_mut().unwrap(), &self.home, self.span, self.offset, dsa)
 +    }
-+}
-+fn return_home(pool:&mut Pool,home:&View,span:usize,offset:u64)->io::Result<()> {
-+    if std::env::var("FC_CPU_ACCOUNTING").as_deref()!=Ok("0") {return return_home_saving(pool,home,span,offset,false)}
-+    cache(home.ptr as usize+span,CHUNK,true);pool.put(offset)
 +}
 +fn commit_promotion(active:&mut Active,chunk:u64,offset:u64)->io::Result<()> {
 +    if active.manifest.homes[chunk as usize]!=offset {return Err(invalid("promotion home changed"))}
@@ -518,53 +505,6 @@ index 0000000..40b4d6d
 +        let cpu=s.parse::<usize>().map_err(invalid)?;
 +        if cpu>=libc::CPU_SETSIZE as usize {return Err(invalid("FC_COPY_CPUS range"))} Ok(cpu)
 +    }).collect()
-+}
-+fn copy_jobs(jobs:&mut [CopyJob],cpus:&[usize])->io::Result<()> {
-+    if cpus.is_empty() {
-+        for job in jobs {copy_to_home(job.source,job.target as *mut u8,&mut job.dirty,job.node0);}
-+        return Ok(())
-+    }
-+    let size=jobs.len().div_ceil(cpus.len()).max(1);
-+    std::thread::scope(|scope| {
-+        let handles=jobs.chunks_mut(size).zip(cpus).map(|(group,cpu)|scope.spawn(move || {
-+            crate::noncoherent::pin_cpu(*cpu)?;
-+            for job in group {
-+                if job.node0 {copy_to_home(job.source,job.target as *mut u8,&mut job.dirty,true);}
-+                else {copy_dirty_non_temporal(job.source,job.target as *mut u8,&job.dirty);}
-+            }
-+            // copy_non_temporal includes sfence in each worker before join.
-+            Ok(())
-+        })).collect::<Vec<_>>();
-+        let mut result=Ok(());
-+        for h in handles {let r=h.join().map_err(|_|invalid("demotion copy panic"))?;if result.is_ok() {result=r;}}
-+        result
-+    })
-+}
-+/// Allocate/copy all selected chunks, then map contiguous guest/home runs once.
-+pub(crate) fn demote_chunks(chunks:&[(u64,[u64;8])])->io::Result<Vec<[u64;6]>> {
-+    if std::env::var("FC_CPU_ACCOUNTING").as_deref()!=Ok("0") {return demote_chunks_saving(chunks)}
-+    let cpus=copy_cpus()?;
-+    let guard=state().lock().unwrap();let a=guard.as_ref().ok_or_else(||invalid("CXL absent"))?;
-+    if a.manifest.state!=1 || read_owner(&a.metadata)!=owner_words(&a.manifest) {return Err(invalid("demotion owner"))}
-+    let n0=a.manifest.homes.len() as u64;
-+    let offsets=pool().lock().unwrap().as_mut().unwrap().allocate(chunks.iter().filter(|(c,_)|*c<n0).count())?;
-+    let mut offsets=offsets.into_iter();let mut jobs=Vec::new();let mut runs=Vec::new();
-+    for &(chunk,dirty) in chunks {
-+        if !a.local.contains(&chunk) {return Err(invalid("demotion not local"))}
-+        let node0=chunk<n0;let offset=if node0 {offsets.next().unwrap()} else {a.manifest.ram_offset+chunk*CHUNK as u64};
-+        let span=offset+if node0 {a.manifest.ram_offset} else {0};
-+        jobs.push(CopyJob{chunk,offset,source:HVA+chunk as usize*CHUNK,
-+            target:a.home.ptr as usize+span as usize,dirty,node0});
-+        append_run(&mut runs,chunk as usize*CHUNK,span,CHUNK);
-+    }
-+    let start=std::time::Instant::now();copy_jobs(&mut jobs,&cpus)?;
-+    let copy_ns=start.elapsed().as_nanos() as u64;
-+    FAILED.store(true,std::sync::atomic::Ordering::Release);
-+    let start=std::time::Instant::now();
-+    for (at,off,bytes) in runs {map_span(off,at,bytes)?;}
-+    let map_ns=start.elapsed().as_nanos() as u64;
-+    Ok(jobs.iter().enumerate().map(|(i,j)|[j.chunk,0,j.offset,if j.node0 {512} else {j.dirty.iter().map(|w|w.count_ones() as u64).sum()},
-+        if i==0 {copy_ns} else {0},if i==0 {map_ns} else {0}]).collect())
 +}
 +pub(crate) fn tier_chunk(chunk:u64,dram:bool,dirty:&mut [u64;8])->io::Result<[u64;6]> {
 +    let guard=state().lock().unwrap();let a=guard.as_ref().ok_or_else(||invalid("CXL absent"))?;
@@ -722,7 +662,7 @@ index 0000000..40b4d6d
 +        // Commit changes homes before post-resume cleanup makes the old home free.
 +        assert_eq!(active.manifest.homes,vec![u64::MAX,CHUNK as u64,2*CHUNK as u64]);
 +        assert!(!pool.free.contains(&0));
-+        return_home(&mut pool,&home,promoted.span,promoted.offset).unwrap();drop(promoted);
++        return_home(&mut pool,&home,promoted.span,promoted.offset,false).unwrap();drop(promoted);
 +        let before=(active.manifest.homes.clone(),active.local.clone(),pool.free.clone());
 +        drop(abandoned); // Cancellation returns only the uninstalled arena slot.
 +        assert!(arena.slots.lock().unwrap().free.contains(&abandoned_slot));
@@ -934,7 +874,7 @@ index 0000000..40b4d6d
 +fn consume_clean_credit(offset:u64)->io::Result<()> {
 +    if !clean_credits().lock().unwrap().remove(&offset) {return Err(invalid("DSA demotion requires a locally invalidated free home"))} Ok(())
 +}
-+fn return_home_saving(pool:&mut Pool,home:&View,span:usize,offset:u64,dsa:bool)->io::Result<()> {
++fn return_home(pool:&mut Pool,home:&View,span:usize,offset:u64,dsa:bool)->io::Result<()> {
 +    let t=crate::cpu_time::Timer::new();let start=std::time::Instant::now();
 +    let fallbacks=if dsa {unsafe {crate::dsa::flush_saving(&[(home.ptr as usize+span,CHUNK)],"old_home")}.dsa_fallbacks}
 +        else {cache(home.ptr as usize+span,CHUNK,true);0};
@@ -942,10 +882,7 @@ index 0000000..40b4d6d
 +    crate::logger::info_unrestricted!("OLD_HOME_CLEAN_JSON {}",serde_json::json!({"tid":crate::cpu_time::tid(),"offset":offset,"cpu_ns":t.elapsed(),"total_ns":start.elapsed().as_nanos() as u64,
 +        "engine":if dsa {"dsa"} else {"cpu"},"dsa_fallbacks":fallbacks}));Ok(())
 +}
-+impl Promotion {
-+    fn release_saving(self)->io::Result<()> {return_home_saving(pool().lock().unwrap().as_mut().unwrap(),&self.home,self.span,self.offset,true)}
-+}
-+fn copy_jobs_saving(jobs:&mut [CopyJob],cpus:&[usize])->io::Result<()> {
++fn copy_jobs(jobs:&mut [CopyJob],cpus:&[usize])->io::Result<()> {
 +    let _cpu_phase=crate::cpu_time::Phase::new("copy");
 +    let timer=crate::cpu_time::Timer::new();let start=std::time::Instant::now();
 +    let dsa=std::env::var("FC_DEMOTE_ENGINE").as_deref()==Ok("dsa");let mut fallbacks=0;
@@ -957,8 +894,11 @@ index 0000000..40b4d6d
 +        for job in jobs.iter_mut() {
 +            if job.node0 {job.dirty.fill(u64::MAX);} else {copy_dirty_non_temporal(job.source,job.target as *mut u8,&job.dirty);}
 +        }
-+    } else if cpus.is_empty() {copy_jobs(jobs,cpus)?;}
-+    else {
++    } else if cpus.is_empty() {
++        for job in jobs {
++            copy_to_home(job.source, job.target as *mut u8, &mut job.dirty, job.node0);
++        }
++    } else {
 +        let size=jobs.len().div_ceil(cpus.len()).max(1);
 +        std::thread::scope(|scope| {
 +            let handles=jobs.chunks_mut(size).zip(cpus).map(|(group,cpu)|scope.spawn(move ||crate::cpu_time::worker_phase("demotion_copy",|| {
@@ -977,7 +917,8 @@ index 0000000..40b4d6d
 +    crate::logger::info_unrestricted!("DEMOTE_COPY_JSON {}",serde_json::json!({"cpu_ns":timer.elapsed(),"total_ns":start.elapsed().as_nanos() as u64,
 +        "engine":if dsa {"dsa"} else {"cpu"},"threads":if dsa {1} else {cpus.len().max(1)},"dsa_fallbacks":fallbacks}));Ok(())
 +}
-+fn demote_chunks_saving(chunks:&[(u64,[u64;8])])->io::Result<Vec<[u64;6]>> {
++/// Allocate and copy selected chunks, then map contiguous guest/home runs once.
++pub(crate) fn demote_chunks(chunks:&[(u64,[u64;8])])->io::Result<Vec<[u64;6]>> {
 +    let cpus=copy_cpus()?;
 +    let guard=state().lock().unwrap();let a=guard.as_ref().ok_or_else(||invalid("CXL absent"))?;
 +    if a.manifest.state!=1 || read_owner(&a.metadata)!=owner_words(&a.manifest) {return Err(invalid("demotion owner"))}
@@ -992,7 +933,7 @@ index 0000000..40b4d6d
 +            target:a.home.ptr as usize+span as usize,dirty,node0});
 +        append_run(&mut runs,chunk as usize*CHUNK,span,CHUNK);
 +    }
-+    let start=std::time::Instant::now();copy_jobs_saving(&mut jobs,&cpus)?;
++    let start=std::time::Instant::now();copy_jobs(&mut jobs,&cpus)?;
 +    let copy_ns=start.elapsed().as_nanos() as u64;
 +    FAILED.store(true,std::sync::atomic::Ordering::Release);
 +    let start=std::time::Instant::now();
@@ -1010,12 +951,12 @@ index 0000000..40b4d6d
 +        unsafe {std::ptr::write_bytes(source.ptr.cast::<u8>(),0x5a,CHUNK*2);}
 +        let mut jobs=(0..2).map(|i|CopyJob{chunk:i as u64,offset:i as u64*CHUNK as u64,
 +            source:source.ptr as usize+i*CHUNK,target:target.ptr as usize+i*CHUNK,dirty:[0;8],node0:true}).collect::<Vec<_>>();
-+        let cpu=crate::cpu_time::Timer::new();copy_jobs_saving(&mut jobs,&crate::noncoherent::test_cpus().into_iter().take(2).collect::<Vec<_>>()).unwrap();
++        let cpu=crate::cpu_time::Timer::new();copy_jobs(&mut jobs,&crate::noncoherent::test_cpus().into_iter().take(2).collect::<Vec<_>>()).unwrap();
 +        assert!(cpu.elapsed()>0);assert!(jobs.iter().all(|j|j.dirty==[u64::MAX;8]));
 +        assert_eq!(unsafe {libc::memcmp(source.ptr,target.ptr,CHUNK*2)},0);
 +        let offset=0x3800_0000;clean_credits().lock().unwrap().remove(&offset);
 +        assert!(consume_clean_credit(offset).is_err());
-+        let mut pool=Pool::default();return_home_saving(&mut pool,&target,0,offset,false).unwrap();
++        let mut pool=Pool::default();return_home(&mut pool,&target,0,offset,false).unwrap();
 +        assert_eq!(pool.allocate(1).unwrap(),vec![offset]);consume_clean_credit(offset).unwrap();
 +        assert!(consume_clean_credit(offset).is_err());
 +    }
@@ -1024,7 +965,7 @@ index 0000000..40b4d6d
 +thread_local! {static DEMOTE_FALLBACKS:std::cell::Cell<u64>=const {std::cell::Cell::new(0)};}
 +pub(crate) fn take_demote_fallbacks()->u64 {DEMOTE_FALLBACKS.with(|n|n.replace(0))}
 +
-+fn map_span_saving(offset:u64,start:usize,bytes:usize)->io::Result<usize> {
++fn map_span(offset:u64,start:usize,bytes:usize)->io::Result<usize> {
 +    let _cpu_phase=crate::cpu_time::Phase::new("map");
 +    let ds=crate::metal::devices().ok_or_else(||invalid("explicit DAX devices required"))?;
 +    let segments=ds.iter().map(|d|Ok((OpenOptions::new().read(true).write(true).open(d)?,dax_device_geometry(d)?.1)))
