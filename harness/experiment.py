@@ -359,8 +359,8 @@ def fc_budget_startup(limit, profiles, images, boot_jobs, overhead):
 
 
 def fc_capacity_plan(profiles, images, dram_mib, cxl_mib, disk_mib, template_mib=0, pool_reserve_mib=0):
-    """Pack estimated live footprints into DRAM+CXL; spill whole VM images."""
-    expected = [math.ceil(max(v['expected_mib'] + FC_BOOT_MIB[v['kind']],
+    """Pack steady-state RSS estimates, with the saved template as a floor."""
+    expected = [math.ceil(max(v['expected_mib'],
                               images[i]['image_bytes'] / (1<<20))) for i, v in enumerate(profiles)]
     memory_left = dram_mib + max(0, cxl_mib-pool_reserve_mib)
     disk_slots = []
@@ -369,8 +369,9 @@ def fc_capacity_plan(profiles, images, dram_mib, cxl_mib, disk_mib, template_mib
             memory_left -= size
         else:
             disk_slots.append(vm)
-    # Sparse snapshot records store a 4 KiB page and its 8 byte guest offset.
-    disk_need = sum(math.ceil(expected[vm] * 4104 / 4096) for vm in disk_slots)
+    # Disk images pack resident pages without per-page headers. Allow one
+    # MiB per spilled VM for its state and extent list. Startup is checked separately.
+    disk_need = sum(expected[vm] + 1 for vm in disk_slots)
     return dict(vm_count=len(profiles), expected_mib_by_vm=expected, expected_mib=sum(expected), dram_mib=dram_mib,
                 cxl_mib=cxl_mib, pool_reserve_mib=pool_reserve_mib, disk_free_mib=disk_mib,
                 cold_template_mib=template_mib, disk_image_mib=disk_need, disk_vm_slots=disk_slots,
