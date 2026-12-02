@@ -1,0 +1,137 @@
+--- a/mm/page_idle.c
++++ b/mm/page_idle.c
+@@ -12,6 +12,10 @@
+ #include <linux/mmu_notifier.h>
+ #include <linux/page_ext.h>
+ #include <linux/page_idle.h>
++#include <linux/migrate.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/ktime.h>
+ 
+ #include "internal.h"
+ 
+@@ -202,7 +206,123 @@
+ 	NULL,
+ };
+ 
++/*
++ * Turn-end demotion for the tier-ratio experiment (2026-11-24, not upstream).
++ * Write "NODE DST K" to /sys/kernel/mm/page_idle/turn at the end of an agent turn:
++ *   every LRU folio on NODE counts as touched this turn if its idle flag was cleared since the previous write
++ *   (an access through a PTE, folio_mark_accessed() for page cache, or a new allocation);
++ *   folios untouched for K turns in a row are migrated to DST (MR_DEMOTION, MIGRATE_ASYNC, like kswapd demotion),
++ *   DST < 0 only counts; all remaining folios on NODE are then marked idle for the next turn.
++ * Read returns the last result: node scanned_pages touched_pages overlap_pages isolated_pages migrated_pages
++ * failed_folios elapsed_ns (overlap = touched in this turn and in the previous one).
++ */
++static DEFINE_MUTEX(turn_lock);
++static u8 *turn_state[MAX_NUMNODES];	/* per pfn: bit 7 touched last turn, bits 0-3 untouched turns */
++static char turn_result[160];
++
++static ssize_t turn_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	ssize_t n;
++
++	mutex_lock(&turn_lock);
++	n = sysfs_emit(buf, "%s\n", turn_result);
++	mutex_unlock(&turn_lock);
++	return n;
++}
++
++static ssize_t turn_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buf, size_t count)
++{
++	struct migration_target_control mtc = {
++		.nmask = NULL,
++		.gfp_mask = (GFP_HIGHUSER_MOVABLE & ~__GFP_RECLAIM) | __GFP_THISNODE | __GFP_NOWARN |
++			    __GFP_NOMEMALLOC | GFP_NOWAIT,
++		.reason = MR_DEMOTION,
++	};
++	unsigned long scanned = 0, touched_pages = 0, overlap = 0, isolated = 0;
++	unsigned int nr_succeeded = 0;
++	unsigned long pfn, start, end;
++	int node, dst, k, failed = 0;
++	LIST_HEAD(folios);
++	u64 t0 = ktime_get_ns();
++
++	if (sscanf(buf, "%d %d %d", &node, &dst, &k) != 3 || node < 0 || node >= MAX_NUMNODES ||
++	    !node_online(node) || (dst >= 0 && (dst >= MAX_NUMNODES || !node_online(dst) || dst == node)))
++		return -EINVAL;
++	if (k < 1)
++		k = 1;
++	start = NODE_DATA(node)->node_start_pfn;
++	end = node_end_pfn(node);
++	mutex_lock(&turn_lock);
++	if (!turn_state[node]) {
++		turn_state[node] = kvzalloc(end - start, GFP_KERNEL);
++		if (!turn_state[node]) {
++			mutex_unlock(&turn_lock);
++			return -ENOMEM;
++		}
++	}
++	for (pfn = start; pfn < end; pfn++) {
++		struct folio *folio = page_idle_get_folio(pfn);
++		unsigned long nr;
++		bool touched;
++		u8 st, idle_turns;
++
++		if (!folio) {
++			cond_resched();
++			continue;
++		}
++		nr = folio_nr_pages(folio);
++		if (folio_nid(folio) != node || folio_pfn(folio) != pfn) {
++			folio_put(folio);
++			continue;
++		}
++		if (folio_test_idle(folio))
++			page_idle_clear_pte_refs(folio);
++		touched = !folio_test_idle(folio);
++		st = turn_state[node][pfn - start];
++		idle_turns = st & 0x0f;
++		scanned += nr;
++		if (touched) {
++			touched_pages += nr;
++			if (st & 0x80)
++				overlap += nr;
++			idle_turns = 0;
++		} else if (idle_turns < 15) {
++			idle_turns++;
++		}
++		turn_state[node][pfn - start] = (touched ? 0x80 : 0) | idle_turns;
++		if (dst >= 0 && !touched && idle_turns >= k && isolate_folio_to_list(folio, &folios)) {
++			isolated += nr;
++		} else {
++			if (touched)
++				page_idle_clear_pte_refs(folio);
++			folio_set_idle(folio);
++		}
++		folio_put(folio);
++		if (nr > 1)
++			pfn += nr - 1;
++		cond_resched();
++	}
++	if (!list_empty(&folios)) {
++		mtc.nid = dst;
++		failed = migrate_pages(&folios, alloc_migration_target, NULL, (unsigned long)&mtc, MIGRATE_ASYNC,
++				       MR_DEMOTION, &nr_succeeded);
++		putback_movable_pages(&folios);
++	}
++	snprintf(turn_result, sizeof(turn_result), "%d %lu %lu %lu %lu %u %d %llu", node, scanned, touched_pages,
++		 overlap, isolated, nr_succeeded, failed, ktime_get_ns() - t0);
++	mutex_unlock(&turn_lock);
++	return count;
++}
++
++static struct kobj_attribute page_idle_turn_attr = __ATTR(turn, 0600, turn_show, turn_store);
++
++static struct attribute *page_idle_attrs[] = {
++	&page_idle_turn_attr.attr,
++	NULL,
++};
++
+ static const struct attribute_group page_idle_attr_group = {
++	.attrs = page_idle_attrs,
+ 	.bin_attrs = page_idle_bin_attrs,
+ 	.name = "page_idle",
+ };

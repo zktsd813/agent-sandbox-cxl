@@ -16,5 +16,8 @@
     "kvm-dax-state.patch"
   ],
   "source_checkout_in_git": false,
-  "archive_requirement": "Obtain the supplied archive separately, verify archive_sha256, and extract archive_root into implementation/linux; build.sh applies both patches."
+  "archive_requirement": "Use the supplied unmodified DCD base. Apply both patches in patch_order.",
+  "tar_archive": "/home/ijkim/kernel-src-dl/dcd-v3-2023-10-30.tar.gz",
+  "tar_commit": "d3da9e88296217b17eb067531b48dfd0211393c9",
+  "archive_url": "https://codeload.github.com/weiny2/linux-kernel/tar.gz/d3da9e88296217b17eb067531b48dfd0211393c9"
 }

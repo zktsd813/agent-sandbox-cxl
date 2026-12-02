@@ -1,13 +1,5 @@
 {
   "firecracker_base_commit": "95f868c8e345b1cc8faccd1a3c910b4989dc3f58",
-  "qemu_base_files": {
-    "hw/mem/cxl_type3.c": "6628230c915a6c22246339ed29df0cfe9348e61afe5a8d8babac29ee96ea08a3",
-    "include/hw/cxl/cxl_device.h": "c49da512ac099e04da2068e4926c808fccac0365a931b1b9f2d5bc5ef87e7d0c"
-  },
-  "qemu_base_version": "v10.2.2",
-  "qemu_archive": ".local/dl/qemu-10.2.2.tar.xz",
   "firecracker_patch": "firecracker.patch",
-  "kvm_patch": "kvm-dax-state.patch",
-  "scope": "ept-adopt: linear devdax RAM mapped by Firecracker, CXL EPT tables, cooperative userspace ownership; all VM objects local",
-  "preserved_tag": "vm-pre-mapper-removal-20261123"
+  "archive_url": "https://codeload.github.com/firecracker-microvm/firecracker/tar.gz/95f868c8e345b1cc8faccd1a3c910b4989dc3f58"
 }
