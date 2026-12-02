@@ -22,6 +22,17 @@ index ed90f14..2fccc58 100644
 +      All other KVM allocations remain ordinary host-local memory.
 +      Private laboratory ABI; never enable on production kernels.
 +
+diff --git a/arch/x86/kvm/mmu.h b/arch/x86/kvm/mmu.h
+index 253fb20..1a5bae1 100644
+--- a/arch/x86/kvm/mmu.h
++++ b/arch/x86/kvm/mmu.h
+@@ -8,0 +9,6 @@
++#ifdef CONFIG_KVM_EPT_ADOPT
++#include <uapi/linux/kvm_dax.h>
++int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg);
++bool kvm_ept_adopt_can_run(struct kvm *kvm);
++#endif
++
 diff --git a/arch/x86/kvm/mmu/mmu.c b/arch/x86/kvm/mmu/mmu.c
 index f7901cb..d518c08 100644
 --- a/arch/x86/kvm/mmu/mmu.c
@@ -38,7 +49,7 @@ index decc1f1..02166ab 100644
 +    struct list_head ept_adopt_link;
 +#endif
 diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
-index 6cd4dd6..529bea8 100644
+index 6cd4dd6..af28a51 100644
 --- a/arch/x86/kvm/mmu/tdp_mmu.c
 +++ b/arch/x86/kvm/mmu/tdp_mmu.c
 @@ -12,0 +13,68 @@
@@ -243,9 +254,35 @@ index 6cd4dd6..529bea8 100644
 @@ -1370 +1535 @@ static struct kvm_mmu_page *tdp_mmu_alloc_sp_for_split(struct kvm *kvm,
 -	sp = __tdp_mmu_alloc_sp_for_split(GFP_KERNEL_ACCOUNT);
 +	sp = __tdp_mmu_alloc_sp_for_split(kvm, GFP_KERNEL_ACCOUNT);
-@@ -1817,0 +1983,136 @@ u64 *kvm_tdp_mmu_fast_pf_get_last_sptep(struct kvm_vcpu *vcpu, u64 addr,
+@@ -1817,0 +1983,162 @@ u64 *kvm_tdp_mmu_fast_pf_get_last_sptep(struct kvm_vcpu *vcpu, u64 addr,
 +
 +#ifdef CONFIG_KVM_EPT_ADOPT
++/* The fixed HVA is base + GPA on both hosts. Sparse RAM above 3 GiB
++ * skips the entire x86 MMIO hole; slot enumeration order is unspecified. */
++static int ept_adopt_check_memslots(struct kvm *kvm, u64 bytes, bool sparse)
++{
++    struct kvm_memory_slot *slot;
++    const u64 low = (3ULL << 30) >> PAGE_SHIFT, high = (4ULL << 30) >> PAGE_SHIFT;
++    const u64 end = bytes >> PAGE_SHIFT;
++    bool split = sparse && end > low;
++    unsigned int found = 0;
++    int bkt;
++
++    if (split && end <= high)
++        return -EXDEV;
++    kvm_for_each_memslot(slot, bkt, kvm_memslots(kvm)) {
++        if (slot->userspace_addr != 0x400000000000ULL + (slot->base_gfn << PAGE_SHIFT))
++            return -EXDEV;
++        if (!(found & 1) && !slot->base_gfn && slot->npages == (split ? low : end))
++            found |= 1;
++        else if (split && !(found & 2) && slot->base_gfn == high && slot->npages == end-high)
++            found |= 2;
++        else
++            return -EXDEV;
++    }
++    return found == (split ? 3 : 1) ? 0 : -EXDEV;
++}
++
 +static int ept_adopt_init(struct kvm *kvm, struct kvm_ept_adopt *q)
 +{
 +    struct kvm_ept_adopt_state *s;
@@ -278,7 +315,7 @@ index 6cd4dd6..529bea8 100644
 +        q->data_bytes > (64ULL << 30) ||
 +        check_add_overflow(q->base, extent - 1, &end))
 +        return -EINVAL;
-+    if (kvm_ept_adopt_mapped(kvm, q->data_bytes, q->flags & KVM_EPT_ADOPT_SPARSE))
++    if (ept_adopt_check_memslots(kvm, q->data_bytes, q->flags & KVM_EPT_ADOPT_SPARSE))
 +        return -EXDEV;
 +    pgmap = get_dev_pagemap(q->base >> PAGE_SHIFT, NULL);
 +    if (!pgmap)
@@ -394,62 +431,4 @@ index 41cce50..8790238 100644
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (!kvm_ept_adopt_can_run(vcpu->kvm) && !kvm_run->immediate_exit)
 +        return -EIO;
-+#endif
-diff --git a/include/linux/kvm_dax.h b/include/linux/kvm_dax.h
-new file mode 100644
-index 0000000..f83e775
---- /dev/null
-+++ b/include/linux/kvm_dax.h
-@@ -0,0 +1,13 @@
-+/* SPDX-License-Identifier: GPL-2.0 */
-+#ifndef __LINUX_KVM_DAX_H
-+#define __LINUX_KVM_DAX_H
-+#include <linux/mm.h>
-+#include <uapi/linux/kvm_dax.h>
-+#ifdef CONFIG_KVM_EPT_ADOPT
-+struct kvm;
-+struct kvm_ept_adopt_state;
-+int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg);
-+bool kvm_ept_adopt_can_run(struct kvm *kvm);
-+int kvm_ept_adopt_mapped(struct kvm *kvm, u64 bytes, bool sparse);
-+#endif
-+#endif
-diff --git a/include/linux/kvm_host.h b/include/linux/kvm_host.h
-index fb6c610..a0b243b 100644
---- a/include/linux/kvm_host.h
-+++ b/include/linux/kvm_host.h
-@@ -40,0 +41 @@
-+#include <linux/kvm_dax.h>
-diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
-index 486800a..77605ff 100644
---- a/virt/kvm/kvm_main.c
-+++ b/virt/kvm/kvm_main.c
-@@ -6266,0 +6267,28 @@ int kvm_vm_create_worker_thread(struct kvm *kvm, kvm_vm_thread_fn_t thread_fn,
-+
-+#ifdef CONFIG_KVM_EPT_ADOPT
-+/* The fixed HVA is base + GPA on both hosts. Sparse RAM above 3 GiB
-+ * skips the entire x86 MMIO hole; slot enumeration order is unspecified. */
-+int kvm_ept_adopt_mapped(struct kvm *kvm, u64 bytes, bool sparse)
-+{
-+    struct kvm_memory_slot *slot;
-+    const u64 low = (3ULL << 30) >> PAGE_SHIFT, high = (4ULL << 30) >> PAGE_SHIFT;
-+    const u64 end = bytes >> PAGE_SHIFT;
-+    bool split = sparse && end > low;
-+    unsigned int found = 0;
-+    int bkt;
-+
-+    if (split && end <= high)
-+        return -EXDEV;
-+    kvm_for_each_memslot(slot, bkt, kvm_memslots(kvm)) {
-+        if (slot->userspace_addr != 0x400000000000ULL + (slot->base_gfn << PAGE_SHIFT))
-+            return -EXDEV;
-+        if (!(found & 1) && !slot->base_gfn && slot->npages == (split ? low : end))
-+            found |= 1;
-+        else if (split && !(found & 2) && slot->base_gfn == high && slot->npages == end-high)
-+            found |= 2;
-+        else
-+            return -EXDEV;
-+    }
-+    return found == (split ? 3 : 1) ? 0 : -EXDEV;
-+}
 +#endif

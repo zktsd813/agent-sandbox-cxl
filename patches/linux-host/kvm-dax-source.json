@@ -5,14 +5,12 @@
   "files": [
     "arch/x86/include/asm/kvm_host.h",
     "arch/x86/kvm/Kconfig",
+    "arch/x86/kvm/mmu.h",
     "arch/x86/kvm/mmu/mmu.c",
     "arch/x86/kvm/mmu/mmu_internal.h",
     "arch/x86/kvm/mmu/tdp_mmu.c",
     "arch/x86/kvm/x86.c",
-    "include/linux/kvm_dax.h",
-    "include/linux/kvm_host.h",
-    "include/uapi/linux/kvm_dax.h",
-    "virt/kvm/kvm_main.c"
+    "include/uapi/linux/kvm_dax.h"
   ],
   "ept_adopt": {
     "ioctls": [
@@ -20,7 +18,7 @@
       "KVM_EPT_ADOPT",
       "KVM_EPT_TIER"
     ],
-    "extent_bytes": 16777216
+    "direct_extent_bytes": 16777216
   },
-  "sparse_abi": "INIT|16: fixed HVA=0x400000000000+GPA, one or two RAM slots around x86 MMIO."
+  "sparse_abi": "INIT|16|64: GPA-sized, page-aligned extent and fixed HVA=0x400000000000+GPA, one or two RAM slots around x86 MMIO."
 }

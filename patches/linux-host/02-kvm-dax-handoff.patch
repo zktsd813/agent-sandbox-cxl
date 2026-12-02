@@ -1,5 +1,12 @@
+diff --git a/arch/x86/kvm/mmu.h b/arch/x86/kvm/mmu.h
+index 1a5bae1..dc69a9d 100644
+--- a/arch/x86/kvm/mmu.h
++++ b/arch/x86/kvm/mmu.h
+@@ -11 +11 @@
+-int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg);
++int kvm_ept_adopt_ioctl(struct kvm *kvm, unsigned int cmd, unsigned long arg);
 diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
-index 529bea8..a3a21e4 100644
+index af28a51..697ce6b 100644
 --- a/arch/x86/kvm/mmu/tdp_mmu.c
 +++ b/arch/x86/kvm/mmu/tdp_mmu.c
 @@ -159,0 +160,10 @@ static void tdp_mmu_free_sp(struct kvm_mmu_page *sp)
@@ -56,7 +63,7 @@ index 529bea8..a3a21e4 100644
 +    return 0;
 +}
 +
-@@ -2066 +2118,118 @@ bad:
+@@ -2092 +2144,118 @@ bad:
 -int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg)
 +static int ept_adopt_release(struct kvm *kvm, struct kvm_ept_adopt *q)
 +{
@@ -176,15 +183,15 @@ index 529bea8..a3a21e4 100644
 +}
 +
 +int kvm_ept_adopt_ioctl(struct kvm *kvm, unsigned int cmd, unsigned long arg)
-@@ -2069,0 +2239 @@ int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg)
+@@ -2095,0 +2265 @@ int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg)
 +    struct kvm_ept_adopt_state *s;
-@@ -2077,5 +2246,0 @@ int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg)
+@@ -2103,5 +2272,0 @@ int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg)
 -    if (!(q.flags & KVM_EPT_ADOPT_INIT) ||
 -        q.flags & ~(KVM_EPT_ADOPT_INIT | KVM_EPT_ADOPT_WAIT |
 -                    KVM_EPT_ADOPT_SPARSE | KVM_EPT_ADOPT_COMPACT) ||
 -        (!!(q.flags & KVM_EPT_ADOPT_SPARSE) != !!(q.flags & KVM_EPT_ADOPT_COMPACT)))
 -        return -EINVAL;
-@@ -2098,0 +2264,19 @@ int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg)
+@@ -2124,0 +2290,19 @@ int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg)
 +    s = kvm->arch.ept_adopt;
 +    if (cmd == KVM_EPT_ADOPT && q.flags & KVM_EPT_ADOPT_INIT) {
 +        if (q.flags & ~(KVM_EPT_ADOPT_INIT | KVM_EPT_ADOPT_WAIT | KVM_EPT_ADOPT_SPARSE | KVM_EPT_ADOPT_COMPACT) ||
@@ -195,7 +202,7 @@ index 529bea8..a3a21e4 100644
 +        ret = -EIO; goto out;
 +    }
 +    if (!(cmd == KVM_EPT_ADOPT && q.flags & KVM_EPT_ADOPT_INIT)) {
-+        ret = kvm_ept_adopt_mapped(kvm, s->data_bytes, s->sparse);
++        ret = ept_adopt_check_memslots(kvm, s->data_bytes, s->sparse);
 +        if (ret) goto out;
 +        ret = -EINVAL;
 +    }
@@ -204,7 +211,7 @@ index 529bea8..a3a21e4 100644
 +            if (vcpus[i]->arch.root_mmu.root_role.word != q.role)
 +                goto out;
 +    }
-@@ -2105 +2289,23 @@ int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg)
+@@ -2131 +2315,23 @@ int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg)
 -    ret = ept_adopt_init(kvm, &q);
 +    if (cmd == KVM_EPT_ADOPT && q.flags & KVM_EPT_ADOPT_INIT) {
 +        ret = ept_adopt_init(kvm, &q);
@@ -229,7 +236,7 @@ index 529bea8..a3a21e4 100644
 +    s = kvm->arch.ept_adopt;
 +    if (ret && s)
 +        s->failed = true;
-@@ -2109 +2315 @@ int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg)
+@@ -2135 +2341 @@ int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg)
 -        kvm->arch.ept_adopt->failed = true;
 +        if (s) s->failed = true;
 diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
@@ -241,10 +248,3 @@ index 8790238..a0e4ccf 100644
 @@ -6786 +6787 @@ int kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
 -        return kvm_ept_init_ioctl(kvm, arg);
 +        return kvm_ept_adopt_ioctl(kvm, ioctl, arg);
-diff --git a/include/linux/kvm_dax.h b/include/linux/kvm_dax.h
-index f83e775..1cf98ce 100644
---- a/include/linux/kvm_dax.h
-+++ b/include/linux/kvm_dax.h
-@@ -9 +9 @@ struct kvm_ept_adopt_state;
--int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg);
-+int kvm_ept_adopt_ioctl(struct kvm *kvm, unsigned int cmd, unsigned long arg);

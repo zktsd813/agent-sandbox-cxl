@@ -1,8 +1,14 @@
+diff --git a/arch/x86/kvm/mmu.h b/arch/x86/kvm/mmu.h
+index dc69a9d..3ad2f2a 100644
+--- a/arch/x86/kvm/mmu.h
++++ b/arch/x86/kvm/mmu.h
+@@ -12,0 +13 @@ bool kvm_ept_adopt_can_run(struct kvm *kvm);
++int kvm_ept_tier_ioctl(struct kvm *kvm, unsigned long arg);
 diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
-index a3a21e4..b210c13 100644
+index 697ce6b..3b8184d 100644
 --- a/arch/x86/kvm/mmu/tdp_mmu.c
 +++ b/arch/x86/kvm/mmu/tdp_mmu.c
-@@ -2234,0 +2235,235 @@ fail:
+@@ -2260,0 +2261,235 @@ fail:
 +static int ept_tier_fill_pt(struct kvm_vcpu *vcpu,
 +                            struct kvm_memory_slot *slot,
 +                            struct kvm_mmu_page *sp,
@@ -179,7 +185,7 @@ index a3a21e4..b210c13 100644
 +        read_unlock(&kvm->mmu_lock);
 +        ret = 0; goto result;
 +    }
-+    ret = kvm_ept_adopt_mapped(kvm, s->data_bytes, s->sparse);
++    ret = ept_adopt_check_memslots(kvm, s->data_bytes, s->sparse);
 +    if (ret) goto failed;
 +    write_lock(&kvm->mmu_lock);
 +    rcu_read_lock();
@@ -245,9 +251,3 @@ index a0e4ccf..d91dbc5 100644
 @@ -6784,0 +6785,2 @@ int kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
 +    case KVM_EPT_TIER:
 +        return kvm_ept_tier_ioctl(kvm, arg);
-diff --git a/include/linux/kvm_dax.h b/include/linux/kvm_dax.h
-index 1cf98ce..3097266 100644
---- a/include/linux/kvm_dax.h
-+++ b/include/linux/kvm_dax.h
-@@ -11,0 +12 @@ int kvm_ept_adopt_mapped(struct kvm *kvm, u64 bytes, bool sparse);
-+int kvm_ept_tier_ioctl(struct kvm *kvm, unsigned long arg);
