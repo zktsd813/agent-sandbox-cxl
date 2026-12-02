@@ -111,9 +111,11 @@ else
     fi
     echo 1 > /sys/kernel/mm/numa/demotion_enabled
     echo guest > "$b/mode_node1"
+    balloon_fields=31
     if grep -qw e2_budget=1 /proc/cmdline; then
         echo host > "$b/mode_node0"
         echo 1 > "$b/budget"
+        balloon_fields=36
     else
         echo guest > "$b/mode_node0"
         echo 0 > "$b/target_node0"
@@ -162,11 +164,28 @@ boundary_error() {
     exit 1
 }
 balloon_state() {
-    read -r balloon_row < "$b/stats"
-    set -- $balloon_row
-    # Five fields per node follow the global counters.
-    shift $(($# - 10))
-    held=$1 returned=$2 pending=$3
+    local attempt newline='
+'
+    # Read the sysfs snapshot in one block. Keep the newline through command substitution.
+    for attempt in 1 2 3 4 5; do
+        if balloon_row=$(cat "$b/stats" && printf .); then
+            balloon_row=${balloon_row%"$newline".}
+            case "$balloon_row" in
+                *[!0-9\ ]*) ;;
+                *)
+                    set -- $balloon_row
+                    if [ "$#" -eq "$balloon_fields" ]; then
+                        # Five fields per node follow the global counters.
+                        shift $(($# - 10))
+                        held=$1 returned=$2 pending=$3
+                        return
+                    fi
+                    ;;
+            esac
+        fi
+        [ "$attempt" = 5 ] || sleep .005
+    done
+    boundary_error 'invalid pv_balloon stats'
 }
 balloon_delta() {
     awk -v before="$1" -v after="$2" 'BEGIN {
