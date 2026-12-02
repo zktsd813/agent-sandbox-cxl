@@ -17,6 +17,19 @@
 - 가벼운 명령과 무거운 명령은 manifest 명령 행의 `heavy` 표시로 나눈다. git, grep, 편집은 가볍고, test와 build는 무겁다.
 - lazy restore는 page cache를 비운 상태에서 잰다. cache에 남은 이미지를 읽으면 disk 복원이 아니다. 방법은 정해야 한다(direct I/O 또는 복원 전 cache 비우기).
 
+## 설계 상세
+
+| 항목 | 정한 것 |
+|---|---|
+| VM과 trace | 2.2 (a)와 같은 5대, 같은 15분 |
+| 잡음 바닥 | DRAM 기준을 두 번 돌아 "DRAM ÷ DRAM" 비율을 함께 낸다 |
+| lazy restore | 메모리 파일을 Firecracker 원래 방식(MAP_PRIVATE 파일 mapping)으로 붙여 page fault가 disk에서 읽게 한다. 복원 전 그 파일의 page cache를 비운다(`posix_fadvise DONTNEED`) |
+| 전부 복원 후 시작 | 2.2 (a) 방식 1 |
+| host 전체 되돌림 | 2.2 (a) 방식 3 |
+| CXL에서 바로 실행 | `--boundary idle-budget --boundary-t 0 --boundary-t2 0 --noscan`: 대기 시작에 전부 CXL로 내리고 명령 중 승격을 끈다. `--noscan`이 승격을 끄는지 실행 전에 guest 통계(`pgpromote_success` = 0)로 확인한다 |
+| 가벼운·무거운 명령 | manifest 명령 행의 `heavy` 표시. 무거운 것 = test, build, install |
+| 지표 | 명령마다 (실행 시간 + 늦은 시작) ÷ 같은 명령의 DRAM 실행 시간을 실행 시간으로 가중 평균하고, 중앙값도 낸다 |
+
 ## 측정
 
 명령마다 (실행 시간 + 시작 전 늦어진 시간) ÷ 같은 명령의 DRAM only 실행 시간이다. 같은 명령끼리 짝을 짓는 방식은 `analysis/wslow.py`(실행 시간 가중 느려짐, 시작 대기 포함)와 같다.

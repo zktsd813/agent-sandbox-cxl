@@ -17,6 +17,20 @@
 - 정한 서버에 자리가 없으면 session은 그 서버에서 기다린다(슬라이드 정의). 지금 harness는 다르다. 두 서버 중 먼저 자리가 나는 곳으로 보낸다. 아래 "빠진 것" 2번이다.
 - 반복: 규칙마다 1회.
 
+## 설계 상세
+
+| 항목 | 정한 것 |
+|---|---|
+| session 목록 | `pair_trace.py`의 fair 목록. 도착 흐름 하나에서 human 0.55, 나머지 auto, rl, terminal. 150분 동안 도착 |
+| 부하 | 두 서버 DRAM-only 한도의 1.3~1.6배. `--plan` 예측에서 두 서버 모두 시작 대기가 생기는 가장 작은 값을 고른다 [계산으로 고르고, 결과는 실측] |
+| VM 모양 | 2.1 (a)와 같은 규칙(vCPU 8/2, coding 6 GiB, RL 2 GiB) |
+| 배치 규칙 | count = 살아 있는 VM이 적은 서버, free = 남은 DRAM이 많은 서버, random = seed 1. 동률이면 A |
+| 기다림 | 정한 서버에서 FIFO로 기다린다. 다른 서버에 자리가 나도 옮기지 않는다 |
+| 수요 | 메모리: VM이 잡은 host DRAM + 그 서버에서 기다리는 session 요청값, ÷ 서버의 VM용 DRAM(node 0에서 host 몫과 여유 16 GiB를 뺀 값). CPU: 바쁜 코어 + 기다리는 vCPU, ÷ 32 |
+| 하드웨어 | bud05 + bud04 NUMA 0, DRAM only, swap 끔(필수), KSM 두 서버 같게 |
+| kernel | 두 서버 같은 새 host kernel |
+| 반복 | 규칙마다 1회. 가장 좋은 규칙은 seed를 바꿔 한 번 더 돈다(시간이 되면) |
+
 ## 측정
 
 매초, 서버마다 잰다.
@@ -51,7 +65,7 @@ RULES='count free random' RUN=1 bash motivation/24a-placement-unknown/run.sh   #
   - `long-dram.json`과 `scripts/run-long.sh`가 쓰는 경로다.
 - 매초 서버별 `resource`(바쁜 코어, vCPU 대기, DRAM, 살아 있는 VM)와 `capacity_wait` 기록.
 - session 목록 생성기: `traces/pair_trace.py`.
-  - 브랜치 `trace-pair`(worktree `~/agent-sandbox-cxl-wt/pair`)에 있다. clean 브랜치에는 아직 합치지 않았다.
+  - 12-02에 main에 합쳤다.
   - 생성물은 `/Serverless/agent-sandbox-cxl/pair-20261202/wp`에 있다.
 - 비슷한 분석: `analysis/imbalance_compare.py`, `analysis/wi_report.py`(두 서버 수요 짝 비교).
 

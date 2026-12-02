@@ -16,6 +16,19 @@
   - 서버마다 CXL을 따로 가진다. data lane 31개(62 GiB)를 두 서버에 나눈다. 12-02 두 서버 smoke는 30,720 MiB씩 나눴다. 서버끼리 CXL을 빌려주지 않는다.
 - 두 서버 모두 각자의 한도까지 채운다. tiering에서는 서버마다 VM이 더 많이 들어가므로 도착 부하를 더 올린다.
 
+## 설계 상세
+
+| 항목 | 정한 것 |
+|---|---|
+| session과 규칙 | 2.4 (a)와 같은 목록, 2.4 (a)에서 가장 좋았던 규칙 |
+| 부하 [제안] | tiering에서 서버마다 더 들어가는 만큼 도착 부하를 올린다. 2.4 (a)와 같은 비율(한도의 1.3~1.6배)이 되게 한다 |
+| CXL 몫 | data lane 31개 중 서버마다 15개(30 GiB). 남는 lane 1개는 쓰지 않는다. 서버끼리 빌려주지 않는다 |
+| tiering | pool VM(node 0 DRAM + node 1 CXL, HMAT 켬), `idle-budget` 2초/30초, 서버 예산 = node 0에서 host 몫과 여유를 뺀 값(`--dram-budget-mib auto`), grant 64 MiB |
+| 원하는 DRAM | 서버마다 매초, 실행 중인 VM의 node 0 + 아직 내리지 않은 대기 VM의 node 0 + 그 초에 거절된 grant 요청. daemon 예산 기록에서 계산한다 |
+| 하드웨어 | bud05 + bud04 NUMA 0, CXL, DSA, swap 끔 |
+| kernel | 두 서버 같은 새 host kernel. 서버 사이 이동이 없으므로 EPT 재사용 patch는 쓰이지 않는다 |
+| 시험 | 본 실행 전에 30분 시험(서버마다 VM 20대)으로 CXL 몫 분할과 두 서버 예산이 도는지 본다 |
+
 ## 측정
 
 매초, 서버마다 DRAM 수요 ÷ 서버 DRAM을 잰다.

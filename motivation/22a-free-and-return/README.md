@@ -5,9 +5,7 @@
 ## 조건
 
 - 서버: bud05 NUMA 0. CXL pool과 DSA를 쓴다(방식 3, 4).
-- VM: 크기 사다리 5단계. 실제 workload 중 측정한 VM 메모리(guest Anon+File 최대)가 0.5, 1, 2, 4, 8 GiB 근처인 session을 하나씩 고른다.
-  - 후보 출처: `analysis/wss.py` 출력, `$E2_INPUTS/manifests/v8h/wss-dram.json`.
-  - 8 GiB에 맞는 실제 session이 없으면 있는 범위까지만 쓴다. 합성 부하는 쓰지 않는다.
+- VM: 크기 사다리 5단계(host DRAM 0.65~4.6 GiB). 실제 session을 측정한 크기로 고른다. 목록은 아래 "설계 상세"에 있다. 합성 부하는 쓰지 않는다.
 - 대기마다 아래 방식 하나로 메모리를 비우고, 다음 명령 전에 되돌린다. 비우는 시점은 대기 시작이다(타이머 0).
 
 | # | 방식 | 비우기 | 되돌리기 |
@@ -19,6 +17,22 @@
 
 - 동시성: 기본은 한 번에 VM 하나다. 시간이 모자라면 크기 5개를 동시에 돌린다. 이때 NVMe와 DSA를 나눠 쓴 구간을 기록에서 표시한다.
 - 반복: 크기·방식마다 session 하나에서 나오는 대기 수십 번을 표본으로 쓴다. session은 1번 재생한다.
+
+## 설계 상세
+
+| 항목 | 정한 것 |
+|---|---|
+| VM 선정 | 같은 종류(자동 coding)에서 크기만 다른 실제 session 5개. v8h DRAM-only 실행(12-01)의 host DRAM 최대치 [실측]로 고른다: `fluent__fluentd-3466` 0.65 GiB, `google__gson-2311` 1.3 GiB, `burntsushi__ripgrep-2209` 2.3 GiB, `gohugoio__hugo-12343` 3.5 GiB, `sharkdp__bat-3108` 4.6 GiB. 8 GiB에 맞는 실제 session은 이 catalog에 없다. 더 큰 점이 필요하면 Terminal-Bench나 RL fmt(7 GiB VM)에서 찾는다 |
+| VM 모양 | vCPU 8, guest RAM 6 GiB(모두 같은 RAM 크기로 맞춰, 바뀌는 것은 실제로 잡은 메모리만이 되게 한다) |
+| trace | 각 session의 기록된 명령과 모델 대기. 15분에서 자른다. VM마다 대기 60~90번이 표본이 된다 |
+| 동시성 | 조건마다 5대를 동시에 돈다. 대기 시작이 겹치면 NVMe와 DSA를 나눠 쓰므로, 겹친 대기는 따로 표시하고 겹치지 않은 대기만으로도 값을 낸다 |
+| 방식 1 snapshot | `--boundary snapshot-direct --snapshot-after-s 0`: direct I/O로 써서 복원이 disk에서 읽게 한다. VM당 DRAM 상한은 넉넉히(8 GiB) 둬서 압력 때문에 생기는 snapshot은 없게 한다 |
+| 방식 2 압축 [미정, 제안] | host가 VM을 멈추고 snapshot을 tmpfs(DRAM)에 쓴다. 메모리 파일을 zstd `--fast=1 -T4`로 압축하고 원본을 지운다. 되돌릴 때는 풀고 복원한다. CPU core-초에 압축과 풀기를 넣는다 |
+| 방식 3 host가 전체를 CXL로 | pool VM의 node 0을 guest RAM 전체로 둔다(guest는 DRAM만 본다). 대기 시작에 멈추고 node 0 page를 전부 CXL 자리로 복사(DSA)한 뒤 DRAM을 반납하고 재개한다. 다음 명령 전에 멈추고 전부 DRAM으로 복사한 뒤 재개한다. EPT 항목은 옮긴 page마다 무효가 된다 |
+| 방식 4 guest가 안 쓴 page만 | `--boundary idle-budget --boundary-t 0 --boundary-t2 inf`: 첫 단계(마지막 명령이 안 쓴 차가운 page)만 하고 나머지 전부 내리기는 끈다. VM당 예산은 넉넉히 둬서 명령 중 승격이 거절되지 않게 한다 |
+| 하드웨어 | bud05 NUMA 0, CXL lane 31개, DSA, snapshot은 `/Serverless` NVMe |
+| kernel | 새 host kernel(SVA 수정 필수: DSA 복사와 반납이 있다). guest는 방식 3·4에서 node 2개 + HMAT |
+| 반복 | 조건마다 1회. 대기 수백 번이 표본이다 |
 
 ## 측정
 

@@ -1,6 +1,6 @@
 # Motivation 실험 준비
 
-논문 2장(motivation)의 실험 10개를 준비한 디렉토리다. 실험 조건과 예상 모양은 12-02 실험 계획 덱의 발표자 노트를 따른다. 원본: `~/agent-sandbox-cxl/slides/experiment-plan-20261202/project/slides/e-*.html`. 덱의 그래프는 예상 모양일 뿐 실측이 아니다.
+논문 2장(motivation)의 실험 10개를 준비한 디렉토리다. 실험 조건과 예상 모양은 12-02 실험 계획 덱의 발표자 노트를 따른다. 원본: [slides/experiment-plan-20261202/project/slides/](../slides/experiment-plan-20261202/project/slides/)의 `e-*.html`. 공통 설계(하드웨어, kernel, VM 모양, trace 출처, 반복)는 [DESIGN.md](DESIGN.md)에 있다. 덱의 그래프는 예상 모양일 뿐 실측이 아니다.
 
 ## 결론
 
@@ -50,12 +50,13 @@
 |---|---|---|---|
 | A. trace·분석 | `mix_trace.py --only`, 분석 스크립트. 분석 대상은 2.1 (a)(b)(c)의 상태 비율·대기 분포·VM 수별 비율, 2.3 (c)의 두 비율, 2.4의 서버별 수요·구간, `wslow.py`의 가벼운·무거운 명령 분리 | `traces/mix_trace.py`, `analysis/` 새 파일 | 작음 |
 | B. 두 서버 배치 | 배치 규칙(VM 수, 무작위), 도착 서버에서 기다리기, `pair_trace.py`(브랜치 `trace-pair`를 합친 뒤)의 서버 미정 manifest, 2.1 (c)의 vCPU 기준 수용 | `harness/fc_steady.py`, `traces/pair_trace.py` | 작음 |
-| C. 비교 방식 | 압축(방법 미정), host가 VM 전체를 옮기는 대기 동작, lazy restore, EPT fault 수, 크기 사다리 manifest | `runner/e2_host.py`, `harness/experiment.py`, Firecracker patch 가능성 | 큼 |
+| C. 비교 방식 | 압축(제안: tmpfs snapshot + zstd), host가 VM 전체를 옮기는 대기 동작, lazy restore, EPT fault 수, 크기 사다리 manifest | `runner/e2_host.py`, `harness/experiment.py`, Firecracker patch 가능성 | 큼 |
 | D. page 기록 | 예전 `memscan.py`를 되살려 명령 경계에 맞춤, dirty log, guest RAM THP 끄기 | 새 도구 + `harness/experiment.py` 경계 hook | 중간 |
 
 ## 제안하는 실행 순서
 
-1. 2.3 (c)를 바로 돈다(bud05, 약 35분). 구현이 필요 없다.
+0. 새 host kernel을 `kernel/host/`에서 빌드하고, 승인 뒤 두 서버에 설치한다. 실험 전체를 한 kernel에서 돈다([DESIGN.md](DESIGN.md) 2장, 6장). swap 끄기와 KSM 맞추기도 이때 한다.
+1. 2.3 (c)를 돈다(bud05, 약 35분). 구현이 필요 없다. 새 kernel 전에 돌리면 미리보기로만 쓴다.
 2. 묶음 A와 B를 Codex 두 개에 맡긴다. 끝나면 공유 실행 1과 2를 돈다.
    - 공유 실행 1은 bud05와 bud04에 나눠 약 2시간이다.
    - 공유 실행 2(2.1 (c))는 약 70분이다.

@@ -13,6 +13,17 @@
   - host는 비워진 DRAM만 거둬 간다.
   - EPT의 CXL 부분은 바뀌지 않는다.
 
+## 설계 상세
+
+| 항목 | 정한 것 |
+|---|---|
+| VM과 trace | 2.2 (a)의 5대(0.65~4.6 GiB), 같은 15분 |
+| DRAM 한도 | 두 조건 모두 VM당 같은 DRAM 상한. 상한은 넉넉히 둬서 비우기 동작만의 비용을 잰다 |
+| host CPU | Firecracker 프로세스 CPU, runner thread CPU, daemon `cpu_ns`. DSA 대기는 CPU가 아니므로 따로 적는다 |
+| guest CPU | `boundary` 기록의 `guest_system_cpu_ns` |
+| EPT fault | KVM VM별 통계 `pf_taken`(debugfs, root runner가 읽음). 비우기 직전, 다음 명령 시작, 끝에 읽어 구간별 차이를 낸다 |
+| 바이트 | daemon `copy_bytes`, 방식 3은 복사한 page × 4 KiB |
+
 ## 측정
 
 VM 크기별로 잰다.

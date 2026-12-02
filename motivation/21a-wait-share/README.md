@@ -19,6 +19,22 @@
 - 대기 길이는 trace에 기록된 값을 그대로 재생한다. 모델 대기는 trajectory 기록 간격이고, 사용자 대기는 Azure session의 turn 사이 간격이다.
 - 반복: 1회. 비율은 VM 수십 개의 평균이라 반복보다 session 수를 늘린다.
 
+## 설계 상세
+
+공통 설정(하드웨어, kernel, trace 출처, 반복 규칙)은 [DESIGN.md](../DESIGN.md)를 따른다.
+
+| 항목 | 정한 것 |
+|---|---|
+| VM 선정 | `mix_trace.py`가 seed 11로 뽑는다. human은 Azure session 골격(도구 호출이 1개 이상인 session)에서 무작위로 고르고, repo는 core catalog에서 무작위로 고른다. auto는 한 repo의 trajectory 1~6개를 잇는다. rl은 2 GiB VM 8개 묶음이다. terminal은 Terminal-Bench 과제 × 모델 목록이다(`wide_mix.HEAVY_TB + LIGHT_TB`). |
+| VM 모양 | vCPU 8 또는 2(폭 규칙), guest RAM은 coding 6 GiB, RL 2 GiB, terminal 과제 선언값 |
+| 규모 | workload마다 session 30개 이상, RL 묶음 4개 이상. `--plan`에서 평균 바쁜 코어가 16 미만이고 시작 대기가 0이 되는 load를 고른다 |
+| trace | 명령과 모델 대기는 기록 그대로, 사용자 대기는 Azure 기록. human은 30분에서 자름 |
+| 하드웨어 | bud05 NUMA 0. 시간을 줄이려면 bud04에서 두 종류를 동시에 돈다(두 실행은 서로 영향 없음). swap 끔, KSM 끔 |
+| kernel | 새 host kernel(DESIGN.md 2장). guest는 DRAM-only라 node 하나 |
+| 반복 | 1회. 표본은 VM 수와 명령 수다 |
+| 늦춤 확인 | 매초 `vcpu_wait_ns` 증가분이 0.1 vCPU를 넘은 초에 실행된 명령은 표시하고, 비율을 빼고 다시 낸 값도 함께 보고한다 |
+| 결과 판단 | 그대로 보고한다. 슬라이드 예상과 달리 명령 비율이 큰 workload가 있으면(예: Terminal-Bench 36%, 11-28 실측) 그 workload를 2.2·2.3의 짧은 대기 논거에서 따로 다룬다 |
+
 ## 측정
 
 VM 하나의 수명은 `session_start`부터 `session_end`까지다. 이를 다음으로 나눈다.

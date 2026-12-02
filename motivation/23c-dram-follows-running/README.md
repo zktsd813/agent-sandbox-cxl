@@ -12,6 +12,18 @@
 - 기준: 같은 manifest의 DRAM only 실행(`run-budget.sh dram`, v8h 56대). 느려짐을 계산할 때 쓴다.
 - 반복: 조건마다 1회. 시간이 되면 2회.
 
+## 설계 상세
+
+| 항목 | 정한 것 |
+|---|---|
+| VM 선정 | `v8h` 56대: coding 23(vCPU 8, guest RAM 16 GiB), RL 24(2 GiB), terminal 9. 끝난 session은 같은 종류의 다음 session으로 바뀐다 |
+| DRAM 총량 | node 0 몫 576 MiB × 56 = 31.5 GiB. 계획 검사에서 나온 나머지 차이 약 4.4 GiB를 먼저 설명한다(아래 막는 문제) |
+| 고정 조건 | `realmix-cxl576.json`, `--boundary kernel`, guest HMAT 켬. guest 안 Linux tiering(NUMA balancing 모드 2)이 node 0과 node 1 사이를 옮긴다 |
+| 공유 조건 | `realmix-wss100.json`, `--boundary idle-budget`(2초, 30초), VM당 예산 576 MiB × 56을 서버 예산 하나로 묶음, grant 64 MiB |
+| 하드웨어 | bud05 NUMA 0, CXL lane 31개, DSA |
+| 반복 | ABBA 순서(고정, 공유, 공유, 고정)로 2회씩, DRAM 기준 2회. 시간이 없으면 1회씩 |
+| "실행 중" 정의 | 그 초에 `executing`인 VM. 명령 사이 2초 안의 VM은 대기로 센다 |
+
 ## 측정
 
 매초 잰다.

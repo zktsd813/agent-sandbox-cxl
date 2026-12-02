@@ -5,12 +5,21 @@
 ## 조건
 
 - workload: coding(사람 있음, 자동), RL, Terminal-Bench. 공유 실행 1(혼자 재생, DRAM only, 2.1 (a))에서 workload마다 VM을 표본으로 고른다(초안 8대씩).
-- page 단위 4 KiB.
-  - host의 Transparent Huge Page를 guest RAM에서 끈다. 켜 두면 접근 bit 하나가 512 page를 덮는다. 11-28에 아무도 안 건드린 메모리가 19~25% 접근으로 읽혔다.
-  - THP를 끄는 것은 host 설정 변경이라 승인을 받고 바꾼다.
+- page 단위 4 KiB. host `shmem_enabled=never`라 guest RAM(memfd)은 이미 4 KiB page다. THP가 켜져 있으면 접근 bit 하나가 512 page를 덮는다(11-28에 아무도 안 건드린 메모리가 19~25% 접근으로 읽혔다).
 - 명령마다 접근(accessed)과 쓰기(dirty) 표시를 읽고 지운다. 시점은 명령 시작 직전과 끝 직후다.
   - 접근: host의 page_idle로 guest RAM의 EPT 접근 bit를 읽는다. guest 안에서 idle 추적으로 재면 `read()`로 읽은 page cache를 놓칠 수 있다(MGLRU, 11-18에 겪은 함정). EPT 접근 bit는 guest kernel의 접근까지 모두 본다.
   - 쓰기: KVM dirty log(Firecracker의 dirty page 추적)를 명령 경계에서 가져오고 지운다.
+
+## 설계 상세
+
+| 항목 | 정한 것 |
+|---|---|
+| VM 선정 | 공유 실행 1에서 workload마다 먼저 시작한 VM 8대 |
+| 접근 | host page_idle bitmap으로 guest RAM(memfd mapping)의 4 KiB page를 본다. 명령 시작 직전에 모두 idle로 표시하고, 끝난 직후에 읽는다. 대기 동안 건드린 page는 다음 명령 시작 때 지워지므로 세지 않는다(GUI VM처럼 대기 중에 메모리를 쓰는 workload는 이 실험에 없다) |
+| 쓰기 | Firecracker dirty page 추적을 켜고, 명령 시작에 비우고 끝에 가져온다. 이 추적은 쓰기 보호 fault를 만든다. 그래서 쓰기 기록을 켠 VM과 끈 VM의 명령 시간을 비교해 영향을 보고한다 |
+| THP | host `shmem_enabled=never`라 guest RAM은 이미 4 KiB page다. 바꿀 것이 없다 |
+| 최근 명령 | k = 1, 3, 5. "건드린 page 중 직전 k개 명령의 합집합에 있는 비율" |
+| 영향 확인 | 먼저 10분 시험 실행에서 page 기록이 명령 시간을 얼마나 늘리는지 잰다. 5%를 넘으면 2.1 (a)와 실행을 나눈다 |
 
 ## 측정
 
@@ -45,9 +54,8 @@ E2_EXTRA='<page 기록 옵션>' RUN=1 bash motivation/21a-wait-share/run-alone.s
 
 1. scanner를 지금 repo로 되살리기. 1초 주기 대신 harness의 명령 시작·끝에 맞춰 읽게 바꾼다.
 2. 명령 경계의 dirty log 수집. Firecracker dirty page 추적을 켜고, 경계마다 가져오고 지운다.
-3. guest RAM의 THP 끄기. 11-28에는 VMM에서 끄는 `nothp.py`를 썼는데, 정리 때 사라졌다.
-4. 분석: 명령별 비율과 최근 k개 명령과의 겹침.
-5. 11-28 campaign 실행기(`campaign.py`)와 분석 코드(`final.py` 등)는 정리 때 지운 checkout에만 있어 남아 있지 않다.
+3. 분석: 명령별 비율과 최근 k개 명령과의 겹침.
+4. 11-28 campaign 실행기(`campaign.py`)와 분석 코드(`final.py` 등)는 정리 때 지운 checkout에만 있어 남아 있지 않다.
 
 ## 막는 문제
 

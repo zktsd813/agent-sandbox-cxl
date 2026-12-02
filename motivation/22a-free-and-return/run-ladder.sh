@@ -17,10 +17,10 @@ one() {
         # 방식 1, 되돌리기 = 이미지를 다 읽고 재개(2.2 (b)의 "전부 복원 후 시작"과 같다).
         snapshot)     mot_run one ladder-snapshot "$dram" --boundary snapshot-direct --snapshot-after-s 0 \
                           --dram-budget-per-vm-mib "${SNAP_CAP_MIB:-8192}" --duration "$dur" ;;
-        # 방식 4. 승격은 guest가 명령 중에 한다.
+        # 방식 4: 첫 단계(마지막 명령이 안 쓴 page)만 내린다(t2=inf). 승격은 guest가 명령 중에 한다.
         guest)        mot_run one ladder-guest "$pool" --memory e2 --engine dsa --pool-overcommit --guest-balloon on \
-                          --boundary idle-budget --boundary-t 0 --boundary-t2 0 \
-                          --dram-budget-per-vm-mib "${GUEST_BUDGET_MIB:-2048}" --duration "$dur" ;;
+                          --boundary idle-budget --boundary-t 0 --boundary-t2 inf \
+                          --dram-budget-per-vm-mib "${GUEST_BUDGET_MIB:-6144}" --duration "$dur" ;;
         # 2.2 (b) "CXL에서 바로 실행": 대기마다 전부 CXL로 내리고 명령 중 승격 없음(--noscan의 의미는 실행 전 확인).
         cxl)          mot_run one ladder-cxl "$pool" --memory e2 --engine dsa --pool-overcommit --guest-balloon on \
                           --boundary idle-budget --boundary-t 0 --boundary-t2 0 --noscan \
