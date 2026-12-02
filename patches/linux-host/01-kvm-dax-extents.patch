@@ -49,7 +49,7 @@ index decc1f1..02166ab 100644
 +    struct list_head ept_adopt_link;
 +#endif
 diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
-index 6cd4dd6..32c8713 100644
+index 6cd4dd6..7c33671 100644
 --- a/arch/x86/kvm/mmu/tdp_mmu.c
 +++ b/arch/x86/kvm/mmu/tdp_mmu.c
 @@ -12,0 +13,76 @@
@@ -188,7 +188,23 @@ index 6cd4dd6..32c8713 100644
 +#endif
 @@ -187 +308,0 @@ static struct kvm_mmu_page *tdp_mmu_alloc_sp(struct kvm_vcpu *vcpu)
 -
-@@ -201,0 +323,9 @@ static void tdp_mmu_init_sp(struct kvm_mmu_page *sp, tdp_ptep_t sptep,
+@@ -191,2 +312,2 @@ static struct kvm_mmu_page *tdp_mmu_alloc_sp(struct kvm_vcpu *vcpu)
+-static void tdp_mmu_init_sp(struct kvm_mmu_page *sp, tdp_ptep_t sptep,
+-			    gfn_t gfn, union kvm_mmu_page_role role)
++static void tdp_mmu_init_sp_fields(struct kvm_mmu_page *sp, tdp_ptep_t sptep,
++                                   gfn_t gfn, union kvm_mmu_page_role role)
+@@ -195,3 +315,0 @@ static void tdp_mmu_init_sp(struct kvm_mmu_page *sp, tdp_ptep_t sptep,
+-
+-	set_page_private(virt_to_page(sp->spt), (unsigned long)sp);
+-
+@@ -201,0 +320,16 @@ static void tdp_mmu_init_sp(struct kvm_mmu_page *sp, tdp_ptep_t sptep,
++}
++
++static void tdp_mmu_init_sp(struct kvm_mmu_page *sp, tdp_ptep_t sptep,
++			    gfn_t gfn, union kvm_mmu_page_role role)
++{
++	tdp_mmu_init_sp_fields(sp, sptep, gfn, role);
++	set_page_private(virt_to_page(sp->spt), (unsigned long)sp);
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (sp->ept_adopt) {
 +        unsigned long flags;
@@ -198,21 +214,21 @@ index 6cd4dd6..32c8713 100644
 +    }
 +#endif
 +
-@@ -238 +368,4 @@ hpa_t kvm_tdp_mmu_get_vcpu_root_hpa(struct kvm_vcpu *vcpu)
+@@ -238 +372,4 @@ hpa_t kvm_tdp_mmu_get_vcpu_root_hpa(struct kvm_vcpu *vcpu)
 -	root = tdp_mmu_alloc_sp(vcpu);
 +	root = tdp_mmu_alloc_sp(vcpu, role.level, 0);
 +    if (!root) {
 +        return INVALID_PAGE;
 +    }
-@@ -286,0 +420,3 @@ static void tdp_mmu_unlink_sp(struct kvm *kvm, struct kvm_mmu_page *sp,
+@@ -286,0 +424,3 @@ static void tdp_mmu_unlink_sp(struct kvm *kvm, struct kvm_mmu_page *sp,
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    ept_adopt_forget(sp);
 +#endif
-@@ -399,0 +536,3 @@ static void handle_removed_pt(struct kvm *kvm, tdp_ptep_t pt, bool shared)
+@@ -399,0 +540,3 @@ static void handle_removed_pt(struct kvm *kvm, tdp_ptep_t pt, bool shared)
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (ept_cxl_page(sp)) atomic_inc(&sp->ept_adopt->pending_callbacks);
 +#endif
-@@ -1049,0 +1189,21 @@ int kvm_tdp_mmu_map(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault)
+@@ -1049,0 +1193,21 @@ int kvm_tdp_mmu_map(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault)
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (kvm->arch.ept_adopt && kvm->arch.ept_adopt->sparse &&
 +        fault->gfn >= kvm->arch.ept_adopt->data_bytes >> PAGE_SHIFT &&
@@ -234,14 +250,14 @@ index 6cd4dd6..32c8713 100644
 +    }
 +#endif
 +
-@@ -1080 +1240,2 @@ int kvm_tdp_mmu_map(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault)
+@@ -1080 +1244,2 @@ int kvm_tdp_mmu_map(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault)
 -		sp = tdp_mmu_alloc_sp(vcpu);
 +		sp = tdp_mmu_alloc_sp(vcpu, iter.level - 1, fault->gfn);
 +        if (!sp) { ret = -ENOMEM; goto retry; }
-@@ -1324 +1485 @@ bool kvm_tdp_mmu_wrprot_slot(struct kvm *kvm,
+@@ -1324 +1489 @@ bool kvm_tdp_mmu_wrprot_slot(struct kvm *kvm,
 -static struct kvm_mmu_page *__tdp_mmu_alloc_sp_for_split(gfp_t gfp)
 +static struct kvm_mmu_page *__tdp_mmu_alloc_sp_for_split(struct kvm *kvm, gfp_t gfp)
-@@ -1334 +1495,8 @@ static struct kvm_mmu_page *__tdp_mmu_alloc_sp_for_split(gfp_t gfp)
+@@ -1334 +1499,8 @@ static struct kvm_mmu_page *__tdp_mmu_alloc_sp_for_split(gfp_t gfp)
 -	sp->spt = (void *)__get_free_page(gfp);
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    sp->ept_adopt = kvm->arch.ept_adopt;
@@ -251,13 +267,13 @@ index 6cd4dd6..32c8713 100644
 +    else
 +#endif
 +        sp->spt = (void *)__get_free_page(gfp);
-@@ -1358 +1526 @@ static struct kvm_mmu_page *tdp_mmu_alloc_sp_for_split(struct kvm *kvm,
+@@ -1358 +1530 @@ static struct kvm_mmu_page *tdp_mmu_alloc_sp_for_split(struct kvm *kvm,
 -	sp = __tdp_mmu_alloc_sp_for_split(GFP_NOWAIT | __GFP_ACCOUNT);
 +	sp = __tdp_mmu_alloc_sp_for_split(kvm, GFP_NOWAIT | __GFP_ACCOUNT);
-@@ -1370 +1538 @@ static struct kvm_mmu_page *tdp_mmu_alloc_sp_for_split(struct kvm *kvm,
+@@ -1370 +1542 @@ static struct kvm_mmu_page *tdp_mmu_alloc_sp_for_split(struct kvm *kvm,
 -	sp = __tdp_mmu_alloc_sp_for_split(GFP_KERNEL_ACCOUNT);
 +	sp = __tdp_mmu_alloc_sp_for_split(kvm, GFP_KERNEL_ACCOUNT);
-@@ -1817,0 +1986,159 @@ u64 *kvm_tdp_mmu_fast_pf_get_last_sptep(struct kvm_vcpu *vcpu, u64 addr,
+@@ -1817,0 +1990,159 @@ u64 *kvm_tdp_mmu_fast_pf_get_last_sptep(struct kvm_vcpu *vcpu, u64 addr,
 +
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +/* The fixed HVA is base + GPA on both hosts. Sparse RAM above 3 GiB
@@ -395,7 +411,7 @@ index 6cd4dd6..32c8713 100644
 +    }
 +    slots = kvm_memslots(kvm);
 +    kvm_for_each_memslot(slot, bkt, slots)
-+        if (!(slot->flags & KVM_MEM_LOG_DIRTY_PAGES))
++        if (!kvm_slot_dirty_track_enabled(slot))
 +            goto out;
 +    /* Slot operations and all RUNs are excluded. Drop each vCPU's roots using
 +     * ordinary reference release; valid TDP roots retain their MMU reference. */
