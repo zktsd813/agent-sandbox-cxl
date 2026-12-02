@@ -553,3 +553,35 @@ class Replay(unittest.TestCase):
 
 
 if __name__=='__main__': unittest.main()
+
+
+class DaemonCopyClosed(unittest.TestCase):
+    """A control connection the daemon closes must surface as RuntimeError (CPU fallback)."""
+
+    def serve(self, path, read_first):
+        server = socket.socket(socket.AF_UNIX)
+        server.bind(str(path)); server.listen(1)
+        def run():
+            conn, _ = server.accept()
+            if read_first:
+                conn.recvmsg(4096, socket.CMSG_SPACE(2*4))
+            conn.close()
+            server.close()
+        thread = threading.Thread(target=run); thread.start()
+        return thread
+
+    def check(self, read_first):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryFile() as image, tempfile.TemporaryFile() as ram:
+            path = Path(d)/'control'
+            thread = self.serve(path, read_first)
+            if not read_first:
+                time.sleep(0.05)  # let the server close before we send
+            with self.assertRaises(RuntimeError):
+                e2_start.daemon_copy(path, 'vm-1', image.fileno(), ram.fileno(), 0, 1)
+            thread.join()
+
+    def test_closed_before_request(self):
+        self.check(read_first=False)
+
+    def test_closed_without_reply(self):
+        self.check(read_first=True)

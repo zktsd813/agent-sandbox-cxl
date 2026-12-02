@@ -11,6 +11,7 @@ import mmap
 import os
 from pathlib import Path
 import socket
+import sys
 import struct
 import shutil
 import tempfile
@@ -121,10 +122,19 @@ def daemon_copy(control, vm, image_fd, ram_fd, first, count):
         except OSError as error:
             raise RuntimeError('clone daemon connection unavailable') from error
         request = json.dumps(dict(op='clone_pages', vm=vm, first=first, count=count)).encode()+b'\n'
-        sent = sock.sendmsg([request], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array('i', [image_fd, ram_fd]))])
-        sock.sendall(request[sent:])
-        with sock.makefile('rb') as reply:
-            value = json.loads(reply.readline())
+        # clone_pages runs synchronously on the daemon's main thread. A connection the
+        # daemon closed (EPIPE/ECONNRESET, or EOF before a reply) has no copy still in
+        # flight, so the caller may redo the pages on the CPU. A timeout keeps failing.
+        try:
+            sent = sock.sendmsg([request], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array('i', [image_fd, ram_fd]))])
+            sock.sendall(request[sent:])
+            with sock.makefile('rb') as reply:
+                line = reply.readline()
+        except (BrokenPipeError, ConnectionResetError) as error:
+            raise RuntimeError(f'clone daemon closed the connection: {error}') from error
+        if not line:
+            raise RuntimeError('clone daemon closed the connection without a reply')
+        value = json.loads(line)
         if not value.get('ok'): raise RuntimeError(value)
         return value
 
@@ -134,6 +144,7 @@ def fill_image(worker, template):
     dram_fd = getattr(worker, 'dram_fd', None)
     dirty = array('Q', [0]) * ((worker.mib*256+63)//64) if worker.host.sparse and dram_fd is None else None
     copied = dsa_pages = daemon_cpu = 0
+    daemon_fallback = None
     use_daemon = dram_fd is None and worker.host.engine == 'dsa'
     with (template/'memory.bin').open('rb') as image, mmap.mmap(dram_fd if dram_fd is not None else worker.fd, worker.mib<<20) as ram:
         while copied < meta['pages']:
@@ -147,10 +158,14 @@ def fill_image(worker, template):
                     dsa_pages += result['dsa_pages']
                     daemon_cpu += result['cpu_ns']
                     used_daemon = True
-                except RuntimeError:
-                    # A rejected/drained reply or a failed connect permits CPU fallback.
-                    # An unacknowledged request keeps the worker out of guest execution.
+                except RuntimeError as error:
+                    # A rejected/drained reply, a failed connect or a connection the daemon
+                    # closed permits CPU fallback. A timed-out request keeps the worker out
+                    # of guest execution.
                     use_daemon = False
+                    daemon_fallback = str(error)
+                    print(f'{worker.vm}: template fill falls back to CPU at page {copied}: {error}',
+                          file=sys.stderr, flush=True)
             for i in range(count):
                 offset = struct.unpack_from('<Q', block, i*RECORD)[0]
                 if offset % PAGE or offset > len(ram)-PAGE: raise ValueError('template RAM offset')
@@ -161,8 +176,11 @@ def fill_image(worker, template):
             copied += count
     if dirty is not None:
         fcntl.ioctl(worker.fd, 0x4512, dirty)  # HOST_DIRTY, existing mapper bookkeeping
-    return dict(image_bytes=meta['image_bytes'], filled_pages=copied, dsa_pages=dsa_pages,
-                daemon_cpu_ns=daemon_cpu)
+    result = dict(image_bytes=meta['image_bytes'], filled_pages=copied, dsa_pages=dsa_pages,
+                  daemon_cpu_ns=daemon_cpu)
+    if daemon_fallback:
+        result['daemon_fallback'] = daemon_fallback
+    return result
 
 
 class _CachestatRange(ctypes.Structure):

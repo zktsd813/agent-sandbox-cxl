@@ -728,6 +728,12 @@ class Server {
                 return;
             }
         }
+        // A control connection normally closes after its reply is sent. Report the
+        // other endings so a client-side EPIPE or EOF can be matched to its cause.
+        if (c.output.empty() || c.sent < c.output.size())
+            std::fprintf(stderr,"pvcopyd-fleet: control fd %d closed %s (errno %d, %zu input bytes, %zu/%zu reply bytes)\n",
+                         fd, c.output.empty() ? "before a reply" : "while replying", errno,
+                         c.input.size(), c.sent, c.output.size());
         close(fd); controls.erase(fd);
     }
     void account() const {

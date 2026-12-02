@@ -19,6 +19,7 @@ import socket
 import struct
 import subprocess
 import sys
+import traceback
 import tempfile
 import threading
 import time
@@ -1711,6 +1712,8 @@ def serve():
                 result={'result':value}
             except Exception as err:
                 result={'error':str(err)}
+                # The harness only sees str(err); keep where it came from.
+                print(f"agent op {msg.get('op')} vm {msg.get('vm')} failed:\n{traceback.format_exc()}", file=sys.stderr, flush=True)
             reply(dict(result, id=msg['id']))
         try:
             print('{"ready":true}',flush=True)
