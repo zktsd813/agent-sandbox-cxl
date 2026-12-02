@@ -732,10 +732,12 @@ def run_fleet(slot_demand, seg_kind, seg_start, seg_len, trace_first, trace_coun
 _BLOCKS = {}
 
 
-def image_blocks(path, images, seed=0):
+def image_blocks(path, images, seed=0, by="content"):
     """Per image index: its working set as global 4 KiB block ids (image_blocks.py merge output), in a fixed random
-    order so that a prefix is a random subset. Images without a measured set get unique blocks of the median size."""
-    key = (str(path), tuple(images))
+    order so that a prefix is a random subset. Images without a measured set get unique blocks of the median size.
+    by="content" gives identical content in different images one id (KSM-like upper bound). by="image" keys blocks
+    by (image, offset) as a page cache does for per-image rootfs files, so images never share a block."""
+    key = (str(path), tuple(images), by)
     if key not in _BLOCKS:
         with np.load(path) as data:
             sets = {name: data[name] for name in data.files}
@@ -745,8 +747,11 @@ def image_blocks(path, images, seed=0):
         rng = np.random.default_rng(seed)
         out, extra = [], len(universe)
         for name in images:
-            if name in sets and len(sets[name]):
+            if name in sets and len(sets[name]) and by == "content":
                 ids = np.searchsorted(universe, sets[name]).astype(np.int64)
+            elif name in sets and len(sets[name]):
+                ids = np.arange(extra, extra + len(sets[name]), dtype=np.int64)
+                extra += len(sets[name])
             else:
                 ids = np.arange(extra, extra + median, dtype=np.int64)
                 extra += median
@@ -923,7 +928,7 @@ def simulate(job):
         float(config["loc_bonus"]), retention_steps)
     cache = {}
     if job.get("blocks"):
-        blocks, n_blocks, measured = image_blocks(job["blocks"], image_names)
+        blocks, n_blocks, measured = image_blocks(job["blocks"], image_names, by=config["blocks_key"])
         for rho in config["rho"]:
             stats = cache_replay(events, blocks, n_blocks, nodes, retention_steps, ramp_steps, steps, rho)
             cache.update({f"{k}_rho{rho:g}": v for k, v in stats.items()})
@@ -940,6 +945,9 @@ def simulate(job):
             "step_s_mean": float(step_secs.mean()) if len(step_secs) else None,
             "step_slowdown_p50": float(np.percentile(step_ratio, 50)) if len(step_ratio) else None,
             "step_slowdown_mean": float(step_ratio.mean()) if len(step_ratio) else None,
+            **({f"step_slowdown_p{p}": float(np.percentile(step_ratio, p)) for p in (90, 99)}
+               | {f"step_slowdown_ge{p}": float((step_ratio >= 1 + p / 100).mean()) for p in (5, 10)}
+               if len(step_ratio) else {}),
             "events": int(len(events)), **cache, "wall_s": round(time.time() - started, 2)}
 
 
@@ -948,7 +956,7 @@ DEFAULTS = dict(nodes=4, cores=5, pool="none", per_node=14, seed="1", ramp_s=60,
                 rl=False, batch=8, group=8, train_s=30.0, jitter_s=2.0, gap_scale=1.0,
                 sched="share", sleeper_credit_ms=12.0, cpu_inflation=1.0, carry=False,
                 kernel_wait="none", kernel_wait_a=0.0, kernel_wait_b=None, kernel_wait_mode="capacity",
-                kernel_wait_size="pool", placement="spread", place_mode=0, loc_bonus=0.0, retention_s=600.0,
+                kernel_wait_size="pool", placement="spread", place_mode=0, loc_bonus=0.0, retention_s=600.0, blocks_key="content",
                 rho=[0.25])
 
 

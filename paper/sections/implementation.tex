@@ -1,0 +1,39 @@
+\section{Implementation}
+\label{sec:impl}
+
+%% NOTE (authors, 11-30): patch sizes at ~/agent-sandbox-cxl-latest commit 4a348cf (kvm-dax-state.patch,
+%% firecracker.patch); later worktrees add staging, DSA promotion, fast write-back, the lazy receiver, and the
+%% steady scenario driver (build 63, codex63-steady-snapshot, 597f243), so the sizes are lower bounds.
+%% Status: the tiering prototype (guest patch, QEMU, one VM at a time) and the switch prototype (KVM + Firecracker)
+%% are NOT yet one system. NOT built: partial demotion to an idle share, the overflow switch trigger, fill-until-full
+%% admission (only replacement exists), bundle ratios other than the main bundle in bundle2fc, HMAT for the guest
+%% (Codex 64 in progress), snapshot move, pre-faulted EPT. Build 63 features were tested on TCG only.
+
+\sys consists of a guest-kernel patch for step-driven tiering, KVM and Firecracker patches for the shared pool
+and the cross-node context switch, and a scenario driver that replays agent workloads on both hosts.
+
+\para{Hardware.} Two dual-socket Intel Xeon servers share one CXL memory device without cache coherence between
+hosts. We measured about 661\,ns per load and about 10\,GB/s of read bandwidth. % [meas 11-12]
+We use one socket per server. Both run Linux 6.6 with patches for dynamic capacity and map the device at the same
+physical address. This required moving a DIMM, removing two other CXL cards from one server, and matching the
+microcode. % [meas 11-23]
+
+\para{Shared pool and switch.} The initial patches span about 680 lines in KVM and about 3{,}900 in Firecracker.
+KVM keeps the EPT in the VM's pool region and checks it on release and reuse (\cref{sec:design-switch}).
+Firecracker maps guest memory, EPT pages, and metadata from the pool at fixed addresses. Its ACPI SRAT and SLIT
+tables expose the guest's DRAM node and CXL node. It transfers vCPU and device state through the pool mailbox and
+combines its device-write log with KVM's dirty log to produce write records. The host stages and promotes
+DRAM-node pages with DSA or CPU copies. A pool of receiving Firecracker processes on each host takes arriving VMs,
+so a switch does not start a process. All hosts use the same read-only root image. Network and vsock devices do
+not yet survive a switch.
+
+\para{Step-driven tiering.} At each step-end signal from the agent loop, a guest-kernel patch demotes DRAM-node
+pages to the CXL node and sends each copy request over vsock to a host daemon that submits it to DSA. Two patches
+extend promotion to page-cache pages read through \texttt{read()} or mapped from files.
+
+\para{Scenario driver.} The driver replays recorded sessions in VMs on both hosts. It creates every VM by
+restoring a snapshot of a booted template and starts the next recorded session of the same workload when a session
+ends. It admits a new session to a host while that host's free DRAM, and free CXL when the run uses it, exceeds
+1.1 times the workload's measured size plus 8\,GiB. It prefers the host with more free DRAM and places the
+siblings of an RL group on one host. Every second it records each host's CPU use and vCPU wait and each VM's DRAM, CXL, and
+whether it is running a command.

@@ -1,0 +1,34 @@
+<section id="e-time">
+<h2 class="title"><span class="secno">2.1</span> Memory Held by Waiting Sandboxes</h2>
+<p class="msg">(a) Sandboxes mostly wait, and hold memory while waiting</p>
+<div class="top2">
+<p class="t2k">Measure</p><p class="t2v">Share of VM lifetime: commands, model waits, user waits</p>
+<p class="t2k">Expect</p><p class="t2v">Commands small, long user waits only with a person</p>
+</div>
+<div class="fig" style="align-items:flex-start; gap:44px">
+<div class="chart">
+<p class="ctitle">Share of VM lifetime <span style="color:#C00000">(expected)</span></p>
+<div class="plot" style="gap:30px">
+<div class="col"><div class="figcol" style="gap:0"><div class="bv f-grey" style="width:90px; height:210px"></div><div class="bv f-sky" style="width:90px; height:70px; border-top:none"></div><div class="bv f-navy" style="width:90px; height:20px; border-top:none"></div></div></div>
+<div class="col"><div class="figcol" style="gap:0"><div class="bv f-sky" style="width:90px; height:270px"></div><div class="bv f-navy" style="width:90px; height:30px; border-top:none"></div></div></div>
+<div class="col"><div class="figcol" style="gap:0"><div class="bv f-sky" style="width:90px; height:240px"></div><div class="bv f-navy" style="width:90px; height:60px; border-top:none"></div></div></div>
+<div class="col"><div class="figcol" style="gap:0"><div class="bv f-sky" style="width:90px; height:190px"></div><div class="bv f-navy" style="width:90px; height:110px; border-top:none"></div></div></div>
+<div class="col"><div class="figcol" style="gap:0"><div class="bv f-grey" style="width:90px; height:80px"></div><div class="bv f-sky" style="width:90px; height:175px; border-top:none"></div><div class="bv f-navy" style="width:90px; height:45px; border-top:none"></div></div></div>
+</div>
+<div class="xl" style="gap:4px; padding:0 11px 0 14px">
+<p class="xlab" style="width:116px">Coding<br>+ person</p>
+<p class="xlab" style="width:116px">Auto<br>coding</p>
+<p class="xlab" style="width:116px">RL<br>rollout</p>
+<p class="xlab" style="width:116px">Terminal-<br>Bench</p>
+<p class="xlab" style="width:116px">Mix</p>
+</div>
+<div class="legend">
+<div class="lg"><div class="sw f-navy"></div><p class="lgt">Command</p></div>
+<div class="lg"><div class="sw f-sky"></div><p class="lgt">Model wait</p></div>
+<div class="lg"><div class="sw f-grey"></div><p class="lgt">User wait</p></div>
+</div>
+</div>
+</div>
+<p class="vsamb"><b style="color:#C00000">vs. Ambar</b>: <b>overlaps</b>, same breakdown, Ambar also covers RL jobs</p>
+<aside>Plan for 2.1 (a). Each workload is replayed alone on one server with DRAM only, so nothing slows the commands down. For every VM we log when each command starts and ends, when the model’s reply arrives, and when a user turn arrives; the bar shows the share of the VM’s lifetime in each state, averaged over VMs of that workload, and a fifth bar for the planned mix. Expected shape: commands take a small share in every workload; RL rollouts and autonomous coding are almost all model waits of a few seconds; only sessions driven by a person spend most of their time waiting for the user. This sets up the rest: the sandbox holds memory for its whole life but uses it only during commands, and the waits differ a lot by workload. The heights are a guess for planning, not data.</aside>
+</section>

@@ -1,5 +1,7 @@
 # CXL microVM의 읽기 데이터 페이지 pooling
 
+> **2026-11-10: 다른 프로젝트로 옮김.** 여러 서버가 page cache를 공유하는 방향(CXL에 한 벌, Bloom filter로 위치 탐색)은 별도 프로젝트 `~/cxl-page-cache`에서 진행한다. 이 문서는 당시 기록이며 이 repo에서는 더 고치지 않는다.
+
 현재 guest metadata를 공유 자격의 근거로 사용하고 direct/state-only handoff에 연결하는 후속 구현은 [guest metadata 기반 pooling](cxl-guest-pool-handoff.md)에 설명한다. 이 문서는 이전 read-hint·전수 비교·full-RAM snapshot 실험의 기록이다.
 
 2026-10-30. 이 문서는 **virtio-blk 읽기를 관찰하고, VM을 잠시 정지한 상태에서 같은 내용의 guest RAM 페이지를 하나의 CXL 데이터 페이지에 연결하는 첫 구현**을 설명한다. Guest의 inode, folio, XArray, LRU와 참조 횟수는 각 VM 안에 유지한다. 공유 대상은 읽기 전용 image에서 온 데이터 바이트다.

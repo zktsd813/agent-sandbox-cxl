@@ -1,0 +1,49 @@
+<section id="e-tierimb">
+<h2 class="title"><span class="secno">2.4</span> Imbalance Between Servers</h2>
+<p class="msg">(b) Tiering makes the memory gap worse</p>
+<div class="top2">
+<p class="t2k">Measure</p><p class="t2v">DRAM demand per server, DRAM only vs. with tiering</p>
+<p class="t2k">Expect</p><p class="t2v">With tiering, demand spikes and the busy side flips often</p>
+</div>
+<div class="fig">
+<div class="figcol" style="gap:10px">
+<p class="ctitle">DRAM demand ÷ server DRAM <span style="color:#C00000">(expected)</span></p>
+<div style="display:flex; gap:60px">
+<div class="figcol" style="gap:6px; align-items:flex-start">
+<p class="ytitle" style="font-size:28px">DRAM only</p>
+<div style="position:relative; width:540px; height:300px">
+<svg width="540" height="300" viewBox="0 0 540 300" aria-label="Expected, DRAM only: demand on each server goes above its DRAM now and then, slowly, one server at a time">
+<line x1="50" y1="110" x2="530" y2="110" stroke="#000000" stroke-width="3" stroke-dasharray="8 6"/>
+<polyline points="50,170 130,140 200,100 260,95 300,125 380,165 460,150 530,120" fill="none" stroke="#2F5597" stroke-width="5"/>
+<polyline points="50,160 120,175 200,160 270,150 330,120 390,92 450,100 500,135 530,150" fill="none" stroke="#9DC3E6" stroke-width="6" stroke-dasharray="14 8"/>
+<line x1="50" y1="280" x2="530" y2="280" stroke="#000000" stroke-width="3"/>
+<line x1="50" y1="10" x2="50" y2="280" stroke="#000000" stroke-width="3"/>
+</svg>
+<p class="lab" style="left:60px; top:4px; width:320px; color:#C00000"><b>slow, now and then</b></p>
+</div>
+<p class="xtitle" style="width:540px">Time</p>
+</div>
+<div class="figcol" style="gap:6px; align-items:flex-start">
+<p class="ytitle" style="font-size:28px; color:#2F5597">With tiering</p>
+<div style="position:relative; width:540px; height:300px">
+<svg width="540" height="300" viewBox="0 0 540 300" aria-label="Expected, with tiering: demand on each server spikes above its DRAM in short bursts, taking turns between the servers">
+<line x1="50" y1="110" x2="530" y2="110" stroke="#000000" stroke-width="3" stroke-dasharray="8 6"/>
+<polyline points="50,170 90,162 110,60 130,166 200,175 230,70 250,170 330,166 360,178 400,56 420,170 500,162 520,76 530,160" fill="none" stroke="#2F5597" stroke-width="5"/>
+<polyline points="50,186 140,181 165,66 185,182 280,172 300,52 320,186 450,176 470,62 490,182 530,178" fill="none" stroke="#9DC3E6" stroke-width="6" stroke-dasharray="14 8"/>
+<line x1="50" y1="280" x2="530" y2="280" stroke="#000000" stroke-width="3"/>
+<line x1="50" y1="10" x2="50" y2="280" stroke="#000000" stroke-width="3"/>
+</svg>
+<p class="lab" style="left:60px; top:4px; width:320px; color:#C00000"><b>spikes take turns</b></p>
+</div>
+<p class="xtitle" style="width:540px">Time</p>
+</div>
+</div>
+<div class="legend">
+<div class="lg"><svg width="44" height="14" viewBox="0 0 44 14" aria-label="Server A line"><line x1="2" y1="7" x2="42" y2="7" stroke="#2F5597" stroke-width="5"/></svg><p class="lgt">Server A</p></div>
+<div class="lg"><svg width="44" height="14" viewBox="0 0 44 14" aria-label="Server B line"><line x1="2" y1="7" x2="42" y2="7" stroke="#9DC3E6" stroke-width="6" stroke-dasharray="14 8"/></svg><p class="lgt">Server B</p></div>
+<div class="lg"><svg width="44" height="14" viewBox="0 0 44 14" aria-label="Server DRAM line"><line x1="2" y1="7" x2="42" y2="7" stroke="#000000" stroke-width="3" stroke-dasharray="8 6"/></svg><p class="lgt">Server DRAM</p></div>
+</div>
+</div>
+</div>
+<aside>Plan for 2.4 (b). The same two servers, sessions and placement as (a), each filled to its limit, run twice. DRAM only, as in (a). With tiering: each VM has a DRAM node and a CXL node, idle memory goes to CXL in waits, the host hands DRAM to the VMs that run, and each server has its own CXL, so more VMs fit on each server. Each second, per server, DRAM demand is the DRAM its VMs want (DRAM only: all their memory; with tiering: the pages of running VMs plus recent pages of waiting VMs not yet moved), divided by the server’s DRAM. Measure how often and how long one server is above its DRAM while the other is below. Expected shape: DRAM only goes over now and then, slowly, as in (a). With tiering it gets worse for three reasons: more VMs per server, so the same skew reaches the limit; DRAM follows the running VMs, which change from one command to the next; and DRAM is used fully, so there is no slack. Demand then spikes above DRAM often, on one server at a time, and the running VMs there spill to CXL and slow down while the other server has DRAM to spare. This motivates one shared pool and running a waiting VM’s next step elsewhere (3.3). If the gap does not grow with tiering, this slide goes and (a) carries the imbalance alone. The lines are a guess for planning, not data.</aside>
+</section>

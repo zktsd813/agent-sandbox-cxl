@@ -1,0 +1,28 @@
+<section id="loop">
+<h2 class="title">Agent는 실행과 대기를 번갈아 한다</h2>
+<ul class="points">
+<li>모델이 명령(tool call)을 고르면 sandbox가 실행한다. 이 실행 한 번이 step이다.</li>
+<li>step이 끝나면 sandbox는 모델의 다음 명령을 기다린다. 대기 중에도 메모리는 그대로 쥐고 있다.</li>
+</ul>
+<div class="fig">
+<div class="fig-head"><p class="fig-title">sandbox VM 하나의 시간 (예시)</p><p class="tag">실측</p></div>
+<div class="timeline">
+<div class="t-wait" style="flex:12"></div><div class="t-step" style="flex:1.2"></div>
+<div class="t-wait" style="flex:19"></div><div class="t-step" style="flex:0.8"></div>
+<div class="t-wait" style="flex:10"></div><div class="t-step" style="flex:1.6"></div>
+<div class="t-wait" style="flex:23"></div><div class="t-step" style="flex:0.9"></div>
+<div class="t-wait" style="flex:14"></div><div class="t-step" style="flex:1"></div>
+<div class="t-wait" style="flex:16.5"></div>
+</div>
+<div class="legend">
+<div class="key"><div class="swatch t-step"></div><p class="key-text">step: 명령 실행</p></div>
+<div class="key"><div class="swatch t-wait"></div><p class="key-text">대기: 모델이 다음 명령을 고르는 시간</p></div>
+</div>
+<div class="stats">
+<div class="stat"><p class="num">3–10%</p><p class="lbl">VM이 step에 있는 시간의 비율</p></div>
+<div class="stat"><p class="num">0.5 s</p><p class="lbl">step 하나의 평균 길이</p></div>
+<div class="stat"><p class="num">1.7 s</p><p class="lbl">SWE trace의 대기 시간 중앙값</p></div>
+</div>
+</div>
+<aside>Agent는 모델이 명령을 고르고 sandbox가 실행하는 일을 반복합니다. 이 실행 한 번을 step, 그 사이를 대기라고 부릅니다. 핵심은 sandbox가 대부분의 시간을 기다리며 보내지만, 그 동안에도 메모리를 내놓지 않는다는 점입니다. 실측: 6종 workload(긴 coding 세션, RL group, desktop, browser, Terminal-Bench, Android) 96개 VM의 4 KiB 페이지 accessed bit를 1–2초 간격으로 기록(2026-11-28). step 비율 3–10%, 평균 step 약 0.5초. 예외는 Terminal-Bench로 step 비율 36%, 평균 step 9초. 대기 중앙값 1.7초는 SWE trace 기준. 위 막대는 비율을 보여주는 예시이며 실제 trace 한 개를 그린 것은 아닙니다. 논문 2.1절, 3.2절.</aside>
+</section>

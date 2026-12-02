@@ -1,0 +1,330 @@
+[
+  {
+    "id": "ca2630cd5d8fd154338798cb2964a18dbf83bd7a0b33eed51b269971c8bf0b27",
+    "name": "/invoker0-power-interrupted-20261018T092818Z",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "9cba797874a0e67540e34426d6d19e1037e39c7a250e13c7eb2a31010f03450f",
+    "name": "/invoker2-power-interrupted-20261018T092818Z",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "7318f6e78d0ee3ec87afa5887215231ab39f5786ff9021f5f1735bf47d40bd7c",
+    "name": "/invoker1-power-interrupted-20261018T092818Z",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "d741bd56835d08246f02f091bd946d6be3f7bd974664ebdee2e696658710c448",
+    "name": "/invoker3-power-interrupted-20261018T092818Z",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "515204e339bbd420cfc35119affc3964cbf358d95bb231a999bf63a31869bc52",
+    "name": "/controller0",
+    "image_id": "sha256:9ebf7bead9cf1ee0b09d13b23bf4b862cbbd2fbbe2426672c88399eb0e10fabc",
+    "configured_image": "whisk/controller:integrated-e2e-20260915",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "f81552f0eb383013da93bfb1e0c39e71eb4c1cac57f7f335ee5d64b3a825f52b",
+    "name": "/invoker1-before-20261018_044751_8invokers",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "e8c97fc60d5e6be77eef43ec96ca7184fc6ed347685f624e0f89c0aa419a475c",
+    "name": "/invoker2-before-20261018_044751_8invokers",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "9c43550de4dd2dcf6edd76ca5dda19530d4508de74f70189527d65d1c4941f22",
+    "name": "/invoker3-before-20261018_044751_8invokers",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "42754a519f87612d5fce68c66bd7af0511b0e345aa54cfa8d47d968935a4a6bb",
+    "name": "/invoker0-before-20261018_044751_8invokers",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "250c4c9f27a5ca0bf251f99c229ec89eab3ced7aba42b0bd7f59b5460093dfd2",
+    "name": "/controller0-before-20261018_044751_8invokers",
+    "image_id": "sha256:9ebf7bead9cf1ee0b09d13b23bf4b862cbbd2fbbe2426672c88399eb0e10fabc",
+    "configured_image": "whisk/controller:integrated-e2e-20260915",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "63e1c3f01a4e0ee3189f8abbbea14eb3230848b45ee06a50fb6908c2fe9bea9f",
+    "name": "/invoker0-before-lmemcgpostbootrssbaseline20260921",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "a0bc3195c0e6252732663f63c1767d6ad97718786c5521546f50b821bfb77b63",
+    "name": "/invoker1-before-lmemcgpostbootrssbaseline20260921",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "d87e715f917324bab7ea9239a25941894f5c77a5679e5d60f5e717e48819c309",
+    "name": "/invoker2-before-lmemcgpostbootrssbaseline20260921",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "aa6efc28495a4b70b67b2f58191f5a9ae8b5913c100001e0d4102606bcb10669",
+    "name": "/invoker3-before-lmemcgpostbootrssbaseline20260921",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "945bcacab1369a358312a0da88daa5d5376a15db860f69707949c652638ab21c",
+    "name": "/controller0-before-lmemcgpostbootrssbaseline20260921",
+    "image_id": "sha256:9ebf7bead9cf1ee0b09d13b23bf4b862cbbd2fbbe2426672c88399eb0e10fabc",
+    "configured_image": "whisk/controller:integrated-e2e-20260915",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "8a015da4db066b063b9de38f99039eed9b1408248e59a1cbbea438910b657122",
+    "name": "/invoker0-before-motivationv116goffline01",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "7914ed31024d75a7618317575516738a24034a6e961359bd08724ed62f6f9908",
+    "name": "/invoker1-before-motivationv116goffline01",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "a57cee191f737ddc0c3308bb672f319384aefe6fc9e7b8072492cecf2053c734",
+    "name": "/invoker3-before-motivationv116goffline01",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "a1bb1cf3b42648031caaa0d6c0db98fc4d5ff1ad9ee9c3d8b0dd695bed45075c",
+    "name": "/invoker2-before-motivationv116goffline01",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "6b500f9a8b52e91e65f4e91bc1e7aee8e5a84843049d84625cbd991c547a7233",
+    "name": "/controller0-before-motivationv116goffline01",
+    "image_id": "sha256:9ebf7bead9cf1ee0b09d13b23bf4b862cbbd2fbbe2426672c88399eb0e10fabc",
+    "configured_image": "whisk/controller:integrated-e2e-20260915",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "24b4c7927f7732df0dee9fc595e244b44de8c33841f1a5773f5de5c9864da267",
+    "name": "/invoker1-before-motivationv116g20260920r2",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "e45b0d1a9b8b1f429e301ec1b8593f9823c35d22cd957ede1b1a849ac64a5b0e",
+    "name": "/invoker0-before-motivationv116g20260920r2",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "0f4f211ed7c5bed9997a48f71a4c2e53be70bc2fb2e312d11e09cbee5a3db1dd",
+    "name": "/invoker3-before-motivationv116g20260920r2",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "0934d898753ccf40f6e1914fd71cf20236371294b7cb266f655d8bcb90b07ef7",
+    "name": "/invoker2-before-motivationv116g20260920r2",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "deae39a6672f21c1b58bb76e8b20f6a89545026c532056be34e64e7c0c901f89",
+    "name": "/controller0-before-motivationv116g20260920r2",
+    "image_id": "sha256:9ebf7bead9cf1ee0b09d13b23bf4b862cbbd2fbbe2426672c88399eb0e10fabc",
+    "configured_image": "whisk/controller:integrated-e2e-20260915",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "d77cebc36fe06af5eddef5efc6ffd0eab9efa07d165ed1a47ffd47bb99f05823",
+    "name": "/invoker3-before-motivationv116g20260920",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "72615401a22ff0342c896bfeda5f2f1fb387acd781b609a69f1a6da218351ba7",
+    "name": "/invoker2-before-motivationv116g20260920",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "f6ff03d4a33dc03c2803aa469cd2c5efa32d7559b6c6a84df40c02ecb375aee6",
+    "name": "/invoker1-before-motivationv116g20260920",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "6d6018bd30c0291c079f2c3cfb4af67ae0a478ce4d39f2916666cf9d9a538a35",
+    "name": "/invoker0-before-motivationv116g20260920",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "87c565e3c03fae95885c4c64d7654e9ea677fc900146b81c064a828e957d54bf",
+    "name": "/controller0-before-motivationv116g20260920",
+    "image_id": "sha256:9ebf7bead9cf1ee0b09d13b23bf4b862cbbd2fbbe2426672c88399eb0e10fabc",
+    "configured_image": "whisk/controller:integrated-e2e-20260915",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "f50ffa591b5e768b84904ad95dbd42007ae6077c7bbddd6a2799b954e9961507",
+    "name": "/invoker2-before-baseline16g20260920",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "1c3c6bb7ee7421bf4928b49f1eaba37f40da0ac5a0acf724fa61a4b2126e1d24",
+    "name": "/invoker3-before-baseline16g20260920",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "621d4dfa35ec4e635893f352d8f07587221bad6d21b2877cd7e3efcca1a291bd",
+    "name": "/invoker1-before-baseline16g20260920",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "3019a6959ca0c9e21606bd1ec91b02976ace41e2a99f3a11f726bb472ad45ed6",
+    "name": "/invoker0-before-baseline16g20260920",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "7cdac08f43bb2e5b6c4c8c1ed25aed9774c78ba44c7b27782f24fa648176337e",
+    "name": "/controller0-before-baseline16g20260920",
+    "image_id": "sha256:9ebf7bead9cf1ee0b09d13b23bf4b862cbbd2fbbe2426672c88399eb0e10fabc",
+    "configured_image": "whisk/controller:integrated-e2e-20260915",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "ceab8f05f2eec47bea4068fee9abb52dd57956c7374aefdbb56a690499add844",
+    "name": "/scheduler0-before-20261018_044751_8invokers",
+    "image_id": "sha256:8f422e649581353e1c42087b4f55f4ef8ec27b3e721515f2ca78d7b229ab7a97",
+    "configured_image": "whisk/scheduler:prior-ensure-cidre-20260915-head-race",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "76e606dfda0f1816ee4fc6b1a7fde60e69d6f0cee2698195d67c7bf1ffcd4e16",
+    "name": "/scheduler0",
+    "image_id": "sha256:8f422e649581353e1c42087b4f55f4ef8ec27b3e721515f2ca78d7b229ab7a97",
+    "configured_image": "whisk/scheduler:prior-ensure-cidre-20260915-head-race",
+    "status": "created",
+    "running": false
+  },
+  {
+    "id": "45c787f21fe701afc946526d71ec00c7bdf04a4cd13e592843eb8b646bd152cf",
+    "name": "/postboot-template-controller0",
+    "image_id": "sha256:9ebf7bead9cf1ee0b09d13b23bf4b862cbbd2fbbe2426672c88399eb0e10fabc",
+    "configured_image": "whisk/controller:integrated-e2e-20260915",
+    "status": "created",
+    "running": false
+  },
+  {
+    "id": "5eb2fb8d40961748e0dffdf2009645e4cbdcc7bdb98f590808ae9bed5a3f0773",
+    "name": "/invoker0",
+    "image_id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+    "configured_image": "whisk/invoker:integrated-e2e-20260915-fpcfix",
+    "status": "created",
+    "running": false
+  },
+  {
+    "id": "d82d7834a0c1b0959e2e14dfa005c1dd7d6788bae3b26b5668392af912e59474",
+    "name": "/kafka0",
+    "image_id": "sha256:4bad02cf8f07d0bf65d5cc73cce7aa75f9a90e32b585f867fce7c3fff229bd6d",
+    "configured_image": "wurstmeister/kafka:2.13-2.7.0",
+    "status": "exited",
+    "running": false
+  },
+  {
+    "id": "9ce5b410fd83af1cb17463c627bf3334d4e62b182f5568e5913c68a12d513d2d",
+    "name": "/zookeeper0",
+    "image_id": "sha256:3882d9493d387ba77b7b69e2a031b9396477ec29483d51ceaed645c1389182e5",
+    "configured_image": "zookeeper:3.4",
+    "status": "exited",
+    "running": false
+  }
+]

@@ -1,5 +1,7 @@
 # 일반 Firecracker와 현재 CXL pooling 구현의 차이
 
+> **2026-11-10: 다른 프로젝트로 옮김.** 여러 서버가 page cache를 공유하는 방향(CXL에 한 벌, Bloom filter로 위치 탐색)은 별도 프로젝트 `~/cxl-page-cache`에서 진행한다. 이 문서는 당시 기록이며 이 repo에서는 더 고치지 않는다.
+
 비교 기준은 **수정하지 않은 Firecracker v1.17.0, commit `95f868c8e345b1cc8faccd1a3c910b4989dc3f58`**다. 현재 수정본의 upstream baseline과 같으며, 같은 toolchain·release·musl target으로 별도 빌드한다. 서로 다른 버전의 성능을 비교하지 않는다.
 
 여기서 “순수 Firecracker”는 VMM source와 binary가 upstream 그대로라는 뜻이다. Host/L1 kernel·QEMU·guest fixture는 비교군 모두 같은 실험 구성을 사용한다. Host kernel 전체까지 별도의 stock 배포판으로 바꾼 비교가 아니다. 두 VMM 모두 같은 `--no-seccomp` 설정을 사용하므로 production 보안 설정의 성능·격리 비교로 확대하지 않는다.

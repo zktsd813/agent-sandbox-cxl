@@ -1,0 +1,1903 @@
+{
+ "kernel": "6.6.0-rc6-niagara-lreclaim-20260923",
+ "cores": "0-31",
+ "trace": true,
+ "cells": [
+  {
+   "kind": "tap",
+   "workers": 32,
+   "n": 384,
+   "create": {
+    "wall_s": 0.1657,
+    "per_s": 2317.2,
+    "lat_ms_mean": 10.532,
+    "lat_ms_p50": 0.73,
+    "lat_ms_p90": 32.307,
+    "lat_ms_p99": 49.573,
+    "lat_ms_max": 65.408,
+    "cpu_s": 0.0,
+    "errors": 0,
+    "error": null,
+    "locks": {
+     "wait_s": 3.4279,
+     "waits": 12895,
+     "sites": [
+      {
+       "wait_s": 1.213,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnetlink_rcv_msg",
+        "netlink_rcv_skb",
+        "rtnetlink_rcv"
+       ]
+      },
+      {
+       "wait_s": 1.1876,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "dev_ethtool",
+        "dev_ioctl"
+       ]
+      },
+      {
+       "wait_s": 0.3052,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "__tun_chr_ioctl",
+        "tun_chr_ioctl"
+       ]
+      },
+      {
+       "wait_s": 0.2239,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "__tun_chr_ioctl",
+        "tun_chr_ioctl"
+       ]
+      },
+      {
+       "wait_s": 0.2097,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "tun_chr_close",
+        "__fput"
+       ]
+      },
+      {
+       "wait_s": 0.0584,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "dev_ethtool",
+        "dev_ioctl"
+       ]
+      },
+      {
+       "wait_s": 0.052,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnetlink_rcv_msg",
+        "netlink_rcv_skb",
+        "rtnetlink_rcv"
+       ]
+      },
+      {
+       "wait_s": 0.0261,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "__tun_chr_ioctl",
+        "tun_chr_ioctl"
+       ]
+      }
+     ]
+    },
+    "udev_settle_s": 0.006
+   },
+   "remove": {
+    "wall_s": 1.3703,
+    "per_s": 280.2,
+    "lat_ms_mean": 89.673,
+    "lat_ms_p50": 101.118,
+    "lat_ms_p90": 174.86,
+    "lat_ms_p99": 198.108,
+    "lat_ms_max": 200.912,
+    "cpu_s": 0.22,
+    "errors": 0,
+    "error": null,
+    "locks": {
+     "wait_s": 18.1201,
+     "waits": 4751,
+     "sites": [
+      {
+       "wait_s": 16.6713,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rcu_barrier",
+        "netdev_run_todo",
+        "rtnl_unlock"
+       ]
+      },
+      {
+       "wait_s": 1.2808,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rcu_barrier",
+        "netdev_run_todo",
+        "rtnl_unlock"
+       ]
+      },
+      {
+       "wait_s": 0.0817,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "__tun_chr_ioctl",
+        "tun_chr_ioctl"
+       ]
+      },
+      {
+       "wait_s": 0.0488,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "__tun_chr_ioctl",
+        "tun_chr_ioctl"
+       ]
+      },
+      {
+       "wait_s": 0.0147,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "__tun_chr_ioctl",
+        "tun_chr_ioctl"
+       ]
+      },
+      {
+       "wait_s": 0.0064,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "tun_chr_close",
+        "__fput"
+       ]
+      },
+      {
+       "wait_s": 0.0041,
+       "stack": [
+        "rwsem_down_read_slowpath",
+        "rwsem_down_read_slowpath",
+        "down_read",
+        "kernfs_dop_revalidate",
+        "lookup_fast",
+        "walk_component",
+        "link_path_walk.part.0.constprop.0"
+       ]
+      },
+      {
+       "wait_s": 0.0041,
+       "stack": [
+        "rwsem_down_read_slowpath",
+        "rwsem_down_read_slowpath",
+        "down_read",
+        "kernfs_dop_revalidate",
+        "lookup_fast",
+        "walk_component",
+        "path_lookupat"
+       ]
+      }
+     ]
+    },
+    "udev_settle_s": 0.006,
+    "links_gone_s": 0.0
+   },
+   "round": 0
+  },
+  {
+   "kind": "tap-br",
+   "workers": 32,
+   "n": 384,
+   "create": {
+    "wall_s": 0.2798,
+    "per_s": 1372.4,
+    "lat_ms_mean": 21.606,
+    "lat_ms_p50": 25.104,
+    "lat_ms_p90": 31.439,
+    "lat_ms_p99": 54.221,
+    "lat_ms_max": 72.776,
+    "cpu_s": 0.41,
+    "errors": 0,
+    "error": null,
+    "locks": {
+     "wait_s": 6.9631,
+     "waits": 14493,
+     "sites": [
+      {
+       "wait_s": 4.9637,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "br_ioctl_call",
+        "dev_ifsioc",
+        "dev_ioctl"
+       ]
+      },
+      {
+       "wait_s": 0.3585,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "dev_ethtool",
+        "dev_ioctl"
+       ]
+      },
+      {
+       "wait_s": 0.3211,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnetlink_rcv_msg",
+        "netlink_rcv_skb",
+        "rtnetlink_rcv"
+       ]
+      },
+      {
+       "wait_s": 0.1411,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "__tun_chr_ioctl",
+        "tun_chr_ioctl"
+       ]
+      },
+      {
+       "wait_s": 0.1045,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "dev_ethtool",
+        "dev_ioctl"
+       ]
+      },
+      {
+       "wait_s": 0.1027,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "__tun_chr_ioctl",
+        "tun_chr_ioctl"
+       ]
+      },
+      {
+       "wait_s": 0.0924,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "devinet_ioctl",
+        "inet_ioctl"
+       ]
+      },
+      {
+       "wait_s": 0.0918,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "tun_chr_close",
+        "__fput"
+       ]
+      }
+     ]
+    },
+    "udev_settle_s": 0.013
+   },
+   "remove": {
+    "wall_s": 3.7342,
+    "per_s": 102.8,
+    "lat_ms_mean": 280.48,
+    "lat_ms_p50": 267.003,
+    "lat_ms_p90": 484.999,
+    "lat_ms_p99": 708.902,
+    "lat_ms_max": 748.918,
+    "cpu_s": 0.38,
+    "errors": 0,
+    "error": null,
+    "locks": {
+     "wait_s": 32.5278,
+     "waits": 2403,
+     "sites": [
+      {
+       "wait_s": 18.7101,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "__tun_chr_ioctl",
+        "tun_chr_ioctl"
+       ]
+      },
+      {
+       "wait_s": 2.565,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "__tun_chr_ioctl",
+        "tun_chr_ioctl"
+       ]
+      },
+      {
+       "wait_s": 2.536,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "tun_chr_close",
+        "__fput"
+       ]
+      },
+      {
+       "wait_s": 2.2349,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "__tun_chr_ioctl",
+        "tun_chr_ioctl"
+       ]
+      },
+      {
+       "wait_s": 2.0047,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rcu_barrier",
+        "netdev_run_todo",
+        "rtnl_unlock"
+       ]
+      },
+      {
+       "wait_s": 1.8143,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "linkwatch_event",
+        "process_one_work"
+       ]
+      },
+      {
+       "wait_s": 1.7986,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "switchdev_deferred_process_work",
+        "process_one_work"
+       ]
+      },
+      {
+       "wait_s": 0.2485,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "addrconf_dad_work",
+        "process_one_work"
+       ]
+      }
+     ]
+    },
+    "udev_settle_s": 0.006,
+    "links_gone_s": 0.0
+   },
+   "round": 0
+  },
+  {
+   "kind": "tap-ip",
+   "workers": 32,
+   "n": 384,
+   "create": {
+    "wall_s": 0.2664,
+    "per_s": 1441.5,
+    "lat_ms_mean": 20.473,
+    "lat_ms_p50": 20.523,
+    "lat_ms_p90": 30.512,
+    "lat_ms_p99": 39.791,
+    "lat_ms_max": 46.072,
+    "cpu_s": 1.11,
+    "errors": 0,
+    "error": null,
+    "locks": {
+     "wait_s": 4.1612,
+     "waits": 13723,
+     "sites": [
+      {
+       "wait_s": 2.0013,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnetlink_rcv_msg",
+        "netlink_rcv_skb",
+        "rtnetlink_rcv"
+       ]
+      },
+      {
+       "wait_s": 0.6586,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "dev_ethtool",
+        "dev_ioctl"
+       ]
+      },
+      {
+       "wait_s": 0.3543,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "__tun_chr_ioctl",
+        "tun_chr_ioctl"
+       ]
+      },
+      {
+       "wait_s": 0.2504,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnetlink_rcv_msg",
+        "netlink_rcv_skb",
+        "rtnetlink_rcv"
+       ]
+      },
+      {
+       "wait_s": 0.2374,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "__tun_chr_ioctl",
+        "tun_chr_ioctl"
+       ]
+      },
+      {
+       "wait_s": 0.2085,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "tun_chr_close",
+        "__fput"
+       ]
+      },
+      {
+       "wait_s": 0.0993,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "dev_ethtool",
+        "dev_ioctl"
+       ]
+      },
+      {
+       "wait_s": 0.0699,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "switchdev_deferred_process_work",
+        "process_one_work"
+       ]
+      }
+     ]
+    },
+    "udev_settle_s": 0.016
+   },
+   "remove": {
+    "wall_s": 4.1632,
+    "per_s": 92.2,
+    "lat_ms_mean": 317.529,
+    "lat_ms_p50": 302.996,
+    "lat_ms_p90": 541.015,
+    "lat_ms_p99": 613.125,
+    "lat_ms_max": 874.872,
+    "cpu_s": 0.61,
+    "errors": 0,
+    "error": null,
+    "locks": {
+     "wait_s": 36.5858,
+     "waits": 1999,
+     "sites": [
+      {
+       "wait_s": 28.5643,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnetlink_rcv_msg",
+        "netlink_rcv_skb",
+        "rtnetlink_rcv"
+       ]
+      },
+      {
+       "wait_s": 3.3647,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnetlink_rcv_msg",
+        "netlink_rcv_skb",
+        "rtnetlink_rcv"
+       ]
+      },
+      {
+       "wait_s": 2.1426,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rcu_barrier",
+        "netdev_run_todo",
+        "rtnetlink_rcv_msg"
+       ]
+      },
+      {
+       "wait_s": 2.0357,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "switchdev_deferred_process_work",
+        "process_one_work"
+       ]
+      },
+      {
+       "wait_s": 0.2423,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "linkwatch_event",
+        "process_one_work"
+       ]
+      },
+      {
+       "wait_s": 0.1109,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rcu_barrier",
+        "netdev_run_todo",
+        "rtnetlink_rcv_msg"
+       ]
+      },
+      {
+       "wait_s": 0.0991,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "switchdev_deferred_process_work",
+        "process_one_work"
+       ]
+      },
+      {
+       "wait_s": 0.0227,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "linkwatch_event",
+        "process_one_work"
+       ]
+      }
+     ]
+    },
+    "udev_settle_s": 0.008,
+    "links_gone_s": 0.0
+   },
+   "round": 0
+  },
+  {
+   "kind": "netns",
+   "workers": 32,
+   "n": 384,
+   "create": {
+    "wall_s": 3.3742,
+    "per_s": 113.8,
+    "lat_ms_mean": 267.315,
+    "lat_ms_p50": 263.075,
+    "lat_ms_p90": 378.573,
+    "lat_ms_p99": 474.983,
+    "lat_ms_max": 539.535,
+    "cpu_s": 5.22,
+    "errors": 0,
+    "error": null,
+    "locks": {
+     "wait_s": 371.4911,
+     "waits": 2934124,
+     "sites": [
+      {
+       "wait_s": 82.0605,
+       "stack": [
+        "rwsem_down_read_slowpath",
+        "rwsem_down_read_slowpath",
+        "down_read",
+        "kernfs_dop_revalidate",
+        "lookup_fast",
+        "walk_component",
+        "path_lookupat"
+       ]
+      },
+      {
+       "wait_s": 62.5752,
+       "stack": [
+        "rwsem_down_read_slowpath",
+        "rwsem_down_read_slowpath",
+        "down_read",
+        "kernfs_dop_revalidate",
+        "lookup_fast",
+        "walk_component",
+        "link_path_walk.part.0.constprop.0"
+       ]
+      },
+      {
+       "wait_s": 41.9125,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnetlink_rcv_msg",
+        "netlink_rcv_skb",
+        "rtnetlink_rcv"
+       ]
+      },
+      {
+       "wait_s": 20.7028,
+       "stack": [
+        "native_queued_spin_lock_slowpath",
+        "native_queued_spin_lock_slowpath",
+        "_raw_spin_lock",
+        "dput",
+        "step_into",
+        "walk_component",
+        "link_path_walk.part.0.constprop.0"
+       ]
+      },
+      {
+       "wait_s": 20.6196,
+       "stack": [
+        "native_queued_spin_lock_slowpath",
+        "native_queued_spin_lock_slowpath",
+        "_raw_spin_lock",
+        "__d_lookup",
+        "lookup_fast",
+        "walk_component",
+        "link_path_walk.part.0.constprop.0"
+       ]
+      },
+      {
+       "wait_s": 14.6071,
+       "stack": [
+        "native_queued_spin_lock_slowpath",
+        "native_queued_spin_lock_slowpath",
+        "_raw_spin_lock",
+        "dput",
+        "path_openat",
+        "do_filp_open",
+        "do_sys_openat2"
+       ]
+      },
+      {
+       "wait_s": 14.5086,
+       "stack": [
+        "native_queued_spin_lock_slowpath",
+        "native_queued_spin_lock_slowpath",
+        "_raw_spin_lock",
+        "lockref_get",
+        "path_get",
+        "do_dentry_open",
+        "vfs_open"
+       ]
+      },
+      {
+       "wait_s": 14.1743,
+       "stack": [
+        "native_queued_spin_lock_slowpath",
+        "native_queued_spin_lock_slowpath",
+        "_raw_spin_lock",
+        "__d_lookup",
+        "lookup_fast",
+        "walk_component",
+        "path_lookupat"
+       ]
+      }
+     ]
+    },
+    "udev_settle_s": 4.719
+   },
+   "remove": {
+    "wall_s": 0.0326,
+    "per_s": 11778.1,
+    "lat_ms_mean": 2.238,
+    "lat_ms_p50": 2.25,
+    "lat_ms_p90": 2.641,
+    "lat_ms_p99": 3.067,
+    "lat_ms_max": 3.876,
+    "cpu_s": 0.68,
+    "errors": 0,
+    "error": null,
+    "locks": {
+     "wait_s": 0.3054,
+     "waits": 15107,
+     "sites": [
+      {
+       "wait_s": 0.1025,
+       "stack": [
+        "native_queued_spin_lock_slowpath",
+        "native_queued_spin_lock_slowpath",
+        "_raw_spin_lock",
+        "mntput_no_expire",
+        "namespace_unlock",
+        "path_umount",
+        "__x64_sys_umount"
+       ]
+      },
+      {
+       "wait_s": 0.0586,
+       "stack": [
+        "rwsem_down_write_slowpath",
+        "rwsem_down_write_slowpath",
+        "down_write",
+        "path_umount",
+        "__x64_sys_umount",
+        "do_syscall_64",
+        "entry_SYSCALL_64_after_hwframe"
+       ]
+      },
+      {
+       "wait_s": 0.0461,
+       "stack": [
+        "rwsem_down_read_slowpath",
+        "rwsem_down_read_slowpath",
+        "down_read",
+        "m_start",
+        "seq_read_iter",
+        "vfs_read",
+        "ksys_read"
+       ]
+      },
+      {
+       "wait_s": 0.0177,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "synchronize_rcu_expedited",
+        "namespace_unlock",
+        "path_umount"
+       ]
+      },
+      {
+       "wait_s": 0.0169,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "switchdev_deferred_process_work",
+        "process_one_work"
+       ]
+      },
+      {
+       "wait_s": 0.012,
+       "stack": [
+        "native_queued_spin_lock_slowpath",
+        "native_queued_spin_lock_slowpath",
+        "_raw_spin_lock_irqsave",
+        "folio_lruvec_lock_irqsave",
+        "release_pages",
+        "free_pages_and_swap_cache",
+        "tlb_batch_pages_flush"
+       ]
+      },
+      {
+       "wait_s": 0.007,
+       "stack": [
+        "native_queued_spin_lock_slowpath",
+        "native_queued_spin_lock_slowpath",
+        "_raw_spin_lock_irqsave",
+        "free_percpu",
+        "delayed_free_vfsmnt",
+        "rcu_do_batch",
+        "rcu_core"
+       ]
+      },
+      {
+       "wait_s": 0.0062,
+       "stack": [
+        "native_queued_spin_lock_slowpath",
+        "native_queued_spin_lock_slowpath",
+        "_raw_spin_lock_irqsave",
+        "ida_free",
+        "cleanup_mnt",
+        "__cleanup_mnt",
+        "task_work_run"
+       ]
+      }
+     ]
+    },
+    "udev_settle_s": 0.009,
+    "links_gone_s": 3.859
+   },
+   "round": 0
+  },
+  {
+   "kind": "cgroup",
+   "workers": 32,
+   "n": 384,
+   "create": {
+    "wall_s": 0.1952,
+    "per_s": 1966.8,
+    "lat_ms_mean": 15.159,
+    "lat_ms_p50": 16.148,
+    "lat_ms_p90": 22.768,
+    "lat_ms_p99": 30.947,
+    "lat_ms_max": 34.827,
+    "cpu_s": 0.87,
+    "errors": 0,
+    "error": null,
+    "locks": {
+     "wait_s": 4.9197,
+     "waits": 2534,
+     "sites": [
+      {
+       "wait_s": 3.0428,
+       "stack": [
+        "rwsem_down_write_slowpath",
+        "rwsem_down_write_slowpath",
+        "down_write",
+        "filename_create",
+        "do_mkdirat",
+        "__x64_sys_mkdir",
+        "do_syscall_64"
+       ]
+      },
+      {
+       "wait_s": 1.6921,
+       "stack": [
+        "rwsem_down_read_slowpath",
+        "rwsem_down_read_slowpath",
+        "down_read",
+        "walk_component",
+        "link_path_walk.part.0.constprop.0",
+        "path_openat",
+        "do_filp_open"
+       ]
+      },
+      {
+       "wait_s": 0.0776,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "cgroup_kn_lock_live",
+        "__cgroup_procs_write",
+        "cgroup_procs_write"
+       ]
+      },
+      {
+       "wait_s": 0.0523,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "cgroup_kn_lock_live",
+        "__cgroup_procs_write",
+        "cgroup_procs_write"
+       ]
+      },
+      {
+       "wait_s": 0.0112,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_killable_slowpath",
+        "mutex_lock_killable",
+        "pcpu_alloc",
+        "__alloc_percpu_gfp",
+        "percpu_ref_init"
+       ]
+      },
+      {
+       "wait_s": 0.01,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "cgroup_kn_lock_live",
+        "cgroup_mkdir",
+        "kernfs_iop_mkdir"
+       ]
+      },
+      {
+       "wait_s": 0.0098,
+       "stack": [
+        "percpu_down_write",
+        "percpu_down_write",
+        "cgroup_procs_write_start",
+        "__cgroup_procs_write",
+        "cgroup_procs_write",
+        "cgroup_file_write",
+        "kernfs_fop_write_iter"
+       ]
+      },
+      {
+       "wait_s": 0.006,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "cgroup_kn_lock_live",
+        "__cgroup_procs_write",
+        "cgroup_procs_write"
+       ]
+      }
+     ]
+    },
+    "udev_settle_s": 0.004
+   },
+   "remove": {
+    "wall_s": 0.0996,
+    "per_s": 3857.3,
+    "lat_ms_mean": 7.565,
+    "lat_ms_p50": 1.332,
+    "lat_ms_p90": 20.544,
+    "lat_ms_p99": 83.932,
+    "lat_ms_max": 84.215,
+    "cpu_s": 0.53,
+    "errors": 0,
+    "error": null,
+    "locks": {
+     "wait_s": 4.6726,
+     "waits": 15143,
+     "sites": [
+      {
+       "wait_s": 2.2709,
+       "stack": [
+        "rwsem_down_write_slowpath",
+        "rwsem_down_write_slowpath",
+        "down_write",
+        "do_rmdir",
+        "__x64_sys_rmdir",
+        "do_syscall_64",
+        "entry_SYSCALL_64_after_hwframe"
+       ]
+      },
+      {
+       "wait_s": 1.103,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "css_killed_work_fn",
+        "process_one_work",
+        "worker_thread"
+       ]
+      },
+      {
+       "wait_s": 0.9058,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "css_release_work_fn",
+        "process_one_work",
+        "worker_thread"
+       ]
+      },
+      {
+       "wait_s": 0.2024,
+       "stack": [
+        "native_queued_spin_lock_slowpath",
+        "native_queued_spin_lock_slowpath",
+        "_raw_spin_lock_irqsave",
+        "folio_lruvec_lock_irqsave",
+        "release_pages",
+        "free_pages_and_swap_cache",
+        "tlb_batch_pages_flush"
+       ]
+      },
+      {
+       "wait_s": 0.1384,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "cgroup_bpf_release",
+        "process_one_work",
+        "worker_thread"
+       ]
+      },
+      {
+       "wait_s": 0.0367,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "cgroup_kn_lock_live",
+        "cgroup_rmdir",
+        "kernfs_iop_rmdir"
+       ]
+      },
+      {
+       "wait_s": 0.0041,
+       "stack": [
+        "native_queued_spin_lock_slowpath",
+        "native_queued_spin_lock_slowpath",
+        "_raw_spin_lock_irqsave",
+        "free_percpu",
+        "percpu_ref_switch_to_atomic_rcu",
+        "rcu_do_batch",
+        "rcu_core"
+       ]
+      },
+      {
+       "wait_s": 0.0028,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "css_killed_work_fn",
+        "process_one_work",
+        "worker_thread"
+       ]
+      }
+     ]
+    },
+    "udev_settle_s": 0.008,
+    "links_gone_s": 0.0
+   },
+   "round": 0
+  },
+  {
+   "kind": "kvm",
+   "workers": 32,
+   "n": 384,
+   "create": {
+    "wall_s": 0.0319,
+    "per_s": 12027.3,
+    "lat_ms_mean": 2.407,
+    "lat_ms_p50": 1.756,
+    "lat_ms_p90": 2.925,
+    "lat_ms_p99": 12.045,
+    "lat_ms_max": 12.576,
+    "cpu_s": 0.39,
+    "errors": 0,
+    "error": null,
+    "locks": {
+     "wait_s": 0.7516,
+     "waits": 23905,
+     "sites": [
+      {
+       "wait_s": 0.2493,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "cgroup_attach_task_all",
+        "kvm_vm_worker_thread",
+        "kthread"
+       ]
+      },
+      {
+       "wait_s": 0.2149,
+       "stack": [
+        "native_queued_spin_lock_slowpath",
+        "native_queued_spin_lock_slowpath",
+        "_raw_spin_lock",
+        "new_inode",
+        "__debugfs_create_file",
+        "debugfs_create_file",
+        "kvm_dev_ioctl"
+       ]
+      },
+      {
+       "wait_s": 0.1112,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_killable_slowpath",
+        "mutex_lock_killable",
+        "pcpu_alloc",
+        "__alloc_percpu",
+        "init_srcu_struct_fields"
+       ]
+      },
+      {
+       "wait_s": 0.0664,
+       "stack": [
+        "native_queued_spin_lock_slowpath",
+        "native_queued_spin_lock_slowpath",
+        "_raw_spin_lock",
+        "new_inode",
+        "__debugfs_create_file",
+        "debugfs_create_file",
+        "kvm_dev_ioctl"
+       ]
+      },
+      {
+       "wait_s": 0.0375,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "static_key_slow_inc_cpuslocked",
+        "static_key_slow_inc",
+        "kvm_arch_vcpu_create"
+       ]
+      },
+      {
+       "wait_s": 0.0109,
+       "stack": [
+        "percpu_down_write",
+        "percpu_down_write",
+        "cgroup_attach_lock",
+        "cgroup_attach_task_all",
+        "kvm_vm_worker_thread",
+        "kthread",
+        "ret_from_fork"
+       ]
+      },
+      {
+       "wait_s": 0.0108,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "mm_take_all_locks",
+        "__mmu_notifier_register",
+        "mmu_notifier_register"
+       ]
+      },
+      {
+       "wait_s": 0.0083,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "static_key_slow_inc_cpuslocked",
+        "static_key_slow_inc",
+        "preempt_notifier_inc"
+       ]
+      }
+     ]
+    },
+    "udev_settle_s": 0.006
+   },
+   "remove": {
+    "wall_s": 0.9061,
+    "per_s": 423.8,
+    "lat_ms_mean": 63.794,
+    "lat_ms_p50": 75.172,
+    "lat_ms_p90": 93.78,
+    "lat_ms_p99": 102.002,
+    "lat_ms_max": 102.72,
+    "cpu_s": 0.21,
+    "errors": 0,
+    "error": null,
+    "locks": {
+     "wait_s": 17.7639,
+     "waits": 4669,
+     "sites": [
+      {
+       "wait_s": 16.6594,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rcu_barrier",
+        "kvm_mmu_uninit_tdp_mmu",
+        "kvm_mmu_uninit_vm"
+       ]
+      },
+      {
+       "wait_s": 0.8043,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rcu_barrier",
+        "kvm_mmu_uninit_tdp_mmu",
+        "kvm_mmu_uninit_vm"
+       ]
+      },
+      {
+       "wait_s": 0.2695,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "cgroup_attach_task_all",
+        "kvm_vm_worker_thread",
+        "kthread"
+       ]
+      },
+      {
+       "wait_s": 0.0177,
+       "stack": [
+        "native_queued_spin_lock_slowpath",
+        "native_queued_spin_lock_slowpath",
+        "_raw_spin_lock",
+        "mntput_no_expire",
+        "mntput",
+        "simple_release_fs",
+        "remove_one"
+       ]
+      },
+      {
+       "wait_s": 0.0109,
+       "stack": [
+        "percpu_down_write",
+        "percpu_down_write",
+        "cgroup_attach_lock",
+        "cgroup_attach_task_all",
+        "kvm_vm_worker_thread",
+        "kthread",
+        "ret_from_fork"
+       ]
+      },
+      {
+       "wait_s": 0.0004,
+       "stack": [
+        "native_queued_spin_lock_slowpath",
+        "native_queued_spin_lock_slowpath",
+        "_raw_spin_lock_irqsave",
+        "free_pcppages_bulk",
+        "drain_zone_pages",
+        "refresh_cpu_vm_stats",
+        "vmstat_update"
+       ]
+      },
+      {
+       "wait_s": 0.0003,
+       "stack": [
+        "native_queued_spin_lock_slowpath",
+        "native_queued_spin_lock_slowpath",
+        "_raw_spin_lock",
+        "mntput_no_expire",
+        "mntput",
+        "simple_release_fs",
+        "debugfs_remove"
+       ]
+      },
+      {
+       "wait_s": 0.0002,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rcu_barrier",
+        "kvm_mmu_uninit_tdp_mmu",
+        "kvm_mmu_uninit_vm"
+       ]
+      }
+     ]
+    },
+    "udev_settle_s": 0.006,
+    "links_gone_s": 0.0
+   },
+   "round": 0
+  },
+  {
+   "kind": "microvm",
+   "workers": 32,
+   "n": 384,
+   "create": {
+    "wall_s": 0.3292,
+    "per_s": 1166.5,
+    "lat_ms_mean": 25.854,
+    "lat_ms_p50": 25.523,
+    "lat_ms_p90": 40.46,
+    "lat_ms_p99": 59.599,
+    "lat_ms_max": 60.612,
+    "cpu_s": 1.35,
+    "errors": 0,
+    "error": null,
+    "locks": {
+     "wait_s": 8.3097,
+     "waits": 23189,
+     "sites": [
+      {
+       "wait_s": 2.9988,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "br_ioctl_call",
+        "dev_ifsioc",
+        "dev_ioctl"
+       ]
+      },
+      {
+       "wait_s": 1.3763,
+       "stack": [
+        "rwsem_down_write_slowpath",
+        "rwsem_down_write_slowpath",
+        "down_write",
+        "filename_create",
+        "do_mkdirat",
+        "__x64_sys_mkdir",
+        "do_syscall_64"
+       ]
+      },
+      {
+       "wait_s": 1.0218,
+       "stack": [
+        "rwsem_down_read_slowpath",
+        "rwsem_down_read_slowpath",
+        "down_read",
+        "walk_component",
+        "link_path_walk.part.0.constprop.0",
+        "path_openat",
+        "do_filp_open"
+       ]
+      },
+      {
+       "wait_s": 0.4499,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "dev_ethtool",
+        "dev_ioctl"
+       ]
+      },
+      {
+       "wait_s": 0.3044,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnetlink_rcv_msg",
+        "netlink_rcv_skb",
+        "rtnetlink_rcv"
+       ]
+      },
+      {
+       "wait_s": 0.2182,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "dev_ioctl",
+        "sock_do_ioctl"
+       ]
+      },
+      {
+       "wait_s": 0.2078,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "__tun_chr_ioctl",
+        "tun_chr_ioctl"
+       ]
+      },
+      {
+       "wait_s": 0.189,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "tun_chr_close",
+        "__fput"
+       ]
+      }
+     ]
+    },
+    "udev_settle_s": 0.007
+   },
+   "remove": {
+    "wall_s": 4.1801,
+    "per_s": 91.9,
+    "lat_ms_mean": 321.028,
+    "lat_ms_p50": 289.46,
+    "lat_ms_p90": 505.91,
+    "lat_ms_p99": 641.712,
+    "lat_ms_max": 856.827,
+    "cpu_s": 0.54,
+    "errors": 0,
+    "error": null,
+    "locks": {
+     "wait_s": 54.7511,
+     "waits": 9000,
+     "sites": [
+      {
+       "wait_s": 25.2283,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "__tun_chr_ioctl",
+        "tun_chr_ioctl"
+       ]
+      },
+      {
+       "wait_s": 5.9082,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rcu_barrier",
+        "kvm_mmu_uninit_tdp_mmu",
+        "kvm_mmu_uninit_vm"
+       ]
+      },
+      {
+       "wait_s": 5.4359,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rcu_barrier",
+        "netdev_run_todo",
+        "rtnl_unlock"
+       ]
+      },
+      {
+       "wait_s": 4.045,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "__tun_chr_ioctl",
+        "tun_chr_ioctl"
+       ]
+      },
+      {
+       "wait_s": 4.0073,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "tun_chr_close",
+        "__fput"
+       ]
+      },
+      {
+       "wait_s": 2.4114,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "__tun_chr_ioctl",
+        "tun_chr_ioctl"
+       ]
+      },
+      {
+       "wait_s": 2.3032,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "linkwatch_event",
+        "process_one_work"
+       ]
+      },
+      {
+       "wait_s": 1.5238,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnl_lock",
+        "switchdev_deferred_process_work",
+        "process_one_work"
+       ]
+      }
+     ]
+    },
+    "udev_settle_s": 0.006,
+    "links_gone_s": 0.0
+   },
+   "round": 0
+  },
+  {
+   "kind": "container",
+   "workers": 32,
+   "n": 384,
+   "create": {
+    "wall_s": 4.1887,
+    "per_s": 91.7,
+    "lat_ms_mean": 317.222,
+    "lat_ms_p50": 316.214,
+    "lat_ms_p90": 495.444,
+    "lat_ms_p99": 645.581,
+    "lat_ms_max": 689.932,
+    "cpu_s": 5.77,
+    "errors": 0,
+    "error": null,
+    "locks": {
+     "wait_s": 536.8355,
+     "waits": 4243998,
+     "sites": [
+      {
+       "wait_s": 136.0534,
+       "stack": [
+        "rwsem_down_read_slowpath",
+        "rwsem_down_read_slowpath",
+        "down_read",
+        "kernfs_dop_revalidate",
+        "lookup_fast",
+        "walk_component",
+        "path_lookupat"
+       ]
+      },
+      {
+       "wait_s": 101.3987,
+       "stack": [
+        "rwsem_down_read_slowpath",
+        "rwsem_down_read_slowpath",
+        "down_read",
+        "kernfs_dop_revalidate",
+        "lookup_fast",
+        "walk_component",
+        "link_path_walk.part.0.constprop.0"
+       ]
+      },
+      {
+       "wait_s": 46.3022,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "rtnetlink_rcv_msg",
+        "netlink_rcv_skb",
+        "rtnetlink_rcv"
+       ]
+      },
+      {
+       "wait_s": 27.4864,
+       "stack": [
+        "native_queued_spin_lock_slowpath",
+        "native_queued_spin_lock_slowpath",
+        "_raw_spin_lock",
+        "dput",
+        "step_into",
+        "walk_component",
+        "link_path_walk.part.0.constprop.0"
+       ]
+      },
+      {
+       "wait_s": 27.2935,
+       "stack": [
+        "native_queued_spin_lock_slowpath",
+        "native_queued_spin_lock_slowpath",
+        "_raw_spin_lock",
+        "__d_lookup",
+        "lookup_fast",
+        "walk_component",
+        "link_path_walk.part.0.constprop.0"
+       ]
+      },
+      {
+       "wait_s": 22.8405,
+       "stack": [
+        "rwsem_down_read_slowpath",
+        "rwsem_down_read_slowpath",
+        "down_read",
+        "kernfs_dop_revalidate",
+        "lookup_fast",
+        "walk_component",
+        "path_lookupat"
+       ]
+      },
+      {
+       "wait_s": 19.2658,
+       "stack": [
+        "native_queued_spin_lock_slowpath",
+        "native_queued_spin_lock_slowpath",
+        "_raw_spin_lock",
+        "dput",
+        "path_openat",
+        "do_filp_open",
+        "do_sys_openat2"
+       ]
+      },
+      {
+       "wait_s": 19.1033,
+       "stack": [
+        "native_queued_spin_lock_slowpath",
+        "native_queued_spin_lock_slowpath",
+        "_raw_spin_lock",
+        "lockref_get",
+        "path_get",
+        "do_dentry_open",
+        "vfs_open"
+       ]
+      }
+     ]
+    },
+    "udev_settle_s": 4.299
+   },
+   "remove": {
+    "wall_s": 0.1491,
+    "per_s": 2574.8,
+    "lat_ms_mean": 9.747,
+    "lat_ms_p50": 2.572,
+    "lat_ms_p90": 34.202,
+    "lat_ms_p99": 71.582,
+    "lat_ms_max": 72.427,
+    "cpu_s": 0.97,
+    "errors": 0,
+    "error": null,
+    "locks": {
+     "wait_s": 4.3335,
+     "waits": 28846,
+     "sites": [
+      {
+       "wait_s": 2.5714,
+       "stack": [
+        "rwsem_down_write_slowpath",
+        "rwsem_down_write_slowpath",
+        "down_write",
+        "do_rmdir",
+        "__x64_sys_rmdir",
+        "do_syscall_64",
+        "entry_SYSCALL_64_after_hwframe"
+       ]
+      },
+      {
+       "wait_s": 0.7367,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "css_killed_work_fn",
+        "process_one_work",
+        "worker_thread"
+       ]
+      },
+      {
+       "wait_s": 0.4595,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "css_release_work_fn",
+        "process_one_work",
+        "worker_thread"
+       ]
+      },
+      {
+       "wait_s": 0.0847,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "cgroup_bpf_release",
+        "process_one_work",
+        "worker_thread"
+       ]
+      },
+      {
+       "wait_s": 0.0527,
+       "stack": [
+        "rwsem_down_write_slowpath",
+        "rwsem_down_write_slowpath",
+        "down_write",
+        "path_umount",
+        "__x64_sys_umount",
+        "do_syscall_64",
+        "entry_SYSCALL_64_after_hwframe"
+       ]
+      },
+      {
+       "wait_s": 0.0417,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "css_killed_work_fn",
+        "process_one_work",
+        "worker_thread"
+       ]
+      },
+      {
+       "wait_s": 0.0392,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "cgroup_bpf_release",
+        "process_one_work",
+        "worker_thread"
+       ]
+      },
+      {
+       "wait_s": 0.0338,
+       "stack": [
+        "__mutex_lock.constprop.0",
+        "__mutex_lock.constprop.0",
+        "__mutex_lock_slowpath",
+        "mutex_lock",
+        "css_release_work_fn",
+        "process_one_work",
+        "worker_thread"
+       ]
+      }
+     ]
+    },
+    "udev_settle_s": 0.005,
+    "links_gone_s": 3.441
+   },
+   "round": 0
+  }
+ ]
+}

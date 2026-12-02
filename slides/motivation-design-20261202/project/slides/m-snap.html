@@ -1,0 +1,45 @@
+<section id="m-snap">
+<h2 class="title"><span class="secno">2.2</span> Snapshots Under Short Waits</h2>
+<ul class="points">
+<li><b>Snapshot</b>: VM to disk while it waits · <b>Keep-alive</b>: after T s in DRAM</li>
+<li><span style="color:#2F5597"><b>Almost all the added time is waiting for a restore</b></span></li>
+</ul>
+<div class="fig">
+<div class="chart">
+<p class="ctitle">Slowdown vs. DRAM only (same DRAM)</p>
+<div class="plot" style="gap:30px">
+<div class="col"><p class="val">1.0×</p><div class="bv f-grey" style="width:100px; height:6px"></div></div>
+<div class="col"><p class="val">2.5×<br>68% wait</p><div class="figcol" style="gap:0"><div class="bv f-red" style="width:100px; height:10px"></div><div class="bv f-grey" style="width:100px; height:5px; border-top:none"></div></div></div>
+<div class="col"><p class="val">4.4×<br>82% wait</p><div class="figcol" style="gap:0"><div class="bv f-red" style="width:100px; height:22px"></div><div class="bv f-grey" style="width:100px; height:5px; border-top:none"></div></div></div>
+<div class="col"><p class="val">41×<br>97% wait</p><div class="figcol" style="gap:0"><div class="bv f-red" style="width:100px; height:244px"></div><div class="bv f-grey" style="width:100px; height:6px; border-top:none"></div></div></div>
+</div>
+<div class="xl" style="gap:10px; padding:0 19px 0 17px">
+<p class="xlab" style="width:120px">DRAM<br>only</p>
+<p class="xlab" style="width:120px">Keep-alive<br>60 s</p>
+<p class="xlab" style="width:120px">Keep-alive<br>10 s</p>
+<p class="xlab" style="width:120px">Every<br>wait</p>
+</div>
+<div class="legend">
+<div class="lg"><div class="sw f-grey"></div><p class="lgt">Running</p></div>
+<div class="lg"><div class="sw f-red"></div><p class="lgt">Waiting to start</p></div>
+</div>
+</div>
+<div class="chart">
+<p class="ctitle">Disk busy (%)</p>
+<div class="plot" style="gap:30px">
+<div class="col"><p class="val">24</p><div class="bv f-grey" style="width:100px; height:60px"></div></div>
+<div class="col"><p class="val">85</p><div class="bv f-grey" style="width:100px; height:212px"></div></div>
+<div class="col"><p class="val">99</p><div class="bv f-grey" style="width:100px; height:248px"></div></div>
+</div>
+<div class="xl" style="gap:10px; padding:0 19px 0 17px">
+<p class="xlab" style="width:120px">Keep-alive<br>60 s</p>
+<p class="xlab" style="width:120px">Keep-alive<br>10 s</p>
+<p class="xlab" style="width:120px">Every<br>wait</p>
+</div>
+<div style="height:30px"></div>
+</div>
+</div>
+<p class="setup"><b>Setup</b>: bud05, 56 VMs, all VMs share 31.5 GiB of DRAM, 600 s, 1 run each (Dec 1)</p>
+<p class="band">Needs: short waits stay off disk; disk only after long waits → 3.2</p>
+<aside>[measured, Dec 1, bud05 (32 cores, 128 GB DRAM, NVMe 990 PRO 1 TB), 56 real-image VMs, 600 s per run; docs/results/tiers-overnight-20261202 (keep-alive) and budget-sharing-20261201 section 9 (every wait)] All conditions share the same DRAM limit, 31.5 GiB for all VMs together (576 MiB per VM), and use ordinary DRAM VMs compared with a DRAM-only run of the same VM kind. Snapshot at every wait follows Google Agent Substrate’s coding-session benchmark: when a wait starts, the VM is paused, written to NVMe and its process ends; the next command restores it. Keep-alive follows E2B-style services: a VM stays in DRAM for T seconds of waiting, then is snapshotted; when DRAM runs short the longest-idle VM goes first. Left chart: slowdown = (command time + delay before the next command could start) ÷ the same commands’ time with DRAM only; model waits are not counted. Grey = running, red = waiting to start. Keep-alive 60 s: 0.79 + 1.72 = 2.515; keep-alive 10 s: 0.80 + 3.59 = 4.386; every wait: 1.04 + 40.1 = 41.1. In these runs the restore read the whole image before resuming the VM, so the disk cost lands in the wait. Command execution itself: 1.04× with the page cache and 1.88× with direct writes (cause not checked), measured on the 20% of commands that finished; 0.79–0.80× with keep-alive, because fewer VMs ran at once than in the DRAM-only run, so commands waited less for cores. With Firecracker’s default lazy restore (one VM, Nov 18, image not in page cache) the cost moves into the commands: the first heavy command after a restore ran +233 to +668 ms longer (×1.35–1.47, up to ×2.2), a 3 ms command +26 ms (×8). Right chart: share of time the NVMe was busy. Every wait: 99–100%, 1.2–1.4 GiB/s, 360 GiB read and 426 GiB written in 600 s; on average 53 of 56 VMs sat on disk and only 3–5 ran; 1,210 commands finished against 6,121 with DRAM only. Keep-alive: the disk was not saturated (24% and 85%); the VMs need 39.7 GiB on average with DRAM only, more than the 31.5 GiB limit, so even VMs about to run went to disk, and restores waited for free DRAM (median 7–8 s). Repeats: keep-alive 60 s 2.631, 10 s 4.431; every wait with direct writes 41.6. The need for the design: memory of a VM in a short wait should not go to disk; disk is only for VMs that have waited long (section 3.2).</aside>
+</section>

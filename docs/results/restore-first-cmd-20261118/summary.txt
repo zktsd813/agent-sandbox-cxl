@@ -1,0 +1,134 @@
+rows 238 traces 26 restore errors 0
+boot s median 0.25 load ms warm med/p90 13.6 19.6 cold 13.8 18.7 spawn ms 4.4 resume->first cmd s 1.06
+snapshot create s med 1.25 max 2.93
+resident MiB at snapshot fresh n 26 med 82 min 82 max 83
+resident MiB at snapshot heavy n 26 med 111 min 84 max 962
+resident MiB at snapshot light n 16 med 232 min 114 max 1271
+live spread (cmds>50ms): median 2.7 % p90 13.9 %  n 75
+live spread abs (cmds<=50ms): median ms 0.18 p90 1.58
+network-using commands 18 [('Fatal1ty__mash', 'install', 3.22, 1.3), ('Fatal1ty__mash', 'install', 3.22, 1.3), ('NCAS-CMS__cf-p', 'install', 3.86, 1.3), ('NCAS-CMS__cf-p', 'install', 3.86, 1.3), ('aws-cloudforma', 'install', 4.66, 1.2), ('aws-cloudforma', 'install', 4.66, 1.2), ('kangasta__fdbk', 'install', 2.02, 1.4), ('networkx__netw', 'test', 6.42, 3.2), ('pallets__werkz', 'install', 7.92, 3.2), ('pennylaneai__p', 'install', 37.23, 73.3), ('pennylaneai__p', 'install', 37.23, 73.3), ('preactjs__prea', 'test', 3.61, 0.7), ('preactjs__prea', 'test', 3.61, 0.6), ('rasbt__mlxtend', 'test', 4.93, 3.0), ('vyperlang__vyp', 'install', 5.41, 1.7), ('vyperlang__vyp', 'install', 5.41, 1.7), ('zarr-developer', 'install', 3.9, 2.0), ('zarr-developer', 'install', 3.9, 2.0)]
+
+-- excluding network-using commands --
+fresh first                        n= 26 live_med=  0.017 warm+ms med=     7 p90=     9 cold+ms med=    36 p90=    46 | ratio warm=1.38 cold=3.18 | sum live=    0.9 warm=    1.0 cold=    1.8
+fresh second                       n= 17 live_med=  0.003 warm+ms med=     0 p90=     1 cold+ms med=     1 p90=     4 | ratio warm=1.08 cold=1.24 | sum live=    0.1 warm=    0.1 cold=    0.1
+fresh 3rd-4th                      n= 42 live_med=  0.004 warm+ms med=     0 p90=     3 cold+ms med=     1 p90=    49 | ratio warm=1.02 cold=1.05 | sum live=   47.4 warm=   47.3 cold=   48.1
+heavy first                        n= 19 live_med=  0.302 warm+ms med=    20 p90=   146 cold+ms med=   196 p90=   924 | ratio warm=1.16 cold=2.17 | sum live=   22.0 warm=   22.8 cold=   28.0
+heavy second                       n= 22 live_med=  0.029 warm+ms med=     1 p90=    37 cold+ms med=     3 p90=    69 | ratio warm=1.03 cold=1.08 | sum live=   43.3 warm=   43.4 cold=   43.9
+heavy 3rd-4th                      n= 31 live_med=  0.017 warm+ms med=     0 p90=     6 cold+ms med=     1 p90=    45 | ratio warm=1.02 cold=1.05 | sum live=    6.4 warm=    6.5 cold=    7.2
+light first                        n= 16 live_med=  0.003 warm+ms med=     2 p90=    13 cold+ms med=    26 p90=   125 | ratio warm=1.68 cold=8.18 | sum live=    0.2 warm=    0.3 cold=    1.2
+light second                       n= 15 live_med=  0.004 warm+ms med=     1 p90=    10 cold+ms med=     3 p90=   207 | ratio warm=1.22 cold=1.92 | sum live=    4.4 warm=    4.5 cold=    5.4
+light 3rd-4th                      n= 32 live_med=  0.005 warm+ms med=     0 p90=    40 cold+ms med=     2 p90=    94 | ratio warm=1.08 cold=1.28 | sum live=   15.9 warm=   16.3 cold=   16.8
+
+test first                         n=  9 live_med=  0.787 warm+ms med=    73 p90=   146 cold+ms med=   457 p90=   924 | ratio warm=1.10 cold=1.53 | sum live=   19.4 warm=   19.9 cold=   23.1
+build first                        n=  4 live_med=  0.561 warm+ms med=    28 p90=   211 cold+ms med=   210 p90=  1543 | ratio warm=1.14 cold=1.89 | sum live=    2.5 warm=    2.8 cold=    4.6
+run first                          n=  9 live_med=  0.018 warm+ms med=     6 p90=    10 cold+ms med=    36 p90=    66 | ratio warm=1.31 cold=3.24 | sum live=    0.3 warm=    0.3 cold=    0.6
+edit first                         n= 10 live_med=  0.017 warm+ms med=     6 p90=     9 cold+ms med=    37 p90=    98 | ratio warm=1.38 cold=3.21 | sum live=    0.2 warm=    0.2 cold=    0.6
+git first                          n=  8 live_med=  0.007 warm+ms med=     6 p90=    13 cold+ms med=    68 p90=   125 | ratio warm=1.72 cold=9.24 | sum live=    0.1 warm=    0.2 cold=    0.7
+explore first                      n= 21 live_med=  0.013 warm+ms med=     5 p90=     9 cold+ms med=    34 p90=    46 | ratio warm=1.46 cold=3.65 | sum live=    0.6 warm=    0.7 cold=    1.5
+test later                         n= 28 live_med=  1.406 warm+ms med=     1 p90=    54 cold+ms med=    47 p90=   207 | ratio warm=1.00 cold=1.02 | sum live=   89.3 warm=   89.5 cold=   91.0
+build later                        n=  6 live_med=  0.084 warm+ms med=    22 p90=   126 cold+ms med=   153 p90=   691 | ratio warm=1.10 cold=1.51 | sum live=    1.3 warm=    1.6 cold=    2.8
+run later                          n= 29 live_med=  0.005 warm+ms med=     0 p90=     4 cold+ms med=     1 p90=    38 | ratio warm=1.03 cold=1.13 | sum live=    0.5 warm=    0.5 cold=    0.7
+edit later                         n=  6 live_med=  0.021 warm+ms med=     1 p90=    10 cold+ms med=     3 p90=    79 | ratio warm=1.16 cold=1.84 | sum live=    0.1 warm=    0.1 cold=    0.2
+git later                          n= 12 live_med=  0.005 warm+ms med=     1 p90=     4 cold+ms med=     1 p90=     9 | ratio warm=1.10 cold=1.28 | sum live=    0.1 warm=    0.1 cold=    0.2
+explore later                      n= 62 live_med=  0.003 warm+ms med=     0 p90=     1 cold+ms med=     1 p90=     5 | ratio warm=1.07 cold=1.23 | sum live=    0.6 warm=    0.6 cold=    0.7
+other later                        n= 15 live_med=  0.003 warm+ms med=     0 p90=    45 cold+ms med=     1 p90=    14 | ratio warm=1.05 cold=1.10 | sum live=   25.6 warm=   25.8 cold=   25.8
+
+ml first                           n= 35 live_med=  0.017 warm+ms med=     8 p90=    59 cold+ms med=    41 p90=   321 | ratio warm=1.36 cold=3.77 | sum live=    7.3 warm=    8.0 cold=   12.6
+ml later                           n=107 live_med=  0.004 warm+ms med=     0 p90=    10 cold+ms med=     1 p90=    65 | ratio warm=1.06 cold=1.18 | sum live=   39.1 warm=   39.7 cold=   41.8
+rl first                           n= 12 live_med=  0.015 warm+ms med=     6 p90=     9 cold+ms med=    38 p90=    78 | ratio warm=1.37 cold=3.51 | sum live=    0.2 warm=    0.3 cold=    0.8
+rl later                           n= 35 live_med=  0.005 warm+ms med=     0 p90=     6 cold+ms med=     1 p90=    37 | ratio warm=1.06 cold=1.13 | sum live=    2.5 warm=    2.7 cold=    3.0
+eval first                         n= 14 live_med=  0.017 warm+ms med=     7 p90=    76 cold+ms med=    38 p90=   462 | ratio warm=1.37 cold=3.07 | sum live=   15.5 warm=   15.8 cold=   17.7
+eval later                         n= 17 live_med=  1.581 warm+ms med=    -1 p90=    54 cold+ms med=    10 p90=   255 | ratio warm=1.00 cold=1.01 | sum live=   75.9 warm=   75.9 cold=   76.7
+
+C first                            n=  6 live_med=  0.101 warm+ms med=     6 p90=    36 cold+ms med=    31 p90=   224 | ratio warm=1.08 cold=1.73 | sum live=    1.3 warm=    1.4 cold=    1.8
+C++ first                          n=  3 live_med=  0.012 warm+ms med=     8 p90=     8 cold+ms med=    34 p90=    61 | ratio warm=1.65 cold=3.78 | sum live=    0.1 warm=    0.1 cold=    0.2
+Go first                           n=  6 live_med=  0.015 warm+ms med=     4 p90=   146 cold+ms med=    30 p90=   924 | ratio warm=1.44 cold=4.25 | sum live=    0.9 warm=    1.0 cold=    2.1
+JS first                           n=  2 live_med=  0.033 warm+ms med=     7 p90=     8 cold+ms med=    75 p90=   104 | ratio warm=2.15 cold=19.76 | sum live=    0.1 warm=    0.1 cold=    0.2
+Java first                         n=  6 live_med=  0.005 warm+ms med=     4 p90=     9 cold+ms med=    32 p90=   125 | ratio warm=1.42 cold=6.93 | sum live=    0.1 warm=    0.1 cold=    0.4
+PHP first                          n=  3 live_med=  0.011 warm+ms med=     8 p90=    13 cold+ms med=    58 p90=    80 | ratio warm=1.48 cold=6.63 | sum live=    0.2 warm=    0.2 cold=    0.3
+Python first                       n= 26 live_med=  0.016 warm+ms med=     6 p90=    73 cold+ms med=    38 p90=   457 | ratio warm=1.37 cold=3.23 | sum live=   15.7 warm=   16.1 cold=   18.4
+Ruby first                         n=  3 live_med=  0.087 warm+ms med=    12 p90=    59 cold+ms med=    59 p90=   241 | ratio warm=1.14 cold=1.68 | sum live=    1.0 warm=    1.1 cold=    1.4
+Rust first                         n=  6 live_med=  0.056 warm+ms med=    18 p90=   211 cold+ms med=   181 p90=  1543 | ratio warm=1.38 cold=3.31 | sum live=    3.6 warm=    4.0 cold=    6.3
+
+first, live 0-0.01s                n= 15 live_med=  0.003 warm+ms med=     2 p90=     6 cold+ms med=    18 p90=   104 | ratio warm=1.68 cold=8.23 | sum live=    0.1 warm=    0.1 cold=    0.6
+later, live 0-0.01s                n= 93 live_med=  0.003 warm+ms med=     0 p90=     1 cold+ms med=     1 p90=     4 | ratio warm=1.07 cold=1.24 | sum live=    0.3 warm=    0.4 cold=    0.5
+first, live 0.01-0.1s              n= 34 live_med=  0.017 warm+ms med=     7 p90=    12 cold+ms med=    38 p90=    80 | ratio warm=1.37 cold=3.23 | sum live=    0.9 warm=    1.1 cold=    2.7
+later, live 0.01-0.1s              n= 33 live_med=  0.026 warm+ms med=     0 p90=     6 cold+ms med=     3 p90=    38 | ratio warm=1.01 cold=1.08 | sum live=    1.2 warm=    1.3 cold=    1.9
+first, live 0.1-1s                 n=  8 live_med=  0.655 warm+ms med=    47 p90=   146 cold+ms med=   233 p90=   924 | ratio warm=1.08 cold=1.47 | sum live=    4.5 warm=    4.9 cold=    7.0
+later, live 0.1-1s                 n= 12 live_med=  0.521 warm+ms med=    14 p90=    93 cold+ms med=    58 p90=   499 | ratio warm=1.06 cold=1.20 | sum live=    5.8 warm=    6.1 cold=    7.5
+first, live 1-10s                  n=  3 live_med=  1.309 warm+ms med=   113 p90=   211 cold+ms med=   668 p90=  1543 | ratio warm=1.06 cold=1.35 | sum live=    4.8 warm=    5.2 cold=    7.5
+later, live 1-10s                  n= 14 live_med=  1.537 warm+ms med=     0 p90=    37 cold+ms med=    47 p90=    94 | ratio warm=1.00 cold=1.03 | sum live=   26.8 warm=   26.8 cold=   27.4
+first, live 10-1000000000.0s       n=  1 live_med= 12.763 warm+ms med=   -51 p90=   -51 cold+ms med=   457 p90=   457 | ratio warm=1.00 cold=1.04 | sum live=   12.8 warm=   12.7 cold=   13.2
+later, live 10-1000000000.0s       n=  7 live_med= 11.411 warm+ms med=    45 p90=   191 cold+ms med=    76 p90=   396 | ratio warm=1.00 cold=1.01 | sum live=   83.4 warm=   83.6 cold=   84.2
+heavy-point first commands (all, incl. network):
+trace | lang | kind | live | warm | cold | warm+ms | cold+ms | snapRSS | warm minflt-live | cold majflt | cold readMiB | net
+projectlombok__lombok-3602     Java   run       0.002   0.004   0.018      1     16    89     203      1      6 0.0
+laravel__framework-53949       PHP    run       0.003   0.004   0.019      1     16   112     240      2      8 0.0
+google__gson-1100              Java   run       0.003   0.004   0.020      1     16    84     259      2      7 0.0
+streamlink__streamlink-3421_14 Python run       0.016   0.022   0.053      6     36   101    1364      0     15 0.0
+postlund__pyatv-2077_15344     Python run       0.018   0.023   0.047      5     29   100    1124      0     10 0.0
+kangasta__fdbk-77_14652        Python run       0.027   0.037   0.093     10     66   148    1990      2     32 0.0
+wtforms__wtforms-823_12496     Python run       0.033   0.042   0.074      9     42    98    2091      2     15 0.0
+gin-gonic__gin-1805            Go     build     0.049   0.070   0.244     21    196   530    4475     94     86 0.0
+nlohmann__json-4237            C++    test      0.067   0.075   0.128      8     61   111    1975     46     33 0.0
+jqlang__jq-2919                C      build     0.302   0.338   0.482     36    180   189    9385     12     84 0.0
+pallets__werkzeug-2402_13624-e Python test      0.615   0.702   1.108     86    493   366   14381    137    212 0.0
+networkx__networkx-3072_14384- Python test      0.695   0.768   1.062     73    367   245   14250     38    155 0.0
+caddyserver__caddy-5404        Go     test      0.787   0.933   1.711    146    924   544   24239     69    484 0.0
+redis__redis-10095             C      build     0.820   0.840   1.044     20    224   229    7323    294    178 0.0
+rubocop__rubocop-13479         Ruby   test      0.947   1.006   1.188     59    241   212   19535      3    124 0.0
+sharkdp__bat-562               Rust   build     1.300   1.511   2.842    211   1543   962   46776   1011   1038 0.0
+rasbt__mlxtend-765_14344-eval  Python test      1.309   1.385   1.771     76    462   239   17486    760    295 0.0
+tokio-rs__tokio-6724           Rust   test      2.217   2.330   2.886    113    668   657   13127    650    847 0.0
+Fatal1ty__mashumaro-116_14600- Python install   3.224  10.579   3.088   7355   -136    86    2759    288    195 1.3
+preactjs__preact-3562          JS     test      3.607   3.948   5.241    341   1634   944  102160    176    857 0.7
+NCAS-CMS__cf-python-551_13360- Python install   3.862   2.875   3.665   -987   -197    88    2532    280    185 1.3
+zarr-developers__zarr-python-2 Python install   3.895   4.442   4.811    547    916    86    2313    409    213 2.0
+aws-cloudformation__cfn-lint-3 Python install   4.660   3.714   4.231   -946   -429    85    2483    406    176 1.2
+vyperlang__vyper-2627_15848-ev Python install   5.407   5.390   5.974    -17    567    86    2250    347    216 1.7
+onnx_tensorflow-onnx_pr984_133 Python test     12.763  12.712  13.220    -51    457    86    7220   3583    964 0.0
+pennylaneai__pennylane-3369_13 Python install  37.225  44.906  45.161   7681   7936    86    8994    546    498 73.3
+
+largest cold extra among later commands:
+gin-gonic__gin-1805            light +1 build   live 0.517 warm 0.644 cold 1.209 read 361
+gin-gonic__gin-1805            heavy +3 build   live 0.524 warm 0.617 cold 1.023 read 287
+onnx_tensorflow-onnx_pr984_133 fresh +2 test    live 12.763 warm 12.817 cold 13.159 read 921
+caddyserver__caddy-5404        light +3 build   live 0.087 warm 0.130 cold 0.390 read 142
+redis__redis-10095             heavy +1 other   live 12.623 warm 12.668 cold 12.897 read 30
+vyperlang__vyper-2627_15848-ev heavy +1 test    live 11.183 warm 11.375 cold 11.439 read 216
+nlohmann__json-4237            light +1 test    live 3.771 warm 3.750 cold 3.978 read 455
+postlund__pyatv-2077_15344     light +3 test    live 0.590 warm 0.628 cold 0.751 read 76
+
+warm, first commands: extra minor faults total 252649 extra ms total 1082 => us per extra fault 4.28
+cold, first commands: MiB read total 5462 extra ms total 8043 => ms per MiB 1.47 major faults total 9813 KiB per major fault 570
+fresh snap RSS med 82 restored RSS after 1st cmd: warm 36 cold 33 | after 4th: warm 41 | frac after 1st (med) 0.44 after 4th 0.49
+heavy snap RSS med 111 restored RSS after 1st cmd: warm 168 cold 165 | after 4th: warm 128 | frac after 1st (med) 0.78 after 4th 0.8
+light snap RSS med 232 restored RSS after 1st cmd: warm 47 cold 38 | after 4th: warm 104 | frac after 1st (med) 0.2 after 4th 0.32
+fresh windows 17 window live med s 0.053 warm extra ms med 8 p90 34 cold extra ms med 44 p90 151 max 434
+heavy windows 18 window live med s 0.826 warm extra ms med 49 p90 140 cold extra ms med 306 p90 923 max 1588
+light windows 15 window live med s 0.11 warm extra ms med 13 p90 162 cold extra ms med 135 p90 396 max 820
+
+network-using commands:
+Fatal1ty__mashumaro-116_1460 fresh +1 install live 2.97/3.48 warm ['6.18', '2.91'] cold ['3.09', '4.01'] net 1.3
+Fatal1ty__mashumaro-116_1460 heavy +0 install live 2.97/3.48 warm ['18.16', '3.00'] cold ['2.93', '3.25'] net 1.3
+NCAS-CMS__cf-python-551_1336 fresh +1 install live 3.78/3.94 warm ['2.76', '3.85'] cold ['2.95', '2.84'] net 1.3
+NCAS-CMS__cf-python-551_1336 heavy +0 install live 3.78/3.94 warm ['3.01', '2.74'] cold ['3.43', '3.90'] net 1.3
+aws-cloudformation__cfn-lint fresh +1 install live 4.55/4.77 warm ['3.61', '4.97'] cold ['3.71', '3.62'] net 1.2
+aws-cloudformation__cfn-lint heavy +0 install live 4.55/4.77 warm ['3.87', '3.56'] cold ['4.77', '3.69'] net 1.2
+kangasta__fdbk-77_14652      heavy +3 install live 1.66/2.37 warm ['3.70', '1.64', '1.51'] cold ['3.77', '2.75', '6.82'] net 1.4
+networkx__networkx-3072_1438 fresh +1 test    live 6.83/6.00 warm ['4.59', '5.91'] cold ['5.48', '5.89'] net 3.2
+pallets__werkzeug-2402_13624 fresh +1 install live 8.47/7.37 warm ['7.54', '7.81'] cold ['8.03', '8.03'] net 3.2
+pennylaneai__pennylane-3369_ fresh +1 install live 39.05/35.40 warm ['38.86', '43.60'] cold ['45.55', '39.80'] net 73.3
+pennylaneai__pennylane-3369_ heavy +0 install live 39.05/35.40 warm ['46.97', '42.85'] cold ['43.76', '46.56'] net 73.3
+preactjs__preact-3562        heavy +0 test    live 3.57/3.64 warm ['3.93', '4.04', '3.95'] cold ['5.26', '5.24', '5.13'] net 0.7
+preactjs__preact-3562        light +1 test    live 3.62/3.60 warm ['3.91', '3.98', '3.95'] cold ['5.14', '5.27', '5.24'] net 0.6
+rasbt__mlxtend-765_14344-eva fresh +1 test    live 5.26/4.59 warm ['3.67', '4.09'] cold ['6.28', '5.30'] net 3.0
+vyperlang__vyper-2627_15848- fresh +1 install live 6.02/4.80 warm ['5.64', '4.58'] cold ['5.62', '4.90'] net 1.7
+vyperlang__vyper-2627_15848- heavy +0 install live 6.02/4.80 warm ['4.87', '5.91'] cold ['5.83', '6.11'] net 1.7
+zarr-developers__zarr-python fresh +1 install live 4.16/3.63 warm ['3.87', '3.84'] cold ['5.36', '4.25'] net 2.0
+zarr-developers__zarr-python heavy +0 install live 4.16/3.63 warm ['3.86', '5.02'] cold ['4.17', '5.45'] net 2.0
+
+rep spread heavy first (warm): [('Fatal1ty__', ['18.158', '3.000']), ('NCAS-CMS__', ['3.010', '2.740']), ('aws-cloudf', ['3.872', '3.556']), ('caddyserve', ['0.933', '0.962', '0.925']), ('gin-gonic_', ['0.070', '0.070', '0.065']), ('google__gs', ['0.004', '0.004', '0.004']), ('jqlang__jq', ['0.338', '0.339', '0.334']), ('kangasta__', ['0.037', '0.038', '0.037'])]
+heavy first: sum live cpu 22.36 warm cpu 23.21 cold cpu 25.02 | sum wall live 21.97 warm 22.81 cold 28.01
+memory file in page cache, cold : before load median 0.0 max 0.0 | after the commands median 0.067
+memory file in page cache, warm : before load median 1.0 max 1.0 | after the commands median 1.0

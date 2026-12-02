@@ -1,0 +1,37 @@
+<section id="ccs">
+<h2 class="title">Cross-node Context Switch</h2>
+<ul class="points">
+<li>Migration: copies <b>all memory</b> → slow</li>
+<li>Context switch: passes only the <b>execution state</b></li>
+<li>Destination chosen when the <b>next command arrives</b></li>
+</ul>
+<div class="fig">
+<div class="figcol" style="gap:36px">
+<div class="hrow" style="gap:24px">
+<p class="tlabel" style="width:220px; text-align:left"><b>Migration</b></p>
+<div class="node" style="width:240px"><p class="node-name">Node A</p><p class="box box-redsoft" style="width:190px; padding:22px 10px">VM memory</p></div>
+<div class="figcol" style="gap:6px; width:220px">
+<p class="lbl lbl-red">Copy all memory</p>
+<x-shape kind="arrow-right" style="width:200px; height:56px; background:#C00000; border:2px solid #000000"></x-shape>
+</div>
+<div class="node" style="width:240px"><p class="node-name">Node B</p><p class="box box-redsoft" style="width:190px; padding:22px 10px">VM memory</p></div>
+</div>
+<div class="figcol" style="gap:0">
+<div class="hrow" style="gap:24px">
+<p class="tlabel" style="width:220px; text-align:left"><b>Cross-node<br>context switch</b></p>
+<div class="node" style="width:240px"><p class="node-name">Node A</p><p class="box box-navy" style="width:190px">vCPU state</p></div>
+<div class="figcol" style="gap:6px; width:220px">
+<p class="lbl lbl-b">state only</p>
+<svg width="200" height="24" viewBox="0 0 200 24" aria-label="Arrow passing only the state from node A to node B"><line x1="0" y1="12" x2="184" y2="12" stroke="#000000" stroke-width="3"/><polygon points="182,3 200,12 182,21" fill="#000000"/></svg>
+</div>
+<div class="node" style="width:240px"><p class="node-name">Node B</p><p class="box box-navy" style="width:190px">vCPU state</p></div>
+</div>
+<div class="hrow" style="gap:24px">
+<div style="width:220px; height:20px"></div>
+<p class="box box-soft" style="width:792px; margin-top:16px">CXL pool: VM memory + EPT</p>
+</div>
+</div>
+</div>
+</div>
+<aside>Conceptual figure. VM migration copies the VM’s memory over the network, so its cost grows with the VM. Like a context switch on one machine, the cross-node context switch passes only execution state: the vCPU and device state, through a mailbox in the pool. Memory and the EPT stay in the CXL pool that every node maps. The destination is chosen from current load; write-back and other preparation happen during the wait. Paper Section 4.4.</aside>
+</section>

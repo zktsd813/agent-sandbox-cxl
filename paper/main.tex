@@ -1,0 +1,48 @@
+%% OSDI (USENIX) submission template.
+%% Overleaf: New Project -> Upload Project -> select the zip. Compiler: pdfLaTeX, main document: main.tex.
+\documentclass[letterpaper,twocolumn,10pt]{article}
+\usepackage{usenix-2020-09}
+
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{xspace}
+\usepackage{microtype}
+\usepackage[capitalize,noabbrev]{cleveref}
+
+%% ---- project macros -------------------------------------------------------
+%% NOTE (authors, 11-30): written as if the experiments of paper-plan-20261130 (sections 3-5) were done (user, via
+%% the switch session). Figures fig-m*/fig-e* are templates without data; \tbd{} marks numbers not measured yet.
+%% Expected values from calculations stay in comments only. Backup of the 11-30 morning version:
+%% ~/agent-sandbox-cxl/paper-backup-20261130-before-assumed-rewrite.tar.gz
+\newcommand{\sys}{\textsc{Sys}\xspace}                       % system name (placeholder)
+\newcommand{\todo}[1]{\textcolor{red}{[#1]}}                 % number or text still to be filled in
+\newcommand{\para}[1]{\smallskip\noindent\textbf{#1}}
+\newcommand{\tbd}[1]{\textcolor{blue}{[#1]}}                  % result not measured yet; never fill with a guess
+\newcommand{\figplaceholder}[1]{\fbox{\parbox[c][3.2cm][c]{0.95\columnwidth}{\centering\small\itshape #1}}}
+
+\begin{document}
+
+\date{}
+\title{\Large \bf Expanding Agent Sandboxes with Shared CXL Memory}
+
+%% Anonymous for double-blind review.
+\author{{\rm Anonymous Author(s)}\\ Submission \#\todo{N}}
+
+\maketitle
+
+\input{sections/abstract}
+\input{sections/intro}
+\input{sections/background}
+\input{sections/motivation}
+\input{sections/design}
+\input{sections/implementation}
+\input{sections/evaluation}
+\input{sections/related}
+\input{sections/conclusion}
+
+\bibliographystyle{plain}
+\bibliography{refs}
+
+\end{document}

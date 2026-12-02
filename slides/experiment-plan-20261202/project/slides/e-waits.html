@@ -1,0 +1,32 @@
+<section id="e-waits">
+<h2 class="title"><span class="secno">2.1</span> Memory Held by Waiting Sandboxes</h2>
+<p class="msg">(b) Waits are mixed, most are shorter than a restore</p>
+<div class="top2">
+<p class="t2k">Measure</p><p class="t2v">Wait lengths per workload vs. snapshot restore time</p>
+<p class="t2k">Expect</p><p class="t2v">Model waits below a restore, a person adds a long tail</p>
+</div>
+<div class="fig" style="align-items:flex-start; gap:44px">
+<div class="figcol" style="gap:8px; align-items:flex-start">
+<p class="ytitle">Share of waits shorter than x <span style="color:#C00000">(expected)</span></p>
+<div style="position:relative; width:620px; height:380px">
+<svg width="620" height="380" viewBox="0 0 620 380" aria-label="Expected distribution of wait lengths: RL and autonomous waits are short, sessions with a person have a long tail; a dashed line marks the time to restore a snapshot">
+<line x1="300" y1="10" x2="300" y2="350" stroke="#7F7F7F" stroke-width="3" stroke-dasharray="8 6"/>
+<polyline points="60,348 115,322 155,225 195,115 245,62 320,42 425,32 600,27" fill="none" stroke="#2F5597" stroke-width="4"/>
+<polyline points="60,348 135,332 185,255 235,145 290,85 380,52 600,32" fill="none" stroke="#9DC3E6" stroke-width="6"/>
+<polyline points="60,348 135,336 195,282 255,234 315,218 380,208 440,152 495,84 555,48 600,38" fill="none" stroke="#C00000" stroke-width="4" stroke-dasharray="12 7"/>
+<line x1="60" y1="350" x2="600" y2="350" stroke="#000000" stroke-width="3"/>
+<line x1="60" y1="10" x2="60" y2="350" stroke="#000000" stroke-width="3"/>
+</svg>
+<p class="lab" style="left:310px; top:290px; width:200px">time to restore a snapshot</p>
+</div>
+<p class="xtitle" style="width:620px">Wait length (log scale)</p>
+<div class="legend">
+<div class="lg"><svg width="44" height="14" viewBox="0 0 44 14" aria-label="RL rollout line"><line x1="2" y1="7" x2="42" y2="7" stroke="#2F5597" stroke-width="4"/></svg><p class="lgt">RL rollout</p></div>
+<div class="lg"><svg width="44" height="14" viewBox="0 0 44 14" aria-label="Autonomous coding line"><line x1="2" y1="7" x2="42" y2="7" stroke="#9DC3E6" stroke-width="6"/></svg><p class="lgt">Auto coding</p></div>
+<div class="lg"><svg width="44" height="14" viewBox="0 0 44 14" aria-label="Coding with a person line"><line x1="2" y1="7" x2="42" y2="7" stroke="#C00000" stroke-width="4" stroke-dasharray="12 7"/></svg><p class="lgt">Coding + person</p></div>
+</div>
+</div>
+</div>
+<p class="vsamb"><b style="color:#C00000">vs. Ambar</b>: <b>overlaps</b> in method, <b style="color:#2F5597">differs</b>: Ambar finds VM restores fit a model wait</p>
+<aside>Plan for 2.1 (b). From the same runs as (a), take every wait between a command’s end and the next command’s start and plot the cumulative share of waits up to each length, one curve per workload, on a log time axis. The dashed vertical line marks the time to save and restore a snapshot of a typical VM, taken from 2.2 (a). Expected shape: RL rollouts and autonomous coding rise early because their waits are model waits of a few seconds; sessions with a person rise early too (model waits inside a task) but keep a long tail of user waits. So a memory saver that must restore before the next command fits only part of the waits; the mix is what makes one mechanism not enough. The curves are a guess for planning, not data.</aside>
+</section>

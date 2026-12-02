@@ -1,0 +1,32 @@
+<section id="d-t-ladder">
+<h2 class="title"><span class="secno">3.2</span> Tiering</h2>
+<p class="msg">(e) Idle memory steps down by wait: DRAM → CXL → disk</p>
+<p class="sub">Short waits move only unused pages, so no restore step</p>
+<div class="fig">
+<div class="chart">
+<p class="ctitle">One VM’s memory over one wait</p>
+<div class="plot" style="gap:60px">
+<div class="col"><div class="bv f-navy" style="width:120px; height:260px"></div></div>
+<div class="col"><div class="figcol" style="gap:0"><div class="bv f-sky" style="width:120px; height:180px"></div><div class="bv f-navy" style="width:120px; height:80px; border-top:none"></div></div></div>
+<div class="col"><div class="bv f-sky" style="width:120px; height:260px"></div></div>
+<div class="col"><div class="bv f-grey" style="width:120px; height:260px"></div></div>
+<div class="col"><div class="figcol" style="gap:0"><div class="bv f-sky" style="width:120px; height:200px"></div><div class="bv f-navy" style="width:120px; height:60px; border-top:none"></div></div></div>
+</div>
+<div class="xl" style="gap:30px; padding:0 9px 0 12px">
+<p class="xlab" style="width:150px">Command<br>ends</p>
+<p class="xlab" style="width:150px">After<br>2 s</p>
+<p class="xlab" style="width:150px">After<br>30 s</p>
+<p class="xlab" style="width:150px">Long<br>idle</p>
+<p class="xlab" style="width:150px">Next<br>command</p>
+</div>
+<div class="legend">
+<div class="lg"><div class="sw f-navy"></div><p class="lgt">DRAM</p></div>
+<div class="lg"><div class="sw f-sky"></div><p class="lgt">CXL</p></div>
+<div class="lg"><div class="sw f-grey"></div><p class="lgt">Disk</p></div>
+<p class="lgt" style="color:#C00000"><b>Long-idle time: not decided</b></p>
+</div>
+</div>
+</div>
+<p class="vsamb"><b style="color:#C00000">vs. Ambar</b>: <b>overlaps</b> (tier by wait), <b style="color:#2F5597">new</b>: hot pages never move, no restore step</p>
+<aside>3.2 (e). The bars show where one VM’s memory sits over one wait. When a command ends everything is in DRAM. After 2 s the guest moves the pages its last command did not use to its CXL node and gives that DRAM back; the pages it used stay. After 30 s it moves the rest. After a long idle the host saves the VM to its local disk, freeing its DRAM, its CXL pages and its page-table space. When the next command comes, the VM runs straight from CXL and pulls up only the pages it touches; there is no restore step unless the VM went to disk. If the next command comes before a step is due, that step is skipped. When the pool is nearly full, the longest-idle VMs go to disk first. Not decided: the long-idle time.</aside>
+</section>

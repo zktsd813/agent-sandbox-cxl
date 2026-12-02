@@ -1,0 +1,14 @@
+// Page-cache pages a sandbox ($1 = cgroup path) touches through read(), write() and similar paths. With MGLRU on,
+// folio_mark_accessed() does not clear the idle bit, so idle page tracking misses these accesses.
+// One line per page per generation; the controller ($2 = its pid) starts a generation at each checkpoint with
+// kill(<its pid>, 0).   A,<ns>,<pfn>   G,<ns>,<generation>
+tracepoint:syscalls:sys_enter_kill /pid == $2 && args->sig == 0/ { @gen = @gen + 1; printf("G,%lu,%lu\n", nsecs, @gen); }
+kprobe:folio_mark_accessed /cgroup == cgroupid(str($1))/
+{
+	$pfn = ((uint64)arg0 - *(uint64 *)kaddr("vmemmap_base")) / 64;
+	if (@seen[$pfn] != @gen + 1) {
+		@seen[$pfn] = @gen + 1;
+		printf("A,%lu,%lu\n", nsecs, $pfn);
+	}
+}
+END { clear(@seen); clear(@gen); }

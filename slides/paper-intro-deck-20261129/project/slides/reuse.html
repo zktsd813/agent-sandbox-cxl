@@ -1,0 +1,22 @@
+<section id="reuse">
+<h2 class="title">Page Reuse Across Steps</h2>
+<ul class="points">
+<li><b>46–92%</b> of a step’s pages were used by <b>earlier steps</b></li>
+<li>Emptying DRAM every step → moves the <b>same pages</b> again</li>
+<li><b>25–59%</b> were last used <b>two or more steps</b> earlier</li>
+</ul>
+<div class="fig">
+<div class="figcol" style="gap:12px">
+<p class="ctitle">Where a step’s pages come from (%)</p>
+<div class="legend">
+<div class="lg"><div class="sw f-paper"></div><p class="lgt">New</p></div>
+<div class="lg"><div class="sw f-sky"></div><p class="lgt">Previous step</p></div>
+<div class="lg"><div class="sw f-navy"></div><p class="lgt">Older steps only</p></div>
+</div>
+<div class="trow"><p class="tlabel" style="width:230px">Long coding</p><div class="track" style="width:804px; height:44px"><div class="seg" style="width:67px"></div><div class="seg seg-line f-sky" style="width:264px"><p class="segt">33</p></div><div class="seg seg-line f-navy" style="width:469px"><p class="segt segt-w">59</p></div></div></div>
+<div class="trow"><p class="tlabel" style="width:230px">RL group</p><div class="track" style="width:804px; height:44px"><div class="seg" style="width:174px"><p class="segt">22</p></div><div class="seg seg-line f-sky" style="width:406px"><p class="segt">51</p></div><div class="seg seg-line f-navy" style="width:220px"><p class="segt segt-w">27</p></div></div></div>
+<div class="trow"><p class="tlabel" style="width:230px">Terminal-Bench</p><div class="track" style="width:804px; height:44px"><div class="seg" style="width:430px"><p class="segt">54</p></div><div class="seg seg-line f-sky" style="width:166px"><p class="segt">21</p></div><div class="seg seg-line f-navy" style="width:204px"><p class="segt segt-w">25</p></div></div></div>
+</div>
+</div>
+<aside>Measured 2026-11-28: accessed bits of every 4 KiB guest page, read every second, in VMs that run recorded commands in their original images. Of a step’s pages, 46% (Terminal-Bench), 78% (RL group), and 92% (long coding) had been used by earlier steps; 25%, 27%, and 59% were last used two or more steps earlier. Emptying DRAM after every step therefore moves many of the same pages again. Paper Section 3.3.</aside>
+</section>

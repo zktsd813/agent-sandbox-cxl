@@ -1,0 +1,35 @@
+<section id="tiercompare">
+<h2 class="title">Linux Tiering vs. Step-driven Tiering</h2>
+<ul class="points">
+<li><b>Linux tiering</b>: promotes on access at any time; demotes only when DRAM runs low</li>
+<li><b>Step-driven</b>: demotes the whole DRAM node at step end → it is <b>empty</b> when the next step starts</li>
+<li><span style="color:#2F5597"><b>A heavy step’s new pages land in DRAM, not in CXL</b></span></li>
+</ul>
+<div class="fig" style="gap:56px">
+<div class="figcol" style="gap:10px; align-items:flex-start">
+<div class="trow">
+<p class="tlabel" style="width:170px"></p>
+<p class="lbl lbl-b" style="width:130px">Step</p>
+<p class="lbl lbl-b" style="width:200px">Wait</p>
+<p class="lbl lbl-b" style="width:160px">Heavy step</p>
+</div>
+<div class="trow" style="align-items:flex-end">
+<p class="tlabel" style="width:170px; align-self:center"><b>Linux</b><br>tiering</p>
+<div class="figcol" style="gap:4px"><div class="track" style="width:130px; height:120px; flex-direction:column; justify-content:flex-end"><div class="seg f-navy" style="height:70px"></div></div></div>
+<div class="figcol" style="gap:4px"><div class="track" style="width:200px; height:120px; flex-direction:column; justify-content:flex-end"><div class="seg f-sky" style="height:70px"></div></div></div>
+<div class="figcol" style="gap:4px"><div class="track" style="width:160px; height:120px; flex-direction:column; justify-content:flex-end"><div class="seg f-navy" style="height:46px"></div><div class="seg f-sky" style="height:70px"></div></div></div>
+</div>
+<div class="trow" style="align-items:flex-end">
+<p class="tlabel" style="width:170px; align-self:center"><b>Step-</b><br>driven</p>
+<div class="figcol" style="gap:4px"><div class="track" style="width:130px; height:120px; flex-direction:column; justify-content:flex-end"><div class="seg f-navy" style="height:70px"></div></div></div>
+<div class="figcol" style="gap:4px"><div class="track" style="width:200px; height:120px; flex-direction:column; justify-content:flex-end"></div></div>
+<div class="figcol" style="gap:4px"><div class="track" style="width:160px; height:120px; flex-direction:column; justify-content:flex-end"><div class="seg f-navy" style="height:100px"></div></div></div>
+</div>
+<div class="legend" style="margin-left:188px">
+<div class="lg"><div class="sw f-navy"></div><p class="lgt">This step’s pages</p></div>
+<div class="lg"><div class="sw f-sky"></div><p class="lgt">Older pages</p></div>
+</div>
+</div>
+</div>
+<aside>How each policy decides, and what changes. Linux tiering (NUMA balancing in tiering mode, numa_balancing = 2) samples accesses with NUMA hint faults and promotes a CXL page to DRAM when it is accessed often, at any time, including during waits; it demotes cold DRAM pages to CXL only in reclaim (kswapd) when the DRAM node runs low. So DRAM stays full of older pages through the wait, and when the next heavy step allocates, the new pages that do not fit are placed on the CXL node. Step-driven tiering demotes the whole DRAM node when a step ends, so the next step starts with an empty DRAM node and its new pages go to DRAM.</aside>
+</section>

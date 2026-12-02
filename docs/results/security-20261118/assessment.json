@@ -1,0 +1,64 @@
+{
+  "assessed_at_utc": "2026-11-18T05:51:00.639825+00:00",
+  "scope": {
+    "host": "ubuntu",
+    "workspace": "/home/ijkim/agent-sandbox-cxl",
+    "remote_hosts": "Not assessed; no remote targets supplied."
+  },
+  "status": "HOST_AND_LOCAL_DOCKER_IMAGE_UPDATES_APPLIED",
+  "finding": {
+    "cve": "CVE-2026-114938",
+    "os": "Ubuntu 24.04.3 LTS amd64",
+    "runtime": "OpenJDK 17.0.21.0.3+1-1-24.04.1-Ubuntu",
+    "packages": {
+      "openjdk-17-jre-headless": "17.0.21.0.3+1-1~24.04.1",
+      "openjdk-17-jdk-headless": "17.0.21.0.3+1-1~24.04.1"
+    },
+    "cpu": "Intel Xeon Gold 6548Y+",
+    "required_cpu_flags_present": [
+      "avx512f",
+      "avx512bw",
+      "avx512vbmi",
+      "bmi2"
+    ],
+    "running_processes_mapping_libjvm": 0,
+    "running_docker_containers": 0,
+    "repository_java_dependency_or_runtime_configuration_matches": 0
+  },
+  "completed": [
+    "Refreshed official Ubuntu apt package indexes.",
+    "Confirmed apt install simulation provides no fixed JDK/JRE candidate.",
+    "Applied explicitly approved temporary -XX:-UseBASE64Intrinsics mitigation to login environment and future systemd system services.",
+    "Verified option is automatically inherited in fresh login shell while preserving an existing -D option.",
+    "Verified option is automatically inherited by a fresh transient systemd service.",
+    "Passed 27 standard/URL/MIME Base64 round trips in each of those two execution contexts.",
+    "Inventoried Docker Java metadata and verified nine representative runtime groups without starting application entrypoints."
+  ],
+  "limitations": [
+    "41 existing stopped containers retain the original image IDs. Recreate them from updated image references before reuse; no existing containers were removed or started as applications.",
+    "Original image IDs remain under local/security-openjdk-original:* as rollback archives. Explicitly running those backups uses old runtimes.",
+    "Updates are local; pulling the original upstream image tags again can replace local patched tags. Stable patched references and the mapping are recorded in docker-openjdk-update-map.json.",
+    "Embedded runtime files were replaced in container images. Original distro package database records can still show the original OpenJDK package version; future OS package updates must be followed by runtime revalidation.",
+    "The legacy OpenJ9 Java 8 hybrid-shell image now uses Corretto HotSpot Java 8. Basic runtime checks passed; no full application integration or application performance equivalence is claimed.",
+    "Only Java security updates were in scope; this is not a claim that every OS/application CVE in the images has been fixed."
+  ],
+  "remaining_actions": [
+    "Recreate the 41 stopped containers before reuse if needed.",
+    "Use patched local image references; keep rollback archives out of application launches."
+  ],
+  "backup": "/var/backups/java-cve-2026-114938-20261118T055012Z",
+  "rollback": [
+    "Restore /etc/environment from the backup directory.",
+    "Remove /etc/profile.d/java-cve-2026-114938.sh and /etc/systemd/system/service.d/90-java-cve-2026-114938.conf.",
+    "Run systemctl daemon-reload; use fresh login sessions and restart relevant Java services."
+  ],
+  "sources": [
+    "https://www.oracle.com/security-alerts/cspunov2026.html",
+    "https://access.redhat.com/security/vulnerabilities/RHSB-2026-018",
+    "https://www.boho.or.kr/kr/bbs/view.do?bbsId=B0000133&menuNo=205020&nttId=72313"
+  ],
+  "initial_assessment_status": "HOST_TEMPORARILY_MITIGATED_NOT_FULLY_PATCHED",
+  "superseding_remediation_record": "openjdk-update.json",
+  "current_host_runtime": "OpenJDK 17.0.21.1, Corretto 17.0.21.1.2",
+  "current_remediation_completed_at_utc": "2026-11-18T07:29:03.538970+00:00"
+}

@@ -1,0 +1,28 @@
+<section id="e-hostguest">
+<h2 class="title"><span class="secno">2.3</span> Tiering Inside MicroVMs</h2>
+<p class="msg">(b) In a microVM, the guest must pick what moves</p>
+<div class="top2">
+<p class="t2k">Measure</p><p class="t2v">CPU core-seconds and page-table faults vs. VM size</p>
+<p class="t2k">Expect</p><p class="t2v">Host moves cost more and grow with size, guest stays low</p>
+</div>
+<div class="fig" style="align-items:flex-start; gap:44px">
+<div class="figcol" style="gap:8px; align-items:flex-start">
+<p class="ytitle">CPU to free one waiting VM <span style="color:#C00000">(expected)</span></p>
+<div style="position:relative; width:620px; height:380px">
+<svg width="620" height="380" viewBox="0 0 620 380" aria-label="Expected: the CPU cost of host moves grows steeply with VM size; guest moves of unused pages stay low">
+<polyline points="60,330 600,50" fill="none" stroke="#C00000" stroke-width="4" stroke-dasharray="12 7"/>
+<polyline points="60,345 600,300" fill="none" stroke="#2F5597" stroke-width="5"/>
+<line x1="60" y1="350" x2="600" y2="350" stroke="#000000" stroke-width="3"/>
+<line x1="60" y1="10" x2="60" y2="350" stroke="#000000" stroke-width="3"/>
+</svg>
+</div>
+<p class="xtitle" style="width:620px">VM memory size</p>
+<div class="legend">
+<div class="lg"><svg width="44" height="14" viewBox="0 0 44 14" aria-label="Host moves line"><line x1="2" y1="7" x2="42" y2="7" stroke="#C00000" stroke-width="4" stroke-dasharray="12 7"/></svg><p class="lgt">Host moves guest memory</p></div>
+<div class="lg"><svg width="44" height="14" viewBox="0 0 44 14" aria-label="Guest moves line"><line x1="2" y1="7" x2="42" y2="7" stroke="#2F5597" stroke-width="5"/></svg><p class="lgt">Guest moves unused pages</p></div>
+</div>
+</div>
+</div>
+<p class="vsamb"><b style="color:#C00000">vs. Ambar</b>: <b style="color:#2F5597">new</b>, Ambar moves VM memory from the host, as one block</p>
+<aside>Plan for 2.3 (b). The same microVMs, the same DRAM limit and the same trace, freed in two ways. Host: the host moves the physical pages behind the VM’s memory from DRAM to CXL and back, without knowing what the guest uses; each moved page invalidates the host’s page-table entry for it (EPT), so the next access refills it. Guest: the guest moves the pages its last command did not use to its CXL node; the host only takes back the freed DRAM, and the CXL part of the host page table never changes. Measure CPU core-seconds on the host and in the guest, EPT faults, bytes moved and the next command’s slowdown, against VM size. Expected shape: host moves cost more and grow with the VM because the host must move everything resident, including free and cached pages, and refill page tables; the guest moves only what is unused. An earlier single-VM test pointed the same way but must be redone on the current build. The lines are a guess for planning, not data.</aside>
+</section>

@@ -1,0 +1,56 @@
+<section id="status">
+<h2 class="title">Implementation Status</h2>
+<ul class="points">
+<li>Cross-node context switch: <b>built</b> on two hosts, one rare bug open</li>
+<li>Step-driven tiering: <b>separate prototype</b>, not yet joined</li>
+<li>Not built: idle share, when to switch</li>
+<li>Not decided: which VMs use the pool, freed DRAM</li>
+</ul>
+<div class="fig">
+<div class="figcol" style="gap:8px">
+<div class="hrow" style="gap:20px">
+<div class="node" style="width:420px">
+<p class="node-name">Node A</p>
+<div class="cores"><div class="core f-navy"></div><div class="core f-navy"></div><div class="core f-navy"></div><div class="core f-navy"></div></div>
+<div class="trow"><p class="tlabel" style="width:70px">DRAM</p><div class="track" style="width:224px; height:32px"><div class="seg f-sky" style="width:70px"></div><div class="seg seg-line f-grey" style="width:150px"></div></div><p class="lbl" style="width:80px"></p></div>
+<p class="lbl"><span style="display:inline-block; width:28px; height:28px; border-radius:50%; box-sizing:border-box; border:2px solid #C00000; background:#FDFDFC; color:#C00000; font-size:18px; font-weight:700; line-height:24px; text-align:center; vertical-align:middle">?</span> freed DRAM back to host</p>
+</div>
+<div class="figcol" style="gap:6px; width:250px">
+<p class="lbl lbl-red"><span style="display:inline-block; width:28px; height:28px; border-radius:50%; box-sizing:border-box; border:2px solid #2F5597; background:#2F5597; vertical-align:middle"></span> Context switch</p>
+<svg width="190" height="24" viewBox="0 0 190 24" aria-label="Arrow from node A to node B"><line x1="0" y1="12" x2="174" y2="12" stroke="#C00000" stroke-width="4"/><polygon points="172,2 190,12 172,22" fill="#C00000"/></svg>
+<p class="lbl">state only</p>
+<p class="lbl"><span style="display:inline-block; width:28px; height:28px; border-radius:50%; box-sizing:border-box; border:2px dashed #000000; background:#FDFDFC; vertical-align:middle"></span> when to switch</p>
+<p class="lbl"><span style="display:inline-block; width:28px; height:28px; border-radius:50%; box-sizing:border-box; border:2px dashed #000000; background:#FDFDFC; vertical-align:middle"></span> network, disk</p>
+</div>
+<div class="node" style="width:420px">
+<p class="node-name">Node B</p>
+<div class="cores"><div class="core f-navy"></div><div class="core"></div><div class="core"></div><div class="core"></div></div>
+<div class="trow"><p class="tlabel" style="width:70px">DRAM</p><div class="track" style="width:224px; height:32px"><div class="seg f-grey" style="width:110px"></div></div><p class="lbl" style="width:80px"></p></div>
+</div>
+</div>
+<div style="position:relative; width:1160px; height:76px">
+<svg style="position:absolute; left:218px; top:6px" width="24" height="64" viewBox="0 0 24 64" aria-label="Two-way arrow between node A and the pool"><line x1="12" y1="14" x2="12" y2="50" stroke="#2F5597" stroke-width="4"/><polygon points="2,16 12,0 22,16" fill="#2F5597"/><polygon points="2,48 12,64 22,48" fill="#2F5597"/></svg>
+<p class="lbl lbl-b" style="position:absolute; left:252px; top:2px; width:340px; text-align:left; color:#2F5597"><span style="display:inline-block; width:28px; height:28px; border-radius:50%; box-sizing:border-box; border:2px solid #2F5597; background:linear-gradient(90deg, #2F5597 50%, #FDFDFC 50%); vertical-align:middle"></span> step-driven tiering</p>
+<p class="lbl" style="position:absolute; left:252px; top:40px; width:340px; text-align:left"><span style="display:inline-block; width:28px; height:28px; border-radius:50%; box-sizing:border-box; border:2px dashed #000000; background:#FDFDFC; vertical-align:middle"></span> idle share</p>
+<svg style="position:absolute; left:918px; top:6px" width="24" height="64" viewBox="0 0 24 64" aria-label="Arrow from node B down to the pool"><line x1="12" y1="0" x2="12" y2="50" stroke="#C00000" stroke-width="4"/><polygon points="2,48 12,64 22,48" fill="#C00000"/></svg>
+<p class="lbl lbl-red" style="position:absolute; left:952px; top:22px; width:200px; text-align:left"><span style="display:inline-block; width:28px; height:28px; border-radius:50%; box-sizing:border-box; border:2px solid #2F5597; background:#2F5597; vertical-align:middle"></span> growth</p>
+</div>
+<div class="pool" style="width:1160px; box-sizing:border-box">
+<p class="node-name"><span style="display:inline-block; width:28px; height:28px; border-radius:50%; box-sizing:border-box; border:2px solid #2F5597; background:#2F5597; vertical-align:middle"></span> CXL pool, same address on both hosts</p>
+<div class="hrow" style="gap:14px">
+<p class="box f-sky" style="width:220px">VM’s CXL node <span style="display:inline-block; width:28px; height:28px; border-radius:50%; box-sizing:border-box; border:2px solid #2F5597; background:#2F5597; vertical-align:middle"></span></p>
+<p class="box" style="width:220px">EPT <span style="display:inline-block; width:28px; height:28px; border-radius:50%; box-sizing:border-box; border:2px solid #2F5597; background:#2F5597; vertical-align:middle"></span></p>
+<p class="box" style="width:220px">Write records <span style="display:inline-block; width:28px; height:28px; border-radius:50%; box-sizing:border-box; border:2px solid #2F5597; background:#2F5597; vertical-align:middle"></span></p>
+<p class="box f-grey" style="width:220px">Other VMs <span style="display:inline-block; width:28px; height:28px; border-radius:50%; box-sizing:border-box; border:2px solid #C00000; background:#FDFDFC; color:#C00000; font-size:18px; font-weight:700; line-height:24px; text-align:center; vertical-align:middle">?</span></p>
+</div>
+</div>
+<div class="legend" style="margin-top:6px">
+<div class="lg"><span style="display:inline-block; width:28px; height:28px; border-radius:50%; box-sizing:border-box; border:2px solid #2F5597; background:#2F5597"></span><p class="lgt">Built, runs on two hosts</p></div>
+<div class="lg"><span style="display:inline-block; width:28px; height:28px; border-radius:50%; box-sizing:border-box; border:2px solid #2F5597; background:linear-gradient(90deg, #2F5597 50%, #FDFDFC 50%)"></span><p class="lgt">Separate prototype</p></div>
+<div class="lg"><span style="display:inline-block; width:28px; height:28px; border-radius:50%; box-sizing:border-box; border:2px dashed #000000; background:#FDFDFC"></span><p class="lgt">Not built</p></div>
+<div class="lg"><span style="display:inline-block; width:28px; height:28px; border-radius:50%; box-sizing:border-box; border:2px solid #C00000; background:#FDFDFC; color:#C00000; font-size:18px; font-weight:700; line-height:24px; text-align:center">?</span><p class="lgt">Not decided</p></div>
+</div>
+</div>
+</div>
+<aside>Where the project stands (Nov 30), marked on the overview picture. A full circle means built and run on the two test hosts with Firecracker and KVM; a half circle means built as a separate QEMU prototype; a dashed circle means not built; a question mark means the design is not decided. Pool: both hosts map the CXL device at the same physical address, and each guest has a DRAM node and a CPU-less CXL node in the pool; guests now get an HMAT table, so Linux treats the CXL node as slower memory (before this fix guests neither demoted nor promoted, so earlier tiering runs are void). VMs can grow into their CXL node on either host. Which VMs use the pool is not decided (the plan assumes every VM), and how a host gets back DRAM that a guest frees is not decided. Cross-node context switch: state through the pool mailbox, EPT reuse, write records from the dirty logs, and moving the DRAM node with the VM are built and run with many VMs switching at once. Deciding when to switch is not built; network, vsock, and writable disks do not survive a switch yet; a rare guest corruption after the first switch must be fixed before the correctness runs. Step-driven tiering: a guest-kernel patch demotes the whole DRAM node when a step ends and hands each copy to the host's DSA over vsock; promotion uses the guest's NUMA balancing, extended to page-cache pages. It runs in QEMU, not yet with the switch, and its measured results were withdrawn and will be redone. Keeping an idle share in DRAM, promoting only during steps, and choosing which idle VM gives DRAM first are not built. Experiments (not in the picture): the replay driver keeps a fixed number of real-image sessions running, creates every VM from a snapshot, and has a fixed-ratio pool mode; admitting VMs until memory is full and a guest zswap baseline are not built; the workload mix is being redefined from real-image traces only. All code is in local branches.</aside>
+</section>

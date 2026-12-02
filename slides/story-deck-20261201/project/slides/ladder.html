@@ -1,0 +1,35 @@
+<section id="ladder">
+<h2 class="title">Three Tiers by Idle Time</h2>
+<ul class="points">
+<li><b>Short wait</b>: memory stays in DRAM</li>
+<li><b>After 2 s</b>: unused memory → <b>CXL</b>, brought back when used</li>
+<li><b>Long wait</b>: CXL → <b>disk</b> (snapshot), freeing CXL too</li>
+</ul>
+<div class="fig">
+<div style="display:grid; grid-template-columns:250px 240px 330px 420px; row-gap:26px; align-items:center">
+<p class="tick"></p>
+<p class="tick">Command ends</p>
+<p class="tick">2 s idle</p>
+<p class="tick">Long idle (not set)</p>
+<p class="tlabel" style="padding-right:18px">Idle memory in</p>
+<div class="track" style="grid-column:2 / 5; width:990px; height:80px">
+<div class="seg f-navy" style="flex:240"><p class="segt segt-w">DRAM</p></div>
+<div class="seg seg-line f-sky" style="flex:330"><p class="segt"><b>CXL</b></p></div>
+<div class="seg seg-line f-grey" style="flex:420"><p class="segt"><b>Disk (snapshot)</b></p></div>
+</div>
+<p class="tlabel" style="padding-right:18px">Frees</p>
+<p class="cell">nothing</p>
+<p class="cell">DRAM</p>
+<p class="cell">DRAM + CXL</p>
+<p class="tlabel" style="padding-right:18px">Next command pays</p>
+<p class="cell">nothing</p>
+<p class="cell">brings back used pages</p>
+<p class="cell" style="color:#C00000"><b>reads all back from disk</b></p>
+<p class="tlabel" style="padding-right:18px">Status</p>
+<p class="cell">–</p>
+<p class="cell" style="color:#2F5597"><b>built, measured</b></p>
+<p class="cell" style="color:#C00000"><b>not built</b></p>
+</div>
+</div>
+<aside>The core design of point ①, by how long a VM has been idle since its last command. Short waits keep everything in DRAM, so the few-second waits of training cost nothing. After 2 s idle, memory not used since the last command moves to the VM’s part of the shared CXL pool, and its DRAM goes back to a DRAM budget that all VMs on the server share; the next command runs at once, reads that memory in CXL, and brings back to DRAM only what it uses. In the measured version, the rest moves to CXL after 30 s. After a long wait (time not set yet) the VM leaves CXL for a snapshot on disk, so a VM that waits a long time, as in a user session, frees CXL too and pays the restore only then. Status: the DRAM → CXL tier with a shared DRAM budget is built (guest-kernel patch plus server daemon) and measured on one server (next slide). The CXL → disk tier is not built: today’s snapshot code handles only VMs whose memory is all in DRAM. Not decided: the long-idle time; whether a restored VM comes back into CXL or DRAM.</aside>
+</section>

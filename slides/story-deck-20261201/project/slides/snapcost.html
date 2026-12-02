@@ -1,0 +1,41 @@
+<section id="snapcost">
+<h2 class="title">Snapshot Cost at Short Waits</h2>
+<ul class="points">
+<li>A restore <b>reads the memory back</b> from disk</li>
+<li>The next command runs <b>0.2–0.7 s</b> longer (<b>×8</b> for a tiny one)</li>
+<li><span style="color:#2F5597"><b>Snapshot at every wait: needs 2.7× what the SSD gives</b></span></li>
+</ul>
+<div class="fig">
+<div class="chart">
+<p class="ctitle">Added time, first command after restore</p>
+<div class="plot">
+<div class="col"><p class="val">+26 ms</p><div class="bv f-red" style="width:130px; height:12px"></div></div>
+<div class="col"><p class="val">+233 ms</p><div class="bv f-red" style="width:130px; height:105px"></div></div>
+<div class="col"><p class="val">+668 ms</p><div class="bv f-red" style="width:130px; height:300px"></div></div>
+</div>
+<div class="xl">
+<p class="xlab" style="width:130px">3 ms<br>command</p>
+<p class="xlab" style="width:130px">0.1–1 s<br>commands</p>
+<p class="xlab" style="width:130px">1–10 s<br>commands</p>
+</div>
+<p class="cap">measured: 1 VM, memory really freed</p>
+</div>
+<div class="chart">
+<p class="ctitle">Disk speed (GiB/s)</p>
+<div class="plot">
+<div class="col"><p class="val">17.8</p><div class="figcol" style="gap:0"><div class="bv f-sky" style="width:130px; height:150px"></div><div class="bv f-navy" style="width:130px; height:150px; border-top:none"></div></div></div>
+<div class="col"><p class="val">6.5</p><div class="bv f-grey" style="width:130px; height:110px"></div></div>
+</div>
+<div class="xl">
+<p class="xlab" style="width:130px">Needed</p>
+<p class="xlab" style="width:130px">SSD</p>
+</div>
+<div class="legend">
+<div class="lg"><div class="sw f-navy"></div><p class="lgt">Write</p></div>
+<div class="lg"><div class="sw f-sky"></div><p class="lgt">Read</p></div>
+</div>
+<p class="cap">calculated: 56 VMs, every wait</p>
+</div>
+</div>
+<aside>Left [measured, Nov 18, docs/results/restore-first-cmd-20261118]: one Firecracker VM (1 vCPU, 2 GiB) replaying 26 real traces. A full snapshot is taken before a chosen command and restored in a new process, with the snapshot file dropped from the server’s file cache so that memory is really freed. Bars: median added time of the first command after the restore, compared with the same command in a VM that was never snapshotted. A 3 ms command took +26 ms (×8), 0.1–1 s commands +233 ms (×1.47), 1–10 s commands +668 ms (×1.35); the worst was a 1.3 s Rust build, +1.5 s (×2.2). The time goes to reading back the memory the command uses, about 2.2 ms per MiB. The restore call itself takes only 18 ms, the number most reports quote. If the snapshot file stays in the file cache the first command is only +7 ms, but then no memory is saved. Right [calculated, Dec 1]: the 56-VM replay has about 10 waits per second, and a VM holds 524 MiB at the start of a typical wait (899 MiB on average); a snapshot at every wait needs about 8.9 GiB/s of writes plus the same in reads, against about 6.5 GiB/s for the server’s SSD. A measured run of exactly this (snapshot at every wait, 56 VMs, same DRAM limit) is running now and will replace this calculation.</aside>
+</section>

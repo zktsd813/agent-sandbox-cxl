@@ -1,0 +1,106 @@
+\section{Background}
+\label{sec:background}
+
+%% NOTE (authors, 11-29): four parts at the user's request (agents, sandboxes and overcommit, CXL pooled memory,
+%% other memory-saving methods), without training. Revised after three Codex (gpt-6.2-astra) reviews that checked
+%% DSec, AgentZip, TrEnv-X, Tide, TideSand, TenonAgent, DeltaBox, Pond, Grapentin et al., and the CXL 3.1
+%% specification against the sources, then tightened with the osdi-paper-audit skill. Orthogonality with
+%% memory-saving methods is the key framing (user, 11-29). Our own numbers stay in Sections 3 and 5.
+
+\subsection{How an AI Agent Works}
+\label{sec:bg-agent}
+
+An AI agent uses a model to choose actions and tools to execute them. Its controller sends the model the task,
+available tools, and relevant history. The controller runs each requested tool call, such as a shell command,
+and returns the result. This loop continues until the model finishes the rollout or reaches a limit~\cite{react,sweagent}.
+In our workloads the controller issues one call at a time. A step lasts from issuing the call to receiving its
+result. The wait lasts until the next call.
+
+Later calls depend on the state earlier calls leave behind. A coding agent can edit a file or install a package
+with one shell command, then read, build, or test the code with another~\cite{swebench,sweagent}. A computer-use
+agent can click in an open desktop, browser, or phone application and receive a screenshot or text
+description~\cite{osworld,webarena,androidworld}. A server or background build can keep running after the call
+that started it. Suspending the environment during a wait pauses that work.
+
+\subsection{Agent Sandboxes}
+\label{sec:bg-sandbox}
+
+A sandbox isolates one task's state and runs model-generated actions as untrusted code. Containers share the
+host kernel. The VMs we study run their own guest kernels. Firecracker \emph{microVMs} expose
+few virtual devices~\cite{firecracker}. Full VMs can provide the extra devices desktop and Android guests need.
+DeepSeek Elastic Compute (DSec) offers containers and both VM types in production~\cite{dsec}.
+
+Platforms place a sandbox at creation and send it every call for that task. DSec describes only initial placement
+on the least loaded of several sampled hosts~\cite{power-of-two,dsec}. One DSec unit of about 160 nodes serves
+three million sandboxes a day, with a median sandbox lifetime of 15--17 minutes~\cite{dsec}.
+
+Low average CPU demand lets a host \emph{overcommit} its cores by allocating more CPU than it has.
+About 90\% of DSec's sampled sandboxes averaged at most 5\% of their requested CPU. DSec reports stable operation
+with 800 microVMs on one node~\cite{dsec}. Calls wait for a core when overlapping bursts exceed capacity.
+
+Memory is harder to overcommit because a waiting VM retains its page cache, tool heaps, and processes. The host
+cannot tell which pages the next call will need. Guests can report free pages, and the host can share read-only
+image pages. Mapping image pages directly into DSec's microVMs cut peak host memory by 40\%~\cite{dsec}.
+The remaining pages limit sandbox density in agent containers~\cite{agentcgroup} and in the VM replays in
+\cref{sec:mot-expand}.
+
+\subsection{CXL Pooled Memory}
+\label{sec:bg-cxl}
+
+CXL lets a processor access device memory over PCI Express with ordinary loads and stores~\cite{cxl-spec}.
+Linux can expose this memory as a device a process maps or as a CPU-less NUMA node. A cache miss takes longer
+in CXL memory than in local DRAM. The penalty depends on the device and access pattern~\cite{demystifying-cxl,cxl-at-scale}.
+
+Hosts can use CXL memory in three ways. \emph{Expansion} adds capacity to one host. Tiering kernels sample
+accesses and \emph{promote} frequently used CXL pages to DRAM. They \emph{demote} idle DRAM pages to CXL mainly
+when DRAM runs low~\cite{tpp,memtis}. \emph{Pooling} assigns disjoint regions of a common device to hosts.
+Devices with dynamic capacity can add or release regions at run time~\cite{cxl-spec}. Pond chooses each VM's
+split between local and pooled memory at creation and can revise it once. The guest sees pooled memory as a CPU-less
+NUMA node~\cite{pond}. \emph{Sharing} lets several hosts map the same bytes at once~\cite{cxl-spec}.
+
+\sys shares memory across hosts on a device that leaves cache coherence to software. The CXL specification
+permits both hardware and software coherence~\cite{cxl-spec}. On our device, one host can keep a stale cached
+value after another writes the same address. Transferring ownership takes two steps. The old owner stops writes from
+the guest and its virtual devices, then writes back its changes to the pool. The new owner invalidates stale
+cache lines before reading~\cite{cxlalloc}.
+
+What hosts share determines which updates they must coordinate. TrEnv-X and CXLfork keep templates or
+checkpoints shared by giving writers private copies~\cite{trenvx,cxlfork}. Tigon coordinates updates to shared
+database records~\cite{tigon}. During VM migration, FM$^2$ keeps a pool copy~\cite{fm2}. Grapentin et al.\
+resume the VM from its existing byte-addressable disaggregated memory without pre-copy~\cite{grapentin}.
+
+\subsection{Overcommitting Sandbox Memory}
+\label{sec:bg-memsave}
+
+A host can overcommit memory by shrinking the footprint of idle sandboxes. The cost of the next access depends
+on how the host freed the space. Some systems use guest hints or tool-call events to time this work~\cite{tide,tidesand}.
+
+\para{Reclaiming and swapping.} The host can reclaim pages the guest reports free or ask for more through a
+balloon driver~\cite{esx-memory,dsec}. Swapping and far-memory systems must fetch offloaded pages from storage,
+compressed memory, or another server before use~\cite{infiniswap,far-memory,tmo}. The CPU can read a slower
+memory tier in place~\cite{tpp,memtis}. Tide uses guest hints to swap live pages during waits and discard a
+finished tool's private state~\cite{tide}. Under pressure, TideSand swaps pages out of selected sandboxes and
+fetches them at the next call~\cite{tidesand}. TenonAgent tears down a sandbox at an action boundary and
+recreates it later from state kept outside it~\cite{tenonagent}. FaaSMem offloads pages of idle serverless
+containers~\cite{faasmem}.
+
+\para{Compression.} Compression saves space at the cost of decompression, which can run ahead of an access.
+During model waits, AgentZip compresses pages against the sandbox's starting image and related runs of the same
+task. It prefetches pages before use~\cite{agentzip}.
+
+\para{Sharing common data.} Sharing saves most when sandboxes start with common state. The host merges
+identical pages and gives a writer a private copy~\cite{esx-memory,ksm}. Medes stores differences between similar
+pages~\cite{medes}. TrEnv restores initialized environments from templates in a CXL or remote direct memory access
+(RDMA) pool. TrEnv-X extends this to microVM-based agents~\cite{trenv,trenvx}.
+
+\para{Snapshot and pause.} When DSec snapshots a paused microVM, the next request waits for the VM to
+resume~\cite{dsec}. The host fetches pages on demand or prefetches likely ones~\cite{reap,faasnap}. A snapshot
+preserves guest page tables, but the hypervisor must refill its EPT. Until the EPT maps a page, the VM exits
+to the hypervisor on first access even if the page is resident. PAVE prebuilds these mappings for nested
+microVM restore~\cite{pave}.
+DeltaBox rolls a sandbox back by forking a frozen process paired with a file-system checkpoint~\cite{deltabox}.
+
+\para{Relation to \sys.} Reclamation, swapping, compression, sharing, and snapshots are orthogonal to \sys, and
+both can be used together: these methods can run on top of \sys. For example, a guest's free-page report lets
+the hypervisor unmap a pooled page and release it for another sandbox. \sys still places the remaining pages
+and can switch the VM to another host using its live EPT.

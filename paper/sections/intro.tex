@@ -1,0 +1,54 @@
+\section{Introduction}
+\label{sec:intro}
+
+%% NOTE (authors, 11-30): story of paper-plan-20261130 section 1 (problem, opportunity and obstacles, insight, two
+%% techniques, result). Written as if the planned runs were done; \tbd{} marks results not measured yet. Design
+%% choices are the plan's recommended options and are NOT confirmed by the user: (1) every VM shares the pool and
+%% its DRAM share changes at step boundaries, (2) headline metric = sandboxes within a slowdown bound (+5%,
+%% assumed), (3) the fixed-ratio pool is the strongest baseline. Every paragraph starts with its point.
+
+Memory limits how many sandbox virtual machines (VMs) a server can host for AI agents. A reinforcement learning
+(RL) job runs hundreds of agent rollouts at once, and a coding service keeps one sandbox per user session for
+tens of minutes~\cite{swebench,sweagent,dsec}. Desktop, browser, and phone agents need a full VM. A VM uses CPU
+only during a \emph{step}, while it runs one tool call. During each \emph{wait}, the VM keeps its memory
+while the model chooses the next call. Steps took 4--9\% of the lifetime of the coding and RL VMs
+we replayed and 36\% for Terminal-Bench. % [meas 11-28]
+On our two test hosts, DRAM alone filled with \tbd{N} VMs while \tbd{C}\% of the cores were busy, and VMs idle
+for over 10\,s held \tbd{I}\% of the memory (\cref{sec:mot-expand}).
+
+Shared Compute Express Link (CXL) memory adds capacity, but it brings two obstacles. First, heavy steps such as
+builds and tests ran 23--86\% longer with their memory in CXL, while light steps ran 1--9\% longer.
+% [meas 10-14 containers, 11-12 VMs on the CXL device]
+Traditional tiering moves pages only under memory pressure, which a guest cannot see from inside, so idle VMs
+keep DRAM that working VMs need (\cref{sec:mot-tiering}). Second, once memory no longer limits the VM count,
+bursts of steps exceed one host's cores for seconds while another host has idle cores (\cref{sec:mot-cpu}).
+
+Existing ways to free memory or to move VMs spend CPU at the wrong moment. Compressed or snapshotted pages must
+be restored before the next step reads them, so their CPU cost lands at step start, when bursts gather. Moving a
+VM by copying its memory costs CPU in proportion to its size (\cref{sec:mot-cpu}).
+
+\medskip\noindent A sandbox's needs change at step boundaries, and the agent loop knows these boundaries because
+it sends each command and receives each result. \sys therefore decides at each boundary where a VM keeps its
+pages and where it runs its next command. It combines two techniques.
+
+\begin{itemize}
+  \item \textbf{Step-driven tiering in a shared pool.} Every VM has a small DRAM node on its host and a CPU-less
+  CXL node in a pool that all hosts map. When a step ends, the VM demotes its DRAM pages to CXL without waiting for
+  memory pressure. During a step, it promotes the pages the step touches. DRAM thus follows the VMs that are
+  working (\cref{sec:design-pool,sec:design-choose,sec:design-tier}).
+  \item \textbf{The cross-node context switch.} When a host runs out of cores, a VM continues on another host. The
+  source passes about 14\,KB of vCPU and device state. The destination reuses the VM's pooled memory and its live
+  extended page table (EPT). On a CXL device without coherence between hosts, the hypervisor's dirty logs tell
+  the source what to write back and the destination what to invalidate (\cref{sec:design-switch}).
+\end{itemize}
+
+\noindent Compression, page sharing, reclamation, swapping, and snapshots are orthogonal to \sys, and both can be
+used together. They reduce the footprint that \sys must place (\cref{sec:bg-memsave}).
+
+\para{Results.} We built both techniques with KVM, Firecracker, and a guest-kernel patch on two servers that
+share one CXL device without coherence. We replayed bundles of long coding sessions, RL groups, and Terminal-Bench
+tasks that run their recorded commands in the original images (\cref{sec:eval-method}). Within a 5\% slowdown bound for heavy commands, \sys
+hosted \tbd{X}\% more sandboxes than DRAM alone and \tbd{Y}\% more than a pool with a fixed DRAM share per VM
+(\cref{sec:eval-capacity}). With 64 VMs switching, the median VM stop was 5.4--6.6\,ms, and EPT reuse cut post-switch faults from about
+17{,}700 to 1--16. % [meas 11-30; meas 11-24]
+SWE tasks produced the same results with and without switches.

@@ -1,0 +1,228 @@
+\section{Evaluation}
+\label{sec:eval}
+
+%% NOTE (authors, 11-30): written as if the runs of paper-plan-20261130 (sections 3 and 5) were done. Figures
+%% fig-e1..e5 are templates; \tbd{} marks numbers not measured yet. Measured numbers keep their tags.
+%% Base documents (re-read before editing; keep this section in line with them):
+%%   ~/agent-sandbox-cxl-latest/docs/results/paper-plan-20261130/README.md       (3 runs, 5 figures E1-E6, baselines)
+%%   ~/agent-sandbox-cxl-latest/docs/results/e2e-scenario-20261130/README.md     (1 scenario, 3 test hosts, 4 rules)
+%%   ~/agent-sandbox-cxl-latest/docs/results/workload-bundle-20261127/README.md  (0.2-0.4, 3.3, 9: workloads)
+%% Open decisions (user; recommended options are used here but NOT confirmed): (1) every VM shares the pool vs
+%% only some VMs; (2) headline metric = sandboxes within a slowdown bound vs slowdown at full memory; (3) the
+%% fixed 78%/22% pool as the strongest baseline. The +5% bound is an assumption.
+%% Expected values from calculations stay here only: at full memory the main bundle reaches about 131 VMs with
+%% DRAM only and 167 with DRAM + CXL [calc 11-30]; CPU at full memory 43% / 55% [calc 11-30].
+%% NOTE (authors, 11-30, user): ALL measured step-driven tiering results were removed because they may be wrong:
+%% pv-demote-20261125 campaign (DRAM -36..41%, heavy +1..3%, 0.232->0.062 GiB in waits, 11.6->5.1 GiB to CXL,
+%% 507->724 MiB free, DSA 30.2->13.9 core-s) and the 11-30 speed ratio 1.026. Do not reuse them until re-validated.
+%% The 11-30 fixed78-vs-DRAM run (DRAM -35%, heavy 1.058x, CXL management structures about 13 GiB because guests
+%% were 16 GiB) is NOT used until the HMAT check ends. Tail latency is not reported.
+
+We answer five questions. How many more sandboxes does \sys host within a slowdown bound
+(\cref{sec:eval-capacity})? Does step-driven tiering move DRAM from idle VMs to working ones
+(\cref{sec:eval-tier})? Do switches absorb CPU overflow, and at what CPU cost (\cref{sec:eval-overflow})? What
+does one switch cost (\cref{sec:eval-move})? Are switches correct without coherence, and what does staying
+movable cost (\cref{sec:eval-correct})?
+
+\subsection{Methodology}
+\label{sec:eval-method}
+\label{sec:eval-workloads}
+
+%% NOTE (authors, 11-30, user via the switch session): use ONLY traces that run real commands in real images:
+%% long coding (SWE-bench Multilingual), RL groups (SWE images), Terminal-Bench 2.0 (tb2 images, real PTY commands).
+%% Desktop, browser, and Android were removed: in the end-to-end replays they ran a load program that imitated
+%% recorded per-second CPU and memory in 30 s chunks (bundle-load.c), so CXL slowdown and step boundaries were not
+%% real. Do not use "Android makes 73% of the CPU imbalance". They come back only with real apps (not built).
+%% The four bundles keep their roles; their new mixes come from the switch session (not decided yet).
+%% NOTE (authors, 11-30): workloads from workload-bundle-20261127 sections 0.2-0.4, 3.3, and 9. Long coding: 25
+%% repositories by first task in lib4.npz (core-trace-v2-20261126 says 26 for the measured run). Boot-based
+%% end-to-end runs were discarded (user, 11-30). Tags: [meas] bud05 NUMA 0; [calc] from those per-second records;
+%% [assumed] no data.
+
+We run two kinds of experiments. \emph{Scenario runs} replay a bundle of agent workloads on both hosts and show
+what happens to the whole system: VM count, memory, CPU overflow, and command time. \emph{Microbenchmarks} run
+one or a few VMs and vary one condition to measure the cost or correctness of one mechanism.
+
+\begin{table}[t]
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{3pt}\begin{tabular}{@{}p{1.6cm}p{2.1cm}p{2.0cm}p{2.1cm}@{}}
+    \toprule
+    Workload & Source traces & Replayed VMs & Our change \\
+    \midrule
+    Long coding    & SWE-bench Multilingual~\cite{swebench}, mini-SWE-agent & 100 microVMs, 25 repositories & Up to 8 tasks chained per VM \\
+    RL groups      & 40 of the same traces & 40 groups of 8 microVMs & Model wait $\times$4; group on one host \\
+    Terminal-Bench & Version 2.0, 85 tasks~\cite{terminalbench}, Terminus-2 & 168 QEMU VMs & 4 tasks with large images left out \\
+    \bottomrule
+  \end{tabular}
+  \caption{The three workloads. Each runs its recorded commands in the task's original image.}
+  \label{tab:workloads}
+\end{table}
+
+\para{Workloads.} We use only traces that run their recorded commands in the task's original image
+(\cref{tab:workloads}). The replayer sends each recorded command in order, never calls a model, and waits the
+recorded gap for each model response. % [meas 11-22..27]
+Two changes matter. A long coding VM runs up to eight tasks of one repository in a row, whereas the source ran
+one sandbox per task. The eight siblings of an RL group replay one trace with starts spread over 120\,s, and their
+model waits are four times the recorded gaps, which assumes a self-hosted policy model slower than an API.
+% [assumed]
+Desktop, browser, and phone agents also run in VMs~\cite{osworld,webarena,androidworld}. We leave them out until
+we can replay their real applications.
+
+\para{Bundles.} A bundle mixes the three workloads in fixed proportions. The \emph{main} bundle shows every
+problem of \cref{sec:motivation} in one run. The \emph{density} bundle has little imbalance and shows only added
+capacity. The \emph{pool} bundle stresses memory imbalance between hosts, which RL siblings placed together
+create. The \emph{switch} bundle stresses CPU imbalance from tests, builds, and compile-heavy Terminal-Bench
+tasks. The mixes are \tbd{mix per bundle}. No public source reports the mix of sandbox kinds in a fleet, so any
+mix is an assumption.
+
+\para{Test hosts.} Each server runs VMs on one NUMA node with 32 cores, SMT off, and 116\,GiB of DRAM for guests.
+Both share a 64\,GiB CXL region. This gives 3.6\,GiB of DRAM per core, or 4.6\,GiB with half of the CXL region.
+Long coding and RL group VMs held 17.5 and 14.9\,GiB of memory per busy core, so memory runs out before CPU.
+% [meas 11-26: memory per busy core = 2 x mean memory / mean CPU in hardware threads]
+\begin{table}[t]
+  \centering
+  \small
+  \setlength{\tabcolsep}{3pt}\begin{tabular}{@{}lll@{}}
+    \toprule
+    Condition & Memory & Moves \\
+    \midrule
+    DRAM only              & all in DRAM                         & none \\
+    Fixed ratio            & 78\% DRAM, guest tiering& none \\
+    Fixed ratio + switch   & same                                & switch \\
+    Step-driven            & DRAM share set per step& none \\
+    \sys                   & same                                & switch \\
+    Host-side tiering      & host moves pages                    & none \\
+    Snapshot move          & fixed ratio                         & snapshot, restore \\
+    Copy (simulated)       & fixed ratio                         & copy, 100\,GbE \\
+    \bottomrule
+  \end{tabular}
+  \caption{Conditions of the scenario runs. Fixed ratio: 78\% of each VM's memory in DRAM and 22\% in CXL.
+  The fixed-ratio pool chooses each VM's split at creation, as Pond
+  does~\cite{pond}, and lets guest kernel tiering move pages, as TPP does~\cite{tpp}.}
+  \label{tab:conditions}
+\end{table}
+
+\para{Scenario runs.} Every VM starts from a snapshot restore. When a session ends, its slot starts the next
+recorded session of the same workload. The driver admits sessions until memory is full
+(\cref{sec:impl}). All slots start together, so we discard the first 10 minutes and measure the next 60.
+\Cref{tab:conditions} lists the conditions. The strongest baseline is the fixed-ratio pool: every VM uses the
+pool, but its DRAM share is set at creation and it never moves. \emph{Slowdown} is the mean time of heavy commands
+(tests, builds, and installs) divided by the time of the same commands in an uncontended DRAM-only run with
+32 VMs. We set the bound at +5\%. % [assumed]
+
+\para{Microbenchmarks.} Switch costs use one VM of 1, 4, or 16\,GiB with 1, 2, or 4 vCPUs, and 64 VMs switched
+back and forth. Correctness runs SWE tasks with a switch before every command. Compression uses memory images of
+running sandboxes on an idle socket. Copying over 100\,GbE is simulated from measured CPU per GiB.
+
+\subsection{Sandbox Capacity}
+\label{sec:eval-capacity}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig-e1-capacity.pdf}
+  \caption{Sandboxes the two hosts held within the +5\% slowdown bound for heavy commands.}
+  \label{fig:e1}
+\end{figure}
+
+\sys hosted the most sandboxes within the slowdown bound (\cref{fig:e1}). On the main bundle, DRAM only held
+\tbd{n0} VMs, the fixed-ratio pool \tbd{n1}, the fixed-ratio pool with switches \tbd{n2}, and \sys \tbd{n3}. The
+pool added \tbd{pool gain}\% over DRAM only, switches added \tbd{switch gain}\%, and step-driven tiering added \tbd{tiering gain}\% on top. On the
+switch bundle, \tbd{result}. When a condition exceeded the bound at full memory, we reran it with 15\% fewer VMs.
+
+\subsection{DRAM for Working VMs}
+\label{sec:eval-tier}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig-e2-tiering.pdf}
+  \caption{Step-driven tiering against the fixed-ratio pool and host-side tiering, at the VM count where the
+  fixed-ratio pool fills, without switches. (a) DRAM held by idle VMs, time average. (b) Share of working VMs'
+  memory in CXL.}
+  \label{fig:e2}
+\end{figure}
+
+Step-driven tiering moved DRAM from idle VMs to working ones (\cref{fig:e2}). At the same VM count, idle VMs held
+\tbd{idle DRAM, fixed} GiB of DRAM under the fixed-ratio pool and \tbd{idle DRAM, ours} GiB with step-driven tiering. The share of working VMs'
+memory in CXL fell from \tbd{CXL share, fixed}\% to \tbd{CXL share, ours}\%, and heavy commands took \tbd{slowdown}$\times$ as long. Demotion and
+promotion used \tbd{tier CPU} core-seconds per hour, and the first 2\,s after a wait slowed by \tbd{wake slowdown}\%.
+
+\subsection{CPU Overflow and Switches}
+\label{sec:eval-overflow}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig-e3-switch.pdf}
+  \caption{Moving VMs out of a host whose CPU demand exceeds its cores, at full memory. (a) vCPU wait above
+  capacity. (b) CPU spent on moves, source and destination together; log scale.}
+  \label{fig:e3}
+\end{figure}
+
+Switches removed most of the CPU overflow at a small CPU cost (\cref{fig:e3}). On the switch bundle, vCPUs waited
+\tbd{wait, no move} core-seconds above capacity without moves and \tbd{wait, switch} with switches, and heavy commands took \tbd{slowdown, no move}$\times$
+and \tbd{slowdown, switch}$\times$ as long. The \tbd{moves} switches spent \tbd{move CPU} core-seconds, \tbd{share}\% of the wait they recovered.
+Snapshot moves spent \tbd{snapshot CPU} core-seconds and recovered \tbd{recovered}\%, and copying over 100\,GbE would have spent
+\tbd{copy CPU}. On the main bundle, \tbd{result}.
+
+\subsection{Cost of One Switch}
+\label{sec:eval-move}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig-e4-switch-cost.pdf}
+  \caption{One switch by VM size: VM stop, CPU per switch, and EPT faults after the switch, with EPT reuse, an
+  empty EPT, and an EPT pre-faulted before resume. Log scales.}
+  \label{fig:e4}
+\end{figure}
+
+A switch stopped a VM for a few milliseconds regardless of its size (\cref{fig:e4}). From 1 to 16\,GiB, the median
+stop ranged from \tbd{stop 1 GiB} to \tbd{stop 16 GiB}\,ms with EPT reuse. Pre-faulting the EPT before resume added \tbd{prefault time}\,ms at
+16\,GiB, and an empty EPT left \tbd{faults, empty EPT} faults.
+
+\para{Measured switches.} With 64 VMs switching back and forth, the median VM stop was 5.4--6.6\,ms, a switch took
+302\,ms from decision to resume, and the receiving worker spent 15.5\,ms of CPU preparing. % [meas 11-30]
+A 2\,GiB VM that wrote 256\,MiB between switches stopped for 3.3--3.6\,ms when the source wrote back and the
+destination invalidated during the wait, and for 56.5--59.2\,ms when both happened during the stop. Export took
+about 1.2\,ms, transfer 0.4\,ms, import 1.1\,ms, and resume 0.22\,ms. % [meas 11-24, 400 moves per direction]
+The first switch to a host took 212\,ms because the destination invalidated all guest memory. % [meas 11-23]
+EPT reuse took 30--90\,$\mu$s and cut post-switch faults from about 17{,}700 with an empty table to 1--16. The
+time from stop to guest reply fell from 115--124\,ms to 72--84\,ms. % [meas 11-24]
+Staging a 1\,GiB DRAM node during the wait paused the VM for 0.94--0.98\,s, and promoting 1\,GiB at the
+destination took 1.33\,s with CPU copies and 0.30\,s with DSA. % [meas 11-24]
+
+\subsection{Correctness and Standing Cost}
+\label{sec:eval-correct}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig-e5-correct.pdf}
+  \caption{(a) SWE tasks whose return codes or patches differed from runs without switches, with the full
+  protocol and with one step removed. (b) Heavy-command time of VMs that never move, by mapping size and with
+  always-on dirty logging, relative to 2\,MiB mappings.}
+  \label{fig:e5}
+\end{figure}
+
+Every step of the protocol was needed, and the full protocol was correct (\cref{fig:e5}a). We judged correctness
+only by task results. With a switch before every command, \tbd{n} SWE tasks produced the same return codes and
+patches as runs without switches. Removing destination invalidation, EPT write-back, dirty-page write-back, or
+state write-back changed the results of \tbd{wrong tasks} tasks. Without source write-back, the destination read stale data
+in about 43\% of the written lines. % [meas 11-23]
+Earlier runs with switches mid-task gave identical results: Gin ran 27 commands with 3 switches, PHP-CS-Fixer 35
+with 5, and MicroPython 43 with 6. % [meas 11-23, 11-24]
+
+Staying movable cost little (\cref{fig:e5}b). Mapping guest memory in 4\,KiB pages with always-on dirty logging
+made heavy commands \tbd{4 KiB cost}$\times$ as long as 2\,MiB mappings without logging. FM$^2$ reports 22\% for a key-value
+store~\cite{fm2}. The pool's per-VM management structures took \tbd{MiB/GiB} MiB per GiB of guest memory, and restoring a
+VM from a snapshot took \tbd{restore ms}\,ms and \tbd{restore CPU} core-ms.
+
+\subsection{Sensitivity and Limitations}
+\label{sec:eval-todo}
+
+With 16 cores and 58\,GiB of DRAM per host, \tbd{result}.
+
+Three inputs limit what the bundles show. The mixes are assumptions. RL siblings placed on one host create memory
+imbalance: with RL groups alone on 64-core nodes in calculation, the fullest node held 26\% more memory than the
+mean with siblings together and 10--11\% more with siblings spread. % [calc 11-27]
+The RL model waits of four times the recorded gaps have no measured basis. % [assumed]
+Network devices and writable disks do not yet survive a switch, so switch runs used VMs without guest
+network devices.

@@ -1,0 +1,1144 @@
+{
+  "total_unique_docker_images": 311,
+  "images_with_java_metadata": 73,
+  "affected_java17plus_images": 42,
+  "limitations": [
+    "238 images without JAVA_HOME/JAVA_VERSION metadata were not exhaustively inspected for bundled runtimes.",
+    "Historical containers/images were preserved and not started as applications.",
+    "Metadata-only classification must be rechecked after vendor fixes/backports."
+  ],
+  "images": [
+    {
+      "id": "sha256:00a3efb4ef8173c089851e6cbf0b1523db7f56eb1cfb32276d60d2ada8bce09f",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3215:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:04b64aa488d96af23eb7648a5a025596de7341074e31d99c0147ea212e4649a6",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3312:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:080d6487650019191a9ae80fe57ddfd2120de91255af087323950ce42c2c4b64",
+      "tags": [
+        "scala:latest",
+        "whisk/scala:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.12+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:0d11d6962453ea03c56bc7c7c88bfea07a999aa48396eb94ab289a87b4626541",
+      "tags": [
+        "whisk/invoker:d-trace-20260916"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.12+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:0d795b21fd31d2b3188c5ef8af79d7e424a19f112ded58b04b9138e9268a4f41",
+      "tags": [
+        "swebench/sweb.eval.x86_64.google_1776_gson-2061:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:124e53273a96485b2d26d4bc3470c069796eb94c1262d8d416ac65146455b9f4",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3422:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:1338122229350b3532df635f5d733fca264a1c8d0504901f03e6c3aa9d323946",
+      "tags": [
+        "swebench/sweb.eval.x86_64.google_1776_gson-2479:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:18d94859ef0f839d64aef5be75eb3c4785c7de07de970a1c7104973fa8530ef6",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_lucene-12022:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-17.0.18+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:1f697925961b6e6ad340540ca62c1131a8ea7c3fc932d472aa66e3c9222832b3",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_lucene-13704:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.10+7"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:215648a37cb40082c73be2fb165d4bfe1c21dd6d07fcc69b98df25e5c32412ee",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3009:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-17.0.18+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:28997f626142ad3e42009a41f0a5ba39b2dba7590a02e45c05c3011161fc17ea",
+      "tags": [
+        "scheduler:latest",
+        "whisk/scheduler:always-cxl-20260913",
+        "whisk/scheduler:latest",
+        "whisk/scheduler:physical-20260912"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.12+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:28c977b4afa5dac4a5559bb403dec6c879362dc8baf27b9b8959b2ef7cd08ccb",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3479:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-17.0.18+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:328aa36104a894068b1d801e54fa76a968282ced5ddc04f9d19fe7d9f444d360",
+      "tags": [
+        "whisk/invoker:prior-fix-20260914"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.12+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:3316cfc354d448a3afe21f24ae411b45e292c478a2659381d3087012a451e577",
+      "tags": [
+        "swebench/sweb.eval.x86_64.javaparser_1776_javaparser-4561:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-17.0.18+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:344af024c27cc7846f032585b440bfc98b00c4442ca93fd491590c2c70fa529b",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3602:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:3451b80cd2d12999eafe56d69156bb2d982bf86590cb48f89dcbbcdebba6c3bf",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_druid-13704:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:347994371c47b324f24e6a75aea158e8cd80618c4a7b9720b10eef1f06e3250a",
+      "tags": [
+        "whisk/controller:prior-fix-20260914"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.12+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:3528465a5dc6e38a8e97b0133c5581e8ef5be9a5a6dcf07c15787ac4df64c1a0",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3052:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:361f449883b870eadf1d0b16b0a9bca860b32539925d9e549361cab042385a48",
+      "tags": [
+        "niagara/openwhisk-java8-hotspot:8u422-b05",
+        "niagara/openwhisk-java8-hotspot:physical-20260912"
+      ],
+      "java_env": [
+        "JAVA_VERSION=jdk8u422-b05_hotspot",
+        "JAVA_HOME=/opt/java/openjdk"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:3882d9493d387ba77b7b69e2a031b9396477ec29483d51ceaed645c1389182e5",
+      "tags": [
+        "zookeeper:3.4"
+      ],
+      "java_env": [
+        "JAVA_HOME=/usr/local/openjdk-8",
+        "JAVA_VERSION=8u292"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:3cb3f4a2cbd5d26e21cc9858d6de12d582ff28714010824b29cc47ea7b9a84cc",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_lucene-12196:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-17.0.18+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:3f52cef1290740ee8c0a8136065c14e1d9a502843298092924b6dd0f00ff694b",
+      "tags": [
+        "whisk/invoker:always-cxl-20260913"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.12+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:42594dff2aa90a1fa875560926b6ca56a584fcf9030be08e0777f370408440da",
+      "tags": [
+        "whisk/controller:prior-ensure-cidre-20260915"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.12+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+      "tags": [
+        "whisk/invoker:integrated-e2e-20260915-fpcfix"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.12+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:4bad02cf8f07d0bf65d5cc73cce7aa75f9a90e32b585f867fce7c3fff229bd6d",
+      "tags": [
+        "wurstmeister/kafka:2.13-2.7.0"
+      ],
+      "java_env": [
+        "JAVA_HOME=/usr/lib/jvm/zulu8-ca"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:4c205aa485aa5acd11f6932cf31d67a0d8e5a319153cc2f91c1e3a6930fc2a6d",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_lucene-11760:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-17.0.18+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:4f0b234d7cda5636c8a4bbf9f292020a5a9602a31c480f5fd7bb770a3ac5860f",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_lucene-12212:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-17.0.18+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:55e9e9af1c066fb1335269f8a6549b1242d6bb86c7d127ee6cde7dddb129f828",
+      "tags": [
+        "swebench/sweb.eval.x86_64.google_1776_gson-1093:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:57cf39521e6469c11bbfdb66b88c648e5626436ba6ae0aa7d62b3a75a3acef9b",
+      "tags": [
+        "swebench/sweb.eval.x86_64.google_1776_gson-2024:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:595a8ca7442db4ac2317a6430edbfd1a11fe181db9e048c5d51f3715138cd6ac",
+      "tags": [
+        "whisk/scheduler:prior-ensure-cidre-20260915"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.12+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:59926c7133742ab6ea96889a954f759fedc438420e2db4a8e5fd44853266999b",
+      "tags": [
+        "whisk/invoker:physical-20260912"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.12+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:5c6c67ff928998850f53f167a60d234f57ae77d680ba8ecf8047c87b20994220",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_lucene-13301:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.10+7"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:611b1e84684c7d83414839fc80571e62bae90ce09de413c41ba372259c075aaa",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3326:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:64142ada5c76fba4e427d11decb73e6c11a3ddb99746493870c7e517e86396c3",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_lucene-13494:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.10+7"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:661164ec5a3d1f640ae7763734b339e582001a89c75114594f5d316db540f26a",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_lucene-13170:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.10+7"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:70bab59965c52f3e29d335b2a841257004556a46326f98a3cdb8ab608036ba36",
+      "tags": [
+        "swebench/sweb.eval.x86_64.google_1776_gson-2158:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:726863241cd7e4eb8190cc082288b45c2c7d5770e704691c6aee76d8d8cce5b3",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3350:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-17.0.18+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:7615797636d0603bd063a9d7d56bef900ef46dddceab87a0c720356a9847202f",
+      "tags": [],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-17.0.19+10"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:7a62838ca1b6d2471c9ab4161eed2812d1e330f585629f27bbbd54d9385fc579",
+      "tags": [
+        "whisk/scheduler:prior-fix-20260914"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.12+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:7b3e4dc79730f8d116999dae9a99039de6af57d3323f2bb095a647f6f6ed4e14",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_druid-14136:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:7ea6ca0e8d238df0b850472ebf36d58c10837b791aca3244399262733e018159",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3486:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:81d72b4d462ff11479095c619e9160a31c7de2ad0ce2faa179816b553148d6d2",
+      "tags": [
+        "swebench/sweb.eval.x86_64.google_1776_gson-1100:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:82e3083379322ce9f13e662f9c951897f37f53d4799ee2f72caf8cfabb087f76",
+      "tags": [
+        "swebench/sweb.eval.x86_64.google_1776_gson-1014:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:8309f6d2f3340fc0dc2271bb20952dd4bb2d11d90cd771010f158381eef9e14b",
+      "tags": [
+        "whisk/invoker:integrated-e2e-20260915"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.12+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:882d2e1eb07d466611d6f48e1e73b428628fb6fd34e039b1614eb2d00d3fbdda",
+      "tags": [
+        "whisk/controller:prior-ensure-cidre-20260915-head-race"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.12+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:8f422e649581353e1c42087b4f55f4ef8ec27b3e721515f2ca78d7b229ab7a97",
+      "tags": [
+        "whisk/scheduler:prior-ensure-cidre-20260915-head-race"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.12+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:977cbf925225e125e62fd158d71a08bdf68bd8131ebe7cbd9dceddfafce5bd73",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_druid-15402:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:97b35b3650fdcd8cbab212265133428d6392d081f180da46cb81f88a407283a1",
+      "tags": [
+        "swerebench/sweb.eval.x86_64.chimpler_1776_pyhocon-92:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/lib/jvm/java-17-openjdk-amd64"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:9a174e7c037a7b632accb49033987ba022a74673428123e21fb36374456e79b8",
+      "tags": [],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-17.0.19+10"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:9b6ffcfddc18ce62c6b285c3ce234cc7bb54fdd1657de92906f81f945fe9e1b1",
+      "tags": [
+        "swebench/sweb.eval.x86_64.google_1776_gson-2134:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:9ebf7bead9cf1ee0b09d13b23bf4b862cbbd2fbbe2426672c88399eb0e10fabc",
+      "tags": [
+        "whisk/controller:integrated-e2e-20260915"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.12+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:a324536db6021f34075dfe6745c32b46a34fad24a0e15f75d8d5207570ce2015",
+      "tags": [
+        "whisk/invoker:prior-ensure-cidre-20260915-ensure"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.12+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:a51dcf59ceb3ef734b350a16baf56b19f247bc085c8da3c536ea587f62c1c992",
+      "tags": [],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-17.0.19+10"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:a994ba37048971b860f52b7928cea29a2984d91f70725723c2d5da7af4fe825f",
+      "tags": [
+        "invoker:latest",
+        "whisk/invoker:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-17.0.19+10"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:a9b5eee4bbd2f76c6a77f3561be251fe1dfa9507f0a58e89265576afe1027bb1",
+      "tags": [],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-17.0.19+10"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:b0d0a7d5a2d5bc7b851ef49dad71d09d1c7861a5696212d23a48d7b6df0bdf0b",
+      "tags": [
+        "whisk/invoker:prior-ensure-cidre-20260915-head-race"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.12+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:b4aee648ef37a0570ac0f0d9ef812f5dd7814b85f180de95df7ca9234ccf9985",
+      "tags": [
+        "swebench/sweb.eval.x86_64.javaparser_1776_javaparser-4538:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-17.0.18+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:c1c190837bbce6cd741c431734a301f626e44f1a6f371cbec1b01e3b93961fd9",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3042:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:dc0d99aca087d8cd333fc85285364c851ce1cf6083089b38769c8fa4071b3fd4",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3571:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-17.0.18+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:e1a0ad438dbe1a3ba879062b4f785086eaf744c10d573e6b1a88cb3683aed8c4",
+      "tags": [],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-17.0.19+10"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:e1d6ff5a31f3aa5fcea789b892e5e8d3ddf317a6c1d142b9f8ee609a9828eac5",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3371:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-17.0.18+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:e301020a2ff52ec4f370c9460c01f598ec910db1b2102591f5e8e1ffc701313b",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3594:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:e68887b33a40ed36d933b8992af3152f412c47e07588f5b9364572d227650624",
+      "tags": [
+        "niagara-research/rainbowcake-java:prior-fix-20260914"
+      ],
+      "java_env": [
+        "JAVA_VERSION=jdk8u422-b05_hotspot",
+        "JAVA_HOME=/opt/java/openjdk"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:ecf95c53a82e24c60d8e1efc5dba96e0cb73ecee1179862d7fd5dfb58e1e2533",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_druid-16875:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:eee6c7a1cf8d1bd3546530bfc67e7c71d67c2fdb7e99b901ad22b4371f0de251",
+      "tags": [
+        "whisk/invoker:prior-ensure-cidre-20260915",
+        "whisk/invoker:prior-ensure-cidre-20260915-cidre"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.12+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:ef5d7f5118562783861caf29d0df442adb2774516aec0449770f2a4342214aed",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_lucene-12626:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.10+7"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:f01496d2f39d7bbe75c3925a543c43197da9f8337fa7e335d3ec246234b93eb4",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3697:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:f0b743df674c3b7e60750fbfd30cfa8c5ab8b0a68402fc49751e50bf31db15be",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_druid-14092:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:f3dd3c4480c5242b495e5f080a54a9522468a36addc4163ee6c1fe11178f0ba3",
+      "tags": [
+        "controller:latest",
+        "whisk/controller:always-cxl-20260913",
+        "whisk/controller:latest",
+        "whisk/controller:physical-20260912"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.12+8"
+      ],
+      "cve_2026_114938_assessment": "affected_version_requires_image_rebuild_or_explicit_launch_mitigation",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:f6cdd41045fe8d3f9182eb5fd8d24e76ed2e032b23d238384725f03ca6dbc03c",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3674:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:fe8e2cd45d90a306da5a22f60380cf68e729f70db0aac3cbacfeea6edc6ee562",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-2792:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:fed4b652fb7b247340a7b5b40d8cf25e64fe117c571c137a64ccd4bf67018d31",
+      "tags": [
+        "swebench/sweb.eval.x86_64.reactivex_1776_rxjava-7597:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    },
+    {
+      "id": "sha256:ff1cbf6f775b42ff0cb569658f54a2d151ae5b39dc6d08084ce8f9da819b9b0f",
+      "tags": [
+        "swebench/sweb.eval.x86_64.google_1776_gson-2311:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "cve_2026_114938_assessment": "not_in_affected_OpenJDK_17plus_family_for_this_CVE_only",
+      "assessment_basis": "Image environment metadata; actual java -version checked on one representative of each distinct Java metadata group.",
+      "mitigation_applied": false,
+      "runtime_status_at_assessment": "No running Docker containers on this daemon."
+    }
+  ],
+  "representative_runtime_checks": [
+    {
+      "image": "sha256:00a3efb4ef8173c089851e6cbf0b1523db7f56eb1cfb32276d60d2ada8bce09f",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3215:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-11.0.30+7"
+      ],
+      "exit_code": 0,
+      "version_output": "openjdk version \"11.0.30\" 2026-01-20\nOpenJDK Runtime Environment Temurin-11.0.30+7 (build 11.0.30+7)\nOpenJDK 64-Bit Server VM Temurin-11.0.30+7 (build 11.0.30+7, mixed mode, sharing)"
+    },
+    {
+      "image": "sha256:080d6487650019191a9ae80fe57ddfd2120de91255af087323950ce42c2c4b64",
+      "tags": [
+        "scala:latest",
+        "whisk/scala:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.12+8"
+      ],
+      "exit_code": 0,
+      "version_output": "openjdk version \"21.0.12\" 2026-07-21 LTS\nOpenJDK Runtime Environment Temurin-21.0.12+8 (build 21.0.12+8-LTS)\nOpenJDK 64-Bit Server VM Temurin-21.0.12+8 (build 21.0.12+8-LTS, mixed mode, sharing)"
+    },
+    {
+      "image": "sha256:18d94859ef0f839d64aef5be75eb3c4785c7de07de970a1c7104973fa8530ef6",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_lucene-12022:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-17.0.18+8"
+      ],
+      "exit_code": 0,
+      "version_output": "openjdk version \"17.0.18\" 2026-01-20\nOpenJDK Runtime Environment Temurin-17.0.18+8 (build 17.0.18+8)\nOpenJDK 64-Bit Server VM Temurin-17.0.18+8 (build 17.0.18+8, mixed mode, sharing)"
+    },
+    {
+      "image": "sha256:1f697925961b6e6ad340540ca62c1131a8ea7c3fc932d472aa66e3c9222832b3",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_lucene-13704:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-21.0.10+7"
+      ],
+      "exit_code": 0,
+      "version_output": "openjdk version \"21.0.10\" 2026-01-20 LTS\nOpenJDK Runtime Environment Temurin-21.0.10+7 (build 21.0.10+7-LTS)\nOpenJDK 64-Bit Server VM Temurin-21.0.10+7 (build 21.0.10+7-LTS, mixed mode, sharing)"
+    },
+    {
+      "image": "sha256:361f449883b870eadf1d0b16b0a9bca860b32539925d9e549361cab042385a48",
+      "tags": [
+        "niagara/openwhisk-java8-hotspot:8u422-b05",
+        "niagara/openwhisk-java8-hotspot:physical-20260912"
+      ],
+      "java_env": [
+        "JAVA_VERSION=jdk8u422-b05_hotspot",
+        "JAVA_HOME=/opt/java/openjdk"
+      ],
+      "exit_code": 0,
+      "version_output": "Picked up JAVA_TOOL_OPTIONS: -XX:-UsePerfData -Xshare:off\nopenjdk version \"1.8.0_422\"\nOpenJDK Runtime Environment (Temurin)(build 1.8.0_422-b05)\nOpenJDK 64-Bit Server VM (Temurin)(build 25.422-b05, mixed mode)"
+    },
+    {
+      "image": "sha256:3882d9493d387ba77b7b69e2a031b9396477ec29483d51ceaed645c1389182e5",
+      "tags": [
+        "zookeeper:3.4"
+      ],
+      "java_env": [
+        "JAVA_HOME=/usr/local/openjdk-8",
+        "JAVA_VERSION=8u292"
+      ],
+      "exit_code": 0,
+      "version_output": "openjdk version \"1.8.0_292\"\nOpenJDK Runtime Environment (build 1.8.0_292-b10)\nOpenJDK 64-Bit Server VM (build 25.292-b10, mixed mode)",
+      "retry_with_small_heap_and_serial_gc": true
+    },
+    {
+      "image": "sha256:4bad02cf8f07d0bf65d5cc73cce7aa75f9a90e32b585f867fce7c3fff229bd6d",
+      "tags": [
+        "wurstmeister/kafka:2.13-2.7.0"
+      ],
+      "java_env": [
+        "JAVA_HOME=/usr/lib/jvm/zulu8-ca"
+      ],
+      "exit_code": 0,
+      "version_output": "openjdk version \"1.8.0_282\"\nOpenJDK Runtime Environment (Zulu 8.52.0.23-CA-linux-musl-x64) (build 1.8.0_282-b08)\nOpenJDK 64-Bit Server VM (Zulu 8.52.0.23-CA-linux-musl-x64) (build 25.282-b08, mixed mode)",
+      "retry_with_small_heap_and_serial_gc": true
+    },
+    {
+      "image": "sha256:7615797636d0603bd063a9d7d56bef900ef46dddceab87a0c720356a9847202f",
+      "tags": [],
+      "java_env": [
+        "JAVA_HOME=/opt/java/openjdk",
+        "JAVA_VERSION=jdk-17.0.19+10"
+      ],
+      "exit_code": 0,
+      "version_output": "openjdk version \"17.0.19\" 2026-04-21\nOpenJDK Runtime Environment Temurin-17.0.19+10 (build 17.0.19+10)\nOpenJDK 64-Bit Server VM Temurin-17.0.19+10 (build 17.0.19+10, mixed mode, sharing)"
+    },
+    {
+      "image": "sha256:97b35b3650fdcd8cbab212265133428d6392d081f180da46cb81f88a407283a1",
+      "tags": [
+        "swerebench/sweb.eval.x86_64.chimpler_1776_pyhocon-92:latest"
+      ],
+      "java_env": [
+        "JAVA_HOME=/lib/jvm/java-17-openjdk-amd64"
+      ],
+      "exit_code": 0,
+      "version_output": "openjdk version \"17.0.13\" 2024-10-15\nOpenJDK Runtime Environment (build 17.0.13+11-Debian-2deb12u1)\nOpenJDK 64-Bit Server VM (build 17.0.13+11-Debian-2deb12u1, mixed mode, sharing)"
+    }
+  ],
+  "historical_inventory_before_update": true,
+  "superseded_by": "openjdk-update.json"
+}

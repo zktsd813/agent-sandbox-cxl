@@ -1,0 +1,37 @@
+<section id="ccs">
+<h2 class="title">Cross-node Context Switch</h2>
+<ul class="points">
+<li>Sends only the <b>CPU state</b> (~14 KB); memory stays in the pool</li>
+<li>64 VMs moving: each VM stops only <b>5.4–6.6 ms</b></li>
+<li>Page tables <b>reused</b>: faults after the move 17.7K → <b>1–16</b></li>
+</ul>
+<div class="fig">
+<div class="figcol" style="gap:36px">
+<div class="hrow" style="gap:24px">
+<p class="tlabel" style="width:220px; text-align:left"><b>Migration</b></p>
+<div class="node" style="width:240px"><p class="node-name">Server A</p><p class="box box-redsoft" style="width:190px; padding:22px 10px">VM memory</p></div>
+<div class="figcol" style="gap:6px; width:220px">
+<p class="lbl lbl-red">Copy all memory</p>
+<x-shape kind="arrow-right" style="width:200px; height:56px; background:#C00000; border:2px solid #000000"></x-shape>
+</div>
+<div class="node" style="width:240px"><p class="node-name">Server B</p><p class="box box-redsoft" style="width:190px; padding:22px 10px">VM memory</p></div>
+</div>
+<div class="figcol" style="gap:0">
+<div class="hrow" style="gap:24px">
+<p class="tlabel" style="width:220px; text-align:left"><b>Cross-node<br>context switch</b></p>
+<div class="node" style="width:240px"><p class="node-name">Server A</p><p class="box box-navy" style="width:190px">CPU state</p></div>
+<div class="figcol" style="gap:6px; width:220px">
+<p class="lbl lbl-b">state only</p>
+<svg width="200" height="24" viewBox="0 0 200 24" aria-label="Arrow passing only the CPU state from server A to server B"><line x1="0" y1="12" x2="184" y2="12" stroke="#000000" stroke-width="3"/><polygon points="182,3 200,12 182,21" fill="#000000"/></svg>
+</div>
+<div class="node" style="width:240px"><p class="node-name">Server B</p><p class="box box-navy" style="width:190px">CPU state</p></div>
+</div>
+<div class="hrow" style="gap:24px">
+<div style="width:220px; height:20px"></div>
+<p class="box box-soft" style="width:792px; margin-top:16px">Shared CXL pool: VM memory + page tables</p>
+</div>
+</div>
+</div>
+</div>
+<aside>A normal VM migration copies the VM’s memory, so it takes longer the bigger the VM is, and the other server needs free DRAM. The cross-node context switch sends only the CPU state (registers and device state, about 14 KB) through the pool. Memory and the page tables that map it (the EPT) stay in the CXL pool, which both servers see at the same address, so server B uses the same page tables as they are. Because the CXL device does not keep the two servers’ caches in sync, the hypervisor’s logs of written pages tell A what to write back and B what to drop from its cache. [measured, Nov 24–30, bud04 + bud05] With 64 VMs moving, each VM stopped for a median of 5.4–6.6 ms; the whole move from decision to restart took about 302 ms, mostly preparation hidden while the VM waits. Reusing the page tables cut faults after the move from about 17,700 (empty page tables) to 1–16. Open: a rare memory error after a VM’s first move (about 1 in 260 moves with booted receivers, none in two runs with template receivers) must be fixed before the correctness runs.</aside>
+</section>

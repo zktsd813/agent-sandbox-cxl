@@ -1,0 +1,32 @@
+<section id="ev-main">
+<h2 class="title"><span class="secno">5.1</span> More VMs at the Same Slowdown</h2>
+<p class="msg">Ours holds the most microVMs at the same slowdown</p>
+<div class="top2">
+<p class="t2k">Measure</p><p class="t2v">VMs held while median slowdown stays under a bound</p>
+<p class="t2k">Expect</p><p class="t2v">Ours highest, snapshot at every wait lowest</p>
+</div>
+<div class="figcol" style="gap:8px">
+<div class="chart">
+<p class="ctitle">VMs held within the slowdown bound <span style="color:#C00000">(expected)</span></p>
+<div class="plot" style="gap:50px">
+<div class="col"><div class="bv f-grey" style="width:110px; height:80px"></div></div>
+<div class="col"><div class="bv f-grey" style="width:110px; height:150px"></div></div>
+<div class="col"><div class="bv f-grey" style="width:110px; height:90px"></div></div>
+<div class="col"><div class="bv f-grey" style="width:110px; height:140px"></div></div>
+<div class="col"><div class="bv f-grey" style="width:110px; height:130px"></div></div>
+<div class="col"><div class="bv f-sky" style="width:110px; height:170px"></div></div>
+<div class="col"><div class="bv f-navy" style="width:110px; height:230px"></div></div>
+</div>
+<div class="xl" style="gap:10px; padding:0 4px 0 7px">
+<p class="xlab" style="width:150px">DRAM<br>only</p>
+<p class="xlab" style="width:150px">Keep-alive<br>snapshot</p>
+<p class="xlab" style="width:150px">Snapshot<br>every wait</p>
+<p class="xlab" style="width:150px">Compression</p>
+<p class="xlab" style="width:150px">Fixed DRAM<br>per VM</p>
+<p class="xlab" style="width:150px">Host moves<br>whole VM</p>
+<p class="xlab" style="width:150px"><b>Ours</b></p>
+</div>
+</div>
+</div>
+<aside>Plan for 5.1, the main one-server result. All conditions run the same VMs and commands from the mix with short and long waits, under the same DRAM limit, and we raise the number of VMs until the median command slowdown (command time plus delay to start, over DRAM only) crosses a bound. The bound itself is not decided yet. Conditions: DRAM only (full reservation); keep-alive snapshot (keep in DRAM for some seconds, then snapshot); snapshot at every wait; compression of idle VM memory; a fixed DRAM part per VM with Linux tiering in the guest; the host moving whole idle VMs to CXL and back before the next command, with recent pages brought back first; ours (the guest moves pages its last command did not use, VMs share one DRAM budget, disk only after long idle). Expected shape: ours holds the most VMs; snapshot at every wait holds few because restores dominate; the host’s whole-VM moves are second because they cannot free VMs whose waits are too short for a round trip. Heights are a guess for planning, not data. Not built yet: the compression baseline and the host whole-VM baseline.</aside>
+</section>

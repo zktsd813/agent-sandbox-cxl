@@ -1,0 +1,250 @@
+\relax 
+\providecommand\hyper@newdestlabel[2]{}
+\providecommand\HyField@AuxAddToFields[1]{}
+\providecommand\HyField@AuxAddToCoFields[2]{}
+\citation{swebench,sweagent,dsec}
+\@writefile{toc}{\contentsline {section}{\numberline {1}Introduction}{1}{section.1}\protected@file@percent }
+\newlabel{sec:intro}{{1}{1}{Introduction}{section.1}{}}
+\newlabel{sec:intro@cref}{{[section][1][]1}{[1][1][]1}}
+\citation{react,sweagent}
+\citation{swebench,sweagent}
+\citation{osworld,webarena,androidworld}
+\citation{firecracker}
+\citation{dsec}
+\citation{power-of-two,dsec}
+\citation{dsec}
+\citation{dsec}
+\citation{dsec}
+\citation{agentcgroup}
+\citation{cxl-spec}
+\citation{demystifying-cxl,cxl-at-scale}
+\citation{tpp,memtis}
+\citation{cxl-spec}
+\citation{pond}
+\citation{cxl-spec}
+\citation{cxl-spec}
+\citation{cxlalloc}
+\citation{trenvx,cxlfork}
+\citation{tigon}
+\citation{fm2}
+\citation{grapentin}
+\citation{tide,tidesand}
+\citation{esx-memory,dsec}
+\citation{infiniswap,far-memory,tmo}
+\citation{tpp,memtis}
+\citation{tide}
+\citation{tidesand}
+\citation{tenonagent}
+\citation{faasmem}
+\@writefile{toc}{\contentsline {section}{\numberline {2}Background}{2}{section.2}\protected@file@percent }
+\newlabel{sec:background}{{2}{2}{Background}{section.2}{}}
+\newlabel{sec:background@cref}{{[section][2][]2}{[1][2][]2}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {2.1}How an AI Agent Works}{2}{subsection.2.1}\protected@file@percent }
+\newlabel{sec:bg-agent}{{2.1}{2}{How an AI Agent Works}{subsection.2.1}{}}
+\newlabel{sec:bg-agent@cref}{{[subsection][1][2]2.1}{[1][2][]2}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {2.2}Agent Sandboxes}{2}{subsection.2.2}\protected@file@percent }
+\newlabel{sec:bg-sandbox}{{2.2}{2}{Agent Sandboxes}{subsection.2.2}{}}
+\newlabel{sec:bg-sandbox@cref}{{[subsection][2][2]2.2}{[1][2][]2}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {2.3}CXL Pooled Memory}{2}{subsection.2.3}\protected@file@percent }
+\newlabel{sec:bg-cxl}{{2.3}{2}{CXL Pooled Memory}{subsection.2.3}{}}
+\newlabel{sec:bg-cxl@cref}{{[subsection][3][2]2.3}{[1][2][]2}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {2.4}Overcommitting Sandbox Memory}{2}{subsection.2.4}\protected@file@percent }
+\newlabel{sec:bg-memsave}{{2.4}{2}{Overcommitting Sandbox Memory}{subsection.2.4}{}}
+\newlabel{sec:bg-memsave@cref}{{[subsection][4][2]2.4}{[1][2][]2}}
+\citation{agentzip}
+\citation{esx-memory,ksm}
+\citation{medes}
+\citation{trenv,trenvx}
+\citation{dsec}
+\citation{reap,faasnap}
+\citation{pave}
+\citation{deltabox}
+\@writefile{toc}{\contentsline {section}{\numberline {3}Motivation}{3}{section.3}\protected@file@percent }
+\newlabel{sec:motivation}{{3}{3}{Motivation}{section.3}{}}
+\newlabel{sec:motivation@cref}{{[section][3][]3}{[1][3][]3}}
+\@writefile{lof}{\contentsline {figure}{\numberline {1}{\ignorespaces Filling two hosts with the main bundle using DRAM only. (a) Memory and CPU utilization over time; the first 10 minutes are excluded from measurement. (b) Share of memory held by VMs that are working and by VMs idle for over 10\,s, by workload.}}{3}{figure.1}\protected@file@percent }
+\newlabel{fig:m1}{{1}{3}{Filling two hosts with the main bundle using DRAM only. (a) Memory and CPU utilization over time; the first 10 minutes are excluded from measurement. (b) Share of memory held by VMs that are working and by VMs idle for over 10\,s, by workload}{figure.1}{}}
+\newlabel{fig:m1@cref}{{[figure][1][]1}{[1][3][]3}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {3.1}Memory Capacity and the Shared Pool}{3}{subsection.3.1}\protected@file@percent }
+\newlabel{sec:mot-expand}{{3.1}{3}{Memory Capacity and the Shared Pool}{subsection.3.1}{}}
+\newlabel{sec:mot-expand@cref}{{[subsection][1][3]3.1}{[1][3][]3}}
+\newlabel{sec:mot-pool}{{3.1}{3}{Memory Capacity and the Shared Pool}{subsection.3.1}{}}
+\newlabel{sec:mot-pool@cref}{{[subsection][1][3]3.1}{[1][3][]3}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {3.2}Choosing VMs to Release DRAM}{3}{subsection.3.2}\protected@file@percent }
+\newlabel{sec:mot-choose}{{3.2}{3}{Choosing VMs to Release DRAM}{subsection.3.2}{}}
+\newlabel{sec:mot-choose@cref}{{[subsection][2][3]3.2}{[1][3][]3}}
+\@writefile{lof}{\contentsline {figure}{\numberline {2}{\ignorespaces (a) Slowdown of each command kind with its memory in CXL, relative to DRAM. (b) With every VM at a fixed 78\% DRAM share and guest kernel tiering: share of DRAM held by idle VMs, and share of working VMs' memory in CXL, over the measured hour.}}{4}{figure.2}\protected@file@percent }
+\newlabel{fig:m2}{{2}{4}{(a) Slowdown of each command kind with its memory in CXL, relative to DRAM. (b) With every VM at a fixed 78\% DRAM share and guest kernel tiering: share of DRAM held by idle VMs, and share of working VMs' memory in CXL, over the measured hour}{figure.2}{}}
+\newlabel{fig:m2@cref}{{[figure][2][]2}{[1][3][]4}}
+\@writefile{lof}{\contentsline {figure}{\numberline {3}{\ignorespaces CPU demand per second on the two hosts (used plus waiting vCPUs), with every VM at a fixed 78\% DRAM share and VMs added until DRAM and CXL are full. Shaded: one host has waiting vCPUs while the other has four or more idle cores.}}{4}{figure.3}\protected@file@percent }
+\newlabel{fig:m3}{{3}{4}{CPU demand per second on the two hosts (used plus waiting vCPUs), with every VM at a fixed 78\% DRAM share and VMs added until DRAM and CXL are full. Shaded: one host has waiting vCPUs while the other has four or more idle cores}{figure.3}{}}
+\newlabel{fig:m3@cref}{{[figure][3][]3}{[1][4][]4}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {3.3}The CXL Tax and Traditional Tiering}{4}{subsection.3.3}\protected@file@percent }
+\newlabel{sec:mot-tiering}{{3.3}{4}{The CXL Tax and Traditional Tiering}{subsection.3.3}{}}
+\newlabel{sec:mot-tiering@cref}{{[subsection][3][3]3.3}{[1][3][]4}}
+\@writefile{lof}{\contentsline {figure}{\numberline {4}{\ignorespaces CPU cost of freeing and moving memory. (a) CPU per step for one VM to free its idle memory, split into the work at step end and at the next step start. (b) CPU per move by VM size; the band shows the vCPU wait one overflow could recover.}}{4}{figure.4}\protected@file@percent }
+\newlabel{fig:m4}{{4}{4}{CPU cost of freeing and moving memory. (a) CPU per step for one VM to free its idle memory, split into the work at step end and at the next step start. (b) CPU per move by VM size; the band shows the vCPU wait one overflow could recover}{figure.4}{}}
+\newlabel{fig:m4@cref}{{[figure][4][]4}{[1][4][]4}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {3.4}CPU Imbalance Across Nodes}{4}{subsection.3.4}\protected@file@percent }
+\newlabel{sec:mot-cpu}{{3.4}{4}{CPU Imbalance Across Nodes}{subsection.3.4}{}}
+\newlabel{sec:mot-cpu@cref}{{[subsection][4][3]3.4}{[1][4][]4}}
+\@writefile{toc}{\contentsline {section}{\numberline {4}Design}{5}{section.4}\protected@file@percent }
+\newlabel{sec:design}{{4}{5}{Design}{section.4}{}}
+\newlabel{sec:design@cref}{{[section][4][]4}{[1][4][]5}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {4.1}Shared Pool}{5}{subsection.4.1}\protected@file@percent }
+\newlabel{sec:design-pool}{{4.1}{5}{Shared Pool}{subsection.4.1}{}}
+\newlabel{sec:design-pool@cref}{{[subsection][1][4]4.1}{[1][5][]5}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {4.2}Choosing VMs to Release DRAM}{5}{subsection.4.2}\protected@file@percent }
+\newlabel{sec:design-choose}{{4.2}{5}{Choosing VMs to Release DRAM}{subsection.4.2}{}}
+\newlabel{sec:design-choose@cref}{{[subsection][2][4]4.2}{[1][5][]5}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {4.3}Step-Driven Tiering}{5}{subsection.4.3}\protected@file@percent }
+\newlabel{sec:design-tier}{{4.3}{5}{Step-Driven Tiering}{subsection.4.3}{}}
+\newlabel{sec:design-tier@cref}{{[subsection][3][4]4.3}{[1][5][]5}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {4.4}Cross-Node Context Switch}{5}{subsection.4.4}\protected@file@percent }
+\newlabel{sec:design-switch}{{4.4}{5}{Cross-Node Context Switch}{subsection.4.4}{}}
+\newlabel{sec:design-switch@cref}{{[subsection][4][4]4.4}{[1][5][]5}}
+\citation{live-migration}
+\@writefile{lof}{\contentsline {figure}{\numberline {5}{\ignorespaces Step-driven tiering and the cross-node context switch for VM $v$. (1) During a step on A, the guest promotes the pages it touches to its DRAM node. (2) At step end, $v$ demotes its DRAM pages to its CXL node; A writes back the pages $v$ wrote, publishes their list as a write record, and stages what stays in DRAM. (3) When A runs short of cores, it sends about 14\,KB of state to B for a cross-node context switch. (4) B invalidates the listed pages, reuses the live EPT, resumes $v$, and promotes the staged pages in the background.}}{6}{figure.5}\protected@file@percent }
+\newlabel{fig:overview}{{5}{6}{Step-driven tiering and the cross-node context switch for VM $v$. (1) During a step on A, the guest promotes the pages it touches to its DRAM node. (2) At step end, $v$ demotes its DRAM pages to its CXL node; A writes back the pages $v$ wrote, publishes their list as a write record, and stages what stays in DRAM. (3) When A runs short of cores, it sends about 14\,KB of state to B for a cross-node context switch. (4) B invalidates the listed pages, reuses the live EPT, resumes $v$, and promotes the staged pages in the background}{figure.5}{}}
+\newlabel{fig:overview@cref}{{[figure][5][]5}{[1][4][]6}}
+\@writefile{toc}{\contentsline {section}{\numberline {5}Implementation}{6}{section.5}\protected@file@percent }
+\newlabel{sec:impl}{{5}{6}{Implementation}{section.5}{}}
+\newlabel{sec:impl@cref}{{[section][5][]5}{[1][6][]6}}
+\citation{swebench}
+\citation{terminalbench}
+\citation{osworld,webarena,androidworld}
+\citation{pond}
+\citation{tpp}
+\citation{pond}
+\citation{tpp}
+\@writefile{toc}{\contentsline {section}{\numberline {6}Evaluation}{7}{section.6}\protected@file@percent }
+\newlabel{sec:eval}{{6}{7}{Evaluation}{section.6}{}}
+\newlabel{sec:eval@cref}{{[section][6][]6}{[1][7][]7}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.1}Methodology}{7}{subsection.6.1}\protected@file@percent }
+\newlabel{sec:eval-method}{{6.1}{7}{Methodology}{subsection.6.1}{}}
+\newlabel{sec:eval-method@cref}{{[subsection][1][6]6.1}{[1][7][]7}}
+\newlabel{sec:eval-workloads}{{6.1}{7}{Methodology}{subsection.6.1}{}}
+\newlabel{sec:eval-workloads@cref}{{[subsection][1][6]6.1}{[1][7][]7}}
+\@writefile{lot}{\contentsline {table}{\numberline {1}{\ignorespaces The three workloads. Each runs its recorded commands in the task's original image.}}{7}{table.1}\protected@file@percent }
+\newlabel{tab:workloads}{{1}{7}{The three workloads. Each runs its recorded commands in the task's original image}{table.1}{}}
+\newlabel{tab:workloads@cref}{{[table][1][]1}{[1][7][]7}}
+\@writefile{lot}{\contentsline {table}{\numberline {2}{\ignorespaces Conditions of the scenario runs. Fixed ratio: 78\% of each VM's memory in DRAM and 22\% in CXL. The fixed-ratio pool chooses each VM's split at creation, as Pond does~\cite  {pond}, and lets guest kernel tiering move pages, as TPP does~\cite  {tpp}.}}{7}{table.2}\protected@file@percent }
+\newlabel{tab:conditions}{{2}{7}{Conditions of the scenario runs. Fixed ratio: 78\% of each VM's memory in DRAM and 22\% in CXL. The fixed-ratio pool chooses each VM's split at creation, as Pond does~\cite {pond}, and lets guest kernel tiering move pages, as TPP does~\cite {tpp}}{table.2}{}}
+\newlabel{tab:conditions@cref}{{[table][2][]2}{[1][7][]7}}
+\@writefile{lof}{\contentsline {figure}{\numberline {6}{\ignorespaces Sandboxes the two hosts held within the +5\% slowdown bound for heavy commands.}}{8}{figure.6}\protected@file@percent }
+\newlabel{fig:e1}{{6}{8}{Sandboxes the two hosts held within the +5\% slowdown bound for heavy commands}{figure.6}{}}
+\newlabel{fig:e1@cref}{{[figure][6][]6}{[1][8][]8}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.2}Sandbox Capacity}{8}{subsection.6.2}\protected@file@percent }
+\newlabel{sec:eval-capacity}{{6.2}{8}{Sandbox Capacity}{subsection.6.2}{}}
+\newlabel{sec:eval-capacity@cref}{{[subsection][2][6]6.2}{[1][8][]8}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.3}DRAM for Working VMs}{8}{subsection.6.3}\protected@file@percent }
+\newlabel{sec:eval-tier}{{6.3}{8}{DRAM for Working VMs}{subsection.6.3}{}}
+\newlabel{sec:eval-tier@cref}{{[subsection][3][6]6.3}{[1][8][]8}}
+\@writefile{lof}{\contentsline {figure}{\numberline {7}{\ignorespaces Step-driven tiering against the fixed-ratio pool and host-side tiering, at the VM count where the fixed-ratio pool fills, without switches. (a) DRAM held by idle VMs, time average. (b) Share of working VMs' memory in CXL.}}{8}{figure.7}\protected@file@percent }
+\newlabel{fig:e2}{{7}{8}{Step-driven tiering against the fixed-ratio pool and host-side tiering, at the VM count where the fixed-ratio pool fills, without switches. (a) DRAM held by idle VMs, time average. (b) Share of working VMs' memory in CXL}{figure.7}{}}
+\newlabel{fig:e2@cref}{{[figure][7][]7}{[1][8][]8}}
+\@writefile{lof}{\contentsline {figure}{\numberline {8}{\ignorespaces Moving VMs out of a host whose CPU demand exceeds its cores, at full memory. (a) vCPU wait above capacity. (b) CPU spent on moves, source and destination together; log scale.}}{8}{figure.8}\protected@file@percent }
+\newlabel{fig:e3}{{8}{8}{Moving VMs out of a host whose CPU demand exceeds its cores, at full memory. (a) vCPU wait above capacity. (b) CPU spent on moves, source and destination together; log scale}{figure.8}{}}
+\newlabel{fig:e3@cref}{{[figure][8][]8}{[1][8][]8}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.4}CPU Overflow and Switches}{8}{subsection.6.4}\protected@file@percent }
+\newlabel{sec:eval-overflow}{{6.4}{8}{CPU Overflow and Switches}{subsection.6.4}{}}
+\newlabel{sec:eval-overflow@cref}{{[subsection][4][6]6.4}{[1][8][]8}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.5}Cost of One Switch}{8}{subsection.6.5}\protected@file@percent }
+\newlabel{sec:eval-move}{{6.5}{8}{Cost of One Switch}{subsection.6.5}{}}
+\newlabel{sec:eval-move@cref}{{[subsection][5][6]6.5}{[1][8][]8}}
+\citation{fm2}
+\citation{tpp,memtis}
+\citation{pond}
+\citation{fm2}
+\citation{tpp}
+\citation{memtis}
+\citation{fm2}
+\citation{trenvx}
+\citation{tide}
+\citation{dsec}
+\citation{tidesand}
+\citation{agentzip}
+\citation{live-migration}
+\citation{fm2}
+\citation{grapentin}
+\@writefile{lof}{\contentsline {figure}{\numberline {9}{\ignorespaces One switch by VM size: VM stop, CPU per switch, and EPT faults after the switch, with EPT reuse, an empty EPT, and an EPT pre-faulted before resume. Log scales.}}{9}{figure.9}\protected@file@percent }
+\newlabel{fig:e4}{{9}{9}{One switch by VM size: VM stop, CPU per switch, and EPT faults after the switch, with EPT reuse, an empty EPT, and an EPT pre-faulted before resume. Log scales}{figure.9}{}}
+\newlabel{fig:e4@cref}{{[figure][9][]9}{[1][8][]9}}
+\@writefile{lof}{\contentsline {figure}{\numberline {10}{\ignorespaces (a) SWE tasks whose return codes or patches differed from runs without switches, with the full protocol and with one step removed. (b) Heavy-command time of VMs that never move, by mapping size and with always-on dirty logging, relative to 2\,MiB mappings.}}{9}{figure.10}\protected@file@percent }
+\newlabel{fig:e5}{{10}{9}{(a) SWE tasks whose return codes or patches differed from runs without switches, with the full protocol and with one step removed. (b) Heavy-command time of VMs that never move, by mapping size and with always-on dirty logging, relative to 2\,MiB mappings}{figure.10}{}}
+\newlabel{fig:e5@cref}{{[figure][10][]10}{[1][9][]9}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.6}Correctness and Standing Cost}{9}{subsection.6.6}\protected@file@percent }
+\newlabel{sec:eval-correct}{{6.6}{9}{Correctness and Standing Cost}{subsection.6.6}{}}
+\newlabel{sec:eval-correct@cref}{{[subsection][6][6]6.6}{[1][9][]9}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.7}Sensitivity and Limitations}{9}{subsection.6.7}\protected@file@percent }
+\newlabel{sec:eval-todo}{{6.7}{9}{Sensitivity and Limitations}{subsection.6.7}{}}
+\newlabel{sec:eval-todo@cref}{{[subsection][7][6]6.7}{[1][9][]9}}
+\@writefile{toc}{\contentsline {section}{\numberline {7}Related Work}{9}{section.7}\protected@file@percent }
+\newlabel{sec:related}{{7}{9}{Related Work}{section.7}{}}
+\newlabel{sec:related@cref}{{[section][7][]7}{[1][9][]9}}
+\citation{zygos}
+\citation{shenango}
+\citation{caladan}
+\citation{trenv}
+\citation{trenvx,cxlfork}
+\citation{fm2}
+\citation{hydrarpc}
+\citation{tigon}
+\citation{cxlalloc}
+\citation{reap,faasnap}
+\citation{reap}
+\citation{faasnap}
+\citation{pave}
+\citation{afaas}
+\citation{cxlfork}
+\bibstyle{plain}
+\bibdata{refs}
+\bibcite{firecracker}{1}
+\bibcite{cxlfork}{2}
+\bibcite{faasnap}{3}
+\bibcite{ksm}{4}
+\bibcite{afaas}{5}
+\bibcite{live-migration}{6}
+\bibcite{cxl-spec}{7}
+\bibcite{deltabox}{8}
+\bibcite{caladan}{9}
+\bibcite{grapentin}{10}
+\bibcite{infiniswap}{11}
+\bibcite{trenvx}{12}
+\@writefile{toc}{\contentsline {section}{\numberline {8}Conclusion}{10}{section.8}\protected@file@percent }
+\newlabel{sec:conclusion}{{8}{10}{Conclusion}{section.8}{}}
+\newlabel{sec:conclusion@cref}{{[section][8][]8}{[1][10][]10}}
+\bibcite{dsec}{13}
+\bibcite{trenv}{14}
+\bibcite{tigon}{15}
+\bibcite{swebench}{16}
+\bibcite{far-memory}{17}
+\bibcite{memtis}{18}
+\bibcite{pond}{19}
+\bibcite{agentzip}{20}
+\bibcite{tidesand}{21}
+\bibcite{cxl-at-scale}{22}
+\bibcite{hydrarpc}{23}
+\bibcite{tpp}{24}
+\bibcite{power-of-two}{25}
+\bibcite{cxlalloc}{26}
+\bibcite{shenango}{27}
+\bibcite{zygos}{28}
+\bibcite{androidworld}{29}
+\bibcite{medes}{30}
+\bibcite{pave}{31}
+\bibcite{demystifying-cxl}{32}
+\bibcite{terminalbench}{33}
+\bibcite{reap}{34}
+\bibcite{esx-memory}{35}
+\bibcite{fm2}{36}
+\bibcite{tmo}{37}
+\bibcite{tide}{38}
+\bibcite{osworld}{39}
+\bibcite{faasmem}{40}
+\bibcite{sweagent}{41}
+\bibcite{react}{42}
+\bibcite{tenonagent}{43}
+\bibcite{agentcgroup}{44}
+\bibcite{webarena}{45}
+\gdef \@abspage@last{12}

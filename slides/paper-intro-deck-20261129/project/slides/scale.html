@@ -1,0 +1,37 @@
+<section id="scale">
+<h2 class="title">Sandboxes at Scale</h2>
+<ul class="points">
+<li><b>Agent training</b> (RL rollouts) and <b>agent serving</b>: thousands of sandbox VMs</li>
+<li>Sandboxes rarely use CPU → platforms <b>pack many per node</b></li>
+<li>A waiting VM still <b>holds its memory</b></li>
+</ul>
+<div class="fig">
+<div class="figcol" style="gap:20px">
+<div class="hrow" style="gap:16px">
+<div class="figcol" style="gap:30px">
+<div class="big-box f-navy" style="width:220px; height:100px"><p class="lbl lbl-b" style="color:#F5F7FB">RL training</p></div>
+<div class="big-box f-navy" style="width:220px; height:100px"><p class="lbl lbl-b" style="color:#F5F7FB">Agent serving</p></div>
+</div>
+<svg width="100" height="234" viewBox="0 0 100 234" aria-label="Arrows from training and serving into one node"><line x1="0" y1="52" x2="44" y2="52" stroke="#000000" stroke-width="3"/><line x1="0" y1="182" x2="44" y2="182" stroke="#000000" stroke-width="3"/><line x1="44" y1="52" x2="44" y2="182" stroke="#000000" stroke-width="3"/><line x1="44" y1="117" x2="86" y2="117" stroke="#000000" stroke-width="3"/><polygon points="84,109 100,117 84,125" fill="#000000"/></svg>
+<div class="node" style="gap:18px; padding:18px 24px; align-items:flex-start">
+<p class="node-name">One node</p>
+<div class="trow">
+<p class="tlabel" style="width:110px">CPU</p>
+<div class="cores" style="gap:10px; width:516px"><div class="core f-navy" style="width:50px; height:50px"></div><div class="core f-navy" style="width:50px; height:50px"></div><div class="core" style="width:50px; height:50px"></div><div class="core" style="width:50px; height:50px"></div><div class="core" style="width:50px; height:50px"></div><div class="core" style="width:50px; height:50px"></div><div class="core" style="width:50px; height:50px"></div><div class="core" style="width:50px; height:50px"></div></div>
+<p class="lbl lbl-b" style="width:110px; text-align:left">mostly idle</p>
+</div>
+<div class="trow">
+<p class="tlabel" style="width:110px">Memory</p>
+<div class="track" style="width:516px; height:56px"><div class="seg f-navy" style="width:64px"></div><div class="seg seg-line f-navy" style="width:64px"></div><div class="seg seg-line f-sky" style="width:64px"></div><div class="seg seg-line f-sky" style="width:64px"></div><div class="seg seg-line f-sky" style="width:64px"></div><div class="seg seg-line f-sky" style="width:64px"></div><div class="seg seg-line f-sky" style="width:64px"></div><div class="seg seg-line f-sky" style="width:64px"></div></div>
+<p class="lbl lbl-red" style="width:110px; text-align:left">full</p>
+</div>
+</div>
+</div>
+<div class="legend">
+<div class="lg"><div class="sw f-navy"></div><p class="lgt">VM in a step</p></div>
+<div class="lg"><div class="sw f-sky"></div><p class="lgt">VM waiting</p></div>
+</div>
+</div>
+</div>
+<aside>Sandboxes serve both agent training and agent serving. RL training starts thousands of rollouts at once, each with its own sandbox; serving platforms run a sandbox per user session. Either way a sandbox is placed once and lives through many steps and waits. Platforms overcommit CPU because sandboxes use little of it: DSec reports that about 90% of sampled sandboxes averaged at most 5% of their requested CPU, and stable operation with 800 microVMs on one node. Memory is different: a waiting VM keeps its page cache, tool heaps, and running processes, so its memory stays occupied while its CPU sits idle (conceptual figure). Paper Sections 1 and 2.2.</aside>
+</section>

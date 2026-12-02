@@ -1,0 +1,39 @@
+<section id="tiering">
+<h2 class="title">Limits of Traditional Tiering</h2>
+<ul class="points">
+<li>Decides by <b>memory pressure</b> and <b>access frequency</b></li>
+<li>Blind to step boundaries → <span style="color:#C00000"><b>holds DRAM through waits</b></span></li>
+<li>The guest cannot see the <b>host’s DRAM pressure</b> → idle VMs keep DRAM</li>
+</ul>
+<div class="fig">
+<div class="figcol" style="gap:18px">
+<div class="trow">
+<p class="tlabel" style="width:290px">Step / Wait</p>
+<div class="track" style="width:820px; height:48px">
+<div class="seg" style="flex:8"></div><div class="seg seg-line f-navy" style="flex:2"></div>
+<div class="seg seg-line" style="flex:14"></div><div class="seg seg-line f-navy" style="flex:2"></div>
+<div class="seg seg-line" style="flex:10"></div><div class="seg seg-line f-navy" style="flex:3"></div>
+<div class="seg seg-line" style="flex:16"></div><div class="seg seg-line f-navy" style="flex:2"></div>
+<div class="seg seg-line" style="flex:12"></div>
+</div>
+</div>
+<div class="trow">
+<p class="tlabel" style="width:290px">DRAM held by tiering</p>
+<div class="track" style="width:820px; height:48px">
+<div class="seg" style="flex:8"></div><div class="seg seg-line f-redsoft" style="flex:61"></div>
+</div>
+</div>
+<div class="trow">
+<p class="tlabel" style="width:290px">DRAM steps need</p>
+<div class="track" style="width:820px; height:48px">
+<div class="seg" style="flex:8"></div><div class="seg seg-line f-sky" style="flex:2"></div>
+<div class="seg seg-line" style="flex:14"></div><div class="seg seg-line f-sky" style="flex:2"></div>
+<div class="seg seg-line" style="flex:10"></div><div class="seg seg-line f-sky" style="flex:3"></div>
+<div class="seg seg-line" style="flex:16"></div><div class="seg seg-line f-sky" style="flex:2"></div>
+<div class="seg seg-line" style="flex:12"></div>
+</div>
+</div>
+</div>
+</div>
+<aside>Conceptual figure. Tiering kernels (TPP, Memtis, Linux NUMA-balancing tiering) promote pages that are accessed often and demote pages unused for a while, mostly when DRAM runs low. They cannot see when a step ends, so DRAM stays occupied through the waits. Paper Section 3.2.</aside>
+</section>

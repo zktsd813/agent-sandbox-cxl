@@ -1,0 +1,35 @@
+<section id="cxltax">
+<h2 class="title">The CXL Tax</h2>
+<ul class="points">
+<li>CXL is slower than DRAM → <span style="color:#C00000"><b>CXL tax</b></span></li>
+<li>The tax falls only on the memory a command <b>is using now</b></li>
+<li>→ Keep what a step uses in <b>DRAM</b></li>
+</ul>
+<div class="fig">
+<div class="figcol">
+<div class="hrow" style="gap:40px">
+<div class="node" style="width:220px"><p class="node-name">Node A</p><div class="hrow" style="gap:10px"><p class="box">CPU</p><p class="box">DRAM</p></div></div>
+<div class="node" style="width:220px"><p class="node-name">Node B</p><div class="hrow" style="gap:10px"><p class="box">CPU</p><p class="box">DRAM</p></div></div>
+</div>
+<div class="hrow" style="gap:276px">
+<svg width="24" height="56" viewBox="0 0 24 56" aria-label="Link between node A and the CXL pool"><line x1="12" y1="14" x2="12" y2="42" stroke="#000000" stroke-width="3"/><polygon points="3,16 12,0 21,16" fill="#000000"/><polygon points="3,40 12,56 21,40" fill="#000000"/></svg>
+<svg width="24" height="56" viewBox="0 0 24 56" aria-label="Link between node B and the CXL pool"><line x1="12" y1="14" x2="12" y2="42" stroke="#000000" stroke-width="3"/><polygon points="3,16 12,0 21,16" fill="#000000"/><polygon points="3,40 12,56 21,40" fill="#000000"/></svg>
+</div>
+<p class="box box-soft" style="width:480px; padding:18px 16px"><b>CXL memory pool</b></p>
+</div>
+<div class="chart">
+<p class="ctitle">Heavy-command time</p>
+<div class="plot">
+<div class="col"><div class="bv f-grey" style="width:96px; height:160px"></div></div>
+<div class="col"><div class="bv f-red" style="width:96px; height:250px"></div></div>
+<div class="col"><div class="bv f-navy" style="width:96px; height:164px"></div></div>
+</div>
+<div class="xl">
+<p class="xlab" style="width:96px">All<br>DRAM</p>
+<p class="xlab" style="width:96px">All<br>CXL</p>
+<p class="xlab" style="width:96px">New writes<br>in DRAM</p>
+</div>
+</div>
+</div>
+<aside>Expected shape, synthesized for illustration; not measured. CXL memory is reached with ordinary loads and stores over PCIe, and several nodes can share one device, but each access is slower than DRAM. A heavy command (build, test) slows down when all its memory is in CXL, and runs close to DRAM speed when the pages it is using now are in DRAM. Paper Sections 2.3 and 3.3.</aside>
+</section>

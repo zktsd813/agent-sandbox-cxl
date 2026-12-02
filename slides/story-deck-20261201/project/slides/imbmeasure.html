@@ -1,0 +1,34 @@
+<section id="imbmeasure">
+<h2 class="title">Imbalance on Purpose: First Runs</h2>
+<ul class="points">
+<li>We built traces that load one server more than the other</li>
+<li><b>More VMs on A</b>: A runs out of DRAM; 65 of 196 sessions wait</li>
+<li><b>More CPU on A</b>: over 32 cores 21% of the time → <b>1.47×</b> slower</li>
+</ul>
+<div class="fig">
+<div class="chart">
+<p class="ctitle">More VMs on A: free DRAM (GiB)</p>
+<div class="plot">
+<div class="col"><p class="val">21</p><div class="bv f-red" style="width:130px; height:84px"></div></div>
+<div class="col"><p class="val">65</p><div class="bv f-navy" style="width:130px; height:260px"></div></div>
+</div>
+<div class="xl">
+<p class="xlab" style="width:130px">A<br>110 VMs</p>
+<p class="xlab" style="width:130px">B<br>59 VMs</p>
+</div>
+</div>
+<div class="chart">
+<p class="ctitle">More CPU on A: busy cores (avg.)</p>
+<div class="plot">
+<div class="col"><p class="val">17.6</p><div class="bv f-red" style="width:130px; height:143px"></div></div>
+<div class="col"><p class="val">6.7</p><div class="bv f-navy" style="width:130px; height:54px"></div></div>
+</div>
+<div class="xl">
+<p class="xlab" style="width:130px">A<br>83 VMs</p>
+<p class="xlab" style="width:130px">B</p>
+</div>
+</div>
+</div>
+<p class="cap">measured: DRAM only; one server ran the A and B halves in turn; 32 cores each</p>
+<aside>[measured, Dec 1, bud04, one run each] Instead of guessing what production looks like, we built traces that load one server more than the other, and ran the A and B halves one after the other on one server with DRAM only (with no moves the two servers never interact, so this matches a two-server run). Minutes 5–25 counted. More VMs on A: A held 110 VMs and B 59; free DRAM was 21 vs. 65 GiB; 65 of A’s 196 sessions had to wait before starting (31 s on average); CPU stayed low on both (10.7 vs. 5.6 busy cores), so this trace tests memory only. More CPU on A (planned with equal VM counts): A was stopped by memory at 83 VMs and 91 of 93 sessions waited (256 s on average); A averaged 17.6 busy cores against 6.7 on B; its demand (busy cores plus VM CPUs waiting for a core) went over 32 cores 21% of the time, and in those seconds the same command ran 1.47× slower (226 commands). A third trace (same memory, more CPU on A) was too weak and will be rebuilt. Runs with the pool and with moves need both servers.</aside>
+</section>

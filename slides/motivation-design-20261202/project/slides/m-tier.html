@@ -1,0 +1,48 @@
+<section id="m-tier">
+<h2 class="title"><span class="secno">2.3</span> Fixed Tiering Under Short Waits</h2>
+<ul class="points">
+<li>CXL slows <b>heavy commands</b> (tests, builds); waits pay nothing</li>
+<li>Fixed tiering: each VM keeps <b>its own DRAM part</b>, even while waiting</li>
+<li><span style="color:#2F5597"><b>Running VMs spill to CXL while waiting VMs hold DRAM</b></span></li>
+</ul>
+<div class="fig">
+<div class="chart">
+<p class="ctitle">Extra time on CXL (median)</p>
+<div class="plot" style="gap:30px">
+<div class="col"><p class="val">+56%</p><div class="bv f-grey" style="width:70px; height:200px"></div></div>
+<div class="col"><p class="val">+38%</p><div class="bv f-grey" style="width:70px; height:137px"></div></div>
+<div class="col"><p class="val">+9%</p><div class="bv f-grey" style="width:70px; height:31px"></div></div>
+<div class="col"><p class="val">+5%</p><div class="bv f-grey" style="width:70px; height:18px"></div></div>
+<div class="col"><p class="val">+5%</p><div class="bv f-grey" style="width:70px; height:17px"></div></div>
+<div class="col"><p class="val">+4%</p><div class="bv f-grey" style="width:70px; height:13px"></div></div>
+<div class="col"><p class="val" style="width:70px">0</p></div>
+</div>
+<div class="xl" style="gap:8px; padding:0 20px 0 16px">
+<p class="xlab" style="width:92px">Tests</p>
+<p class="xlab" style="width:92px">Builds</p>
+<p class="xlab" style="width:92px">Scripts</p>
+<p class="xlab" style="width:92px">Git</p>
+<p class="xlab" style="width:92px">Edits</p>
+<p class="xlab" style="width:92px">Explore</p>
+<p class="xlab" style="width:92px">Waits</p>
+</div>
+</div>
+<div class="chart">
+<p class="ctitle">Slowdown vs. DRAM only</p>
+<div class="plot" style="gap:40px">
+<div class="col"><p class="val">1.0×</p><div class="bv f-grey" style="width:90px; height:130px"></div></div>
+<div class="col"><p class="val">1.52×</p><div class="bv f-grey" style="width:90px; height:198px"></div></div>
+<div class="col"><p class="val">1.25×</p><div class="bv f-grey" style="width:90px; height:163px"></div></div>
+</div>
+<div class="xl" style="gap:10px; padding:0 19px 0 12px">
+<p class="xlab" style="width:120px">DRAM<br>only</p>
+<p class="xlab" style="width:120px">Fixed<br>per VM</p>
+<p class="xlab" style="width:120px">Sized to<br>each VM*</p>
+</div>
+<p class="lbl">* sizes known in advance</p>
+</div>
+</div>
+<p class="setup"><b>Setup</b>: bud05. Left: Docker, 3 SWE traces, 3 runs per memory (Nov 12). Right: 56 VMs, 31.5 GiB DRAM for all, 600 s, 1 run (Dec 1)</p>
+<p class="band">Needs: DRAM follows the running VMs → 3.1, 3.2</p>
+<aside>Left [measured, Nov 12, docs/results/agent-workload-20261112]: median extra time of each command kind when a sandbox’s memory is on CXL instead of DRAM. bud05, CPUs 2–31 of NUMA node 0; memory bound to node 0 (DRAM) or node 2 (the CXL device, 661 ns, 10.3 GB/s read); three SWE traces replayed in Docker containers with their recorded waits, three runs per memory. Tests +56% (8 commands), builds +38% (8), scripts +8.7% (3), git +4.9% (28), edits +4.8% (5), exploring files (grep, cat, ls, find) +3.6% (61); waits cost nothing because nothing runs. Light commands include about 50 ms of docker exec, which dilutes their tax. About 94% of the added cycles were memory stalls. Right [measured, Dec 1, bud05, 56 real-image Firecracker VMs, one 600 s run each, budget-sharing-20261201 section 10]: traditional tiering gives each VM a fixed DRAM part and a CXL part; Linux inside the VM (with HMAT, so it knows CXL is slower) moves hot pages to DRAM and cold pages to CXL. All VMs together get the same 31.5 GiB of DRAM as in the snapshot runs. Fixed per VM: every VM’s DRAM part is 736 MiB → 1.522. Sized to each VM: DRAM part = 256 MiB + 0.46 × the VM’s working size measured beforehand with DRAM only → 1.251; a real system would not know these sizes. Why fixed tiering loses: a VM keeps its DRAM part through every wait, and a VM cannot see that the server is short of DRAM, so running VMs spill to CXL while waiting VMs sit on DRAM. The need for the design: DRAM should follow the VMs that are running, not stay fixed per VM; VMs share one DRAM budget (section 3.1) and waiting VMs give theirs back step by step (section 3.2).</aside>
+</section>

@@ -55,3 +55,5 @@ __pycache__/
 /implementation/virtual_machine/results/pool-discard-20261030/preparatory/memory-smoke-report.json
 /implementation/virtual_machine/results/stock-comparison-20261030/evidence/manifest.json
 /implementation/virtual_machine/results/trace-nfs-20261027/report.json
+/experiments/workload-char/.local
+/experiments/capsim/.local

@@ -1,0 +1,41 @@
+<section id="m-imb">
+<h2 class="title"><span class="secno">2.4</span> Imbalance Between Servers</h2>
+<ul class="points">
+<li>Memory: the busy server stalls sessions while the other has room</li>
+<li>CPU: once CXL lets more VMs in, cores run out first</li>
+<li><span style="color:#2F5597"><b>Both shift over time and rarely hit both servers at once</b></span></li>
+</ul>
+<div class="fig">
+<div class="chart">
+<p class="ctitle">Sessions waiting &gt; 5 s to start (%)</p>
+<div class="plot" style="gap:56px">
+<div class="grp"><div class="col"><p class="val">63</p><div class="bv f-navy" style="width:80px; height:134px"></div></div><div class="col"><p class="val">1</p><div class="bv f-sky" style="width:80px; height:2px"></div></div></div>
+<div class="grp"><div class="col"><p class="val">5</p><div class="bv f-navy" style="width:80px; height:11px"></div></div><div class="col"><p class="val">80</p><div class="bv f-sky" style="width:80px; height:170px"></div></div></div>
+</div>
+<div class="xl" style="gap:56px">
+<div class="hrow" style="gap:8px"><p class="xlab" style="width:80px">A</p><p class="xlab" style="width:80px">B</p></div>
+<div class="hrow" style="gap:8px"><p class="xlab" style="width:80px">A</p><p class="xlab" style="width:80px">B</p></div>
+</div>
+<div class="xl" style="gap:56px">
+<p class="xlab" style="width:168px; border-top:3px solid #000000; padding-top:4px">First 105 min<br>A busy</p>
+<p class="xlab" style="width:168px; border-top:3px solid #000000; padding-top:4px">After 135 min<br>B busy</p>
+</div>
+</div>
+<div class="chart">
+<p class="ctitle">Time CPU need &gt; 32 cores (%)</p>
+<div class="plot" style="gap:40px">
+<div class="col"><p class="val">14.0</p><div class="bv f-navy" style="width:100px; height:112px"></div></div>
+<div class="col"><p class="val">22.7</p><div class="bv f-sky" style="width:100px; height:182px"></div></div>
+<div class="col"><p class="val">3.2</p><div class="bv f-paper" style="width:100px; height:26px"></div></div>
+</div>
+<div class="xl" style="gap:20px; padding:0 19px 0 17px">
+<p class="xlab" style="width:120px">A</p>
+<p class="xlab" style="width:120px">B</p>
+<p class="xlab" style="width:120px">Both</p>
+</div>
+</div>
+</div>
+<p class="setup"><b>Setup</b>: left bud04, DRAM only, 4-hour trace (Dec 1); right bud05 + bud04, 149 VMs, DRAM only, 900 s (Nov 30); 1 run each</p>
+<p class="band">Needs: growth into one pool; next command elsewhere → 3.3, 3.4</p>
+<aside>Memory [measured, Dec 1, 15:26–23:35 UTC, DRAM only]: a 4-hour trace for two servers (A and B, 32 cores and 128 GB DRAM each) built from real-image sessions: coding sessions with a person, autonomous coding, RL rollouts and Terminal-Bench, with short and long waits mixed. For the first 105 minutes A gets more memory demand than B; after that the two swap. With DRAM only the servers do not affect each other, so A’s half and B’s half ran one after the other on bud04; the windows skip the first 5 minutes and the 30 minutes after the switch. Left chart: share of arriving sessions that waited more than 5 s to start because memory was full: A 63% (mean wait 390 s) vs. B 1% while A is busy; A 5% vs. B 80% (mean wait 470 s) after the switch. Meanwhile the busy server had about 17 GiB of DRAM free (its admission reserve is 16 GiB) and the other 39–53 GiB. CPU [measured]: on bud05 with the VMs sharing 31.5 GiB of DRAM and idle memory moved to CXL, raising the VM count from 56 to 84 left CXL at 34 of 58 GiB used, while the time with more than one core’s worth of vCPUs waiting rose from 20% to 56% (Dec 1–2, one run each, 600 s). Right chart: 149 real-image Firecracker VMs with DRAM only on two servers (A = bud05, B = bud04), 900 s, one run (Nov 30), vCPU 8 for coding and RL VMs [assumption]; CPU need = busy cores + vCPUs waiting to run; it exceeded a server’s 32 cores in 14.0% (A) and 22.7% (B) of the seconds, but on both servers at once only 29 s (3.2%). The A and B of the two charts are different runs. The need for the design: growth on any server should go to one shared pool (3.3), and a VM’s next command should be able to run on a server with free cores without copying its memory (3.4).</aside>
+</section>

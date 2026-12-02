@@ -1,0 +1,38 @@
+<section id="e-budget">
+<h2 class="title"><span class="secno">2.3</span> Tiering Inside MicroVMs</h2>
+<p class="msg">(c) DRAM should follow running VMs, not stay per VM</p>
+<div class="top2">
+<p class="t2k">Measure</p><p class="t2v">Running VMs’ memory on CXL, DRAM held by waiting VMs</p>
+<p class="t2k">Expect</p><p class="t2v">Fixed parts strand DRAM, running VMs spill to CXL</p>
+</div>
+<div class="fig" style="align-items:flex-start; gap:44px">
+<div class="figcol" style="gap:12px">
+<div class="hrow" style="gap:40px; align-items:flex-start">
+<div class="chart">
+<p class="ctitle">Running VMs’<br>memory on CXL <span style="color:#C00000">(expected)</span></p>
+<div class="plot" style="gap:30px">
+<div class="col"><div class="bv f-grey" style="width:90px; height:220px"></div></div>
+<div class="col"><div class="bv f-navy" style="width:90px; height:90px"></div></div>
+</div>
+<div class="xl" style="gap:4px; padding:0 11px 0 14px">
+<p class="xlab" style="width:116px">Fixed<br>per VM</p>
+<p class="xlab" style="width:116px">Shared<br>budget</p>
+</div>
+</div>
+<div class="chart">
+<p class="ctitle">DRAM held by<br>waiting VMs</p>
+<div class="plot" style="gap:30px">
+<div class="col"><div class="bv f-grey" style="width:90px; height:230px"></div></div>
+<div class="col"><div class="bv f-navy" style="width:90px; height:70px"></div></div>
+</div>
+<div class="xl" style="gap:4px; padding:0 11px 0 14px">
+<p class="xlab" style="width:116px">Fixed<br>per VM</p>
+<p class="xlab" style="width:116px">Shared<br>budget</p>
+</div>
+</div>
+</div>
+</div>
+</div>
+<p class="vsamb"><b style="color:#C00000">vs. Ambar</b>: <b style="color:#2F5597">new</b>, Ambar never reclaims running sandboxes, only whole idle ones</p>
+<aside>Plan for 2.3 (c). Many VMs from the mix on one server, all with a DRAM part and a CXL part, and the same total DRAM limit in both conditions. Fixed: each VM’s DRAM part is set at boot and Linux tiering inside the VM moves pages between its own DRAM and CXL. Shared: the VMs draw DRAM from one server budget through the balloon, and waiting VMs give theirs back. Measure, over the run, the share of running VMs’ memory that sits on CXL, the DRAM held by VMs that are waiting, and the slowdown of commands. Expected shape: with fixed parts, DRAM stays with waiting VMs while running VMs spill to CXL, because a VM cannot see that the server is short of DRAM; with the shared budget, DRAM follows the running VMs. The heights are a guess for planning, not data.</aside>
+</section>

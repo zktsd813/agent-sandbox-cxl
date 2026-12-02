@@ -1,5 +1,7 @@
 # 실제 SWE trace에서 CXL pooling과 왕복 이전 실험
 
+> **2026-11-10: page cache 공유 부분은 다른 프로젝트로 옮김.** 여러 서버가 page cache를 공유하는 방향(CXL에 한 벌, Bloom filter로 위치 탐색)은 별도 프로젝트 `~/cxl-page-cache`에서 진행한다. 이 문서의 왕복 이전(handoff) 부분만 이 repo의 기록으로 계속 쓴다.
+
 264개 SWE trace 중 이미 rootfs를 준비한 Gin, PHP-CS-Fixer, MicroPython을 사용한다. 기존의 synthetic 파일 읽기 대신, 기록된 개발 명령을 그대로 microVM에서 실행하면서 현재 guest metadata 기반 page pooling과 두 handoff 경로를 확인하는 실험이다.
 
 [완료한 실행 결과](../implementation/virtual_machine/results/swe-pool-traces-20261030/README.md)는 9개 조건·315개 명령·36회 전환의 원시 증거와 독립 재검증을 포함한다.

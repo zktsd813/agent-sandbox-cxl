@@ -1,5 +1,7 @@
 # CXL microVM 구현 지도와 기준 소스 대비 변경량
 
+> **2026-11-10: page cache 공유 부분은 다른 프로젝트로 옮김.** 여러 서버가 page cache를 공유하는 방향(CXL에 한 벌, Bloom filter로 위치 탐색)은 별도 프로젝트 `~/cxl-page-cache`에서 진행한다. 이 문서의 handoff 구현 부분만 이 repo의 기록으로 계속 쓴다.
+
 2026-11-04 정리. 구현 기준은 이 저장소의 `1c359875c`이며, 아래 누적 patch는 해당 커밋의 내용이다. 이 문서와 함께 게시하는 후속 문서 변경은 실행 코드를 바꾸지 않는다. 최초 구상부터의 배경은 [전체 개요](cxl-microvm-overview.md), 실행 명령은 [구현 README](../implementation/virtual_machine/README.md), 최신 제어 비용은 [resident direct](cxl-resident-direct.md)를 따른다.
 
 ## 현재 구현을 읽는 순서

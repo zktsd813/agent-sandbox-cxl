@@ -1,0 +1,22 @@
+<section id="plan1">
+<h2 class="title">Plan: Three Tiers vs. Snapshots</h2>
+<ul class="points">
+<li><b>Run</b>: same VMs, same DRAM; short-wait and long-wait traces</li>
+<li><b>Compare</b>: two snapshot policies, CXL only, three tiers</li>
+<li><span style="color:#2F5597"><b>Expect: as little DRAM as snapshots, near CXL speed</b></span></li>
+</ul>
+<div class="fig">
+<div style="position:relative; width:1000px; height:470px">
+<svg style="position:absolute; left:0px; top:0px" width="1000" height="470" viewBox="0 0 1000 470" aria-label="Sketch: slowdown against DRAM per VM. DRAM only uses the most DRAM with no slowdown; snapshot at every wait uses little DRAM but slows down most; DRAM then snapshot and CXL only sit in between; three tiers use little DRAM with low slowdown."><line x1="140" y1="400" x2="140" y2="24" stroke="#000000" stroke-width="3"/><polygon points="131,28 140,8 149,28" fill="#000000"/><line x1="140" y1="400" x2="956" y2="400" stroke="#000000" stroke-width="3"/><polygon points="952,391 972,400 952,409" fill="#000000"/><circle cx="860" cy="370" r="14" fill="#FDFDFC" stroke="#000000" stroke-width="3"/><circle cx="250" cy="90" r="14" fill="#C00000" stroke="#000000" stroke-width="2"/><circle cx="480" cy="190" r="14" fill="#F4CCCC" stroke="#000000" stroke-width="2"/><circle cx="640" cy="320" r="14" fill="#9DC3E6" stroke="#000000" stroke-width="2"/><circle cx="280" cy="330" r="18" fill="#2F5597" stroke="#000000" stroke-width="2"/><line x1="268" y1="112" x2="278" y2="300" stroke="#2F5597" stroke-width="3" stroke-dasharray="10 8"/><polygon points="270,298 279,318 288,297" fill="#2F5597"/></svg>
+<p class="lbl" style="position:absolute; left:0px; top:0px; width:130px; text-align:right">Slowdown</p>
+<p class="lbl" style="position:absolute; left:600px; top:420px; width:360px; text-align:right">DRAM per VM</p>
+<p class="lbl" style="position:absolute; left:720px; top:316px; width:240px; text-align:right">DRAM only</p>
+<p class="lbl lbl-red" style="position:absolute; left:276px; top:70px; width:330px; text-align:left">Snapshot every wait</p>
+<p class="lbl" style="position:absolute; left:506px; top:170px; width:330px; text-align:left">DRAM, then snapshot</p>
+<p class="lbl" style="position:absolute; left:666px; top:300px; width:220px; text-align:left">CXL only</p>
+<p class="lbl lbl-navy" style="position:absolute; left:310px; top:346px; width:220px; text-align:left">Three tiers</p>
+<p class="cap" style="position:absolute; left:700px; top:0px; width:300px; text-align:right">sketch, no data</p>
+</div>
+</div>
+<aside>Sketch of the expected result for short-wait traces; no data yet. Same VMs, same DRAM limit, model response times as recorded. Conditions: DRAM only (reference); snapshot at every wait (as Substrate does; this run is going on now); keep in DRAM for some seconds, then snapshot (the keep-alive timeout of E2B or serverless platforms; the strongest snapshot rival, because a long timeout avoids restores but holds DRAM); CXL only (the two tiers we measured, no disk); and all three tiers, which needs the CXL → disk tier to be built. Two traces: short waits (autonomous coding, RL groups, Terminal-Bench; typical wait 1.7 s) and long waits (user sessions shaped by the GitHub Copilot production record). Axes: x = DRAM held per VM, averaged over time; y = slowdown against DRAM only, start delays included. Expected: with short waits, three tiers hold about as little DRAM as snapshots and stay near CXL-only speed; with long waits the snapshot policies and three tiers end up close, since most waits reach the disk tier anyway. A second view turns this into how many VMs fit within a slowdown limit. We agree on VM count and minutes before any run.</aside>
+</section>

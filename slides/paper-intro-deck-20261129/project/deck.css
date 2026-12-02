@@ -1,0 +1,413 @@
+:root {
+  --ink: #111111;
+  --body: #1F1F1F;
+  --muted: #7F7F7F;
+  --rule: #A6A6A6;
+  --paper: #FDFDFC;
+  --navy: #2F5597;
+  --navy-text: #F5F7FB;
+  --navy-soft: #DAE3F3;
+  --sky: #9DC3E6;
+  --red: #C00000;
+  --red-soft: #F4CCCC;
+  --grey: #BFBFBF;
+}
+
+body {
+  font-family: 'Noto Sans KR', 'Malgun Gothic', Arial, sans-serif;
+  color: var(--body);
+}
+
+section {
+  background: var(--paper);
+  padding: 64px 88px 96px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+  counter-increment: page;
+}
+
+section::after {
+  content: counter(page);
+  position: absolute;
+  right: 88px;
+  bottom: 40px;
+  font-size: 24px;
+  color: var(--muted);
+}
+
+/* title and bullets */
+.title {
+  font-size: 52px;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.25;
+  margin: 0;
+  padding-bottom: 16px;
+  border-bottom: 5px solid var(--rule);
+}
+
+.points {
+  font-size: 32px;
+  line-height: 1.45;
+  color: var(--body);
+  margin: 0;
+  padding-left: 40px;
+  list-style-type: square;
+}
+
+.points li {
+  margin-top: 8px;
+}
+
+/* figure area */
+.fig {
+  flex: 1;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 64px;
+}
+
+.figcol {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+}
+
+.figcol-left {
+  align-items: flex-start;
+}
+
+.ctitle {
+  font-size: 26px;
+  font-weight: 700;
+  color: var(--ink);
+  margin: 0;
+  text-align: center;
+}
+
+.cap {
+  font-size: 24px;
+  color: var(--muted);
+  margin: 0;
+  text-align: center;
+  line-height: 1.35;
+}
+
+/* boxes */
+.box {
+  border: 2px solid #000000;
+  background: var(--paper);
+  padding: 10px 16px;
+  font-size: 24px;
+  line-height: 1.3;
+  color: #000000;
+  text-align: center;
+  margin: 0;
+}
+
+.box-navy {
+  background: var(--navy);
+  color: var(--navy-text);
+  font-weight: 700;
+}
+
+.box-soft {
+  background: var(--navy-soft);
+}
+
+.box-redsoft {
+  background: var(--red-soft);
+}
+
+.box-dash {
+  border-style: dashed;
+}
+
+.box-red {
+  border-color: var(--red);
+  color: var(--red);
+  font-weight: 700;
+}
+
+.lbl {
+  font-size: 24px;
+  line-height: 1.3;
+  color: #000000;
+  margin: 0;
+  text-align: center;
+}
+
+.lbl-b {
+  font-weight: 700;
+}
+
+.lbl-red {
+  color: var(--red);
+  font-weight: 700;
+}
+
+.big-box {
+  width: 260px;
+  height: 120px;
+  border: 2px solid #000000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.node {
+  border: 2px solid #000000;
+  background: var(--paper);
+  padding: 14px 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.node-name {
+  font-size: 24px;
+  font-weight: 700;
+  color: #000000;
+  margin: 0;
+}
+
+.hrow {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.cores {
+  display: flex;
+  gap: 8px;
+}
+
+.core {
+  width: 30px;
+  height: 30px;
+  border: 2px solid #000000;
+}
+
+.pool {
+  border: 2px solid #000000;
+  background: var(--navy-soft);
+  padding: 14px 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+/* fills */
+.f-navy { background: var(--navy); }
+.f-sky { background: var(--sky); }
+.f-grey { background: var(--grey); }
+.f-red { background: var(--red); }
+.f-redsoft { background: var(--red-soft); }
+.f-paper { background: var(--paper); }
+
+/* vertical bar charts */
+.chart {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.plot {
+  display: flex;
+  align-items: flex-end;
+  gap: 48px;
+  padding: 0 24px;
+  border-left: 3px solid #000000;
+  border-bottom: 3px solid #000000;
+}
+
+.grp {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.bv {
+  border: 2px solid #000000;
+  box-sizing: border-box;
+}
+
+.val {
+  font-size: 24px;
+  font-weight: 700;
+  color: #000000;
+  margin: 0;
+}
+
+.xl {
+  display: flex;
+  gap: 48px;
+  padding: 0 24px 0 27px;
+}
+
+.xlab {
+  font-size: 24px;
+  line-height: 1.25;
+  color: #000000;
+  text-align: center;
+  margin: 0;
+}
+
+.legend {
+  display: flex;
+  gap: 28px;
+  justify-content: center;
+  align-items: center;
+}
+
+.lg {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
+
+.sw {
+  width: 26px;
+  height: 26px;
+  border: 2px solid #000000;
+  box-sizing: border-box;
+}
+
+.lgt {
+  font-size: 24px;
+  color: #000000;
+  margin: 0;
+}
+
+/* horizontal tracks (stacked bars, timelines, gauges) */
+.trow {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+
+.tlabel {
+  font-size: 24px;
+  color: #000000;
+  text-align: right;
+  margin: 0;
+  line-height: 1.25;
+}
+
+.track {
+  display: flex;
+  border: 2px solid #000000;
+  box-sizing: border-box;
+  background: var(--paper);
+}
+
+.seg {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.seg-line {
+  border-left: 2px solid #000000;
+}
+
+.segt {
+  font-size: 24px;
+  color: #000000;
+  margin: 0;
+}
+
+.segt-w {
+  color: var(--navy-text);
+}
+
+/* band for a key message */
+.band {
+  background: var(--navy);
+  color: var(--navy-text);
+  font-size: 30px;
+  font-weight: 700;
+  text-align: center;
+  line-height: 1.4;
+  padding: 18px 40px;
+  margin: auto -88px 0;
+}
+
+/* cover */
+.cover {
+  justify-content: center;
+  align-items: center;
+  gap: 36px;
+}
+
+.cover-title {
+  font-size: 60px;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.35;
+  text-align: center;
+  margin: 0;
+}
+
+.cover-sub {
+  font-size: 34px;
+  color: var(--body);
+  text-align: center;
+  margin: 0;
+}
+
+.cover-name {
+  font-size: 30px;
+  font-weight: 700;
+  color: var(--ink);
+  text-decoration: underline;
+  margin: 24px 0 0;
+}
+
+/* experiment-plan tables */
+.xtab {
+  border-collapse: collapse;
+  width: 1264px;
+  font-size: 22px;
+  line-height: 1.3;
+  color: #000000;
+}
+
+.xtab th {
+  background: var(--navy-soft);
+  font-weight: 700;
+  text-align: left;
+  border: 2px solid #000000;
+  padding: 8px 12px;
+}
+
+.xtab td {
+  border: 2px solid #000000;
+  padding: 8px 12px;
+  vertical-align: top;
+}
+
+.xtab .xname {
+  font-weight: 700;
+  width: 190px;
+}
+
+.xtab .xmsg {
+  font-weight: 700;
+  color: var(--navy);
+}

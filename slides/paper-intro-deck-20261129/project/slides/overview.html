@@ -1,0 +1,52 @@
+<section id="overview">
+<h2 class="title">Overview</h2>
+<p class="band" style="margin:0 -88px">Goal: fit more sandbox VMs per server at the same slowdown</p>
+<ul class="points">
+<li><span style="color:#C00000"><b>①</b></span> Memory runs out first</li>
+<li><span style="color:#C00000"><b>②</b></span> Expand with a shared <b>CXL pool</b>; <b>step-driven tiering</b> keeps the CXL tax small</li>
+<li><span style="color:#C00000"><b>③</b></span> The pool absorbs <b>memory imbalance</b></li>
+<li><span style="color:#C00000"><b>④</b></span> <b>Cross-node context switch</b> fixes <b>CPU imbalance</b></li>
+</ul>
+<div class="fig">
+<div class="figcol" style="gap:8px">
+<div class="hrow" style="gap:20px">
+<div class="node" style="width:420px">
+<p class="node-name">Node A</p>
+<div class="cores"><div class="core f-navy"></div><div class="core f-navy"></div><div class="core f-navy"></div><div class="core f-navy"></div></div>
+<div class="trow"><p class="tlabel" style="width:70px">DRAM</p><div class="track" style="width:224px; height:32px"><div class="seg f-sky" style="width:70px"></div><div class="seg seg-line f-grey" style="width:150px"></div></div><p class="lbl lbl-red" style="width:80px; text-align:left">① full</p></div>
+</div>
+<div class="figcol" style="gap:6px; width:200px">
+<p class="lbl lbl-red">④ Context switch</p>
+<svg width="190" height="24" viewBox="0 0 190 24" aria-label="Arrow from node A to node B"><line x1="0" y1="12" x2="174" y2="12" stroke="#C00000" stroke-width="4"/><polygon points="172,2 190,12 172,22" fill="#C00000"/></svg>
+<p class="lbl">state only</p>
+</div>
+<div class="node" style="width:420px">
+<p class="node-name">Node B</p>
+<div class="cores"><div class="core f-navy"></div><div class="core"></div><div class="core"></div><div class="core"></div></div>
+<div class="trow"><p class="tlabel" style="width:70px">DRAM</p><div class="track" style="width:224px; height:32px"><div class="seg f-grey" style="width:110px"></div></div><p class="lbl" style="width:80px; text-align:left"></p></div>
+</div>
+</div>
+<div style="position:relative; width:1160px; height:72px">
+<svg style="position:absolute; left:218px; top:4px" width="24" height="64" viewBox="0 0 24 64" aria-label="Two-way arrow between node A and the pool"><line x1="12" y1="14" x2="12" y2="50" stroke="#2F5597" stroke-width="4"/><polygon points="2,16 12,0 22,16" fill="#2F5597"/><polygon points="2,48 12,64 22,48" fill="#2F5597"/></svg>
+<p class="lbl lbl-b" style="position:absolute; left:252px; top:20px; width:300px; text-align:left; color:#2F5597">step-driven tiering</p>
+<svg style="position:absolute; left:918px; top:4px" width="24" height="64" viewBox="0 0 24 64" aria-label="Arrow from node B down to the pool"><line x1="12" y1="0" x2="12" y2="50" stroke="#C00000" stroke-width="4"/><polygon points="2,48 12,64 22,48" fill="#C00000"/></svg>
+<p class="lbl lbl-red" style="position:absolute; left:952px; top:20px; width:200px; text-align:left">③ growth</p>
+</div>
+<div class="pool" style="width:1160px; box-sizing:border-box">
+<p class="node-name"><span style="color:#C00000">②</span> CXL pool</p>
+<div class="hrow" style="gap:14px">
+<p class="box f-sky" style="width:220px">VM’s CXL node</p>
+<p class="box" style="width:220px">EPT</p>
+<p class="box" style="width:220px">Write records</p>
+<p class="box f-grey" style="width:220px">Other VMs</p>
+</div>
+</div>
+<div class="legend">
+<div class="lg"><div class="sw f-navy"></div><p class="lgt">Busy core</p></div>
+<div class="lg"><div class="sw f-sky"></div><p class="lgt">This VM’s memory</p></div>
+<div class="lg"><div class="sw f-grey"></div><p class="lgt">Other VMs’ memory</p></div>
+</div>
+</div>
+</div>
+<aside>The headline claim: on the same servers and within the same slowdown bound for heavy commands, Sys hosts more sandbox VMs than DRAM alone or a pool with a fixed DRAM share per VM (evaluation, Sandboxes at Equal Slowdown). The story on the system picture. ① Node A’s DRAM is full while sandbox VMs hold memory through their waits. ② A CXL pool that every node maps at the same address adds memory; each VM keeps a small DRAM node locally and its CXL node in the pool, and step-driven tiering moves DRAM from idle VMs to working ones at step boundaries so the CXL tax stays small. ③ Memory that VMs gain after placement, on any node, comes from the shared pool, so uneven growth no longer strands one node. ④ With memory shared, CPU becomes the uneven resource: node A’s cores are busy while node B has free cores, so the cross-node context switch passes only the VM’s execution state and node B runs the next step; memory, EPT, and write records stay in the pool. Paper Sections 1 and 4.</aside>
+</section>

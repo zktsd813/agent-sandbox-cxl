@@ -1,0 +1,29 @@
+<section id="d-t-grant">
+<h2 class="title"><span class="secno">3.2</span> Tiering</h2>
+<p class="msg">(d) The host grants DRAM in chunks, new pages land there</p>
+<p class="sub">The guest’s DRAM node is large, but its balloon holds most of it</p>
+<div class="fig">
+<div style="position:relative; width:1100px; height:340px">
+<svg width="1100" height="340" viewBox="0 0 1100 340" aria-label="Inside one microVM: the DRAM node has a part in use, a chunk just granted by the host, and a large part held by the balloon. New pages land in the granted chunk. The CXL node holds idle pages">
+<rect x="10" y="90" width="1080" height="240" fill="#FDFDFC" stroke="#000000" stroke-width="3"/>
+<rect x="200" y="130" width="220" height="70" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="420" y="130" width="100" height="70" fill="#FDFDFC" stroke="#2F5597" stroke-width="4" stroke-dasharray="8 5"/>
+<rect x="520" y="130" width="550" height="70" fill="#BFBFBF" stroke="#000000" stroke-width="2"/>
+<rect x="200" y="250" width="440" height="60" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="640" y="250" width="430" height="60" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<line x1="470" y1="6" x2="470" y2="110" stroke="#2F5597" stroke-width="5"/>
+<polygon points="458,108 470,128 482,108" fill="#2F5597"/>
+</svg>
+<p class="lab" style="left:490px; top:24px; width:320px; color:#2F5597"><b>+ chunk from the host</b></p>
+<p class="lab" style="left:24px; top:96px; width:170px"><b>microVM</b></p>
+<p class="lab" style="left:24px; top:150px; width:170px">DRAM node</p>
+<p class="lab" style="left:24px; top:265px; width:170px">CXL node</p>
+<p class="lab" style="left:200px; top:150px; width:220px; text-align:center; color:#FFFFFF">in use</p>
+<p class="lab" style="left:520px; top:150px; width:550px; text-align:center">held by the balloon</p>
+<p class="lab" style="left:340px; top:207px; width:260px; text-align:center; color:#2F5597"><b>new pages land here</b></p>
+<p class="lab" style="left:200px; top:265px; width:440px; text-align:center">idle pages</p>
+</div>
+</div>
+<p class="vsamb"><b style="color:#C00000">vs. Ambar</b>: <b style="color:#2F5597">new</b>, Ambar treats a VM’s memory as one block</p>
+<aside>3.2 (d). How (c) works inside one VM. Each microVM boots with a DRAM node (node 0) as large as it could ever use, but a balloon driver in the guest holds most of it, so no host DRAM sits behind those pages. The guest reports its free memory per node to the host over vsock. When the DRAM node runs low, the host shrinks the balloon by one chunk (64 MiB by default) if the server has DRAM to spare. Linux places new pages on the vCPUs’ own node first, so new allocations land in DRAM; if the host has nothing to give, they fall to the CXL node. When the VM waits and its pages move to CXL (3.2 e), the balloon grows back over the freed DRAM and the host gets that DRAM back. Built: the host daemon’s shared budget, guest reports and chunk grants. Balloons per node also appear in Demeter (SOSP ’25); the budget shared across VMs is ours.</aside>
+</section>

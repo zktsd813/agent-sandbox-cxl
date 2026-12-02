@@ -1,0 +1,43 @@
+<section id="d-p-ept">
+<h2 class="title"><span class="secno">3.3</span> Pooling</h2>
+<p class="msg">(d) The EPT stays in the pool and is reused, not rebuilt</p>
+<p class="sub">EPT turns guest addresses into server addresses, valid on every server</p>
+<div class="fig">
+<div class="figcol" style="gap:12px">
+<div style="position:relative; width:1100px; height:360px">
+<svg width="1100" height="360" viewBox="0 0 1100 360" aria-label="After a move: rebuilding the EPT gives a short stop and then many EPT faults; filling it before resume gives a long stop; reusing it gives a short stop and no faults">
+<rect x="270" y="30" width="60" height="60" fill="#BFBFBF" stroke="#000000" stroke-width="2"/>
+<rect x="330" y="30" width="730" height="60" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<line x1="346" y1="30" x2="346" y2="90" stroke="#C00000" stroke-width="5"/>
+<line x1="362" y1="30" x2="362" y2="90" stroke="#C00000" stroke-width="5"/>
+<line x1="380" y1="30" x2="380" y2="90" stroke="#C00000" stroke-width="5"/>
+<line x1="400" y1="30" x2="400" y2="90" stroke="#C00000" stroke-width="5"/>
+<line x1="424" y1="30" x2="424" y2="90" stroke="#C00000" stroke-width="5"/>
+<line x1="450" y1="30" x2="450" y2="90" stroke="#C00000" stroke-width="5"/>
+<line x1="482" y1="30" x2="482" y2="90" stroke="#C00000" stroke-width="5"/>
+<line x1="520" y1="30" x2="520" y2="90" stroke="#C00000" stroke-width="5"/>
+<line x1="566" y1="30" x2="566" y2="90" stroke="#C00000" stroke-width="5"/>
+<line x1="625" y1="30" x2="625" y2="90" stroke="#C00000" stroke-width="5"/>
+<line x1="700" y1="30" x2="700" y2="90" stroke="#C00000" stroke-width="5"/>
+<rect x="270" y="140" width="250" height="60" fill="#BFBFBF" stroke="#000000" stroke-width="2"/>
+<rect x="520" y="140" width="540" height="60" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="270" y="250" width="60" height="60" fill="#BFBFBF" stroke="#000000" stroke-width="2"/>
+<rect x="330" y="250" width="730" height="60" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<line x1="270" y1="330" x2="1060" y2="330" stroke="#000000" stroke-width="3"/>
+<polygon points="1060,320 1080,330 1060,340" fill="#000000"/>
+</svg>
+<p class="lab" style="left:0px; top:31px; width:250px">Rebuild after<br>the move</p>
+<p class="lab" style="left:0px; top:141px; width:250px">Fill before<br>resuming</p>
+<p class="lab" style="left:0px; top:265px; width:250px; color:#2F5597"><b>Reuse (ours)</b></p>
+<p class="lab" style="left:270px; top:155px; width:250px; text-align:center">long stop</p>
+<p class="lab" style="left:990px; top:336px; width:80px; text-align:right">time</p>
+</div>
+<div class="legend">
+<div class="lg"><div class="sw f-grey"></div><p class="lgt">VM stopped</p></div>
+<div class="lg"><div class="sw f-navy"></div><p class="lgt">VM runs</p></div>
+<div class="lg"><div class="sw f-red"></div><p class="lgt">EPT fault</p></div>
+</div>
+</div>
+</div>
+<aside>3.3 (d). EPT (Extended Page Tables) is the table the CPU uses to turn guest memory addresses into server memory addresses. Each VM’s EPT pages sit in the CXL pool at fixed places, and every server maps the pool at the same addresses, so an EPT built on server A is valid on server B as is. B builds its own VMCS (the CPU’s per-VM control structure), loads the vCPU state, and points the VM at the existing EPT. Two usual ways are drawn for contrast: rebuilding the EPT after the move (short stop, then one EPT fault for each page the VM touches again), and filling it before resuming (no faults, but a stop that grows with VM memory). Reuse keeps the short stop and has no faults. Related work: FM² copies the VM back to local DRAM after a move and builds new tables; PAVE prepares tables ahead for a nested restore. The plan compares moves with EPT reuse against moves that refill the EPT on restore. The bars are a picture of the idea, not data.</aside>
+</section>

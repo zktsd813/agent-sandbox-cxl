@@ -1,0 +1,5 @@
+// Processes of one sandbox cgroup ($1 = cgroup path): exec, fork, and every thread exit with its CPU time.
+// E,<ns>,<pid>,<comm>,<file>   F,<ns>,<child>,<parent>,<comm>   X,<ns>,<pid>,<tid>,<comm>,<thread CPU ns>,<parent pid>
+tracepoint:sched:sched_process_exec /cgroup == cgroupid(str($1))/ { printf("E,%lu,%d,%s,%s\n", nsecs, pid, comm, str(args->filename)); }
+tracepoint:sched:sched_process_fork /cgroup == cgroupid(str($1))/ { printf("F,%lu,%d,%d,%s\n", nsecs, args->child_pid, args->parent_pid, comm); }
+tracepoint:sched:sched_process_exit /cgroup == cgroupid(str($1))/ { printf("X,%lu,%d,%d,%s,%lu,%lu\n", nsecs, pid, tid, comm, curtask->se.sum_exec_runtime, curtask->real_parent->tgid); }

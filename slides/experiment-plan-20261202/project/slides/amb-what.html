@@ -1,0 +1,152 @@
+<section id="amb-what">
+<h2 class="title">Concurrent Work: Ambar (internal only)</h2>
+<ul class="points">
+<li>arXiv, Nov 2026, <b>not cited or compared</b> in our paper</li>
+<li>One server: idle sandboxes leave DRAM by the agent’s state</li>
+</ul>
+<div class="fig">
+<div class="figcol" style="gap:10px">
+<div style="position:relative; width:1100px; height:520px">
+<svg width="1100" height="520" viewBox="0 0 1100 520" aria-label="Redrawn Ambar architecture: one host with CPU cores and compression engines, DRAM holding sandboxes, CXL and SSD below; idle sandboxes move out to CXL or SSD and back; a controller tracks agent state and admits new agents when DRAM has room">
+<defs><pattern id="hatchA" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="8" height="8" fill="#FDFDFC"/><line x1="0" y1="0" x2="0" y2="8" stroke="#000000" stroke-width="3"/></pattern></defs>
+<rect x="12" y="12" width="820" height="496" fill="#FDFDFC" stroke="#000000" stroke-width="3"/>
+<rect x="32" y="48" width="780" height="112" fill="none" stroke="#000000" stroke-width="2"/>
+<rect x="32" y="198" width="780" height="126" fill="none" stroke="#000000" stroke-width="2"/>
+<rect x="32" y="392" width="360" height="96" fill="none" stroke="#000000" stroke-width="2"/>
+<rect x="452" y="392" width="360" height="96" fill="none" stroke="#000000" stroke-width="2"/>
+<rect x="50" y="84" width="26" height="26" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="84" y="84" width="26" height="26" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="118" y="84" width="26" height="26" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="152" y="84" width="26" height="26" fill="#BFBFBF" stroke="#000000" stroke-width="2"/>
+<rect x="186" y="84" width="26" height="26" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="220" y="84" width="26" height="26" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="254" y="84" width="26" height="26" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="288" y="84" width="26" height="26" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="322" y="84" width="26" height="26" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="356" y="84" width="26" height="26" fill="#BFBFBF" stroke="#000000" stroke-width="2"/>
+<rect x="390" y="84" width="26" height="26" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="424" y="84" width="26" height="26" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="458" y="84" width="26" height="26" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="492" y="84" width="26" height="26" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="50" y="118" width="26" height="26" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="84" y="118" width="26" height="26" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="118" y="118" width="26" height="26" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="152" y="118" width="26" height="26" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="186" y="118" width="26" height="26" fill="#BFBFBF" stroke="#000000" stroke-width="2"/>
+<rect x="220" y="118" width="26" height="26" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="254" y="118" width="26" height="26" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="288" y="118" width="26" height="26" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="322" y="118" width="26" height="26" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="356" y="118" width="26" height="26" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="390" y="118" width="26" height="26" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="424" y="118" width="26" height="26" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="458" y="118" width="26" height="26" fill="#BFBFBF" stroke="#000000" stroke-width="2"/>
+<rect x="492" y="118" width="26" height="26" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="600" y="84" width="40" height="26" fill="#BFBFBF" stroke="#000000" stroke-width="2"/>
+<rect x="650" y="84" width="40" height="26" fill="#BFBFBF" stroke="#000000" stroke-width="2"/>
+<rect x="700" y="84" width="40" height="26" fill="#BFBFBF" stroke="#000000" stroke-width="2"/>
+<rect x="750" y="84" width="40" height="26" fill="#BFBFBF" stroke="#000000" stroke-width="2"/>
+<rect x="600" y="118" width="40" height="26" fill="#BFBFBF" stroke="#000000" stroke-width="2"/>
+<rect x="650" y="118" width="40" height="26" fill="#BFBFBF" stroke="#000000" stroke-width="2"/>
+<rect x="700" y="118" width="40" height="26" fill="#BFBFBF" stroke="#000000" stroke-width="2"/>
+<rect x="750" y="118" width="40" height="26" fill="#BFBFBF" stroke="#000000" stroke-width="2"/>
+<rect x="50" y="236" width="30" height="32" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="86" y="236" width="30" height="32" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="122" y="236" width="30" height="32" fill="#F4CCCC" stroke="#000000" stroke-width="2"/>
+<rect x="158" y="236" width="30" height="32" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="194" y="236" width="30" height="32" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="230" y="236" width="30" height="32" fill="#F4CCCC" stroke="#000000" stroke-width="2"/>
+<rect x="266" y="236" width="30" height="32" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="302" y="236" width="30" height="32" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="338" y="236" width="30" height="32" fill="#F4CCCC" stroke="#000000" stroke-width="2"/>
+<rect x="374" y="236" width="30" height="32" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="410" y="236" width="30" height="32" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="446" y="236" width="30" height="32" fill="#F4CCCC" stroke="#000000" stroke-width="2"/>
+<rect x="482" y="236" width="30" height="32" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="50" y="276" width="30" height="32" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="86" y="276" width="30" height="32" fill="#F4CCCC" stroke="#000000" stroke-width="2"/>
+<rect x="122" y="276" width="30" height="32" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="158" y="276" width="30" height="32" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="194" y="276" width="30" height="32" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="230" y="276" width="30" height="32" fill="#F4CCCC" stroke="#000000" stroke-width="2"/>
+<rect x="266" y="276" width="30" height="32" fill="#F4CCCC" stroke="#000000" stroke-width="2"/>
+<rect x="302" y="276" width="30" height="32" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="338" y="276" width="30" height="32" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="374" y="276" width="30" height="32" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="410" y="276" width="30" height="32" fill="#F4CCCC" stroke="#000000" stroke-width="2"/>
+<rect x="446" y="276" width="30" height="32" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="482" y="276" width="30" height="32" fill="#F4CCCC" stroke="#000000" stroke-width="2"/>
+<rect x="540" y="236" width="30" height="32" fill="url(#hatchA)" stroke="#000000" stroke-width="2"/>
+<rect x="576" y="236" width="30" height="32" fill="url(#hatchA)" stroke="#000000" stroke-width="2"/>
+<rect x="612" y="236" width="30" height="32" fill="url(#hatchA)" stroke="#000000" stroke-width="2"/>
+<rect x="540" y="276" width="30" height="32" fill="url(#hatchA)" stroke="#000000" stroke-width="2"/>
+<rect x="576" y="276" width="30" height="32" fill="url(#hatchA)" stroke="#000000" stroke-width="2"/>
+<rect x="612" y="276" width="30" height="32" fill="url(#hatchA)" stroke="#000000" stroke-width="2"/>
+<rect x="660" y="236" width="30" height="32" fill="none" stroke="#7F7F7F" stroke-width="2" stroke-dasharray="5 4"/>
+<rect x="704" y="236" width="30" height="32" fill="none" stroke="#7F7F7F" stroke-width="2" stroke-dasharray="5 4"/>
+<rect x="748" y="236" width="30" height="32" fill="none" stroke="#7F7F7F" stroke-width="2" stroke-dasharray="5 4"/>
+<rect x="660" y="276" width="30" height="32" fill="none" stroke="#7F7F7F" stroke-width="2" stroke-dasharray="5 4"/>
+<rect x="704" y="276" width="30" height="32" fill="none" stroke="#7F7F7F" stroke-width="2" stroke-dasharray="5 4"/>
+<rect x="748" y="276" width="30" height="32" fill="none" stroke="#7F7F7F" stroke-width="2" stroke-dasharray="5 4"/>
+<rect x="50" y="430" width="32" height="36" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="94" y="430" width="32" height="36" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="138" y="430" width="32" height="36" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="182" y="430" width="32" height="36" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="226" y="430" width="32" height="36" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="270" y="430" width="32" height="36" fill="url(#hatchA)" stroke="#000000" stroke-width="2"/>
+<rect x="314" y="430" width="32" height="36" fill="url(#hatchA)" stroke="#000000" stroke-width="2"/>
+<rect x="470" y="430" width="32" height="36" fill="#F4CCCC" stroke="#000000" stroke-width="2"/>
+<rect x="514" y="430" width="32" height="36" fill="#F4CCCC" stroke="#000000" stroke-width="2"/>
+<rect x="558" y="430" width="32" height="36" fill="#F4CCCC" stroke="#000000" stroke-width="2"/>
+<rect x="602" y="430" width="32" height="36" fill="#F4CCCC" stroke="#000000" stroke-width="2"/>
+<rect x="646" y="430" width="32" height="36" fill="#F4CCCC" stroke="#000000" stroke-width="2"/>
+<rect x="690" y="430" width="32" height="36" fill="url(#hatchA)" stroke="#000000" stroke-width="2"/>
+<rect x="734" y="430" width="32" height="36" fill="url(#hatchA)" stroke="#000000" stroke-width="2"/>
+<line x1="150" y1="324" x2="150" y2="380" stroke="#000000" stroke-width="3"/>
+<polygon points="140,378 150,392 160,378" fill="#000000"/>
+<line x1="200" y1="392" x2="200" y2="336" stroke="#000000" stroke-width="3" stroke-dasharray="7 5"/>
+<polygon points="190,338 200,324 210,338" fill="#000000"/>
+<line x1="570" y1="324" x2="570" y2="380" stroke="#000000" stroke-width="3"/>
+<polygon points="560,378 570,392 580,378" fill="#000000"/>
+<line x1="620" y1="392" x2="620" y2="336" stroke="#000000" stroke-width="3" stroke-dasharray="7 5"/>
+<polygon points="610,338 620,324 630,338" fill="#000000"/>
+<line x1="392" y1="448" x2="440" y2="448" stroke="#000000" stroke-width="3"/>
+<polygon points="438,440 452,448 438,456" fill="#000000"/>
+<line x1="620" y1="160" x2="620" y2="222" stroke="#7F7F7F" stroke-width="3"/>
+<polygon points="610,220 620,234 630,220" fill="#7F7F7F"/>
+<rect x="860" y="12" width="228" height="80" fill="#DAE3F3" stroke="#000000" stroke-width="2"/>
+<line x1="860" y1="52" x2="832" y2="52" stroke="#000000" stroke-width="2" stroke-dasharray="6 4"/>
+<line x1="1086" y1="262" x2="848" y2="262" stroke="#000000" stroke-width="3"/>
+<polygon points="850,254 834,262 850,270" fill="#000000"/>
+</svg>
+<p class="lab" style="left:50px; top:52px; width:220px">CPU cores</p>
+<p class="lab" style="left:600px; top:52px; width:212px">compression</p>
+<p class="lab" style="left:50px; top:202px; width:120px"><b>DRAM</b></p>
+<p class="lab" style="left:536px; top:202px; width:130px">compressed</p>
+<p class="lab" style="left:690px; top:202px; width:80px">free</p>
+<p class="lab" style="left:50px; top:396px; width:120px"><b>CXL</b></p>
+<p class="lab" style="left:470px; top:396px; width:120px"><b>SSD</b></p>
+<p class="lab" style="left:36px; top:338px; width:108px; text-align:right">LLM wait</p>
+<p class="lab" style="left:440px; top:338px; width:122px; text-align:right">user wait</p>
+<p class="lab" style="left:392px; top:410px; width:60px">full</p>
+<p class="lab" style="left:630px; top:168px; width:120px">compress</p>
+<p class="lab" style="left:872px; top:20px; width:210px"><b>Controller</b></p>
+<p class="lab" style="left:872px; top:52px; width:210px">agent state</p>
+<p class="lab" style="left:870px; top:222px; width:220px">new agents</p>
+<p class="lab" style="left:870px; top:274px; width:220px">admit if room</p>
+</div>
+<div class="legend">
+<div class="lg"><div class="sw f-navy"></div><p class="lgt">Running a tool</p></div>
+<div class="lg"><div class="sw f-sky"></div><p class="lgt">LLM wait</p></div>
+<div class="lg"><div class="sw f-redsoft"></div><p class="lgt">User wait</p></div>
+<div class="lg"><div class="sw f-grey"></div><p class="lgt">Compression work</p></div>
+</div>
+<div class="legend">
+<div class="lg"><svg width="44" height="14" viewBox="0 0 44 14" aria-label="Solid arrow"><line x1="2" y1="7" x2="42" y2="7" stroke="#000000" stroke-width="3"/></svg><p class="lgt">Move out</p></div>
+<div class="lg"><svg width="44" height="14" viewBox="0 0 44 14" aria-label="Dashed arrow"><line x1="2" y1="7" x2="42" y2="7" stroke="#000000" stroke-width="3" stroke-dasharray="7 5"/></svg><p class="lgt">Bring back before the next tool</p></div>
+<p class="lgt">(redrawn from Ambar, Fig. 18)</p>
+</div>
+</div>
+</div>
+<aside>Redrawn from Ambar’s Figure 18 (arXiv 2611.35212, Nov 2026, UT Austin and Meta). Internal summary only: our paper will not cite or compare it. One host. Sandboxes run tools on the CPU cores; compression runs on the cores or on accelerator engines. Each square in DRAM is a sandbox, coloured by its state: running a tool, waiting for the LLM, or waiting for the user. When DRAM runs short, the controller moves idle sandboxes out: those waiting for the LLM to CXL (plain or compressed) or compressed in DRAM; those waiting for the user to the SSD; CXL overflows to the SSD when full. Before the next tool it brings the sandbox back (dashed arrows), starting with the pages used in the last few steps; the rest return on first touch. The controller predicts each wait from the serving model and admits new agents only when DRAM has room. A sandbox running a tool is never touched. Evaluation: one server (96 cores, 128 GB DRAM, 128 GB CXL, SSD), containers, a SWE agent and a data-analysis agent, user waits from a coding-assistant trace.</aside>
+</section>

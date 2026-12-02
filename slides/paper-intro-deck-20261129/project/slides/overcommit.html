@@ -1,0 +1,16 @@
+<section id="overcommit">
+<h2 class="title">기존 메모리 절약 방법은 대가가 크다</h2>
+<ul class="points">
+<li>대기 중 메모리를 줄이는 방법은 되찾는 양이 작거나, 다음 명령을 늦춘다.</li>
+<li>이 방법들은 우리 설계와 orthogonal하다. 둘 다 함께 쓸 수 있다.</li>
+</ul>
+<div class="fig">
+<div class="fig-head"><p class="fig-title">우리 VM에 적용해 본 결과</p><p class="tag">실측</p></div>
+<div class="stats">
+<div class="stat"><p class="num num-bad">0.4%</p><p class="lbl"><b>Free-page reporting</b><br>desktop VM에서 되찾은 메모리. 나머지는 page cache다.</p></div>
+<div class="stat"><p class="num num-bad">1.56×</p><p class="lbl"><b>Swap</b><br>1.13배 overcommit에서 SWE 명령 시간</p></div>
+<div class="stat"><p class="num num-bad">3–8×</p><p class="lbl"><b>Snapshot</b><br>복원 뒤 가벼운 명령 시간</p></div>
+</div>
+</div>
+<aside>메모리를 아끼는 기존 방법(회수, swap, 압축, 공유, snapshot)을 우리 VM에 적용해 본 결과입니다. guest가 비운 페이지를 돌려받는 free-page reporting은 desktop VM 메모리의 0.4%만 되찾았습니다. 나머지가 page cache라서입니다(2026-11-22). swap은 1.13배만 overcommit해도 SWE 명령이 1.56배 길어졌습니다(11-19). snapshot은 메모리를 가장 많이 비우지만 다음 명령이 복원 비용을 내서 가벼운 명령이 3–8배 길어졌습니다(11-18). 중요한 점: 이 방법들은 sandbox가 메모리를 얼마나 쓰는지를 줄이고, 우리 설계는 남은 메모리를 어디에 둘지를 정합니다. 그래서 서로 orthogonal하고 함께 쓸 수 있습니다. 예를 들어 pool에 둔 페이지를 압축하거나 회수할 수 있습니다. 논문 2.4절, 3.1절.</aside>
+</section>

@@ -1,0 +1,59 @@
+<section id="m-premise">
+<h2 class="title"><span class="secno">2.1</span> Memory Held by Waiting Sandboxes</h2>
+<ul class="points">
+<li>Operators (DSec, Railway, Meta): <b>memory, not CPU</b>, runs out first</li>
+<li>Our server too: <b>DRAM fills</b> while most cores sit idle</li>
+<li><span style="color:#2F5597"><b>VMs keep their memory through waits of a few seconds</b></span></li>
+</ul>
+<div class="fig">
+<div class="figcol" style="gap:14px; align-items:flex-start">
+<div class="hb-row" style="height:44px">
+<p class="hb-lab" style="width:260px">CPU</p>
+<div class="track" style="width:700px; height:40px">
+<div class="seg f-navy" style="flex:1"></div><div class="seg seg-line" style="flex:1.4"></div>
+<div class="seg seg-line f-navy" style="flex:0.8"></div><div class="seg seg-line" style="flex:1.8"></div>
+<div class="seg seg-line f-navy" style="flex:1.2"></div><div class="seg seg-line" style="flex:1"></div>
+<div class="seg seg-line f-navy" style="flex:0.6"></div><div class="seg seg-line" style="flex:2.2"></div>
+<div class="seg seg-line f-navy" style="flex:1"></div><div class="seg seg-line" style="flex:1.2"></div>
+<div class="seg seg-line f-navy" style="flex:1.1"></div>
+</div>
+</div>
+<div class="hb-row" style="height:44px">
+<p class="hb-lab" style="width:260px">Memory held</p>
+<div class="track" style="width:700px; height:40px"><div class="seg f-sky" style="flex:1"></div></div>
+</div>
+<div class="legend" style="padding-left:260px">
+<div class="lg"><div class="sw f-navy"></div><p class="lgt">Command</p></div>
+<div class="lg"><div class="sw f-paper"></div><p class="lgt">Wait for the model</p></div>
+<p class="lgt">(drawing)</p>
+</div>
+<div class="hrow" style="gap:120px; margin-top:14px; margin-left:260px; align-items:flex-start">
+<div class="chart">
+<p class="ctitle">Cores with DRAM full</p>
+<div class="plot" style="gap:40px">
+<div class="col"><p class="val">11</p><div class="bv f-navy" style="width:100px; height:75px"></div></div>
+<div class="col"><p class="val">21</p><div class="bv f-paper" style="width:100px; height:140px"></div></div>
+</div>
+<div class="xl" style="gap:20px; padding:0 19px 0 17px">
+<p class="xlab" style="width:120px">Busy</p>
+<p class="xlab" style="width:120px">Idle</p>
+</div>
+</div>
+<div class="chart">
+<p class="ctitle">Waits (median 1.7 s)</p>
+<div class="plot" style="gap:40px">
+<div class="col"><p class="val">57%</p><div class="bv f-sky" style="width:100px; height:140px"></div></div>
+<div class="col"><p class="val">43%</p><div class="bv f-paper" style="width:100px; height:106px"></div></div>
+</div>
+<div class="xl" style="gap:20px; padding:0 19px 0 17px">
+<p class="xlab" style="width:120px">Under 2 s</p>
+<p class="xlab" style="width:120px">2 s or more</p>
+</div>
+</div>
+</div>
+</div>
+</div>
+<p class="setup"><b>Setup</b>: bud05, 56 VMs from real images, DRAM only, 600 s, 1 run (Dec 1)</p>
+<p class="band">Needs: take DRAM from waiting VMs, return it fast → 3.1, 3.2</p>
+<aside>[literature] DeepSeek DSec (arXiv 2609.22978): at high density the memory sandboxes keep limits cluster capacity; about 90% of sandboxes average 5% or less of their CPU. Railway Metal: on its first own sites memory usually ran out before CPU. Meta Vistara (ISCA ’26): 43.7% of general-purpose servers are memory-bound. Amazon Sandman (21 sandboxes fit by memory vs. 46 by CPU) and VenusRL (memory caps a server at 100 sandboxes) count reserved memory, not memory in use. We take “memory fills first” as a premise from operators and do not try to prove it. [measured, Dec 1, one 600 s run, bud05 NUMA node 0: 32 cores, 128 GB DRAM] 56 Firecracker VMs (23 coding, 24 RL, 9 Terminal-Bench; vCPU 8 each), started from template snapshots of the original container images, replay recorded commands; a finished session is replaced at once. 56 is the most the replay admits with DRAM only. Bar 1: mean busy cores 11.3 of 32 (VM memory averaged 48.5 GiB). Bar 2: between a command’s end and the next command the replay sleeps for the model’s recorded response time, so wait lengths come from the recorded traces; the median wait was 1.7 s and 57% were under 2 s (about 10 waits per second over all VMs). The two rows at the top are a drawing of the pattern, not data. In user sessions a person may take minutes to answer, so waits there are long.</aside>
+</section>

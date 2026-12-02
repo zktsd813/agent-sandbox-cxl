@@ -1,0 +1,17 @@
+<section id="d-status">
+<h2 class="title">Design Status</h2>
+<ul class="points">
+<li><b>Built</b>: runs on real VMs today · <b>Not built</b>: code still missing</li>
+<li><b>Not decided</b>: rules and numbers we still set by hand</li>
+</ul>
+<div class="fig">
+<table class="xtab">
+<tr style="background:#DAE3F3"><th style="width:15%">Part</th><th style="width:35%">Built</th><th style="width:27%">Not built</th><th>Not decided</th></tr>
+<tr><td>3.1 Budget</td><td>Pool VMs that know CXL is slower; one DRAM budget per server, computed; admission</td><td>–</td><td>DRAM node size per VM</td></tr>
+<tr><td>3.2 Ladder</td><td>2 s and 30 s steps to CXL; save to disk and restore; full-pool guard</td><td>–</td><td>Time to disk</td></tr>
+<tr><td>3.3 Pool</td><td>Same addresses on two servers; a fixed share per server</td><td>Sharing on demand; metadata in one lane</td><td>CXL per server</td></tr>
+<tr><td>3.4 Switch</td><td>Forced moves between two servers with page tables reused</td><td>Budget that moves with the VM; fix for a rare error after a first move</td><td>Which VM moves, and when</td></tr>
+</table>
+</div>
+<aside>Built means it runs on real VMs on bud05, or on bud04 and bud05 for the parts that need two servers, and was checked in at least one run. 3.1: pool VMs with HMAT, the per-server DRAM budget computed from the server’s DRAM, and admission by DRAM, CXL and disk space. 3.2: the 2 s and 30 s demotion steps, saving a VM in DRAM and CXL to disk and restoring it (3,620 of 3,621 restores overnight were clean; one VM’s serial console stopped answering after a restore, cause unknown), and the guard that sends idle VMs to disk when the pool is nearly full. 3.3: the pool mapped at the same addresses on two servers, with a fixed share per server. 3.4: forced moves between two servers. Not built: sharing the pool on demand between servers; fitting all VM metadata in one lane; a DRAM budget that follows a moved VM; a fix for the rare guest memory error after a first move. Not decided: each VM’s DRAM node size (measured size vs. the same 2 GiB for all), when to send a VM to disk (60 s or more did best so far), how much CXL each server may use, and which VM’s next command runs on another server, and when. The shared DRAM budget and the disk tier have run only on one server; no run yet uses every part together on two servers.</aside>
+</section>

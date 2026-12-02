@@ -6,7 +6,7 @@
 >
 > **2026-11-05.** Docker로 15코어 pool 2개 사이 실제 이동을 쟀다([pool 이동 실측](results/pool-mover-20261105/README.md)). 배치 때 burst를 몰라 한 노드만 넘치는 때가 많다. 사용률 40~83%의 섞인 부하에서 60 ms 이동은 공유 pool 대비 대기 차이의 61~96%를 되찾고, 5초 이동은 10~14%만 되찾는다. 다만 명령·rollout 수준 이득은 작다(K=120 CPU 가중 −6%, rollout p99 1.58 → 1.50). 사용률 95%에서 처음 이동 규칙이 안 들은 것은 문턱 탓이었고, 고쳐도 명령 시간은 3~5%만 준다.
 >
-> **2026-11-06.** 11-05 실험은 부하를 실제에서 정하지 않고 경합이 생기도록 골랐다(빌드가 무거운 다언어 trace, Gemini API 대기, CPU 제한 없음). 같은 기준으로 공개 GRPO rollout(Python)은 sandbox당 0.04코어라, 그 사용률에 닿으려면 메모리 한도를 넘는 밀도가 필요하다. GPU 없이 공개 trajectory와 iter2 RL serving 기록으로 workload를 넓히고, LLC 경합도 함께 보는 12시간 계획을 세웠다([workload-diversity-plan.md](workload-diversity-plan.md)). 같은 날 CPU 밖 자원도 쟀다([microVM 시스템 자원 경합](results/microvm-system-20261106/README.md)). 32코어 kernel 하나에 동시 microVM을 192개까지 늘려도 exit·virtio·VMM syscall의 이벤트당 비용은 거의 그대로였고, 명령 ×1.10은 clock과 CPU 대기로 설명된다. L3를 pool마다 나눠도 slowdown이 같았다. CPU 밖에서 따로 생기는 hand-off 기회는 보이지 않았다.
+> **2026-11-06.** 11-05 실험은 부하를 실제에서 정하지 않고 경합이 생기도록 골랐다(빌드가 무거운 다언어 trace, Gemini API 대기, CPU 제한 없음). GPU 없이 공개 trajectory와 iter2 RL serving 기록으로 workload를 넓히고, LLC 경합도 함께 보는 12시간 계획을 세웠다([workload-diversity-plan.md](workload-diversity-plan.md)). 같은 날 CPU 밖 자원도 쟀다([microVM 시스템 자원 경합](results/microvm-system-20261106/README.md)). 32코어 kernel 하나에 동시 microVM을 192개까지 늘려도 exit·virtio·VMM syscall의 이벤트당 비용은 거의 그대로였고, 명령 ×1.10은 clock과 CPU 대기로 설명된다. L3를 pool마다 나눠도 slowdown이 같았다. CPU 밖에서 따로 생기는 hand-off 기회는 보이지 않았다.
 >
 > **2026-11-09.**
 > - **GPU 노드 harvest도 성과가 없었다.** 사용자가 다른 서버에서 직접 해 봤다. GPU 작업이 CPU 하나를 계속 쓰기 때문에 hand-off할 틈이 없고, 고정 분할이 낫다(repo에 데이터 없음).
@@ -15,6 +15,18 @@
 > - **env 생성은 병목이 아니다.** 기록된 생성 시간(중앙값 94초)은 image가 아니라 provider의 생성 대기열이 정했고, 모두 1초로 줄여도 step은 약 3% 준다. 푸는 방법은 이동이 아니라 image 저장 방식(lazy, DSec의 EROFS + 3FS)과 warm pool이다.
 >
 > 근거는 [trace 성격 다시 보기](results/trace-character-20261109/README.md)에 있다.
+>
+> **2026-11-10.** 여러 서버가 page cache를 나눠 갖고 공유하는 방향(CXL에 한 벌을 두고 Bloom filter로 위치를 찾는 읽기 데이터 pooling)은 별도 프로젝트 `~/cxl-page-cache`로 떼어 냈다. 이 repo의 pooling 문서와 구현은 기록으로만 남기고 더 진행하지 않는다. 해당 문서는 [문서 색인](README.md)의 "CXL microVM 구현" 표에 "옮김"으로 표시했다. 이 repo에서는 VM hand-off와 sandbox 배치를 계속 다룬다.
+>
+> **2026-11-12.**
+> - **CXL tax는 sandbox가 아니라 명령에 붙는다.** 10-14 측정을 명령 단위로 나누면 test·build가 CPU의 94%를 쓰고 CXL에서 +23% 느리다. 가벼운 명령은 +1~5%다. tax 5% 미만 명령은 CPU의 12%뿐이다. 그래서 "tax 작은 sandbox만 CXL에 두고 옮긴다"(2.4)는 옮길 CPU가 거의 없다(7.11의 세 번째 조건).
+> - **이야기를 명령 단위로 바꿨다.** 모든 sandbox를 평소 CXL에 두고, 무거운 명령만 local DRAM에서 돌리고, 무거운 명령이 몰리면 hand-off로 다른 노드에서 시작한다.
+> - **SWE 밖 agent로 넓혀 확인할 계획을 세웠다**([agent 종류별 workload 계획](agent-workload-plan.md)).
+> - **분산 hypervisor 선행 연구를 확인했다.** GiantVM과 FragVisor를 5장 표에 넣었다.
+> - **측정 도구를 만들고 SWE trace 3개로 파일럿을 했다**([agent workload 파일럿](results/agent-workload-20261112/README.md)). DRAM·CXL(DCD)에서 3번씩 재생하며 단계 단위로 CPU, 메모리, LLC, 대역폭, topdown을 쟀다.
+>   - LLM 대기 중 sandbox는 CPU를 거의 쓰지 않는다(0.001코어 미만). 남은 메모리(container에서 50~76 MB)의 78~98%가 10초 넘게 쓰이지 않는다.
+>   - 이 DCD(지연 661 ns, 읽기 10.3 GB/s)에서 test·build tax는 +31~86%다. 가벼운 단계는 +3~9%다. 늘어난 cycle의 94%가 memory stall이다.
+>   - LLC 점유는 단계가 끝나고 1초 안에 3 MB 안팎으로 빠진다. 옮긴 직후처럼 단계 직전에 LLC를 비워도 단계 시간은 그대로였다(중앙값 −0.8%). hand-off가 LLC 쪽으로 잃는 것은 이 host에서 보이지 않는다.
 
 같은 날 repo 상태와 대조해 사실이 다른 부분을 고쳤다. 고친 곳은 **[repo 대조]**로 표시했다. 실행 방법과 설정은 [README](../README.md), 완료한 측정은 [DRAM/CXL 결과](results/numa-immediate-20261014/README.md)가 기준이다.
 
@@ -183,8 +195,10 @@ stock Firecracker restore는 메모리 파일을 MAP_PRIVATE로 매핑하고, fu
 | LSFMM 2023 CXL VM migration 논의 | CXL 공유 메모리로 VM migration | 같은 메커니즘 계열 | M3, Phase C |
 | Pond (ASPLOS'23) | VM 단위 로컬·pool 메모리 배분을 ML로 예측, remote NUMA로 CXL emulation | 정적, tool call 단위 아님 | F5, A4 |
 | DSec (DeepSeek, arXiv 2609.22978) | power-of-k 배치 + SCHED_IDLE + core scheduling, migration 없음 | 노드 간 재배치 없음 | F0, P0 |
+| GiantVM (VEE'20, TACO'22, SJTU; 2026-06 KVM RFC) | 여러 서버를 VM 하나로 묶음(many-to-one). Ivy식 software DSM, interrupt·I/O forwarding. 서버 한 대보다 큰 VM용(HPC, 빅데이터) | vCPU 분포 고정, 이동 없음. CXL은 로드맵에만 있음 | 관련 연구 |
+| FragVisor (EuroSys'23, Aggregate VM) | 여러 노드에 남은 CPU 조각을 빌려 VM 하나를 나눠 돌리고, 자리가 나면 vCPU를 옮겨 합침. vCPU 이동 86us(레지스터 dump 38us), 메모리는 RDMA DSM에 남음. "CXL이 DSM을 대신해도 CPU 조각은 vCPU 이동이 필요"라고 씀 | coherent DSM 전제, 이동 뒤 page를 DSM fault로 가져옴. VM 도착·종료 단위 통합이고 burst 대응 아님 | D1, D3, Phase C |
 
-결론: "실행 중인 VM / EPT·VMCS가 CXL에 있음 / host 간 재구축·prefault 없이 넘김 / 비일관 CXL 위 read-write 소유권 이전" 네 조건을 동시에 만족하는 선행 연구는 찾지 못했다(검색이 완전하지 않으므로 2025~2026 ASPLOS/OSDI/SOSP/EuroSys/ATC/VEE, 최근 arXiv, GiantVM 같은 분산 hypervisor를 추가 확인할 것). CXL이 필수인 이유: 목적지 하드웨어 page walker가 같은 HPA에서 EPT page와 guest page를 직접 load할 수 있어야 하는데 RDMA로는 불가능하다.
+결론: "실행 중인 VM / EPT·VMCS가 CXL에 있음 / host 간 재구축·prefault 없이 넘김 / 비일관 CXL 위 read-write 소유권 이전" 네 조건을 동시에 만족하는 선행 연구는 찾지 못했다(검색이 완전하지 않으므로 2025~2026 ASPLOS/OSDI/SOSP/EuroSys/ATC/VEE, 최근 arXiv를 추가 확인할 것. 분산 hypervisor는 2026-11-12에 GiantVM·FragVisor를 확인했다). CXL이 필수인 이유: 목적지 하드웨어 page walker가 같은 HPA에서 EPT page와 guest page를 직접 load할 수 있어야 하는데 RDMA로는 불가능하다.
 
 DSec 관측(생성 burst, 짧은 CPU 활동과 응답 대기의 교대, 약 90% sandbox의 평균 사용률 5% 이하)의 해석 범위는 [timing-traces.md](timing-traces.md)에 정리했다.
 

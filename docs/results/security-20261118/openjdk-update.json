@@ -1,0 +1,198 @@
+{
+  "completed_at_utc": "2026-11-18T07:29:03.538970+00:00",
+  "status": "HOST_AND_LOCAL_DOCKER_IMAGE_UPDATES_APPLIED",
+  "distribution": "Amazon Corretto builds of OpenJDK; Oracle JDK downloads are not required.",
+  "host": {
+    "before": "Ubuntu OpenJDK 17.0.21.0.3",
+    "after": "OpenJDK 17.0.21.1, Corretto 17.0.21.1.2",
+    "package": "java-17-amazon-corretto-jdk 1:17.0.21.1.2-1",
+    "old_packages_removed": [
+      "openjdk-17-jdk-headless",
+      "openjdk-17-jre-headless"
+    ],
+    "repository": "deb [signed-by=/usr/share/keyrings/corretto-keyring.gpg] https://apt.corretto.aws stable main",
+    "repository_signing_fingerprint": "6DC3636DAE534049C8B94623A122542AB04F24E3",
+    "backup": "/var/backups/openjdk-security-20261118T071536Z",
+    "validation": {
+      "mitigation_removed": true,
+      "compatibility_aliases": [
+        "java-17-openjdk-amd64",
+        "java-1.17.0-openjdk-amd64"
+      ],
+      "checks": {
+        "new_login": {
+          "passed": true,
+          "version": "17.0.21.1",
+          "vendor": "Amazon.com Inc.",
+          "base64_intrinsics": "true",
+          "base64_round_trips": 27,
+          "gzip_tls_compiler": true
+        },
+        "new_systemd_service": {
+          "passed": true,
+          "version": "17.0.21.1",
+          "vendor": "Amazon.com Inc.",
+          "base64_intrinsics": "true",
+          "base64_round_trips": 27,
+          "gzip_tls_compiler": true
+        },
+        "old_hardcoded_path": {
+          "passed": true,
+          "version": "17.0.21.1",
+          "vendor": "Amazon.com Inc.",
+          "base64_intrinsics": "true",
+          "base64_round_trips": 27,
+          "gzip_tls_compiler": true
+        }
+      }
+    },
+    "maven": "Maven 3.8.7 launches on the updated JDK 17.0.21.1."
+  },
+  "docker": {
+    "original_images_scanned": 311,
+    "java_images_updated": 74,
+    "java_installations_updated": 117,
+    "installations_by_major": {
+      "11": 27,
+      "21": 67,
+      "17": 18,
+      "8": 5
+    },
+    "images_without_java_preserved": 237,
+    "serverless_included": true,
+    "major_versions_preserved": true,
+    "activated": true,
+    "updated_images": 74,
+    "updated_original_tags": 79,
+    "previously_untagged_images": 5,
+    "backup_prefix": "local/security-openjdk-original:",
+    "stopped_containers_recreated": false
+  },
+  "releases": {
+    "8": {
+      "major": 8,
+      "version": "8.514.01.1",
+      "filename": "amazon-corretto-8.514.01.1-linux-x64.tar.gz",
+      "url": "https://corretto.aws/downloads/resources/8.514.01.1/amazon-corretto-8.514.01.1-linux-x64.tar.gz",
+      "sha256": "7bc25b00ce9372505168791a56dd6b9452294297502c6ed50137fe2e0700e542",
+      "release_source": "https://github.com/corretto/corretto-8/releases/tag/8.514.01.1"
+    },
+    "8-musl": {
+      "major": 8,
+      "version": "8.514.01.1",
+      "filename": "amazon-corretto-8.514.01.1-alpine-linux-x64.tar.gz",
+      "url": "https://corretto.aws/downloads/resources/8.514.01.1/amazon-corretto-8.514.01.1-alpine-linux-x64.tar.gz",
+      "sha256": "e9ab446a188625b27b1feecc8e7b4f4cc08379dc9e2a06ff8729b6c0e5e0b130",
+      "release_source": "https://github.com/corretto/corretto-8/releases/tag/8.514.01.1"
+    },
+    "11": {
+      "major": 11,
+      "version": "11.0.33.1.1",
+      "filename": "amazon-corretto-11.0.33.1.1-linux-x64.tar.gz",
+      "url": "https://corretto.aws/downloads/resources/11.0.33.1.1/amazon-corretto-11.0.33.1.1-linux-x64.tar.gz",
+      "sha256": "4b97a5dbc3fb431bf6fed5f06028bcd5830d9cfc1f30655d87abd9ed74fc301c",
+      "release_source": "https://github.com/corretto/corretto-11/releases/tag/11.0.33.1.1"
+    },
+    "17": {
+      "major": 17,
+      "version": "17.0.21.1.2",
+      "filename": "amazon-corretto-17.0.21.1.2-linux-x64.tar.gz",
+      "url": "https://corretto.aws/downloads/resources/17.0.21.1.2/amazon-corretto-17.0.21.1.2-linux-x64.tar.gz",
+      "sha256": "d8a350b5988f58e6186ddc1db584af170e9d56862816d4a578e9570d85307e2c",
+      "release_source": "https://github.com/corretto/corretto-17/releases/tag/17.0.21.1.2"
+    },
+    "21": {
+      "major": 21,
+      "version": "21.0.13.1.2",
+      "filename": "amazon-corretto-21.0.13.1.2-linux-x64.tar.gz",
+      "url": "https://corretto.aws/downloads/resources/21.0.13.1.2/amazon-corretto-21.0.13.1.2-linux-x64.tar.gz",
+      "sha256": "2aaa2a9a43143b20ff0b28c8d0da27407b97dc40b160d9a2f60a26965815e948",
+      "release_source": "https://github.com/corretto/corretto-21/releases/tag/21.0.13.1.2"
+    }
+  },
+  "verification": {
+    "runtime_invocations": 191,
+    "per_invocation": [
+      "Exact runtime version and vendor",
+      "27 standard/URL/MIME Base64 round trips",
+      "GZIP round trip",
+      "TLS initialization",
+      "Compilation with the installed JDK compiler"
+    ],
+    "base64_acceleration": "Enabled by default and verified for every JDK 17/21 installation and each corresponding default launcher.",
+    "image_configuration": "Original entrypoint, command, working directory, volumes, exposed ports, healthcheck and non-Java environment preserved; original non-root users preserved.",
+    "host_execution_contexts": [
+      "fresh login",
+      "fresh transient systemd service",
+      "compatibility path used by previous JAVA_HOME settings"
+    ]
+  },
+  "performance_evidence": {
+    "patched_with_workaround": {
+      "runs": [
+        {
+          "decode_MiB_per_second": 1454.3295898918095,
+          "checksum": 0
+        },
+        {
+          "decode_MiB_per_second": 1449.090645100145,
+          "checksum": 0
+        },
+        {
+          "decode_MiB_per_second": 1452.5281323067022,
+          "checksum": 0
+        }
+      ],
+      "median_MiB_per_second": 1452.5281323067022
+    },
+    "patched_accelerated": {
+      "runs": [
+        {
+          "decode_MiB_per_second": 7309.7573196262065,
+          "checksum": 0
+        },
+        {
+          "decode_MiB_per_second": 7488.11152606104,
+          "checksum": 0
+        },
+        {
+          "decode_MiB_per_second": 7268.919350204042,
+          "checksum": 0
+        }
+      ],
+      "median_MiB_per_second": 7309.7573196262065
+    },
+    "scope": "Same patched JDK; three short runs after method warmup; limited Base64 microbenchmark, not application performance."
+  },
+  "compatibility_notes": [
+    {
+      "image": "trenv-experimental/openwhisk-hybrid-shell:latest",
+      "before_vm": "OpenJ9 Java 8",
+      "after_vm": "Corretto HotSpot Java 8",
+      "basic_runtime_checks": "passed",
+      "full_application_integration": "not run"
+    }
+  ],
+  "limits_and_follow_up": [
+    "41 existing stopped containers retain the original image IDs. Recreate them from updated image references before reuse; no existing containers were removed or started as applications.",
+    "Original image IDs remain under local/security-openjdk-original:* as rollback archives. Explicitly running those backups uses old runtimes.",
+    "Updates are local; pulling the original upstream image tags again can replace local patched tags. Stable patched references and the mapping are recorded in docker-openjdk-update-map.json.",
+    "Embedded runtime files were replaced in container images. Original distro package database records can still show the original OpenJDK package version; future OS package updates must be followed by runtime revalidation.",
+    "The legacy OpenJ9 Java 8 hybrid-shell image now uses Corretto HotSpot Java 8. Basic runtime checks passed; no full application integration or application performance equivalence is claimed.",
+    "Only Java security updates were in scope; this is not a claim that every OS/application CVE in the images has been fixed."
+  ],
+  "sources": [
+    "https://github.com/corretto/corretto-17/blob/17.0.21.1.2/CHANGELOG.md",
+    "https://github.com/corretto/corretto-21/blob/21.0.13.1.2/CHANGELOG.md",
+    "https://github.com/corretto/corretto-11/blob/11.0.33.1.1/CHANGELOG.md",
+    "https://github.com/corretto/corretto-8/blob/8.514.01.1/CHANGELOG.md",
+    "https://docs.aws.amazon.com/corretto/latest/corretto-17-ug/generic-linux-install.html"
+  ],
+  "final_reference_audit": {
+    "original_references_correct": true,
+    "updated_references": 79,
+    "unaffected_references_preserved": 239,
+    "rollback_images_verified": 74,
+    "running_containers": []
+  }
+}

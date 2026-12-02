@@ -1,0 +1,17 @@
+<section id="plan2">
+<h2 class="title">Plan: Imbalance</h2>
+<ul class="points">
+<li><b>Run</b>: two servers sharing one CXL device, three traces</li>
+<li><b>Compare</b>: DRAM only · shared pool · pool + moves</li>
+<li><b>Look at</b>: waits to start, CPU over capacity, slowdown</li>
+</ul>
+<div class="fig">
+<table class="xtab">
+<tr style="background:#DAE3F3"><th style="width:36%">Trace</th><th style="width:24%">What runs out on A</th><th>Expected fix</th></tr>
+<tr><td>More VMs on A</td><td>DRAM</td><td>A grows into the shared pool</td></tr>
+<tr><td>Same VM count, more CPU on A</td><td>CPU and DRAM</td><td>Pool, then run commands on B</td></tr>
+<tr><td>Same memory, more CPU on A</td><td>CPU</td><td>Run commands on B</td></tr>
+</table>
+</div>
+<aside>Plan only; no results. Servers: bud04 and bud05, 32 cores each, sharing one CXL region seen at the same address on both, with no cache syncing between them. Traces: the three imbalance traces of the previous slide, made of real-image sessions (long coding, RL groups, Terminal-Bench); the third is being rebuilt so that A really runs out of CPU. Conditions: DRAM only (sessions that do not fit wait to start); shared pool (each VM has a DRAM part and a CXL part, the first two tiers, growth from the pool, no moves); pool plus moves (when a server needs more CPU than it has, the next command of the VM using the most CPU runs on the server with idle cores). Measures, one per table: waits before sessions start, seconds with CPU demand over 32 cores, slowdown of all commands against an uncrowded DRAM-only run, CPU spent on moves. The “Expected fix” column is what we expect, not a result. Before running we agree on VM counts and minutes; the rare error after a first move must be fixed first.</aside>
+</section>

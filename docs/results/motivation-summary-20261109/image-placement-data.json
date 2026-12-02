@@ -1,0 +1,77 @@
+{
+  "_about": "Numbers for image-placement-20261109.pptx (2 slides). Built by build_image_placement.js. Slide 2 is computed, not measured.",
+  "dsec_premise": {
+    "cpu_overcommit": "About 90% of sandboxes use 5% or less of their requested CPU, so CPU is overcommitted",
+    "memory_limits_capacity": "Under high-density overcommit, these resident costs directly limit cluster capacity",
+    "image_storage": "Images are EROFS on 3FS with a local cache on each node, so spread placement (power-of-k, image-blind) keeps a copy of each hot image page on every node",
+    "source": "DSec, arXiv 2609.22978"
+  },
+  "density_gain": {
+    "formula": "G = 1 / (1 - r (1 - 1/b)); r = image pages / sandbox memory, b = sandboxes sharing one image on a node",
+    "rows": [
+      { "r": 0.25, "b": 8, "G": 1.28 },
+      { "r": 0.25, "b": 64, "G": 1.33 },
+      { "r": 0.40, "b": 8, "G": 1.54 },
+      { "r": 0.40, "b": 64, "G": 1.65 }
+    ],
+    "source": "Formula; values checked by hand (1/0.78125, 1/0.7539, 1/0.65, 1/0.60625)"
+  },
+  "image_share_r": {
+    "image_working_set_p50_gib": 0.13,
+    "sandbox_peak_memory_p50_gib": 0.65,
+    "r_p50_microvm": 0.21,
+    "r_p50_container": 0.27,
+    "r_light_third": 0.75,
+    "r_heavy_third": 0.09,
+    "dsec_working_set_gb": { "python": 0.36, "go": 0.55, "java": 1.1 },
+    "source": "264 multilingual mini-SWE-agent traces: harness/trace-replay/results/pagecache-discover-20261103/discover.jsonl (cold working set, p50 0.136 GiB rechecked), docs/results/numa-immediate-20261014/paired-traces.csv (peak memory; node 0 p50 0.63 GiB rechecked, 0.65 as given); DSec working sets from arXiv 2609.22978",
+    "note": "r values were computed by the session 'NUMA CPU contention 실험 준비' and copied here"
+  },
+  "imbalance_example": {
+    "mean_util_pct": 77,
+    "node_util_range_pct": [56, 98],
+    "switch_example_before_pct": [60, 80],
+    "switch_example_after_pct": [70, 70],
+    "source": "Row 60% / r 0.25 / b 64 of the throughput table below; 60/80 -> 70/70 is the user's illustration"
+  },
+  "throughput": {
+    "load_labels": ["40% load", "40% load", "40% load", "40% load", "60% load", "60% load", "60% load", "60% load"],
+    "r_labels": ["r 0.25", "r 0.25", "r 0.40", "r 0.40", "r 0.25", "r 0.25", "r 0.40", "r 0.40"],
+    "b_labels": ["b 8", "b 64", "b 8", "b 64", "b 8", "b 64", "b 8", "b 64"],
+    "spread_slowdown": [1.17, 1.17, 1.17, 1.17, 1.19, 1.19, 1.19, 1.19],
+    "grouped": {
+      "sandboxes_x": [1.27, 1.25, 1.53, 1.58, 1.28, 1.28, 1.31, 1.50],
+      "util_mean_pct": [51, 50, 61, 63, 77, 77, 78, 90],
+      "util_min_pct": [45, 34, 55, 45, 69, 56, 71, 67],
+      "util_max_pct": [57, 68, 68, 83, 85, 98, 86, 114],
+      "slowdown": [1.19, 1.20, 1.20, 1.27, 1.27, 1.43, 1.29, 1.67],
+      "throughput": [1.25, 1.22, 1.49, 1.45, 1.20, 1.07, 1.21, 1.07]
+    },
+    "switch": {
+      "sandboxes_x": [1.27, 1.25, 1.53, 1.58, 1.28, 1.28, 1.38, 1.33],
+      "slowdown": [1.19, 1.18, 1.20, 1.20, 1.25, 1.26, 1.29, 1.29],
+      "throughput": [1.25, 1.23, 1.50, 1.54, 1.22, 1.22, 1.28, 1.24]
+    },
+    "definitions": {
+      "load": "CPU utilization when spread placement fills node memory (lower when memory is small relative to cores)",
+      "slowdown": "(1 + CPU wait / run) x clock slowdown; demand above 100% of the node adds that ratio",
+      "throughput": "sandboxes per node / mean slowdown, spread placement = 1.00; no LLM wait",
+      "filling": "sandboxes are added within the memory limit and only while throughput still rises"
+    },
+    "inputs": {
+      "fleet": "16 nodes x 192 cores; 0.1 core per sandbox (assumed); CPU-demand shape from the 264 traces",
+      "cpu_wait_pct_by_util": { "41": 0.10, "75": 0.98, "84": 2.3, "96": 24.6 },
+      "cpu_wait_source": "fleet.py simulator, 1-vCPU microVM, calibrated: docs/results/virtual-node-rl-20261026/README.md §8 (table rows checked)",
+      "clock_slowdown_by_util": { "41": 1.175, "65": 1.19, "83": 1.26 },
+      "clock_source": "bud05 measured: docs/results/pool-mover-20261105 §5.2"
+    },
+    "source": "Computed by the session 'NUMA CPU contention 실험 준비' on 2026-11-09 and sent as a table; no script for it is in the repo",
+    "caveats": [
+      "Computed, not measured on 192 cores",
+      "CPU wait curve from a 1-vCPU microVM Python RL simulator; clock from the bud05 Xeon",
+      "0.1 core per sandbox is assumed; it sets how many image groups fit on a node, so the size of the imbalance",
+      "Random repetition moves values by about 0.01-0.02",
+      "80% load rows are left out on purpose"
+    ]
+  }
+}

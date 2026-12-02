@@ -1,0 +1,93 @@
+<section id="d-overview">
+<h2 class="title"><span class="secno">3.1</span> Overview</h2>
+<p class="msg">One layout: tiering in a server, moves across servers</p>
+<div class="top2">
+<p class="t2k">Tiering</p><p class="t2v">① DRAM used to the full · ② wait-length ladder</p>
+<p class="t2k">Pooling</p><p class="t2v">③ one CXL pool · ④ DRAM or CPU full: next step moves</p>
+</div>
+<div class="fig">
+<div style="position:relative; width:1180px; height:480px">
+<svg width="1180" height="480" viewBox="0 0 1180 480" aria-label="Two servers with cores and a DRAM bar shared by their VMs; idle memory goes down to a shared CXL pool holding VM memory and page tables; long-idle VMs go to each server's disk; a waiting VM's CPU state moves from server A to server B">
+<rect x="20" y="10" width="500" height="190" fill="#FDFDFC" stroke="#000000" stroke-width="3"/>
+<rect x="660" y="10" width="500" height="190" fill="#FDFDFC" stroke="#000000" stroke-width="3"/>
+<rect x="40" y="56" width="30" height="30" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="78" y="56" width="30" height="30" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="116" y="56" width="30" height="30" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="154" y="56" width="30" height="30" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="192" y="56" width="30" height="30" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="230" y="56" width="30" height="30" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="268" y="56" width="30" height="30" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="306" y="56" width="30" height="30" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="680" y="56" width="30" height="30" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="718" y="56" width="30" height="30" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="756" y="56" width="30" height="30" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="794" y="56" width="30" height="30" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="832" y="56" width="30" height="30" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="870" y="56" width="30" height="30" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="908" y="56" width="30" height="30" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="946" y="56" width="30" height="30" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="40" y="110" width="460" height="40" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="40" y="110" width="120" height="40" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="160" y="110" width="70" height="40" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="230" y="110" width="100" height="40" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="680" y="110" width="460" height="40" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="680" y="110" width="80" height="40" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="760" y="110" width="90" height="40" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<line x1="522" y1="95" x2="642" y2="95" stroke="#2F5597" stroke-width="4"/>
+<polygon points="640,86 658,95 640,104" fill="#2F5597"/>
+<rect x="20" y="250" width="1140" height="110" fill="#DAE3F3" stroke="#000000" stroke-width="3"/>
+<rect x="60" y="296" width="30" height="40" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="98" y="296" width="30" height="40" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="136" y="296" width="30" height="40" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="174" y="296" width="30" height="40" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="212" y="296" width="30" height="40" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="250" y="296" width="30" height="40" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="700" y="296" width="30" height="40" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="738" y="296" width="30" height="40" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="776" y="296" width="30" height="40" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="814" y="296" width="30" height="40" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="500" y="294" width="14" height="14" fill="#FDFDFC" stroke="#2F5597" stroke-width="2"/>
+<rect x="516" y="294" width="14" height="14" fill="#2F5597" stroke="#2F5597" stroke-width="2"/>
+<rect x="532" y="294" width="14" height="14" fill="#FDFDFC" stroke="#2F5597" stroke-width="2"/>
+<rect x="500" y="310" width="14" height="14" fill="#2F5597" stroke="#2F5597" stroke-width="2"/>
+<rect x="516" y="310" width="14" height="14" fill="#FDFDFC" stroke="#2F5597" stroke-width="2"/>
+<rect x="532" y="310" width="14" height="14" fill="#2F5597" stroke="#2F5597" stroke-width="2"/>
+<rect x="500" y="326" width="14" height="14" fill="#FDFDFC" stroke="#2F5597" stroke-width="2"/>
+<rect x="516" y="326" width="14" height="14" fill="#2F5597" stroke="#2F5597" stroke-width="2"/>
+<rect x="532" y="326" width="14" height="14" fill="#FDFDFC" stroke="#2F5597" stroke-width="2"/>
+<line x1="200" y1="200" x2="200" y2="236" stroke="#2F5597" stroke-width="4"/>
+<polygon points="190,234 200,250 210,234" fill="#2F5597"/>
+<line x1="840" y1="200" x2="840" y2="236" stroke="#2F5597" stroke-width="4"/>
+<polygon points="830,234 840,250 850,234" fill="#2F5597"/>
+<line x1="200" y1="360" x2="200" y2="396" stroke="#7F7F7F" stroke-width="4" stroke-dasharray="7 5"/>
+<polygon points="190,394 200,410 210,394" fill="#7F7F7F"/>
+<line x1="840" y1="360" x2="840" y2="396" stroke="#7F7F7F" stroke-width="4" stroke-dasharray="7 5"/>
+<polygon points="830,394 840,410 850,394" fill="#7F7F7F"/>
+<rect x="20" y="410" width="500" height="56" fill="#BFBFBF" stroke="#7F7F7F" stroke-width="3" stroke-dasharray="10 6"/>
+<rect x="660" y="410" width="500" height="56" fill="#BFBFBF" stroke="#7F7F7F" stroke-width="3" stroke-dasharray="10 6"/>
+<circle cx="590" cy="150" r="20" fill="#2F5597"/>
+<circle cx="250" cy="222" r="20" fill="#2F5597"/>
+<circle cx="1120" cy="276" r="20" fill="#2F5597"/>
+<circle cx="590" cy="52" r="20" fill="#2F5597"/>
+</svg>
+<p class="lab" style="left:34px; top:16px; width:200px"><b>Server A</b></p>
+<p class="lab" style="left:674px; top:16px; width:200px"><b>Server B</b></p>
+<p class="lab" style="left:40px; top:156px; width:360px">DRAM, used fully</p>
+<p class="lab" style="left:680px; top:156px; width:360px">DRAM, used fully</p>
+<p class="lab" style="left:528px; top:100px; width:126px; text-align:center">CPU state</p>
+<p class="lab" style="left:34px; top:256px; width:300px"><b>Shared CXL pool</b></p>
+<p class="lab" style="left:556px; top:300px; width:160px">page tables</p>
+<p class="lab" style="left:286px; top:300px; width:200px">VM memory</p>
+<p class="lab" style="left:276px; top:208px; width:100px">wait</p>
+<p class="lab" style="left:212px; top:366px; width:140px">long idle</p>
+<p class="lab" style="left:34px; top:422px; width:200px"><b>Disk A</b></p>
+<p class="lab" style="left:674px; top:422px; width:200px"><b>Disk B</b></p>
+<p class="lab" style="left:570px; top:135px; width:40px; text-align:center; color:#F5F7FB"><b>1</b></p>
+<p class="lab" style="left:230px; top:207px; width:40px; text-align:center; color:#F5F7FB"><b>2</b></p>
+<p class="lab" style="left:1100px; top:261px; width:40px; text-align:center; color:#F5F7FB"><b>3</b></p>
+<p class="lab" style="left:570px; top:37px; width:40px; text-align:center; color:#F5F7FB"><b>4</b></p>
+</div>
+</div>
+<p class="vsamb"><b style="color:#C00000">vs. Ambar</b>: <b>overlaps</b> on the ladder idea, <b style="color:#2F5597">new</b>: inside microVMs, one budget, across servers</p>
+<aside>The design on one picture; the numbered circles point to the four parts. 1 (3.2 a–d): every microVM has a DRAM node and a CXL node; VMs use the server’s DRAM to the full to keep slowdown low (dark = running VMs, light = waiting VMs). 2 (3.2 e, f): while a VM waits, its idle memory steps down, so no command pays for demotion and DSA does the copy: after 2 s the pages its last command did not use go to its CXL node, after 30 s the rest, and after a long idle the VM goes to the server’s disk. 3 (3.3 a): all servers map one CXL pool at the same addresses; it holds VM memory and the VMs’ page tables at fixed places. 4 (3.3 b–e): when one server runs short of DRAM or cores, a waiting VM’s next step starts on the other server; only the CPU state moves. Answers: 2.1 and 2.3 (DRAM first, guest tiering), 2.2 (the ladder), 2.4 (pool and moves).</aside>
+</section>

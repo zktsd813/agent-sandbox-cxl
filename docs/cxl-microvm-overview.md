@@ -1,5 +1,7 @@
 # CXL microVM 실행 이전 연구와 구현 정리
 
+> **2026-11-10: page cache 공유 부분은 다른 프로젝트로 옮김.** 여러 서버가 page cache를 공유하는 방향(CXL에 한 벌, Bloom filter로 위치 탐색)은 별도 프로젝트 `~/cxl-page-cache`에서 진행한다. 이 문서의 handoff·파일 수명주기 부분만 이 repo의 기록으로 계속 쓴다.
+
 정리 기준: 2026년 10월 30일. Host NFS와 고향 disk의 DRAM↔CXL 수명주기, virtio-blk 관측 prototype에 이어, 현재 guest metadata로 공유 자격을 확인하는 pooling과 direct/state-only handoff를 추가했다. 측정 날짜와 환경은 각 결과에 따로 표시한다.
 
 2026년 11월 2일 후속 구현은 [handoff의 반복 RAM 순회 제거](cxl-pool-incremental-handoff.md), [API·NFS 비용 분석](cxl-direct-api-latency.md), [목적지 FD·장치 실행 환경 재사용](cxl-resident-direct.md) 순서로 읽는다. 아래의 초기 direct executor 및 장치 제한 설명은 해당 시점의 기록이며, 최신 read-only block 지원과 측정 범위는 후속 문서에 정리했다.

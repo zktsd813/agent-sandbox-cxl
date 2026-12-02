@@ -1,0 +1,50 @@
+<section id="story">
+<h2 class="title">The Story</h2>
+<p class="band" style="margin:0 -88px">Goal: as many sandboxes as snapshots allow, with far less slowdown</p>
+<ul class="points">
+<li><b>Premise</b> (from operators): memory runs out before CPU</li>
+<li><span style="color:#C00000"><b>①</b></span> Snapshots hurt <b>short waits</b> → <b>DRAM → CXL → disk</b></li>
+<li><span style="color:#C00000"><b>②</b></span> One <b>shared</b> pool also fixes <b>imbalance</b> between servers</li>
+</ul>
+<div class="fig">
+<div class="figcol" style="gap:6px; width:1180px">
+<div class="hrow" style="gap:20px">
+<div class="node" style="width:440px; box-sizing:border-box">
+<div class="hrow" style="gap:12px"><p class="node-name">Server A</p><div class="cores"><div class="core f-navy"></div><div class="core f-navy"></div><div class="core f-navy"></div><div class="core f-navy"></div></div><p class="lbl lbl-red">full</p></div>
+<div class="trow"><p class="tlabel" style="width:80px">DRAM</p><div class="track" style="width:220px; height:32px"><div class="seg f-navy" style="width:110px"></div></div></div>
+</div>
+<div class="figcol" style="gap:6px; width:260px">
+<p class="lbl lbl-red">② move CPU work</p>
+<svg width="240" height="24" viewBox="0 0 240 24" aria-label="Arrow from server A to server B"><line x1="0" y1="12" x2="224" y2="12" stroke="#C00000" stroke-width="4"/><polygon points="222,2 240,12 222,22" fill="#C00000"/></svg>
+<p class="lbl">CPU state only</p>
+</div>
+<div class="node" style="width:440px; box-sizing:border-box">
+<div class="hrow" style="gap:12px"><p class="node-name">Server B</p><div class="cores"><div class="core f-navy"></div><div class="core"></div><div class="core"></div><div class="core"></div></div></div>
+<div class="trow"><p class="tlabel" style="width:80px">DRAM</p><div class="track" style="width:220px; height:32px"><div class="seg f-navy" style="width:216px"></div></div><p class="lbl lbl-red">full</p></div>
+</div>
+</div>
+<div style="position:relative; width:1180px; height:56px">
+<svg style="position:absolute; left:208px; top:0px" width="24" height="56" viewBox="0 0 24 56" aria-label="Arrow from server A down to the pool"><line x1="12" y1="0" x2="12" y2="42" stroke="#2F5597" stroke-width="4"/><polygon points="2,40 12,56 22,40" fill="#2F5597"/></svg>
+<p class="lbl lbl-navy" style="position:absolute; left:244px; top:12px; width:420px; text-align:left">① idle &gt; 2 s</p>
+<svg style="position:absolute; left:948px; top:0px" width="24" height="56" viewBox="0 0 24 56" aria-label="Arrow from server B down to the pool"><line x1="12" y1="0" x2="12" y2="42" stroke="#C00000" stroke-width="4"/><polygon points="2,40 12,56 22,40" fill="#C00000"/></svg>
+<p class="lbl lbl-red" style="position:absolute; left:984px; top:12px; width:190px; text-align:left">② growth</p>
+</div>
+<div class="pool" style="width:1180px; box-sizing:border-box; flex-direction:row; justify-content:center; gap:16px">
+<p class="node-name">Shared CXL pool</p>
+<p class="box f-sky" style="width:200px">Idle memory</p>
+<p class="box box-redsoft" style="width:200px">Growth</p>
+<p class="box" style="width:200px">Page tables</p>
+</div>
+<div style="position:relative; width:1180px; height:56px">
+<svg style="position:absolute; left:208px; top:0px" width="24" height="56" viewBox="0 0 24 56" aria-label="Arrow from the pool down to disk A"><line x1="12" y1="0" x2="12" y2="42" stroke="#7F7F7F" stroke-width="4"/><polygon points="2,40 12,56 22,40" fill="#7F7F7F"/></svg>
+<p class="lbl lbl-b" style="position:absolute; left:244px; top:12px; width:420px; text-align:left">① long idle → snapshot</p>
+<svg style="position:absolute; left:948px; top:0px" width="24" height="56" viewBox="0 0 24 56" aria-label="Arrow from the pool down to disk B"><line x1="12" y1="0" x2="12" y2="42" stroke="#7F7F7F" stroke-width="4"/><polygon points="2,40 12,56 22,40" fill="#7F7F7F"/></svg>
+</div>
+<div class="hrow" style="gap:300px">
+<p class="box box-dash f-grey" style="width:440px; box-sizing:border-box">Disk A: snapshots</p>
+<p class="box box-dash f-grey" style="width:440px; box-sizing:border-box">Disk B: snapshots</p>
+</div>
+</div>
+</div>
+<aside>The whole story on one picture: three tiers of memory, and the middle one is shared. DRAM belongs to one server and holds the memory of VMs that are running a command. The CXL pool is shared by all servers. Disk belongs to one server and holds snapshots. ① A VM that has been idle for more than about 2 s moves its unused memory from DRAM to the CXL pool; the next command reads it there and brings back what it uses. Only a VM idle for a long time (time not set yet) goes on to a snapshot on disk. This keeps the memory savings of snapshots without paying a restore before almost every command. ② Because the pool is shared, it also fixes imbalance between servers: memory a VM gains after it was placed comes from the pool, and when server A runs out of CPU, the VM’s next command runs on server B. Only the CPU state moves; memory and page tables stay in the pool, so B needs no free DRAM even when its DRAM is full. Conceptual figure, no data.</aside>
+</section>

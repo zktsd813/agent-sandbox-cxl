@@ -1,0 +1,2535 @@
+{
+  "sha256:00a3efb4ef8173c089851e6cbf0b1523db7f56eb1cfb32276d60d2ada8bce09f": {
+    "candidate": "local/security-openjdk-patched:00a3efb4ef8173c0",
+    "backup": "local/security-openjdk-original:00a3efb4ef8173c0",
+    "new_id": "sha256:685ec239ed8b36143991124048dd7c4621ff025e398f752a8eab41b4b0ac4755",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3215:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:04b64aa488d96af23eb7648a5a025596de7341074e31d99c0147ea212e4649a6": {
+    "candidate": "local/security-openjdk-patched:04b64aa488d96af2",
+    "backup": "local/security-openjdk-original:04b64aa488d96af2",
+    "new_id": "sha256:94e71af48bd4463b5d957005088d699f542b89630e77e67328058be828da28c6",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3312:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:080d6487650019191a9ae80fe57ddfd2120de91255af087323950ce42c2c4b64": {
+    "candidate": "local/security-openjdk-patched:080d648765001919",
+    "backup": "local/security-openjdk-original:080d648765001919",
+    "new_id": "sha256:97d6aef317dd1cbcbe56cc830cb267dfc2e19289b3ac821b17871d05228bbc71",
+    "original_tags": [
+      "scala:latest",
+      "whisk/scala:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:0d11d6962453ea03c56bc7c7c88bfea07a999aa48396eb94ab289a87b4626541": {
+    "candidate": "local/security-openjdk-patched:0d11d6962453ea03",
+    "backup": "local/security-openjdk-original:0d11d6962453ea03",
+    "new_id": "sha256:86da6d0087b82d5ad1fad164e8dfef3dc0d9d9493a1bf15102186498739af9a9",
+    "original_tags": [
+      "whisk/invoker:d-trace-20260916"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:0d795b21fd31d2b3188c5ef8af79d7e424a19f112ded58b04b9138e9268a4f41": {
+    "candidate": "local/security-openjdk-patched:0d795b21fd31d2b3",
+    "backup": "local/security-openjdk-original:0d795b21fd31d2b3",
+    "new_id": "sha256:ce19489f8c40bf03aa0b97279746a0c4ecfca59297f34a92d1545bb368b3e19f",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.google_1776_gson-2061:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:124e53273a96485b2d26d4bc3470c069796eb94c1262d8d416ac65146455b9f4": {
+    "candidate": "local/security-openjdk-patched:124e53273a96485b",
+    "backup": "local/security-openjdk-original:124e53273a96485b",
+    "new_id": "sha256:652f3c73e5238e7819ccde94963b9b38305fdaaac46feba87becb9cf63d7b7f3",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3422:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:1338122229350b3532df635f5d733fca264a1c8d0504901f03e6c3aa9d323946": {
+    "candidate": "local/security-openjdk-patched:1338122229350b35",
+    "backup": "local/security-openjdk-original:1338122229350b35",
+    "new_id": "sha256:2629daa95f9f3c28e26094d9c1bcdc548697bba5edcd3194a611c5d978f358a3",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.google_1776_gson-2479:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:18d94859ef0f839d64aef5be75eb3c4785c7de07de970a1c7104973fa8530ef6": {
+    "candidate": "local/security-openjdk-patched:18d94859ef0f839d",
+    "backup": "local/security-openjdk-original:18d94859ef0f839d",
+    "new_id": "sha256:4837b187947a6e0082785228b616dc8a3fbca96b53e039fc840a947dcc2fbc66",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.apache_1776_lucene-12022:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:1f697925961b6e6ad340540ca62c1131a8ea7c3fc932d472aa66e3c9222832b3": {
+    "candidate": "local/security-openjdk-patched:1f697925961b6e6a",
+    "backup": "local/security-openjdk-original:1f697925961b6e6a",
+    "new_id": "sha256:bee58034fe7505ab72a5377e57c175dc34ebe3ae625a2a99d6cbb7f52b198f05",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.apache_1776_lucene-13704:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:215648a37cb40082c73be2fb165d4bfe1c21dd6d07fcc69b98df25e5c32412ee": {
+    "candidate": "local/security-openjdk-patched:215648a37cb40082",
+    "backup": "local/security-openjdk-original:215648a37cb40082",
+    "new_id": "sha256:4c7a16fb2c69326e96195056cbed11c40c86ef40576ebf4b1af33d12d42c2102",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3009:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:28997f626142ad3e42009a41f0a5ba39b2dba7590a02e45c05c3011161fc17ea": {
+    "candidate": "local/security-openjdk-patched:28997f626142ad3e",
+    "backup": "local/security-openjdk-original:28997f626142ad3e",
+    "new_id": "sha256:21629e003513ce1f24c964f2edfa546152f5d6724aecc75d85fdebd1a1281bdb",
+    "original_tags": [
+      "scheduler:latest",
+      "whisk/scheduler:always-cxl-20260913",
+      "whisk/scheduler:latest",
+      "whisk/scheduler:physical-20260912"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:28c977b4afa5dac4a5559bb403dec6c879362dc8baf27b9b8959b2ef7cd08ccb": {
+    "candidate": "local/security-openjdk-patched:28c977b4afa5dac4",
+    "backup": "local/security-openjdk-original:28c977b4afa5dac4",
+    "new_id": "sha256:48cfe5683270c9a51ee947c681c9f240ef1e6d302c3b607755ee439908e2217c",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3479:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:328aa36104a894068b1d801e54fa76a968282ced5ddc04f9d19fe7d9f444d360": {
+    "candidate": "local/security-openjdk-patched:328aa36104a89406",
+    "backup": "local/security-openjdk-original:328aa36104a89406",
+    "new_id": "sha256:70db85583c9a55dd4fdc5a185cd61e213c0730f8f68727f54cb368b925b04c3c",
+    "original_tags": [
+      "whisk/invoker:prior-fix-20260914"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:3316cfc354d448a3afe21f24ae411b45e292c478a2659381d3087012a451e577": {
+    "candidate": "local/security-openjdk-patched:3316cfc354d448a3",
+    "backup": "local/security-openjdk-original:3316cfc354d448a3",
+    "new_id": "sha256:69318c259a109543679729ffede5e89cdf5629ea135edaa36bcbe4eba80e7dbb",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.javaparser_1776_javaparser-4561:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:344af024c27cc7846f032585b440bfc98b00c4442ca93fd491590c2c70fa529b": {
+    "candidate": "local/security-openjdk-patched:344af024c27cc784",
+    "backup": "local/security-openjdk-original:344af024c27cc784",
+    "new_id": "sha256:2b168c308b693ae4166f527d64d66ef7d69fcc5404728ae205e22c463a13a13c",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3602:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:3451b80cd2d12999eafe56d69156bb2d982bf86590cb48f89dcbbcdebba6c3bf": {
+    "candidate": "local/security-openjdk-patched:3451b80cd2d12999",
+    "backup": "local/security-openjdk-original:3451b80cd2d12999",
+    "new_id": "sha256:a23876ca1d575962c9da6558d956e4c3c62dc1b1edd51b6cb6853c577ccd6c19",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.apache_1776_druid-13704:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:34723084dab135a5b9346ab04b760caaca1fb24d7b11ad12cd533d943580fb3a": {
+    "candidate": "local/security-openjdk-patched:34723084dab135a5",
+    "backup": "local/security-openjdk-original:34723084dab135a5",
+    "new_id": "sha256:69864fd227f0a33cd97aaf63da00dac8abfb71e5c4a0baa187d835abc0ad1cd5",
+    "original_tags": [
+      "trenv-experimental/openwhisk-hybrid-shell:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "1.8.0_514",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "unavailable",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "1.8.0_514",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "unavailable",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:347994371c47b324f24e6a75aea158e8cd80618c4a7b9720b10eef1f06e3250a": {
+    "candidate": "local/security-openjdk-patched:347994371c47b324",
+    "backup": "local/security-openjdk-original:347994371c47b324",
+    "new_id": "sha256:33352686517241491f8bd2861a185b242db13f57cad95eaac12a74348d747664",
+    "original_tags": [
+      "whisk/controller:prior-fix-20260914"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:3528465a5dc6e38a8e97b0133c5581e8ef5be9a5a6dcf07c15787ac4df64c1a0": {
+    "candidate": "local/security-openjdk-patched:3528465a5dc6e38a",
+    "backup": "local/security-openjdk-original:3528465a5dc6e38a",
+    "new_id": "sha256:ccef2014e00c35e0e5c5e97557349f9205e6f5c2be1c245263dba320abfd415e",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3052:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:361f449883b870eadf1d0b16b0a9bca860b32539925d9e549361cab042385a48": {
+    "candidate": "local/security-openjdk-patched:361f449883b870ea",
+    "backup": "local/security-openjdk-original:361f449883b870ea",
+    "new_id": "sha256:dc064b641c73ecb2ba23b8edf334e72e119917679ec4bbfa65a330ed15b26b9f",
+    "original_tags": [
+      "niagara/openwhisk-java8-hotspot:8u422-b05",
+      "niagara/openwhisk-java8-hotspot:physical-20260912"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "1.8.0_514",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "unavailable",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "1.8.0_514",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "unavailable",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:3882d9493d387ba77b7b69e2a031b9396477ec29483d51ceaed645c1389182e5": {
+    "candidate": "local/security-openjdk-patched:3882d9493d387ba7",
+    "backup": "local/security-openjdk-original:3882d9493d387ba7",
+    "new_id": "sha256:c59b8ef03dc598107098dc73f4630d93541d543aa8420f64814e16957100be51",
+    "original_tags": [
+      "zookeeper:3.4"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/usr/local/openjdk-8",
+        "passed": true,
+        "version": "1.8.0_514",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "unavailable",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "1.8.0_514",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "unavailable",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:3cb3f4a2cbd5d26e21cc9858d6de12d582ff28714010824b29cc47ea7b9a84cc": {
+    "candidate": "local/security-openjdk-patched:3cb3f4a2cbd5d26e",
+    "backup": "local/security-openjdk-original:3cb3f4a2cbd5d26e",
+    "new_id": "sha256:48a197d28bd804e6a34adc9d26e9f751cbfc2ca88d7544479c2d1083381f8798",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.apache_1776_lucene-12196:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:3f52cef1290740ee8c0a8136065c14e1d9a502843298092924b6dd0f00ff694b": {
+    "candidate": "local/security-openjdk-patched:3f52cef1290740ee",
+    "backup": "local/security-openjdk-original:3f52cef1290740ee",
+    "new_id": "sha256:fc65b9e737652d299a92221148cea409a3f8dd0aa0ccae33252bcf82d99e3eec",
+    "original_tags": [
+      "whisk/invoker:always-cxl-20260913"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:42594dff2aa90a1fa875560926b6ca56a584fcf9030be08e0777f370408440da": {
+    "candidate": "local/security-openjdk-patched:42594dff2aa90a1f",
+    "backup": "local/security-openjdk-original:42594dff2aa90a1f",
+    "new_id": "sha256:f314e0bd43351942d4afe40941171ba1f5cbe3b378beb8aab7cb1e8432d1ee90",
+    "original_tags": [
+      "whisk/controller:prior-ensure-cidre-20260915"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902": {
+    "candidate": "local/security-openjdk-patched:4638a8ec6b81365f",
+    "backup": "local/security-openjdk-original:4638a8ec6b81365f",
+    "new_id": "sha256:01b6a9b0989d61cccb1589f7b6186cb0b68473bb60c83aba2a5360c6738db5fe",
+    "original_tags": [
+      "whisk/invoker:integrated-e2e-20260915-fpcfix"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:4bad02cf8f07d0bf65d5cc73cce7aa75f9a90e32b585f867fce7c3fff229bd6d": {
+    "candidate": "local/security-openjdk-patched:4bad02cf8f07d0bf",
+    "backup": "local/security-openjdk-original:4bad02cf8f07d0bf",
+    "new_id": "sha256:f4d08c7379c2e3a07a75e7be0665805370d82c333e043d385b472718f76b37a7",
+    "original_tags": [
+      "wurstmeister/kafka:2.13-2.7.0"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/usr/lib/jvm/zulu8-ca",
+        "passed": true,
+        "version": "1.8.0_514",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "unavailable",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "1.8.0_514",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "unavailable",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:4c205aa485aa5acd11f6932cf31d67a0d8e5a319153cc2f91c1e3a6930fc2a6d": {
+    "candidate": "local/security-openjdk-patched:4c205aa485aa5acd",
+    "backup": "local/security-openjdk-original:4c205aa485aa5acd",
+    "new_id": "sha256:687ba761e7e647953b49b30a6d6803d7bf216e21edd35ff46cde7073b487d1b7",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.apache_1776_lucene-11760:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:4f0b234d7cda5636c8a4bbf9f292020a5a9602a31c480f5fd7bb770a3ac5860f": {
+    "candidate": "local/security-openjdk-patched:4f0b234d7cda5636",
+    "backup": "local/security-openjdk-original:4f0b234d7cda5636",
+    "new_id": "sha256:c8bf735b133f9598f54d6a52e9fc8749d77845fe3e35d2732dc5b8e7f4fbe7e9",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.apache_1776_lucene-12212:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:55e9e9af1c066fb1335269f8a6549b1242d6bb86c7d127ee6cde7dddb129f828": {
+    "candidate": "local/security-openjdk-patched:55e9e9af1c066fb1",
+    "backup": "local/security-openjdk-original:55e9e9af1c066fb1",
+    "new_id": "sha256:6fb4a8a1dbcb5f913cb3bbd35e216e9aa0515f0eae7b76080c381e1cf9f94bc1",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.google_1776_gson-1093:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:57cf39521e6469c11bbfdb66b88c648e5626436ba6ae0aa7d62b3a75a3acef9b": {
+    "candidate": "local/security-openjdk-patched:57cf39521e6469c1",
+    "backup": "local/security-openjdk-original:57cf39521e6469c1",
+    "new_id": "sha256:fdc96a877571dc98df99d50862aa4d3865153269835bfd6cd08245504d8c12fa",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.google_1776_gson-2024:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:595a8ca7442db4ac2317a6430edbfd1a11fe181db9e048c5d51f3715138cd6ac": {
+    "candidate": "local/security-openjdk-patched:595a8ca7442db4ac",
+    "backup": "local/security-openjdk-original:595a8ca7442db4ac",
+    "new_id": "sha256:135e701372a259ecadbedca0f4e186e4ca0e099628d32b21ea58fcb41a4823e3",
+    "original_tags": [
+      "whisk/scheduler:prior-ensure-cidre-20260915"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:59926c7133742ab6ea96889a954f759fedc438420e2db4a8e5fd44853266999b": {
+    "candidate": "local/security-openjdk-patched:59926c7133742ab6",
+    "backup": "local/security-openjdk-original:59926c7133742ab6",
+    "new_id": "sha256:5d5fe9ebe5d65c66cc0922ccceec2f30fc2731af8910e8a393390fb295949dd9",
+    "original_tags": [
+      "whisk/invoker:physical-20260912"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:5c6c67ff928998850f53f167a60d234f57ae77d680ba8ecf8047c87b20994220": {
+    "candidate": "local/security-openjdk-patched:5c6c67ff92899885",
+    "backup": "local/security-openjdk-original:5c6c67ff92899885",
+    "new_id": "sha256:384995a71a234f4bab6c8324bca2c0bfef14921578d471f7d4741271f2cc7600",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.apache_1776_lucene-13301:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:611b1e84684c7d83414839fc80571e62bae90ce09de413c41ba372259c075aaa": {
+    "candidate": "local/security-openjdk-patched:611b1e84684c7d83",
+    "backup": "local/security-openjdk-original:611b1e84684c7d83",
+    "new_id": "sha256:ec83f8cba1a8359ab3f7626c90c2689eac102bce128f1a6fbe1a0cb0c483790e",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3326:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:64142ada5c76fba4e427d11decb73e6c11a3ddb99746493870c7e517e86396c3": {
+    "candidate": "local/security-openjdk-patched:64142ada5c76fba4",
+    "backup": "local/security-openjdk-original:64142ada5c76fba4",
+    "new_id": "sha256:eec99647cb16bebd4c75ed54b9ecc18874c07ccd27c9318f8f25781e82e7ecbc",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.apache_1776_lucene-13494:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:661164ec5a3d1f640ae7763734b339e582001a89c75114594f5d316db540f26a": {
+    "candidate": "local/security-openjdk-patched:661164ec5a3d1f64",
+    "backup": "local/security-openjdk-original:661164ec5a3d1f64",
+    "new_id": "sha256:51fd603c464ddc658d3a72e5ee4324f40d7a1c537fd88e3724516c5a5ea12853",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.apache_1776_lucene-13170:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:70bab59965c52f3e29d335b2a841257004556a46326f98a3cdb8ab608036ba36": {
+    "candidate": "local/security-openjdk-patched:70bab59965c52f3e",
+    "backup": "local/security-openjdk-original:70bab59965c52f3e",
+    "new_id": "sha256:5392a189b501531aa95cf8aa2ebddad6506b9a44ce906da24fd0bcd0f86a5974",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.google_1776_gson-2158:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:726863241cd7e4eb8190cc082288b45c2c7d5770e704691c6aee76d8d8cce5b3": {
+    "candidate": "local/security-openjdk-patched:726863241cd7e4eb",
+    "backup": "local/security-openjdk-original:726863241cd7e4eb",
+    "new_id": "sha256:c99ea585759ff935e5c72742d78d9658a14410845b9d048013f63a9bba9e5123",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3350:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:7615797636d0603bd063a9d7d56bef900ef46dddceab87a0c720356a9847202f": {
+    "candidate": "local/security-openjdk-patched:7615797636d0603b",
+    "backup": "local/security-openjdk-original:7615797636d0603b",
+    "new_id": "sha256:fcb704f9d68c4be6d273e3199d7d5de78956bd489189ebbb23baf4bf855ea2a3",
+    "original_tags": [],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:7a62838ca1b6d2471c9ab4161eed2812d1e330f585629f27bbbd54d9385fc579": {
+    "candidate": "local/security-openjdk-patched:7a62838ca1b6d247",
+    "backup": "local/security-openjdk-original:7a62838ca1b6d247",
+    "new_id": "sha256:0d4e8105ca846ffd54d6f366b0f52b7eb99c9a3eac0c253dcce2007f579053a9",
+    "original_tags": [
+      "whisk/scheduler:prior-fix-20260914"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:7b3e4dc79730f8d116999dae9a99039de6af57d3323f2bb095a647f6f6ed4e14": {
+    "candidate": "local/security-openjdk-patched:7b3e4dc79730f8d1",
+    "backup": "local/security-openjdk-original:7b3e4dc79730f8d1",
+    "new_id": "sha256:31d62ad60b8653f08356ba7ffd5704c7312accb75c6460c1a3f8ec54635efc08",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.apache_1776_druid-14136:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:7ea6ca0e8d238df0b850472ebf36d58c10837b791aca3244399262733e018159": {
+    "candidate": "local/security-openjdk-patched:7ea6ca0e8d238df0",
+    "backup": "local/security-openjdk-original:7ea6ca0e8d238df0",
+    "new_id": "sha256:0521c392339787d553e818502ec88d8381a278d0214a51665840bcf7d504544c",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3486:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:81d72b4d462ff11479095c619e9160a31c7de2ad0ce2faa179816b553148d6d2": {
+    "candidate": "local/security-openjdk-patched:81d72b4d462ff114",
+    "backup": "local/security-openjdk-original:81d72b4d462ff114",
+    "new_id": "sha256:1d798b37beeba17195e38694711422a82d5a60ba0c2b980558afb24f50b4a607",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.google_1776_gson-1100:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:82e3083379322ce9f13e662f9c951897f37f53d4799ee2f72caf8cfabb087f76": {
+    "candidate": "local/security-openjdk-patched:82e3083379322ce9",
+    "backup": "local/security-openjdk-original:82e3083379322ce9",
+    "new_id": "sha256:fec4f48a90bb30293858a7f4d27473f02fe2ff42f749985e29ff5e2d53d50fb1",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.google_1776_gson-1014:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:8309f6d2f3340fc0dc2271bb20952dd4bb2d11d90cd771010f158381eef9e14b": {
+    "candidate": "local/security-openjdk-patched:8309f6d2f3340fc0",
+    "backup": "local/security-openjdk-original:8309f6d2f3340fc0",
+    "new_id": "sha256:00a1e668708c27a166c6ab6478723c0b927e7ade534247b4fad351f3873dd00d",
+    "original_tags": [
+      "whisk/invoker:integrated-e2e-20260915"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:882d2e1eb07d466611d6f48e1e73b428628fb6fd34e039b1614eb2d00d3fbdda": {
+    "candidate": "local/security-openjdk-patched:882d2e1eb07d4666",
+    "backup": "local/security-openjdk-original:882d2e1eb07d4666",
+    "new_id": "sha256:39016ffc4a2a2919e8893374ec395b6314ad0853a9102e41ab83e45dface65bf",
+    "original_tags": [
+      "whisk/controller:prior-ensure-cidre-20260915-head-race"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:8f422e649581353e1c42087b4f55f4ef8ec27b3e721515f2ca78d7b229ab7a97": {
+    "candidate": "local/security-openjdk-patched:8f422e649581353e",
+    "backup": "local/security-openjdk-original:8f422e649581353e",
+    "new_id": "sha256:a4203b1854c72506a2b41a8599906bb1f8d626c1871691fef91587c87ca03cf3",
+    "original_tags": [
+      "whisk/scheduler:prior-ensure-cidre-20260915-head-race"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:977cbf925225e125e62fd158d71a08bdf68bd8131ebe7cbd9dceddfafce5bd73": {
+    "candidate": "local/security-openjdk-patched:977cbf925225e125",
+    "backup": "local/security-openjdk-original:977cbf925225e125",
+    "new_id": "sha256:c1f8be7bcb8624fd8b849a0e88d4ee45778d674490896a328ba34a89dbf0f42a",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.apache_1776_druid-15402:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:97b35b3650fdcd8cbab212265133428d6392d081f180da46cb81f88a407283a1": {
+    "candidate": "local/security-openjdk-patched:97b35b3650fdcd8c",
+    "backup": "local/security-openjdk-original:97b35b3650fdcd8c",
+    "new_id": "sha256:6f7422e6b133d2d35221946c4d5c3f6aa1ce16ca6af77964753aae5a0ffa30c1",
+    "original_tags": [
+      "swerebench/sweb.eval.x86_64.chimpler_1776_pyhocon-92:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/usr/lib/jvm/java-17-openjdk-amd64",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:9a174e7c037a7b632accb49033987ba022a74673428123e21fb36374456e79b8": {
+    "candidate": "local/security-openjdk-patched:9a174e7c037a7b63",
+    "backup": "local/security-openjdk-original:9a174e7c037a7b63",
+    "new_id": "sha256:9c0a70491ae617654effc5d8d118e5d0e22d7d898cf954e1b7508b1ae7d8832c",
+    "original_tags": [],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:9b6ffcfddc18ce62c6b285c3ce234cc7bb54fdd1657de92906f81f945fe9e1b1": {
+    "candidate": "local/security-openjdk-patched:9b6ffcfddc18ce62",
+    "backup": "local/security-openjdk-original:9b6ffcfddc18ce62",
+    "new_id": "sha256:213852a1bd6a6209a6d88b78bca353eb58752d43b92ce6e0b1a25aa226f12184",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.google_1776_gson-2134:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:9ebf7bead9cf1ee0b09d13b23bf4b862cbbd2fbbe2426672c88399eb0e10fabc": {
+    "candidate": "local/security-openjdk-patched:9ebf7bead9cf1ee0",
+    "backup": "local/security-openjdk-original:9ebf7bead9cf1ee0",
+    "new_id": "sha256:7c6fd286bb6f5991bd981c0e9f6b2d77be190335edcbdb7481d78192f14a30fa",
+    "original_tags": [
+      "whisk/controller:integrated-e2e-20260915"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:a324536db6021f34075dfe6745c32b46a34fad24a0e15f75d8d5207570ce2015": {
+    "candidate": "local/security-openjdk-patched:a324536db6021f34",
+    "backup": "local/security-openjdk-original:a324536db6021f34",
+    "new_id": "sha256:55da5bffd4437c8cbb670ca1228821c7b98605412dde4a9e2285886e7f0901e6",
+    "original_tags": [
+      "whisk/invoker:prior-ensure-cidre-20260915-ensure"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:a51dcf59ceb3ef734b350a16baf56b19f247bc085c8da3c536ea587f62c1c992": {
+    "candidate": "local/security-openjdk-patched:a51dcf59ceb3ef73",
+    "backup": "local/security-openjdk-original:a51dcf59ceb3ef73",
+    "new_id": "sha256:c35b43de3fc3e9bb6df54c8b576bb5b66e8cd311843b38c5a310b943399a5585",
+    "original_tags": [],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:a994ba37048971b860f52b7928cea29a2984d91f70725723c2d5da7af4fe825f": {
+    "candidate": "local/security-openjdk-patched:a994ba37048971b8",
+    "backup": "local/security-openjdk-original:a994ba37048971b8",
+    "new_id": "sha256:b50aa78419b7e089af15dfe30630112320a1e0068602f9317c9bd58111afd088",
+    "original_tags": [
+      "invoker:latest",
+      "whisk/invoker:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:a9b5eee4bbd2f76c6a77f3561be251fe1dfa9507f0a58e89265576afe1027bb1": {
+    "candidate": "local/security-openjdk-patched:a9b5eee4bbd2f76c",
+    "backup": "local/security-openjdk-original:a9b5eee4bbd2f76c",
+    "new_id": "sha256:3a71d6849970816ef71919c698a824122c8fd110e193f0f3337e379262460320",
+    "original_tags": [],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:b0d0a7d5a2d5bc7b851ef49dad71d09d1c7861a5696212d23a48d7b6df0bdf0b": {
+    "candidate": "local/security-openjdk-patched:b0d0a7d5a2d5bc7b",
+    "backup": "local/security-openjdk-original:b0d0a7d5a2d5bc7b",
+    "new_id": "sha256:dcf8f0eff311ee8d33a97f453eb4bdfb0f347eb8269717b813a2b23f8d98f41d",
+    "original_tags": [
+      "whisk/invoker:prior-ensure-cidre-20260915-head-race"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:b4aee648ef37a0570ac0f0d9ef812f5dd7814b85f180de95df7ca9234ccf9985": {
+    "candidate": "local/security-openjdk-patched:b4aee648ef37a057",
+    "backup": "local/security-openjdk-original:b4aee648ef37a057",
+    "new_id": "sha256:0d7e25d625e825d1f5e7b1dbc477c29193552bb840c6f1985c75ba731842ebd9",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.javaparser_1776_javaparser-4538:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:c1c190837bbce6cd741c431734a301f626e44f1a6f371cbec1b01e3b93961fd9": {
+    "candidate": "local/security-openjdk-patched:c1c190837bbce6cd",
+    "backup": "local/security-openjdk-original:c1c190837bbce6cd",
+    "new_id": "sha256:e39dddc3a5f9024932636d7a40b6028a47abcb7a9a14c526ec1ac0f68f9ec106",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3042:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:dc0d99aca087d8cd333fc85285364c851ce1cf6083089b38769c8fa4071b3fd4": {
+    "candidate": "local/security-openjdk-patched:dc0d99aca087d8cd",
+    "backup": "local/security-openjdk-original:dc0d99aca087d8cd",
+    "new_id": "sha256:ffaab299663a725e495660a18802d9b2e23f464bf2c48a372c483bef17a4c2a6",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3571:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:e1a0ad438dbe1a3ba879062b4f785086eaf744c10d573e6b1a88cb3683aed8c4": {
+    "candidate": "local/security-openjdk-patched:e1a0ad438dbe1a3b",
+    "backup": "local/security-openjdk-original:e1a0ad438dbe1a3b",
+    "new_id": "sha256:c49649cd4142097afdea5cc755e016eb87d770dc1f6dc0babcfadb96dd4d13f9",
+    "original_tags": [],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:e1d6ff5a31f3aa5fcea789b892e5e8d3ddf317a6c1d142b9f8ee609a9828eac5": {
+    "candidate": "local/security-openjdk-patched:e1d6ff5a31f3aa5f",
+    "backup": "local/security-openjdk-original:e1d6ff5a31f3aa5f",
+    "new_id": "sha256:112534abb7c1b43620b3ee10a7727cad6fc34dd8e3abda4e333943fc2cd27940",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3371:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "17.0.21.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:e301020a2ff52ec4f370c9460c01f598ec910db1b2102591f5e8e1ffc701313b": {
+    "candidate": "local/security-openjdk-patched:e301020a2ff52ec4",
+    "backup": "local/security-openjdk-original:e301020a2ff52ec4",
+    "new_id": "sha256:f091a211b044a6e6036b980c29e32e38c6a0fdcc9626ad8a41a8d1c113e5009d",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3594:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:e68887b33a40ed36d933b8992af3152f412c47e07588f5b9364572d227650624": {
+    "candidate": "local/security-openjdk-patched:e68887b33a40ed36",
+    "backup": "local/security-openjdk-original:e68887b33a40ed36",
+    "new_id": "sha256:f745ef3a4c96c32bf4a3e51a829d984c3bfa65116b4b9d580c1a2194390a41e0",
+    "original_tags": [
+      "niagara-research/rainbowcake-java:prior-fix-20260914"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "1.8.0_514",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "unavailable",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "1.8.0_514",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "unavailable",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:ecf95c53a82e24c60d8e1efc5dba96e0cb73ecee1179862d7fd5dfb58e1e2533": {
+    "candidate": "local/security-openjdk-patched:ecf95c53a82e24c6",
+    "backup": "local/security-openjdk-original:ecf95c53a82e24c6",
+    "new_id": "sha256:ee0562ccdc7eba2174b05bdb5c68af45ce908406528b2116be55baa1a85d8627",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.apache_1776_druid-16875:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:eee6c7a1cf8d1bd3546530bfc67e7c71d67c2fdb7e99b901ad22b4371f0de251": {
+    "candidate": "local/security-openjdk-patched:eee6c7a1cf8d1bd3",
+    "backup": "local/security-openjdk-original:eee6c7a1cf8d1bd3",
+    "new_id": "sha256:b3ca38637a912446c4b47080fafee49103ab89ed64d65feb1cdbedc4c50b6d5a",
+    "original_tags": [
+      "whisk/invoker:prior-ensure-cidre-20260915",
+      "whisk/invoker:prior-ensure-cidre-20260915-cidre"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:ef5d7f5118562783861caf29d0df442adb2774516aec0449770f2a4342214aed": {
+    "candidate": "local/security-openjdk-patched:ef5d7f5118562783",
+    "backup": "local/security-openjdk-original:ef5d7f5118562783",
+    "new_id": "sha256:7515a4f71fd5c3ad9acc1a2b9180e816f4ad7a17b4df573248fa4aa712ca5333",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.apache_1776_lucene-12626:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:f01496d2f39d7bbe75c3925a543c43197da9f8337fa7e335d3ec246234b93eb4": {
+    "candidate": "local/security-openjdk-patched:f01496d2f39d7bbe",
+    "backup": "local/security-openjdk-original:f01496d2f39d7bbe",
+    "new_id": "sha256:707500ef2cfce1758f43fc658ea09442b609aaa6825cccc08f2d5367d1622c01",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3697:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:f0b743df674c3b7e60750fbfd30cfa8c5ab8b0a68402fc49751e50bf31db15be": {
+    "candidate": "local/security-openjdk-patched:f0b743df674c3b7e",
+    "backup": "local/security-openjdk-original:f0b743df674c3b7e",
+    "new_id": "sha256:68ad16a5a94cd21201b84d4499156f10a63f2e9748027f11a92563a93e456908",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.apache_1776_druid-14092:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:f3dd3c4480c5242b495e5f080a54a9522468a36addc4163ee6c1fe11178f0ba3": {
+    "candidate": "local/security-openjdk-patched:f3dd3c4480c5242b",
+    "backup": "local/security-openjdk-original:f3dd3c4480c5242b",
+    "new_id": "sha256:0625258c54ff75787f584b2e00f653011780294fcda9f7ba479897fcf202befd",
+    "original_tags": [
+      "controller:latest",
+      "whisk/controller:always-cxl-20260913",
+      "whisk/controller:latest",
+      "whisk/controller:physical-20260912"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:f6cdd41045fe8d3f9182eb5fd8d24e76ed2e032b23d238384725f03ca6dbc03c": {
+    "candidate": "local/security-openjdk-patched:f6cdd41045fe8d3f",
+    "backup": "local/security-openjdk-original:f6cdd41045fe8d3f",
+    "new_id": "sha256:7ace8455767c88149bc527fa5a29da211c91e4a0a1eb996ad9b96f10ca10b358",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3674:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:fe8e2cd45d90a306da5a22f60380cf68e729f70db0aac3cbacfeea6edc6ee562": {
+    "candidate": "local/security-openjdk-patched:fe8e2cd45d90a306",
+    "backup": "local/security-openjdk-original:fe8e2cd45d90a306",
+    "new_id": "sha256:0bd6c0bddddb48a695780c2b013c8dc56ac6a1551c5d37e67fed056958327ac8",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-2792:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:fed4b652fb7b247340a7b5b40d8cf25e64fe117c571c137a64ccd4bf67018d31": {
+    "candidate": "local/security-openjdk-patched:fed4b652fb7b2473",
+    "backup": "local/security-openjdk-original:fed4b652fb7b2473",
+    "new_id": "sha256:69fad93738a33785a318cc932bc2cb34d04fde89e0f06960073999c857f457be",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.reactivex_1776_rxjava-7597:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  },
+  "sha256:ff1cbf6f775b42ff0cb569658f54a2d151ae5b39dc6d08084ce8f9da819b9b0f": {
+    "candidate": "local/security-openjdk-patched:ff1cbf6f775b42ff",
+    "backup": "local/security-openjdk-original:ff1cbf6f775b42ff",
+    "new_id": "sha256:760cd000a315b99c1b4e3d5699207f4f6992d8dcc410590f95c0eb2d9970e549",
+    "original_tags": [
+      "swebench/sweb.eval.x86_64.google_1776_gson-2311:latest"
+    ],
+    "validated": true,
+    "validation": [
+      {
+        "path": "/opt/java/openjdk",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+        "passed": true,
+        "version": "21.0.13.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      },
+      {
+        "path": "original_default_launcher",
+        "passed": true,
+        "version": "11.0.33.1",
+        "vendor": "Amazon.com Inc.",
+        "base64_intrinsics": "true",
+        "base64_round_trips": 27,
+        "gzip_tls_compiler": true
+      }
+    ]
+  }
+}

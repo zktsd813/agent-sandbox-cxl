@@ -1,0 +1,51 @@
+<section id="dramafter">
+<h2 class="title">DRAM After a Switch</h2>
+<ul class="points">
+<li>Each DRAM-node page gets a <b>home</b> in the pool (2 MiB chunks, on first demotion)</li>
+<li>In the wait, the source <b>stages</b> the DRAM node into its homes and maps them in the EPT</li>
+<li>The destination runs at once from the pool, then <b>promotes</b> pages into its own DRAM</li>
+</ul>
+<div class="fig" style="gap:56px">
+<div class="figcol" style="gap:10px; align-items:flex-start">
+<div class="trow">
+<p class="tlabel" style="width:150px"></p>
+<p class="lbl lbl-b" style="width:190px">① Step on A</p>
+<p class="lbl lbl-b" style="width:190px">② Wait: staged</p>
+<p class="lbl lbl-b" style="width:190px">③ Next step on B</p>
+</div>
+<div class="trow"><p class="tlabel" style="width:150px">Node A DRAM</p>
+<div class="track" style="width:190px; height:56px"><div class="seg f-navy" style="width:120px"></div></div>
+<div class="track" style="width:190px; height:56px"><div class="seg f-navy" style="width:120px"></div></div>
+<div class="track" style="width:190px; height:56px"></div>
+</div>
+<div class="trow"><p class="tlabel" style="width:150px">Pool homes</p>
+<div class="track" style="width:190px; height:56px; border-style:dashed"></div>
+<div class="track" style="width:190px; height:56px"><div class="seg f-sky" style="width:120px"></div></div>
+<div class="track" style="width:190px; height:56px"><div class="seg f-sky" style="width:120px"></div></div>
+</div>
+<div class="trow"><p class="tlabel" style="width:150px">Node B DRAM</p>
+<div class="track" style="width:190px; height:56px"></div>
+<div class="track" style="width:190px; height:56px"></div>
+<div class="track" style="width:190px; height:56px"><div class="seg f-navy" style="width:70px"></div></div>
+</div>
+<div class="legend" style="margin-left:168px">
+<div class="lg"><div class="sw f-navy"></div><p class="lgt">DRAM-node pages in DRAM</p></div>
+<div class="lg"><div class="sw f-sky"></div><p class="lgt">Copy in the pool</p></div>
+</div>
+</div>
+<div class="chart">
+<p class="ctitle">Time for a 1 GiB DRAM node</p>
+<div class="plot" style="gap:30px">
+<div class="col"><div class="bv f-red" style="width:84px; height:173px"></div></div>
+<div class="col"><div class="bv f-grey" style="width:84px; height:240px"></div></div>
+<div class="col"><div class="bv f-navy" style="width:84px; height:54px"></div></div>
+</div>
+<div class="xl" style="gap:30px">
+<p class="xlab" style="width:84px">stage<br>(pause)</p>
+<p class="xlab" style="width:106px;flex:0 0 auto;box-sizing:border-box">promote<br>CPU</p>
+<p class="xlab" style="width:84px">promote<br>DSA</p>
+</div>
+</div>
+</div>
+<aside>Expected shape, synthesized for illustration; not measured. How the DRAM node moves with the VM. Pages of the DRAM node get a home in the pool only when they are first demoted, allocated in 2 MiB chunks, and the list of homes travels with the VM. During the wait, the source copies the DRAM node into its pool homes and fills the EPT entries for those homes, so after the switch the destination finds all of the VM’s memory mapped in the pool and can run it at once, at CXL speed for those pages. The destination then promotes the pages into its own DRAM; DSA copies are expected to be faster than CPU copies. Staging currently pauses the VM; staging without a pause is still to be done. Paper Sections 4.1 and 6.5.</aside>
+</section>

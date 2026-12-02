@@ -1,0 +1,30 @@
+<section id="e-next">
+<h2 class="title"><span class="secno">2.2</span> Snapshots Under Short Waits</h2>
+<p class="msg">(b) A restore step makes the next command pay</p>
+<div class="top2">
+<p class="t2k">Measure</p><p class="t2v">Next command time incl. wait to start ÷ DRAM only</p>
+<p class="t2k">Expect</p><p class="t2v">Restores cost a lot, light commands from CXL barely slow</p>
+</div>
+<div class="fig" style="align-items:flex-start; gap:44px">
+<div class="chart">
+<p class="ctitle">Next command time vs. DRAM only <span style="color:#C00000">(expected)</span></p>
+<div class="plot" style="gap:30px">
+<div class="col"><div class="bv f-grey" style="width:90px; height:250px"></div></div>
+<div class="col"><div class="bv f-grey" style="width:90px; height:220px"></div></div>
+<div class="col"><div class="bv f-sky" style="width:90px; height:130px"></div></div>
+<div class="col"><div class="bv f-navy" style="width:90px; height:22px"></div></div>
+<div class="col"><div class="bv f-navy" style="width:90px; height:100px"></div></div>
+</div>
+<div class="xl" style="gap:4px; padding:0 11px 0 14px">
+<p class="xlab" style="width:116px">Lazy<br>restore</p>
+<p class="xlab" style="width:116px">Restore<br>first</p>
+<p class="xlab" style="width:116px">Whole VM<br>from CXL</p>
+<p class="xlab" style="width:116px">CXL,<br>light</p>
+<p class="xlab" style="width:116px">CXL,<br>heavy</p>
+</div>
+<p class="lbl">bars start at DRAM only</p>
+</div>
+</div>
+<p class="vsamb"><b style="color:#C00000">vs. Ambar</b>: <b>overlaps</b>, Ambar runs the same test (lazy restore, running from CXL)</p>
+<aside>Plan for 2.2 (b). Same VMs and commands; in each run, every waiting VM is freed one way. Lazy restore: the snapshot is mapped and pages fault in from disk while the command runs. Restore first: the whole image is read back before the command starts, so the cost shows as a later start. Whole VM from CXL: the host moves the VM’s pages back to DRAM before the command. Run from CXL: pages stay in the CXL node and the command reads them there, split into light commands (git, grep, edits) and heavy ones (tests, builds). Measure the next command’s time plus any delay before it could start, divided by the same command with DRAM only. Expected shape: both restores pay a large share, either before or during the command; running from CXL costs little for light commands and a moderate amount for heavy ones, with no restore step at all. The heights are a guess for planning, not data.</aside>
+</section>

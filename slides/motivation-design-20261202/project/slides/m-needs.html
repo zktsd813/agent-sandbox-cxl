@@ -1,0 +1,17 @@
+<section id="m-needs">
+<h2 class="title">What the Design Needs</h2>
+<ul class="points">
+<li>Each finding in section 2 asks one thing of the design</li>
+<li>Section 3 answers them</li>
+</ul>
+<div class="fig">
+<table class="xtab">
+<tr style="background:#DAE3F3"><th style="width:34%">Finding</th><th style="width:36%">Need</th><th>Design</th></tr>
+<tr><td>2.1 Waiting VMs hold memory; waits are short</td><td>Take DRAM from waiting VMs and give it back fast</td><td>3.1 Pool VMs and a shared DRAM budget</td></tr>
+<tr><td>2.2 Snapshots are slow at short waits</td><td>Short waits stay off disk; disk only after long waits</td><td>3.2 Wait-length ladder</td></tr>
+<tr><td>2.3 Fixed tiering keeps DRAM on waiting VMs</td><td>DRAM follows the running VMs</td><td>3.1 Shared budget, 3.2 Ladder</td></tr>
+<tr><td>2.4 Memory and CPU run short on one server at a time</td><td>Growth goes to one pool; the next command can run elsewhere</td><td>3.3 One CXL pool, 3.4 Cross-node context switch</td></tr>
+</table>
+</div>
+<aside>Summary of section 2 and the bridge to section 3. 2.1 asks for a way to take DRAM away from waiting VMs and hand it back quickly, which needs VMs whose memory can sit partly in DRAM and partly in CXL, and one DRAM budget per server (3.1). 2.2 shows that disk is too slow for short waits, so memory should reach disk only after a long wait (3.2). 2.3 shows that fixed per-VM tiering keeps DRAM on waiting VMs, so DRAM should follow the running VMs through the shared budget (3.1) and step-by-step release during waits (3.2). 2.4 shows memory demand and CPU demand both moving between servers: overflow from any server should land in one shared pool (3.3), and a VM’s next command should be able to run on another server without copying its memory (3.4).</aside>
+</section>

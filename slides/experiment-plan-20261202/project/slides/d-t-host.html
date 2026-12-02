@@ -1,0 +1,26 @@
+<section id="d-t-host">
+<h2 class="title"><span class="secno">3.2</span> Tiering</h2>
+<p class="msg">(c) The host hands out DRAM to the VMs that use it</p>
+<p class="sub">No cap per VM, waiting VMs give their DRAM back</p>
+<div class="fig">
+<div class="chart">
+<p class="ctitle">Server DRAM across VMs</p>
+<div class="plot" style="gap:90px; padding:0 40px">
+<div class="col"><p class="val" style="color:#2F5597">grows</p><div class="figcol" style="gap:0"><div class="bv f-sky" style="width:160px; height:80px"></div><div class="bv f-navy" style="width:160px; height:220px; border-top:none"></div></div></div>
+<div class="col"><p class="val"> </p><div class="figcol" style="gap:0"><div class="bv f-sky" style="width:160px; height:200px"></div><div class="bv f-navy" style="width:160px; height:100px; border-top:none"></div></div></div>
+<div class="col"><p class="val">gives back</p><div class="figcol" style="gap:0"><div class="bv f-sky" style="width:160px; height:270px"></div><div class="bv f-navy" style="width:160px; height:30px; border-top:none"></div></div></div>
+</div>
+<div class="xl" style="gap:50px; padding:0 20px 0 23px">
+<p class="xlab" style="width:200px">VM 1<br>busy</p>
+<p class="xlab" style="width:200px">VM 2<br>light</p>
+<p class="xlab" style="width:200px">VM 3<br>waiting</p>
+</div>
+<div class="legend">
+<div class="lg"><div class="sw f-navy"></div><p class="lgt">DRAM</p></div>
+<div class="lg"><div class="sw f-sky"></div><p class="lgt">CXL</p></div>
+</div>
+</div>
+</div>
+<p class="vsamb"><b style="color:#C00000">vs. Ambar</b>: <b style="color:#2F5597">new</b>, Ambar never takes DRAM from a running sandbox</p>
+<aside>3.2 (c). The host does not decide which pages are hot (that is the guest, 3.2 b); it decides how much DRAM each VM gets. There is no fixed part and no tight cap: VMs use the server’s DRAM to the full to keep slowdown low. A VM whose DRAM node runs low gets more (in 64 MiB chunks, 3.2 d) while the server has any; a waiting VM gives its DRAM back through the balloon as its idle pages go down (3.2 e). So DRAM flows to the VMs that are running. If the server’s DRAM runs out, a waiting VM’s next step can run on another server (3.3).</aside>
+</section>

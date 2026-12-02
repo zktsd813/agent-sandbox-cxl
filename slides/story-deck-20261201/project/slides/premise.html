@@ -1,0 +1,19 @@
+<section id="premise">
+<h2 class="title">Premise: Memory Runs Out First</h2>
+<ul class="points">
+<li>Operators say <b>memory, not CPU</b>, limits sandboxes per server</li>
+<li>We <b>build on</b> this; we do not try to prove it</li>
+<li><span style="color:#2F5597"><b>Servers filled by memory drift out of balance (②)</b></span></li>
+</ul>
+<div class="fig">
+<table class="xtab">
+<tr style="background:#DAE3F3"><th style="width:24%">Operator</th><th style="width:20%">Servers</th><th>What they report</th></tr>
+<tr><td>DeepSeek DSec</td><td>Sandbox servers</td><td>Memory in use limits how many fit; ~90% of sandboxes use ≤ 5% of their CPU</td></tr>
+<tr><td>Railway</td><td>App platform</td><td>RAM is the most contended resource</td></tr>
+<tr><td>Meta (Vistara)</td><td>General fleet</td><td>43.7% of servers are limited by memory</td></tr>
+<tr><td>Amazon Sandman</td><td>Sandbox servers</td><td>21 sandboxes fit by memory vs. 46 by CPU (reserved)</td></tr>
+<tr><td>VenusRL</td><td>RL sandboxes</td><td>Memory caps a server at 100 sandboxes (reserved)</td></tr>
+</table>
+</div>
+<aside>[literature] Operators’ own words, collected Nov 25 (docs/results/memory-first-servers-20261125). DSec (DeepSeek, arXiv 2609.22978): “Under high-density overcommit, these resident costs directly limit cluster capacity”, and about 90% of sandboxes use at most 5% of the CPU they asked for. DSec is the one sandbox operator that says this for memory actually in use. Railway: “RAM is still the most contended”. Meta (Vistara, ISCA’26): 43.7% of servers are memory-bound, for its general fleet rather than sandboxes. Amazon Sandman and VenusRL count reserved memory (“reserved” in the table): Sandman fits 21 sandboxes by memory and 46 by CPU at 2 vCPUs and 8 GiB each, while real use was 1.9% of the requested memory; VenusRL caps a server at 100 sandboxes by memory while real use is about 8%. Against it: the AWS Firecracker RL blog stayed CPU-bound at 4 GiB per vCPU with small guests. So we present “memory first” as what operators report and build on it. Filling servers by memory is also what makes them drift out of balance later (point ②).</aside>
+</section>

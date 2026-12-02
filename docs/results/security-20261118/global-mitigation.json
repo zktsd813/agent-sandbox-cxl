@@ -1,0 +1,81 @@
+{
+  "status": "REMOVED_AFTER_FIXED_OPENJDK_INSTALLATION",
+  "files": {
+    "/etc/environment": "# Append after preserving existing content.\nJAVA_TOOL_OPTIONS=\"-XX:-UseBASE64Intrinsics\"\n",
+    "/etc/profile.d/java-cve-2026-114938.sh": "# Temporary CVE-2026-114938 mitigation; remove after vendor patch.\ncase \" ${JAVA_TOOL_OPTIONS:-} \" in\n  *\" -XX:-UseBASE64Intrinsics \"*) ;;\n  *) JAVA_TOOL_OPTIONS=\"${JAVA_TOOL_OPTIONS:+$JAVA_TOOL_OPTIONS }-XX:-UseBASE64Intrinsics\" ;;\nesac\nexport JAVA_TOOL_OPTIONS\n",
+    "/etc/systemd/system/service.d/90-java-cve-2026-114938.conf": "# Temporary CVE-2026-114938 mitigation; remove after vendor patch.\n[Service]\nEnvironment=\"JAVA_TOOL_OPTIONS=-XX:-UseBASE64Intrinsics\"\n"
+  },
+  "activation": "Back up existing files, then systemctl daemon-reload. New login sessions and newly started system services inherit the setting; existing sessions/processes and container JVMs require separate action. Service-specific Environment overrides may take precedence.",
+  "risks": [
+    "Applies JAVA_TOOL_OPTIONS to all new system services and login sessions.",
+    "Disables accelerated Base64 operations; performance may change.",
+    "Does not fix the other Java CVEs in the November advisory.",
+    "Does not update stored Docker images."
+  ],
+  "application": {
+    "backup": "/var/backups/java-cve-2026-114938-20261118T055012Z",
+    "changed": [
+      "/etc/environment",
+      "/etc/profile.d/java-cve-2026-114938.sh",
+      "/etc/systemd/system/service.d/90-java-cve-2026-114938.conf"
+    ],
+    "authorization": "User explicitly approved global temporary mitigation in this chat."
+  },
+  "validation": {
+    "new_login_shell": {
+      "exit_code": 0,
+      "passed": true,
+      "evidence": [
+        "     bool UseBASE64Intrinsics                      = false                                     {product} {environment}",
+        "PASS: 27 Base64 round trips with mitigation enabled",
+        "Picked up JAVA_TOOL_OPTIONS: -Dsecurity.smoke=true -XX:-UseBASE64Intrinsics"
+      ]
+    },
+    "new_systemd_service": {
+      "exit_code": 0,
+      "passed": true,
+      "evidence": [
+        "     bool UseBASE64Intrinsics                      = false                                     {product} {environment}",
+        "PASS: 27 Base64 round trips with mitigation enabled",
+        "Picked up JAVA_TOOL_OPTIONS: -XX:-UseBASE64Intrinsics"
+      ]
+    }
+  },
+  "removal": {
+    "recorded_at_utc": "2026-11-18T07:29:03.538970+00:00",
+    "reason": "Host uses the fixed OpenJDK with Base64 acceleration enabled.",
+    "validation": {
+      "mitigation_removed": true,
+      "compatibility_aliases": [
+        "java-17-openjdk-amd64",
+        "java-1.17.0-openjdk-amd64"
+      ],
+      "checks": {
+        "new_login": {
+          "passed": true,
+          "version": "17.0.21.1",
+          "vendor": "Amazon.com Inc.",
+          "base64_intrinsics": "true",
+          "base64_round_trips": 27,
+          "gzip_tls_compiler": true
+        },
+        "new_systemd_service": {
+          "passed": true,
+          "version": "17.0.21.1",
+          "vendor": "Amazon.com Inc.",
+          "base64_intrinsics": "true",
+          "base64_round_trips": 27,
+          "gzip_tls_compiler": true
+        },
+        "old_hardcoded_path": {
+          "passed": true,
+          "version": "17.0.21.1",
+          "vendor": "Amazon.com Inc.",
+          "base64_intrinsics": "true",
+          "base64_round_trips": 27,
+          "gzip_tls_compiler": true
+        }
+      }
+    }
+  }
+}

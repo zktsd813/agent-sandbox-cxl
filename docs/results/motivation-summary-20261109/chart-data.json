@@ -1,0 +1,307 @@
+{
+ "placement_bursts": {
+  "source": "docs/results/pool-mover-20261105/README.md 4절 (10-14 Docker profile, 264 traces, 100 ms samples)",
+  "traces_with_8core_burst": [
+   150,
+   264
+  ],
+  "labels": [
+   "First 25%",
+   "25–50%",
+   "After 50%"
+  ],
+  "share_pct": [
+   60,
+   23,
+   17
+  ],
+  "bursts_per_sandbox_p50": 4
+ },
+ "one_node_full": {
+  "source": "docs/results/pool-mover-20261105/README.md 2절 (K=60: 71%, idle cores 11) and extreme-analysis.json wait_share_one_hot (static)",
+  "labels": [
+   "41%",
+   "65%",
+   "83%",
+   "95%"
+  ],
+  "wait_share_pct": [
+   71,
+   52,
+   50,
+   36
+  ],
+  "idle_cores_other_node_p50": 11
+ },
+ "recovered": {
+  "source": "docs/results/pool-mover-20261105/{pools-shuffled-analysis.json, extreme-analysis.json}: (static − move) / (static − one merged 30-core node), PSI cpu some",
+  "labels": [
+   "41%",
+   "65%",
+   "83%"
+  ],
+  "move_60ms_pct": [
+   84.5,
+   95.6,
+   61.3
+  ],
+  "move_5s_pct": [
+   14.0,
+   null,
+   10.2
+  ],
+  "wait_cut_60ms_pct": [
+   31.8,
+   27.2,
+   18.7
+  ]
+ },
+ "wait_parts_83": {
+  "source": "extreme-analysis.json wait_s_per_s (PSI cpu some summed over sandboxes = sandboxes waiting on average); K=120 static and gain averaged over 2 runs",
+  "labels": [
+   "Balanced",
+   "5 s moves",
+   "60 ms moves",
+   "One merged node"
+  ],
+  "all_busy": [
+   3.78,
+   3.78,
+   3.78,
+   3.78
+  ],
+  "imbalance": [
+   1.67,
+   1.5,
+   0.64,
+   0.0
+  ],
+  "total": [
+   5.45,
+   5.28,
+   4.43,
+   3.78
+  ],
+  "cut_60ms_pct": 18.7,
+  "cut_5s_pct": 3.1
+ },
+ "time_full": {
+  "source": "extreme-analysis.json / pools-shuffled-analysis.json contended_time_per_pool, both_hot (static); K=60 both-full 0.7% from README 2절",
+  "labels": [
+   "41%",
+   "65%",
+   "83%",
+   "95%"
+  ],
+  "per_node_pct": [
+   6.3,
+   20.2,
+   42.5,
+   70.5
+  ],
+  "both_pct": [
+   0.7,
+   7.8,
+   21.5,
+   50.5
+  ],
+  "targets_full_within_2s": "80–97% (gain moves, README 6절)"
+ },
+ "slowdown": {
+  "source": "CPU-weighted command slowdown vs. K=4 alone; pools-shuffled-analysis.json (41%), extreme-analysis.json (65%, 83%)",
+  "labels": [
+   "41%",
+   "65%",
+   "83%"
+  ],
+  "balanced": [
+   1.35,
+   1.84,
+   2.54
+  ],
+  "move_60ms": [
+   1.27,
+   1.72,
+   2.39
+  ],
+  "merged": [
+   1.25,
+   1.74,
+   2.43
+  ],
+  "move_cut_pct": [
+   5.6,
+   6.5,
+   5.8
+  ],
+  "merged_cut_pct": [
+   7.3,
+   5.6,
+   4.4
+  ],
+  "cpu_inflation": [
+   1.19,
+   1.26,
+   1.34
+  ],
+  "busy_ghz": [
+   3.42,
+   3.34,
+   3.25
+  ]
+ },
+ "slowdown_parts": {
+  "source": "extreme-analysis.json bg_cpu_weighted, bg_cpu_inflation (static, shared), busy_ghz; K=4 alone = 4.02 GHz (README 5.2)",
+  "labels": [
+   "65%",
+   "83%",
+   "95%"
+  ],
+  "alone": [
+   1.0,
+   1.0,
+   1.0
+  ],
+  "clock": [
+   0.19,
+   0.26,
+   0.34
+  ],
+  "load_wait": [
+   0.55,
+   1.18,
+   2.62
+  ],
+  "imbalance": [
+   0.1,
+   0.11,
+   0.29
+  ],
+  "total": [
+   1.84,
+   2.54,
+   4.26
+  ],
+  "merged_full_pct": [
+   16.0,
+   38.0,
+   57.0
+  ]
+ },
+ "cxl_tax": {
+  "source": "numa-immediate-20261014/summary.json; 8+-core tax: cap-sweep-20261104/README.md 8.5; move gain: pools-shuffled-analysis.json tool_total_wide (41%)",
+  "pairs": 211,
+  "all_p50_pct": 11.2,
+  "all_p95_pct": 42.8,
+  "wide_tax_p50_pct": 14,
+  "wide_tax_p90_pct": 35,
+  "narrow_tax_p50_pct": 2,
+  "wide_tool_static": 1.292,
+  "wide_tool_60ms": 1.242,
+  "wide_move_gain_pct": 3.9
+ },
+ "system": {
+  "source": "docs/results/microvm-system-20261106/conditions.json",
+  "labels": [
+   "Non-HLT exit",
+   "virtio notify",
+   "EPT violation",
+   "VMM readv",
+   "VM boot"
+  ],
+  "ratio": [
+   1.07,
+   1.03,
+   1.08,
+   0.96,
+   1.03
+  ],
+  "cmd_p50_ratio": 1.1
+ },
+ "system_rise": {
+  "source": "docs/results/microvm-system-20261106/conditions.json (x0.25-k192 ÷ x0.25-k32)",
+  "labels": [
+   "Block I/O latency",
+   "VMM wake-up wait",
+   "Host lock wait",
+   "Journal commit",
+   "VM exit cost",
+   "Command time"
+  ],
+  "ratio": [
+   36.85,
+   13.08,
+   7.35,
+   2.21,
+   1.07,
+   1.1
+  ]
+ },
+ "gpu_share": {
+  "source": "origin/gpu-harvest-a6000-results: gpu-harvest-a6000-20261109/g1/C4-analysis.json (FSDP worker); decode/busyloop-colocation.txt (README 5.3); real sandbox replay README 5.5",
+  "phase_labels": [
+   "Rollout",
+   "Log-prob",
+   "Update",
+   "Checkpoint"
+  ],
+  "worker_cores": [
+   2.04,
+   2.04,
+   2.28,
+   5.11
+  ],
+  "loop_labels": [
+   "0",
+   "1",
+   "2"
+  ],
+  "vllm_b320": [
+   1.0,
+   1.27,
+   1.5
+  ],
+  "vllm_b16": [
+   1.0,
+   1.18,
+   1.24
+  ],
+  "real_sandbox_vllm_sync_pct": -4.0,
+  "per_gpu_core_share_of_samples": "0.9–1.1 core in 79% of 100 ms samples (C1)"
+ },
+ "gpu": {
+  "source": "origin/gpu-harvest-a6000-results: docs/results/gpu-harvest-a6000-20261109/g1/C4-analysis.json (phases, steps 1–2), README 0·2·4절",
+  "labels": [
+   "Rollout",
+   "Log-prob",
+   "Update",
+   "Checkpoint"
+  ],
+  "mean": [
+   2.4,
+   2.4,
+   2.6,
+   5.5
+  ],
+  "p99": [
+   5.0,
+   4.7,
+   5.1,
+   12.4
+  ],
+  "node_threads": 32,
+  "free_threads_worst1pct": "26.9–27.6 (checkpoint 19.6)",
+  "spin_share_pct": {
+   "gen": 77,
+   "logprob": 96,
+   "update": 91
+  }
+ },
+ "outside": {
+  "source": "docs/results/trace-character-20261109/README.md 0절, 2.1~2.3절",
+  "reward_cpu_vs_agent": "0.12× (p90 0.59×)",
+  "reward_concurrent": "median 2–3 of 150–190 live (max 17–25)",
+  "env_unpack": "~15 CPU-s per compressed GiB; 0.1 CPU-s if the image is present",
+  "image_read_share": "2% (p90 4%)"
+ }
+}

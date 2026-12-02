@@ -1,5 +1,7 @@
 # Guest metadata 기반 CXL page pooling과 두 handoff 모드
 
+> **2026-11-10: page cache 공유 부분은 다른 프로젝트로 옮김.** 여러 서버가 page cache를 공유하는 방향(CXL에 한 벌, Bloom filter로 위치 탐색)은 별도 프로젝트 `~/cxl-page-cache`에서 진행한다. 이 문서의 direct·state-only handoff 부분만 이 repo의 기록으로 계속 쓴다.
+
 이 문서는 immutable lower ext4의 현재 guest page cache를 공유하는 후속 구현을 설명한다. 기존 virtio-blk read history는 공유 자격의 근거로 사용하지 않는다. Bloom은 데이터의 위치를 찾는 힌트이고, 실제 공유 자격은 각 guest kernel이 자신의 inode와 page-cache mapping을 확인해 부여한다.
 
 대상은 **DRAM에서 독립적으로 시작한 VM을 CXL로 promotion할 때 중복된 clean 파일 데이터의 backing을 합치고, CXL에서는 두 handoff 방식을 모두 사용하며, demotion할 때 현재 내용을 DRAM으로 복사하는 것**이다. 이전 full-RAM snapshot 실험과 별도의 구현·검증이다. 실행 증거와 재현 절차는 [이번 결과](../implementation/virtual_machine/results/guest-pool-handoff-20261030/README.md)에 모은다.

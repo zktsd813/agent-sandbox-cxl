@@ -1,0 +1,19 @@
+<section id="todo">
+<h2 class="title">To Do: Build vs. Decide</h2>
+<ul class="points">
+<li><b>Build</b>: code that does not exist yet</li>
+<li><b>Decide</b>: rules and numbers we now set by hand</li>
+<li><span style="color:#2F5597"><b>Proposed first: the disk tier and the two-server build</b></span></li>
+</ul>
+<div class="fig">
+<table class="xtab">
+<tr style="background:#DAE3F3"><th style="width:16%">Topic</th><th style="width:42%">Build (implementation)</th><th>Decide (policy)</th></tr>
+<tr><td>Disk tier</td><td>Save and restore a VM whose memory is in DRAM + CXL; free its CXL</td><td>When to go to disk (idle time, or pool full); restore into CXL or DRAM</td></tr>
+<tr><td>DRAM</td><td>A DRAM budget that moves with the VM</td><td>DRAM per server and how many VMs it takes; DRAM part per VM</td></tr>
+<tr><td>CXL</td><td>Share the pool on demand; no crash when it is full</td><td>How much CXL each server may use</td></tr>
+<tr><td>Moves</td><td>Fix the rare error after a VM’s first move</td><td>Which VM’s next command runs on another server, and when</td></tr>
+<tr><td>Whole</td><td>One build that runs every piece on two servers</td><td>–</td></tr>
+</table>
+</div>
+<aside>The to-do list split into two kinds. Build = code that does not exist yet. Disk tier: today’s snapshot code saves only VMs whose memory is all in DRAM, on one server; it must save a VM that has a DRAM part and a CXL part, give its CXL space and page-table space back to the pool, and restore it. DRAM: the DRAM budget is kept per server and knows nothing about moves; when a VM moves from A to B its DRAM grant must go with it. CXL: the pool is split into fixed shares per server, and a full share crashed four VMs on Nov 30; it should be shared on demand, with the disk tier as the way out when it fills. Moves: a rare memory error after a VM’s first move is still open. Whole: shared DRAM and snapshots run only on one server, and the imbalance traces sit in another branch; nothing yet runs all pieces together on two servers. Decide = rules and numbers. When a VM goes to disk (a fixed long-idle time, or when the pool gets full) and where a restored VM comes back (CXL or DRAM). How much DRAM a server gives its VMs and how many VMs it accepts, now typed in by hand. How big each VM’s DRAM part is: it is fixed at boot and the measured runs used each VM’s known working size, which a real system would not know; one option is the same large size for all VMs, with the shared budget limiting what each really gets. How much CXL each server may use. Which VM’s next command runs on another server and when: the only rule in the code is from Nov 29, before this story, and judges commands by their past; a new rule is not decided. The 2 s idle time is the one policy already measured. Proposed order (for discussion): build the disk tier and the two-server version first, because most of the decisions can only be tested on them.</aside>
+</section>

@@ -1,0 +1,80 @@
+{
+  "v": 5,
+  "createdOnFiles": {
+    "v": 1,
+    "at": "2026-12-02T07:04:51Z"
+  },
+  "lists": "css",
+  "format": {
+    "v": 1,
+    "shared": [
+      "project/deck.css"
+    ]
+  },
+  "title": "Agent Sandboxes on CXL: Motivation, Design, Evaluation Plan",
+  "size": "4:3",
+  "order": [
+    "cover",
+    "amb-what",
+    "amb-diff",
+    "fm2",
+    "pave",
+    "e-time",
+    "e-waits",
+    "e-fill",
+    "e-cost",
+    "e-next",
+    "e-pages",
+    "e-hostguest",
+    "e-budget",
+    "e-memimb",
+    "e-tierimb",
+    "d-overview",
+    "d-t-run",
+    "d-t-guest",
+    "d-t-host",
+    "d-t-grant",
+    "d-t-ladder",
+    "d-t-cheap",
+    "d-p-pool",
+    "d-p-when",
+    "d-p-how",
+    "d-p-ept",
+    "d-p-pml",
+    "ev-main",
+    "ev-mix",
+    "ev-cpu",
+    "ev-ablate",
+    "ev-pool",
+    "ev-switch"
+  ],
+  "sections": {
+    "s1": {
+      "description": "Concurrent work (internal only) and what every experiment shares: servers, microVMs, workloads and waits; the trace is not final",
+      "start": "cover"
+    },
+    "s2": {
+      "description": "One-server experiments: where sandbox time and memory go, what freeing memory costs in microVMs, and who should choose what moves",
+      "start": "e-time"
+    },
+    "s3": {
+      "description": "Two-server experiments: memory and CPU use is unknown when a sandbox is placed, so full servers overflow one at a time, and tiering makes the gap worse",
+      "start": "e-memimb"
+    },
+    "s5": {
+      "description": "Design in two branches: tiering (a DRAM node and a CXL node per microVM, DRAM used fully, a wait-length ladder, cheap demotion in waits on DSA) and pooling (one CXL pool for all servers, the cross-node context switch with EPT reuse and PML-logged write-back)",
+      "start": "d-overview"
+    },
+    "s4": {
+      "description": "Evaluation plan: more VMs at the same slowdown on one server under mixed waits, lower memory-operation CPU in microVMs, and fewer stalls with a shared pool and cross-node moves on two servers",
+      "start": "ev-main"
+    }
+  },
+  "faces": {
+    "noto-sans-kr": {
+      "family": "Noto Sans KR",
+      "href": "https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;700&display=swap"
+    }
+  },
+  "designSystems": []
+}

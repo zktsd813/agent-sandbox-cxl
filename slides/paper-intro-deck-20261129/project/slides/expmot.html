@@ -1,0 +1,13 @@
+<section id="expmot">
+<h2 class="title">Experiment Plan: Motivation</h2>
+<div class="fig" style="align-items:flex-start">
+<table class="xtab">
+<tr><th>Experiment</th><th>Message</th><th>Setup</th><th>Metric</th></tr>
+<tr><td class="xname">Memory first</td><td class="xmsg">Memory fills while most cores are idle; idle VMs hold most of it</td><td>Main bundle, DRAM only, fill until full</td><td>VMs at full, CPU use, idle VMs’ share of memory</td></tr>
+<tr><td class="xname">CXL tax and tiering</td><td class="xmsg">The tax falls on heavy steps, yet tiering leaves DRAM with idle VMs</td><td>Every VM 78% DRAM / 22% CXL, guest tiering</td><td>Slowdown per command kind; DRAM held by idle VMs</td></tr>
+<tr><td class="xname">CPU overflow</td><td class="xmsg">With CXL, one host overflows for seconds while the other has idle cores</td><td>Same run, DRAM and CXL full</td><td>Seconds with one-sided overflow; overflow length</td></tr>
+<tr><td class="xname">CPU to free or move memory</td><td class="xmsg">Compression and snapshots pay at step start; copies grow with VM size</td><td>Microbenchmarks, timed against overflows</td><td>Core-ms per step and per move</td></tr>
+</table>
+</div>
+<aside>Plan, not yet run (paper Section 3, plan document section 4). Memory first: scenario run with DRAM only; if CPU passes 60% before memory fills, the premise fails. CXL tax and tiering: the command-kind slowdowns come from earlier measurements; the DRAM split comes from the fixed-ratio run, which needs the guest to see the CXL node as a slower tier (HMAT, being checked). CPU overflow: one-sided overflow means one host has waiting vCPUs while the other has at least four idle cores; with 115 VMs, too few to fill memory, no second exceeded 31 busy cores; if the full run shows under 1%, it is repeated with the switch bundle. CPU to free or move memory: compression ratio and per-page CPU on real sandbox memory, snapshot write and restore CPU, CXL demotion and promotion CPU, and copy, snapshot, and switch CPU per move by VM size; the question is how much of the restore CPU lands inside an overflow.</aside>
+</section>

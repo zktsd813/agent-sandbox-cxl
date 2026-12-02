@@ -1,0 +1,2262 @@
+{
+  "prepared_at_utc": "2026-11-18T07:10:35.152622+00:00",
+  "status": "SUPERSEDED_BY_APPLIED_OPENJDK_UPDATE",
+  "authorization": {
+    "host": true,
+    "all_docker_images_including_serverless": true,
+    "preserve_java_major_versions": true,
+    "publicly_accessible_jdk25_major_upgrade": false
+  },
+  "scope": {
+    "stored_images_scanned": 311,
+    "java_images": 74,
+    "jvm_installations": 117,
+    "host": "Ubuntu OpenJDK 17 -> Oracle JDK 17.0.21.1"
+  },
+  "download_directory": "/home/ijkim/agent-sandbox-cxl/.local/oracle-jdk-20261118/downloads",
+  "required_releases": {
+    "8": {
+      "version": "1.8.0_513",
+      "filename": "jdk-8u513-linux-x64.tar.gz",
+      "sha256": "f99611946145377b134e5fa839f9ec5eea976a531d1ab867ba79b8b64c34855d",
+      "checksum_source": "https://www.oracle.com/a/tech/docs/8u513checksum.html"
+    },
+    "11": {
+      "version": "11.0.33.1",
+      "filename": "jdk-11.0.33.1_linux-x64_bin.tar.gz",
+      "sha256": "29ad17f3495d7b0b145fed398483c5b3a66fc215609497c92ed7356b16d81c36",
+      "checksum_source": "https://www.oracle.com/a/tech/docs/11-0-33-1-checksum.html"
+    },
+    "17": {
+      "version": "17.0.21.1",
+      "filename": "jdk-17.0.21.1_linux-x64_bin.tar.gz",
+      "sha256": "a104babc786785aaf78ff3cb18fca50ad42e3f0e2da5f184d90cd1cf7025cdfa",
+      "checksum_source": "https://www.oracle.com/a/tech/docs/17-0-21-1-checksum.html"
+    },
+    "21": {
+      "version": "21.0.13.1",
+      "filename": "jdk-21.0.13.1_linux-x64_bin.tar.gz",
+      "sha256": "0fbaf4b606de5e753eefa2b52e3f56e936aab958c526eeed3f6465470861269d",
+      "checksum_source": "https://www.oracle.com/a/tech/docs/21-0-13-1-checksum.html"
+    }
+  },
+  "actions_after_downloads": [
+    "Verify every archive against the official SHA-256 before extraction or execution.",
+    "Test staged Oracle JDKs on the host and in representative images while retaining the current major versions.",
+    "Resolve the Alpine Kafka glibc compatibility before changing that image.",
+    "Preserve existing image references for rollback; create and validate replacement images for every Java installation, including secondary system JDKs.",
+    "Switch active image tags only after Oracle vendor/version, Java compilation, runtime, Base64 acceleration and startup compatibility checks pass.",
+    "Switch host Java tools consistently to Oracle JDK 17 and address hardcoded old runtime paths.",
+    "Remove only the CVE-2026-114938 temporary global settings after patched host runtimes are active; verify fresh login and systemd executions have Base64 intrinsics enabled."
+  ],
+  "constraints": [
+    "Current host mitigation remains active until its replacement is verified.",
+    "No application performance equivalence claim can be made without representative workload measurements.",
+    "Images without Java need no JDK installation.",
+    "Historical backup image references will intentionally retain old bits for rollback and must not be treated as patched."
+  ],
+  "images": [
+    {
+      "image": "sha256:00a3efb4ef8173c089851e6cbf0b1523db7f56eb1cfb32276d60d2ada8bce09f",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3215:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:04b64aa488d96af23eb7648a5a025596de7341074e31d99c0147ea212e4649a6",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3312:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:080d6487650019191a9ae80fe57ddfd2120de91255af087323950ce42c2c4b64",
+      "tags": [
+        "scala:latest",
+        "whisk/scala:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.12+8-LTS",
+          "java_version": "21.0.12",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:0d11d6962453ea03c56bc7c7c88bfea07a999aa48396eb94ab289a87b4626541",
+      "tags": [
+        "whisk/invoker:d-trace-20260916"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.12+8-LTS",
+          "java_version": "21.0.12",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:0d795b21fd31d2b3188c5ef8af79d7e424a19f112ded58b04b9138e9268a4f41",
+      "tags": [
+        "swebench/sweb.eval.x86_64.google_1776_gson-2061:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:124e53273a96485b2d26d4bc3470c069796eb94c1262d8d416ac65146455b9f4",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3422:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:1338122229350b3532df635f5d733fca264a1c8d0504901f03e6c3aa9d323946",
+      "tags": [
+        "swebench/sweb.eval.x86_64.google_1776_gson-2479:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:18d94859ef0f839d64aef5be75eb3c4785c7de07de970a1c7104973fa8530ef6",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_lucene-12022:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "17.0.18+8",
+          "java_version": "17.0.18",
+          "os_arch": "x86_64",
+          "major": 17,
+          "target_version": "17.0.21.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:1f697925961b6e6ad340540ca62c1131a8ea7c3fc932d472aa66e3c9222832b3",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_lucene-13704:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.10+7-LTS",
+          "java_version": "21.0.10",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:215648a37cb40082c73be2fb165d4bfe1c21dd6d07fcc69b98df25e5c32412ee",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3009:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "17.0.18+8",
+          "java_version": "17.0.18",
+          "os_arch": "x86_64",
+          "major": 17,
+          "target_version": "17.0.21.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:28997f626142ad3e42009a41f0a5ba39b2dba7590a02e45c05c3011161fc17ea",
+      "tags": [
+        "scheduler:latest",
+        "whisk/scheduler:always-cxl-20260913",
+        "whisk/scheduler:latest",
+        "whisk/scheduler:physical-20260912"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.12+8-LTS",
+          "java_version": "21.0.12",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:28c977b4afa5dac4a5559bb403dec6c879362dc8baf27b9b8959b2ef7cd08ccb",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3479:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "17.0.18+8",
+          "java_version": "17.0.18",
+          "os_arch": "x86_64",
+          "major": 17,
+          "target_version": "17.0.21.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:328aa36104a894068b1d801e54fa76a968282ced5ddc04f9d19fe7d9f444d360",
+      "tags": [
+        "whisk/invoker:prior-fix-20260914"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.12+8-LTS",
+          "java_version": "21.0.12",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:3316cfc354d448a3afe21f24ae411b45e292c478a2659381d3087012a451e577",
+      "tags": [
+        "swebench/sweb.eval.x86_64.javaparser_1776_javaparser-4561:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "17.0.18+8",
+          "java_version": "17.0.18",
+          "os_arch": "x86_64",
+          "major": 17,
+          "target_version": "17.0.21.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:344af024c27cc7846f032585b440bfc98b00c4442ca93fd491590c2c70fa529b",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3602:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:3451b80cd2d12999eafe56d69156bb2d982bf86590cb48f89dcbbcdebba6c3bf",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_druid-13704:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:34723084dab135a5b9346ab04b760caaca1fb24d7b11ad12cd533d943580fb3a",
+      "tags": [
+        "trenv-experimental/openwhisk-hybrid-shell:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "java_version": "1.8.0_282",
+          "os_arch": "amd64",
+          "implementor": "AdoptOpenJDK",
+          "major": 8,
+          "target_version": "1.8.0_513"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"9\"",
+        "ID=debian"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:347994371c47b324f24e6a75aea158e8cd80618c4a7b9720b10eef1f06e3250a",
+      "tags": [
+        "whisk/controller:prior-fix-20260914"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.12+8-LTS",
+          "java_version": "21.0.12",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:3528465a5dc6e38a8e97b0133c5581e8ef5be9a5a6dcf07c15787ac4df64c1a0",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3052:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:361f449883b870eadf1d0b16b0a9bca860b32539925d9e549361cab042385a48",
+      "tags": [
+        "niagara/openwhisk-java8-hotspot:8u422-b05",
+        "niagara/openwhisk-java8-hotspot:physical-20260912"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "java_version": "1.8.0_422",
+          "os_arch": "amd64",
+          "implementor": "Eclipse Adoptium",
+          "major": 8,
+          "target_version": "1.8.0_513"
+        }
+      ],
+      "base_os": [
+        "ID=ubuntu",
+        "VERSION_ID=\"20.04\""
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:3882d9493d387ba77b7b69e2a031b9396477ec29483d51ceaed645c1389182e5",
+      "tags": [
+        "zookeeper:3.4"
+      ],
+      "default_java": "/usr/local/openjdk-8/bin/java",
+      "installations": [
+        {
+          "path": "/usr/local/openjdk-8",
+          "real_path": "/usr/local/openjdk-8",
+          "java_version": "1.8.0_292",
+          "os_arch": "amd64",
+          "major": 8,
+          "target_version": "1.8.0_513"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"10\"",
+        "ID=debian"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:3cb3f4a2cbd5d26e21cc9858d6de12d582ff28714010824b29cc47ea7b9a84cc",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_lucene-12196:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "17.0.18+8",
+          "java_version": "17.0.18",
+          "os_arch": "x86_64",
+          "major": 17,
+          "target_version": "17.0.21.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:3f52cef1290740ee8c0a8136065c14e1d9a502843298092924b6dd0f00ff694b",
+      "tags": [
+        "whisk/invoker:always-cxl-20260913"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.12+8-LTS",
+          "java_version": "21.0.12",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:42594dff2aa90a1fa875560926b6ca56a584fcf9030be08e0777f370408440da",
+      "tags": [
+        "whisk/controller:prior-ensure-cidre-20260915"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.12+8-LTS",
+          "java_version": "21.0.12",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:4638a8ec6b81365f44be70b2aa2b27792a2226ba914779ff9031846b082ad902",
+      "tags": [
+        "whisk/invoker:integrated-e2e-20260915-fpcfix"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.12+8-LTS",
+          "java_version": "21.0.12",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:4bad02cf8f07d0bf65d5cc73cce7aa75f9a90e32b585f867fce7c3fff229bd6d",
+      "tags": [
+        "wurstmeister/kafka:2.13-2.7.0"
+      ],
+      "default_java": "/usr/lib/jvm/zulu8-ca/jre/bin/java",
+      "installations": [
+        {
+          "path": "/usr/lib/jvm/zulu8-ca",
+          "real_path": "/usr/lib/jvm/zulu8-ca",
+          "java_version": "1.8.0_282",
+          "os_arch": "amd64",
+          "major": 8,
+          "target_version": "1.8.0_513"
+        }
+      ],
+      "base_os": [
+        "ID=alpine",
+        "VERSION_ID=3.13.5"
+      ],
+      "compatibility_notes": [
+        "Oracle glibc JDK requires a compatible libc strategy before replacing Alpine musl runtime."
+      ]
+    },
+    {
+      "image": "sha256:4c205aa485aa5acd11f6932cf31d67a0d8e5a319153cc2f91c1e3a6930fc2a6d",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_lucene-11760:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "17.0.18+8",
+          "java_version": "17.0.18",
+          "os_arch": "x86_64",
+          "major": 17,
+          "target_version": "17.0.21.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:4f0b234d7cda5636c8a4bbf9f292020a5a9602a31c480f5fd7bb770a3ac5860f",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_lucene-12212:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "17.0.18+8",
+          "java_version": "17.0.18",
+          "os_arch": "x86_64",
+          "major": 17,
+          "target_version": "17.0.21.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:55e9e9af1c066fb1335269f8a6549b1242d6bb86c7d127ee6cde7dddb129f828",
+      "tags": [
+        "swebench/sweb.eval.x86_64.google_1776_gson-1093:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:57cf39521e6469c11bbfdb66b88c648e5626436ba6ae0aa7d62b3a75a3acef9b",
+      "tags": [
+        "swebench/sweb.eval.x86_64.google_1776_gson-2024:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:595a8ca7442db4ac2317a6430edbfd1a11fe181db9e048c5d51f3715138cd6ac",
+      "tags": [
+        "whisk/scheduler:prior-ensure-cidre-20260915"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.12+8-LTS",
+          "java_version": "21.0.12",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:59926c7133742ab6ea96889a954f759fedc438420e2db4a8e5fd44853266999b",
+      "tags": [
+        "whisk/invoker:physical-20260912"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.12+8-LTS",
+          "java_version": "21.0.12",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:5c6c67ff928998850f53f167a60d234f57ae77d680ba8ecf8047c87b20994220",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_lucene-13301:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.10+7-LTS",
+          "java_version": "21.0.10",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:611b1e84684c7d83414839fc80571e62bae90ce09de413c41ba372259c075aaa",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3326:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:64142ada5c76fba4e427d11decb73e6c11a3ddb99746493870c7e517e86396c3",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_lucene-13494:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.10+7-LTS",
+          "java_version": "21.0.10",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:661164ec5a3d1f640ae7763734b339e582001a89c75114594f5d316db540f26a",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_lucene-13170:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.10+7-LTS",
+          "java_version": "21.0.10",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:70bab59965c52f3e29d335b2a841257004556a46326f98a3cdb8ab608036ba36",
+      "tags": [
+        "swebench/sweb.eval.x86_64.google_1776_gson-2158:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:726863241cd7e4eb8190cc082288b45c2c7d5770e704691c6aee76d8d8cce5b3",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3350:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "17.0.18+8",
+          "java_version": "17.0.18",
+          "os_arch": "x86_64",
+          "major": 17,
+          "target_version": "17.0.21.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:7615797636d0603bd063a9d7d56bef900ef46dddceab87a0c720356a9847202f",
+      "tags": [],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "17.0.19+10",
+          "java_version": "17.0.19",
+          "os_arch": "x86_64",
+          "major": 17,
+          "target_version": "17.0.21.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:7a62838ca1b6d2471c9ab4161eed2812d1e330f585629f27bbbd54d9385fc579",
+      "tags": [
+        "whisk/scheduler:prior-fix-20260914"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.12+8-LTS",
+          "java_version": "21.0.12",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:7b3e4dc79730f8d116999dae9a99039de6af57d3323f2bb095a647f6f6ed4e14",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_druid-14136:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:7ea6ca0e8d238df0b850472ebf36d58c10837b791aca3244399262733e018159",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3486:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:81d72b4d462ff11479095c619e9160a31c7de2ad0ce2faa179816b553148d6d2",
+      "tags": [
+        "swebench/sweb.eval.x86_64.google_1776_gson-1100:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:82e3083379322ce9f13e662f9c951897f37f53d4799ee2f72caf8cfabb087f76",
+      "tags": [
+        "swebench/sweb.eval.x86_64.google_1776_gson-1014:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:8309f6d2f3340fc0dc2271bb20952dd4bb2d11d90cd771010f158381eef9e14b",
+      "tags": [
+        "whisk/invoker:integrated-e2e-20260915"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.12+8-LTS",
+          "java_version": "21.0.12",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:882d2e1eb07d466611d6f48e1e73b428628fb6fd34e039b1614eb2d00d3fbdda",
+      "tags": [
+        "whisk/controller:prior-ensure-cidre-20260915-head-race"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.12+8-LTS",
+          "java_version": "21.0.12",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:8f422e649581353e1c42087b4f55f4ef8ec27b3e721515f2ca78d7b229ab7a97",
+      "tags": [
+        "whisk/scheduler:prior-ensure-cidre-20260915-head-race"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.12+8-LTS",
+          "java_version": "21.0.12",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:977cbf925225e125e62fd158d71a08bdf68bd8131ebe7cbd9dceddfafce5bd73",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_druid-15402:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:97b35b3650fdcd8cbab212265133428d6392d081f180da46cb81f88a407283a1",
+      "tags": [
+        "swerebench/sweb.eval.x86_64.chimpler_1776_pyhocon-92:latest"
+      ],
+      "default_java": "/usr/lib/jvm/java-17-openjdk-amd64/bin/java",
+      "installations": [
+        {
+          "path": "/usr/lib/jvm/java-17-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-17-openjdk-amd64",
+          "implementor": "Debian",
+          "java_runtime_version": "17.0.13+11-Debian-2deb12u1",
+          "java_version": "17.0.13",
+          "os_arch": "x86_64",
+          "major": 17,
+          "target_version": "17.0.21.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"12\"",
+        "ID=debian"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:9a174e7c037a7b632accb49033987ba022a74673428123e21fb36374456e79b8",
+      "tags": [],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "17.0.19+10",
+          "java_version": "17.0.19",
+          "os_arch": "x86_64",
+          "major": 17,
+          "target_version": "17.0.21.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:9b6ffcfddc18ce62c6b285c3ce234cc7bb54fdd1657de92906f81f945fe9e1b1",
+      "tags": [
+        "swebench/sweb.eval.x86_64.google_1776_gson-2134:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:9ebf7bead9cf1ee0b09d13b23bf4b862cbbd2fbbe2426672c88399eb0e10fabc",
+      "tags": [
+        "whisk/controller:integrated-e2e-20260915"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.12+8-LTS",
+          "java_version": "21.0.12",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:a324536db6021f34075dfe6745c32b46a34fad24a0e15f75d8d5207570ce2015",
+      "tags": [
+        "whisk/invoker:prior-ensure-cidre-20260915-ensure"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.12+8-LTS",
+          "java_version": "21.0.12",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:a51dcf59ceb3ef734b350a16baf56b19f247bc085c8da3c536ea587f62c1c992",
+      "tags": [],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "17.0.19+10",
+          "java_version": "17.0.19",
+          "os_arch": "x86_64",
+          "major": 17,
+          "target_version": "17.0.21.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:a994ba37048971b860f52b7928cea29a2984d91f70725723c2d5da7af4fe825f",
+      "tags": [
+        "invoker:latest",
+        "whisk/invoker:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "17.0.19+10",
+          "java_version": "17.0.19",
+          "os_arch": "x86_64",
+          "major": 17,
+          "target_version": "17.0.21.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:a9b5eee4bbd2f76c6a77f3561be251fe1dfa9507f0a58e89265576afe1027bb1",
+      "tags": [],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "17.0.19+10",
+          "java_version": "17.0.19",
+          "os_arch": "x86_64",
+          "major": 17,
+          "target_version": "17.0.21.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:b0d0a7d5a2d5bc7b851ef49dad71d09d1c7861a5696212d23a48d7b6df0bdf0b",
+      "tags": [
+        "whisk/invoker:prior-ensure-cidre-20260915-head-race"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.12+8-LTS",
+          "java_version": "21.0.12",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:b4aee648ef37a0570ac0f0d9ef812f5dd7814b85f180de95df7ca9234ccf9985",
+      "tags": [
+        "swebench/sweb.eval.x86_64.javaparser_1776_javaparser-4538:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "17.0.18+8",
+          "java_version": "17.0.18",
+          "os_arch": "x86_64",
+          "major": 17,
+          "target_version": "17.0.21.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:c1c190837bbce6cd741c431734a301f626e44f1a6f371cbec1b01e3b93961fd9",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3042:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:dc0d99aca087d8cd333fc85285364c851ce1cf6083089b38769c8fa4071b3fd4",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3571:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "17.0.18+8",
+          "java_version": "17.0.18",
+          "os_arch": "x86_64",
+          "major": 17,
+          "target_version": "17.0.21.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:e1a0ad438dbe1a3ba879062b4f785086eaf744c10d573e6b1a88cb3683aed8c4",
+      "tags": [],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "17.0.19+10",
+          "java_version": "17.0.19",
+          "os_arch": "x86_64",
+          "major": 17,
+          "target_version": "17.0.21.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:e1d6ff5a31f3aa5fcea789b892e5e8d3ddf317a6c1d142b9f8ee609a9828eac5",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3371:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "17.0.18+8",
+          "java_version": "17.0.18",
+          "os_arch": "x86_64",
+          "major": 17,
+          "target_version": "17.0.21.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:e301020a2ff52ec4f370c9460c01f598ec910db1b2102591f5e8e1ffc701313b",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3594:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:e68887b33a40ed36d933b8992af3152f412c47e07588f5b9364572d227650624",
+      "tags": [
+        "niagara-research/rainbowcake-java:prior-fix-20260914"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "java_version": "1.8.0_422",
+          "os_arch": "amd64",
+          "implementor": "Eclipse Adoptium",
+          "major": 8,
+          "target_version": "1.8.0_513"
+        }
+      ],
+      "base_os": [
+        "ID=ubuntu",
+        "VERSION_ID=\"20.04\""
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:ecf95c53a82e24c60d8e1efc5dba96e0cb73ecee1179862d7fd5dfb58e1e2533",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_druid-16875:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:eee6c7a1cf8d1bd3546530bfc67e7c71d67c2fdb7e99b901ad22b4371f0de251",
+      "tags": [
+        "whisk/invoker:prior-ensure-cidre-20260915",
+        "whisk/invoker:prior-ensure-cidre-20260915-cidre"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.12+8-LTS",
+          "java_version": "21.0.12",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:ef5d7f5118562783861caf29d0df442adb2774516aec0449770f2a4342214aed",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_lucene-12626:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.10+7-LTS",
+          "java_version": "21.0.10",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:f01496d2f39d7bbe75c3925a543c43197da9f8337fa7e335d3ec246234b93eb4",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3697:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:f0b743df674c3b7e60750fbfd30cfa8c5ab8b0a68402fc49751e50bf31db15be",
+      "tags": [
+        "swebench/sweb.eval.x86_64.apache_1776_druid-14092:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:f3dd3c4480c5242b495e5f080a54a9522468a36addc4163ee6c1fe11178f0ba3",
+      "tags": [
+        "controller:latest",
+        "whisk/controller:always-cxl-20260913",
+        "whisk/controller:latest",
+        "whisk/controller:physical-20260912"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "21.0.12+8-LTS",
+          "java_version": "21.0.12",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"26.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:f6cdd41045fe8d3f9182eb5fd8d24e76ed2e032b23d238384725f03ca6dbc03c",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-3674:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:fe8e2cd45d90a306da5a22f60380cf68e729f70db0aac3cbacfeea6edc6ee562",
+      "tags": [
+        "swebench/sweb.eval.x86_64.projectlombok_1776_lombok-2792:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:fed4b652fb7b247340a7b5b40d8cf25e64fe117c571c137a64ccd4bf67018d31",
+      "tags": [
+        "swebench/sweb.eval.x86_64.reactivex_1776_rxjava-7597:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    },
+    {
+      "image": "sha256:ff1cbf6f775b42ff0cb569658f54a2d151ae5b39dc6d08084ce8f9da819b9b0f",
+      "tags": [
+        "swebench/sweb.eval.x86_64.google_1776_gson-2311:latest"
+      ],
+      "default_java": "/opt/java/openjdk/bin/java",
+      "installations": [
+        {
+          "path": "/opt/java/openjdk",
+          "real_path": "/opt/java/openjdk",
+          "implementor": "Eclipse Adoptium",
+          "java_runtime_version": "11.0.30+7",
+          "java_version": "11.0.30",
+          "os_arch": "x86_64",
+          "major": 11,
+          "target_version": "11.0.33.1"
+        },
+        {
+          "path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "real_path": "/usr/lib/jvm/java-21-openjdk-amd64",
+          "implementor": "Ubuntu",
+          "java_runtime_version": "21.0.11+10-1-24.04.2-Ubuntu",
+          "java_version": "21.0.11",
+          "os_arch": "x86_64",
+          "major": 21,
+          "target_version": "21.0.13.1"
+        }
+      ],
+      "base_os": [
+        "VERSION_ID=\"24.04\"",
+        "ID=ubuntu"
+      ],
+      "compatibility_notes": []
+    }
+  ],
+  "superseded_by": "openjdk-update.json"
+}

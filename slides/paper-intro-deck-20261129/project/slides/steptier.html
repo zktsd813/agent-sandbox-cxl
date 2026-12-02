@@ -1,0 +1,30 @@
+<section id="steptier">
+<h2 class="title">Step-driven Tiering</h2>
+<ul class="points">
+<li>Two NUMA nodes per VM: small <b>DRAM node</b> + CPU-less <b>CXL node</b></li>
+<li><b>Demote</b> the whole DRAM node at step ends, every <b>N</b> steps</li>
+<li><b>Promote</b> only during steps; after emptying, <b>refill</b> with the last step’s pages</li>
+</ul>
+<div class="fig">
+<div class="figcol" style="gap:16px">
+<div class="hrow" style="align-items:flex-end; gap:22px">
+<div class="figcol" style="gap:8px"><p class="lbl">Step 1</p><div class="track" style="width:110px; height:190px; flex-direction:column; justify-content:flex-end"><div class="seg f-navy" style="height:50px"></div></div></div>
+<div class="figcol" style="gap:8px"><p class="lbl">Step 2</p><div class="track" style="width:110px; height:190px; flex-direction:column; justify-content:flex-end"><div class="seg f-navy" style="height:90px"></div></div></div>
+<div class="figcol" style="gap:8px"><p class="lbl">…</p><div style="width:60px; height:190px"></div></div>
+<div class="figcol" style="gap:8px"><p class="lbl">Step N</p><div class="track" style="width:110px; height:190px; flex-direction:column; justify-content:flex-end"><div class="seg f-navy" style="height:150px"></div></div></div>
+<div class="figcol" style="gap:6px; width:190px">
+<p class="lbl lbl-red">Demote all</p>
+<svg width="170" height="24" viewBox="0 0 170 24" aria-label="Arrow marking demotion after step N"><line x1="0" y1="12" x2="154" y2="12" stroke="#C00000" stroke-width="4"/><polygon points="152,2 170,12 152,22" fill="#C00000"/></svg>
+<p class="lbl">Refill</p>
+</div>
+<div class="figcol" style="gap:8px"><p class="lbl">Step N+1</p><div class="track" style="width:110px; height:190px; flex-direction:column; justify-content:flex-end"><div class="seg f-sky" style="height:50px"></div></div></div>
+</div>
+<div class="legend">
+<div class="lg"><div class="sw f-navy"></div><p class="lgt">DRAM node</p></div>
+<div class="lg"><div class="sw f-sky"></div><p class="lgt">Last step’s pages</p></div>
+</div>
+<p class="box box-soft" style="width:900px">CXL node</p>
+</div>
+</div>
+<aside>Status, stated as it is. Built and measured: every pool VM has a DRAM node and a CPU-less CXL node, and the guest demotes the whole DRAM node at every step end (N = 1), with copies offloaded to the host’s DSA; promotion is done by the guest’s automatic tiering on access (Linux numa_balancing = 2), including accesses during waits. Simulation only: demoting every N > 1 steps, promoting only during steps, and refilling with the last step’s pages. How to choose N is not decided; a cost model for it exists only in simulation. The figure shows the simulated design. Paper Sections 4.1–4.2 and 5.</aside>
+</section>

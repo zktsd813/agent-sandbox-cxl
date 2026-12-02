@@ -1,5 +1,7 @@
 # Guest가 버린 공유 페이지의 복사 없는 재사용
 
+> **2026-11-10: 다른 프로젝트로 옮김.** 여러 서버가 page cache를 공유하는 방향(CXL에 한 벌, Bloom filter로 위치 탐색)은 별도 프로젝트 `~/cxl-page-cache`에서 진행한다. 이 문서는 당시 기록이며 이 repo에서는 더 고치지 않는다.
+
 2026-10-30. 기존 pooling은 shared canonical 페이지를 처음 쓸 때 host CoW로 원본을 복사했다. Guest가 이미 그 페이지의 내용을 버린 경우에는 이 복사가 불필요하다. 이번 변경은 Linux의 **virtio-balloon free-page reporting**을 사용하여, 버려도 되는 페이지를 명시적으로 알리고 그 VM의 공유 연결을 fresh anonymous zero backing으로 교체한다.
 
 기존 비교의 **4.08초는 4KiB 한 페이지의 CoW 시간이 아니다.** 160MiB file cache를 eviction하고, 224MiB anonymous 메모리를 할당·전체 쓰기·검사·해제한 시간이다. 이전 공유 페이지 40,960개가 그 과정에서 분리됐다. 한 페이지와 대량 재사용의 시간을 따로 측정해야 한다. [기존 비교](../implementation/virtual_machine/results/stock-comparison-20261030/README.md)는 변경하지 않는다.

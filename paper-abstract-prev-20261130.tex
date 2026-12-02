@@ -1,0 +1,19 @@
+%% Abstract as of 11-30 before the one-paragraph, number-free rewrite (kept for reference).
+\begin{abstract}
+Sandbox virtual machines (VMs) for AI agents fill a server's memory while its cores sit idle. A VM uses CPU only
+during a \emph{step}, while it runs one tool call, and keeps its memory while the model chooses the next
+call. Shared Compute Express Link (CXL) memory adds capacity, but heavy steps slow down on CXL, and densely
+packed VMs can overload one host's cores. Both problems change at step boundaries, which the agent loop already
+knows.
+
+\sys acts at these boundaries. With \emph{step-driven tiering in a shared pool}, every VM keeps part of its
+memory in CXL that all hosts map, and an idle VM releases its DRAM to VMs that are running steps. With the
+\emph{cross-node context switch}, a VM continues on a host with idle cores. The source passes about 14\,KB of
+state, and the destination reuses the pooled memory and the live extended page table (EPT). The hypervisor's
+dirty logs guide write-back and invalidation on a CXL device without coherence between hosts.
+
+On two servers sharing one CXL device, \sys hosted \tbd{X}\% more sandboxes than DRAM alone and \tbd{Y}\% more
+than a pool with a fixed DRAM share per VM, within the same slowdown bound. With 64 VMs, a switch stopped a VM for a median of
+5.4--6.6\,ms, and EPT reuse cut post-switch faults from about 17{,}700 to 1--16.
+% [meas 11-30, 64 VMs; meas 11-24]
+\end{abstract}
