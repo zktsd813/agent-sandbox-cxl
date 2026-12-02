@@ -200,7 +200,7 @@ setup() {
         rmmod kvm_intel
         test "$(cat /sys/module/kvm/refcnt)" = 0
         rmmod kvm
-        insmod "$mods/kvm.ko" nx_huge_pages=0 enable_pmu=0 dax_nested_root_sync=0
+        insmod "$mods/kvm.ko" nx_huge_pages=0 enable_pmu=0
         insmod "$mods/kvm-intel.ko" nested=0 pml=1 enable_apicv=0 flexpriority=0 preemption_timer=0
     fi
     if [[ $stage != guest && $stage != merge ]]; then
