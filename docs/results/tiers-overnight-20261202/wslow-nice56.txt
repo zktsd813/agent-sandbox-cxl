@@ -1,0 +1,98 @@
+runs:
+  DRAM       /Serverless/agent-sandbox-cxl/wt48/step/physical/20261201T085912Z/dram  host DRAM time mean 48.46 GiB
+  idle       /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T165209Z/idle-576/20261201T165210Z-3140318-two-host
+  idle_r     /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T192918Z/idle-576/20261201T192918Z-3943961-two-host
+  idle_nice  /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T212353Z/idle-576/20261201T212353Z-159753-two-host
+  u2048      /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T182645Z/idle-u2048/20261201T182645Z-3902325-two-host
+  u2048_nice /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T213609Z/idle-u2048/20261201T213609Z-167151-two-host
+  t60cxl     /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T172919Z/tiers-576/20261201T172919Z-3172828-two-host
+  t60cxl_nice /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T221904Z/tiers-576/20261201T221904Z-202674-two-host
+  t60dram    /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T210120Z/tiers-576/20261201T210120Z-4009423-two-host
+  t60dram_nice /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T223125Z/tiers-576/20261201T223125Z-210619-two-host
+  step_nice  /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T224340Z/step-576/20261201T224340Z-218430-two-host
+
+## weighted slowdown (sum of command time / DRAM-only), all VMs
+  idle        1.088   coverage  0.99  VMs 56  failures 0
+  idle_r      1.078   coverage  0.99  VMs 56  failures 0
+  idle_nice   1.130   coverage  0.97  VMs 56  failures 0
+  u2048       1.167   coverage  0.95  VMs 56  failures 0
+  u2048_nice  1.165   coverage  0.97  VMs 56  failures 0
+  t60cxl      1.128   coverage  0.97  VMs 56  failures 0
+  t60cxl_nice  1.140   coverage  0.98  VMs 56  failures 0
+  t60dram     1.089   coverage  0.98  VMs 56  failures 0
+  t60dram_nice  1.077   coverage  0.99  VMs 56  failures 0
+  step_nice   1.078   coverage  0.97  VMs 56  failures 0
+
+## weighted slowdown including next-command start delay (boundary work not finished when the command was due)
+  idle        1.109   start delay    60.8 s
+  idle_r      1.095   start delay    52.2 s
+  idle_nice   1.148   start delay    50.3 s
+  u2048       1.405   start delay   675.9 s
+  u2048_nice  1.183   start delay    52.5 s
+  t60cxl      1.158   start delay    87.1 s
+  t60cxl_nice  1.167   start delay    79.6 s
+  t60dram     1.115   start delay    74.2 s
+  t60dram_nice  1.100   start delay    68.5 s
+  step_nice   1.141   start delay   181.5 s
+
+## mean of per-VM slowdowns (every VM slot equal)
+  idle        1.099
+  idle_r      1.100
+  idle_nice   1.136
+  u2048       1.111
+  u2048_nice  1.094
+  t60cxl      1.159
+  t60cxl_nice  1.169
+  t60dram     1.114
+  t60dram_nice  1.128
+  step_nice   1.099
+
+## host DRAM held by all VMs (GiB): time mean / max
+  idle        12.08  29.66
+  idle_r      11.87  29.38
+  idle_nice   12.08  29.72
+  u2048       14.18  25.52
+  u2048_nice  13.92  25.49
+  t60cxl      11.29  28.06
+  t60cxl_nice  11.21  28.45
+  t60dram     11.67  29.49
+  t60dram_nice  11.59  29.59
+  step_nice   10.69  29.81
+
+## CPU: busy host cores (mean / p90 of 1 s samples), vCPUs waiting for a core (mean cores, share of time > 1 core)
+  DRAM       busy  11.3 /  31.8   waiting  6.60 / 0.18
+  idle       busy  12.0 /  31.6   waiting  5.86 / 0.20
+  idle_r     busy  11.8 /  31.4   waiting  5.95 / 0.19
+  idle_nice  busy  12.0 /  31.6   waiting  6.54 / 0.20
+  u2048      busy  12.3 /  30.4   waiting  4.89 / 0.22
+  u2048_nice busy  12.9 /  31.2   waiting  5.85 / 0.23
+  t60cxl     busy  12.4 /  31.5   waiting  6.73 / 0.22
+  t60cxl_nice busy  12.5 /  31.6   waiting  7.22 / 0.22
+  t60dram    busy  12.0 /  31.4   waiting  6.31 / 0.18
+  t60dram_nice busy  12.2 /  31.7   waiting  6.62 / 0.19
+  step_nice  busy  11.8 /  31.4   waiting  6.70 / 0.19
+
+## CPU core-seconds over the run: VMs (Firecracker) / host memory daemon / harness runner / guest CPU in boundary ops
+  DRAM           6583    17.6   25.4    0.0
+  idle           6603    69.1   49.0    6.6
+  idle_r         6857    68.2   48.1    6.9
+  idle_nice      6959    70.2   49.6    6.8
+  u2048          6781    70.6   46.8    9.1
+  u2048_nice     7088    77.4   48.6    9.7
+  t60cxl         5991    60.7   53.6    7.2
+  t60cxl_nice     6797    60.8   55.4    6.9
+  t60dram        6976    60.6   53.0    6.6
+  t60dram_nice     6881    59.2   52.1    6.7
+  step_nice      6209    63.0   59.6    9.1
+
+## weighted slowdown by VM kind
+  idle       coding 1.107  rl 1.066  terminal 1.004
+  idle_r     coding 1.100  rl 1.047  terminal 1.003
+  idle_nice  coding 1.168  rl 1.080  terminal 1.004
+  u2048      coding 1.095  rl 1.335  terminal 1.002
+  u2048_nice coding 1.095  rl 1.336  terminal 1.001
+  t60cxl     coding 1.128  rl 1.152  terminal 1.004
+  t60cxl_nice coding 1.144  rl 1.158  terminal 1.007
+  t60dram    coding 1.112  rl 1.060  terminal 1.003
+  t60dram_nice coding 1.103  rl 1.037  terminal 1.003
+  step_nice  coding 1.110  rl 1.029  terminal 1.007

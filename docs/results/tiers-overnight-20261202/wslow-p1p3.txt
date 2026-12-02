@@ -1,0 +1,74 @@
+runs:
+  DRAM       /Serverless/agent-sandbox-cxl/wt48/step/physical/20261201T085912Z/dram  host DRAM time mean 48.46 GiB
+  idle       /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T165209Z/idle-576/20261201T165210Z-3140318-two-host
+  t10        /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T170425Z/tiers-576/20261201T170425Z-3147711-two-host
+  t30        /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T171659Z/tiers-576/20261201T171659Z-3163360-two-host
+  t60        /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T172919Z/tiers-576/20261201T172919Z-3172828-two-host
+  t120       /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T174134Z/tiers-576/20261201T174134Z-3180540-two-host
+  t30dram    /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T181428Z/tiers-576/20261201T181428Z-3892688-two-host
+  u2048      /Serverless/agent-sandbox-cxl/wt48/step/tiers-build/physical/20261201T182645Z/idle-u2048/20261201T182645Z-3902325-two-host
+
+## weighted slowdown (sum of command time / DRAM-only), all VMs
+  idle        1.088   coverage  0.99  VMs 56  failures 0
+  t10         1.543   coverage  0.91  VMs 56  failures 0
+  t30         1.239   coverage  0.97  VMs 56  failures 0
+  t60         1.128   coverage  0.97  VMs 56  failures 0
+  t120        1.109   coverage  0.99  VMs 56  failures 3
+  t30dram     1.118   coverage  0.99  VMs 56  failures 0
+  u2048       1.167   coverage  0.95  VMs 56  failures 0
+
+## weighted slowdown including next-command start delay (boundary work not finished when the command was due)
+  idle        1.109   start delay    60.8 s
+  t10         1.846   start delay   827.1 s
+  t30         1.298   start delay   171.5 s
+  t60         1.158   start delay    87.1 s
+  t120        1.135   start delay    75.7 s
+  t30dram     1.167   start delay   145.6 s
+  u2048       1.405   start delay   675.9 s
+
+## mean of per-VM slowdowns (every VM slot equal)
+  idle        1.099
+  t10         1.703
+  t30         1.341
+  t60         1.159
+  t120        1.106
+  t30dram     1.170
+  u2048       1.111
+
+## host DRAM held by all VMs (GiB): time mean / max
+  idle        12.08  29.66
+  t10          6.41  23.40
+  t30          9.58  27.43
+  t60         11.29  28.06
+  t120        12.12  29.55
+  t30dram     11.42  29.40
+  u2048       14.18  25.52
+
+## CPU: busy host cores (mean / p90 of 1 s samples), vCPUs waiting for a core (mean cores, share of time > 1 core)
+  DRAM       busy  11.3 /  31.8   waiting  6.60 / 0.18
+  idle       busy  12.0 /  31.6   waiting  5.86 / 0.20
+  t10        busy  21.8 /  32.0   waiting 13.66 / 0.31
+  t30        busy  13.9 /  31.9   waiting  9.35 / 0.23
+  t60        busy  12.4 /  31.5   waiting  6.73 / 0.22
+  t120       busy  12.0 /  31.4   waiting  6.09 / 0.20
+  t30dram    busy  13.7 /  31.7   waiting  7.13 / 0.19
+  u2048      busy  12.3 /  30.4   waiting  4.89 / 0.22
+
+## CPU core-seconds over the run: VMs (Firecracker) / host memory daemon / harness runner / guest CPU in boundary ops
+  DRAM           6583    17.6   25.4    0.0
+  idle           6603    69.1   49.0    6.6
+  t10            9352   107.0  297.6   11.6
+  t30            7403    64.4   85.2    7.9
+  t60            5991    60.7   53.6    7.2
+  t120           6768    61.1   49.5    6.7
+  t30dram        7165    62.1   72.6    7.1
+  u2048          6781    70.6   46.8    9.1
+
+## weighted slowdown by VM kind
+  idle       coding 1.107  rl 1.066  terminal 1.004
+  t10        coding 1.515  rl 1.688  terminal 1.054
+  t30        coding 1.223  rl 1.312  terminal 1.021
+  t60        coding 1.128  rl 1.152  terminal 1.004
+  t120       coding 1.153  rl 1.039  terminal 1.005
+  t30dram    coding 1.139  rl 1.098  terminal 1.005
+  u2048      coding 1.095  rl 1.335  terminal 1.002
