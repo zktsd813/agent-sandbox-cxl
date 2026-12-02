@@ -192,6 +192,7 @@ run_test() {
 }
 
 test_e2() {
+    run_test fc_cargo test -p firecracker resident_control_reassembles_fragments_and_rejects_oversized_frames
     run_test fc_cargo test -p firecracker test_e2_clone_start_action
     run_test fc_cargo test -p vmm test_prepare_save_
     run_test fc_cargo test -p vmm io_uring::tests::test_drain_
@@ -217,7 +218,6 @@ test_all() {
     run_test fc_cargo test -p vmm test_prepared_worker_
     run_test fc_cargo test -p vmm snapshot::tests
     run_test fc_cargo test -p firecracker test_parse_put_actions
-    run_test fc_cargo test -p firecracker resident_control_reassembles_fragments_and_rejects_oversized_frames
     run_test fc_cargo test -p vmm test_repeated_restore_retains_registered_buffer_event
     run_test fc_cargo test -p vmm devices::legacy::serial::tests -- --test-threads=1
     run_test fc_cargo test -p vmm cpu_time::tests

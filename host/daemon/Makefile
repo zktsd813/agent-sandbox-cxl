@@ -21,7 +21,7 @@ fleet: $(OUT)/pvcopyd-fleet
 
 check: fleet $(OUT)/test-core
 	$(OUT)/test-core
-	PYTHONPATH=../../runner:../../analysis PVCOPYD_FLEET="$(abspath $(OUT))/pvcopyd-fleet" python3 -m unittest -v test_fleet.py
-	PYTHONPATH=../../runner PVCP_BUDGET_ACCOUNT=guest python3 test_budget.py "$(abspath $(OUT))/pvcopyd-fleet"
+	PYTHONPATH=../../analysis PVCOPYD_FLEET="$(abspath $(OUT))/pvcopyd-fleet" python3 -m unittest -v test_fleet.py
+	PYTHONPATH=../../analysis PVCP_BUDGET_ACCOUNT=guest python3 test_budget.py "$(abspath $(OUT))/pvcopyd-fleet"
 
 .PHONY: all fleet check
