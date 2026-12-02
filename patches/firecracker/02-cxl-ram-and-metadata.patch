@@ -1035,10 +1035,10 @@ index 0000000..40b4d6d
 +}
 diff --git a/src/vmm/src/e2.rs b/src/vmm/src/e2.rs
 new file mode 100644
-index 0000000..8785f38
+index 0000000..4eff080
 --- /dev/null
 +++ b/src/vmm/src/e2.rs
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,225 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Stable per-VM RAM descriptor and pv-copy registration for the E2 runner.
 +use std::fs::File;
@@ -1153,11 +1153,6 @@ index 0000000..8785f38
 +            return Ok(None);
 +        }
 +        _ => {}
-+    }
-+    if std::env::var("FC_E2_STANDALONE").as_deref() == Ok("1") {
-+        if !register { return Err(invalid("standalone daemon supports single-host boot")); }
-+        *state = Registration::Live;
-+        return Ok(None);
 +    }
 +    let gate = if park { Some(EventFd::new(libc::EFD_NONBLOCK | libc::EFD_CLOEXEC)?) } else { None };
 +    let vm = env("FC_POOL_VM_ID")?;
