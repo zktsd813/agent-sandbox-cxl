@@ -135,7 +135,9 @@ modules() (
     local roam=${E2_ROAM_BUILD:-$E2_INPUTS/roam-kbuild}
     local toolchain=${E2_ROAM_TOOLCHAIN:-$E2_INPUTS/toolchain/bud04-toolchain}
     local work=$d/kmod-$release src=$d/host-src mod=$bundle/modules/$release
-    prepare_source "$src" "$archive" "$repo"/patches/linux-host/{cxl-static-capacity,kvm-dax-state}.patch
+    local patches=$repo/patches/linux-host
+    prepare_source "$src" "$archive" "$patches"/{cxl-static-capacity,kvm-dax-state}.patch \
+        "$patches"/[0-9]*.patch
     mkdir -p "$work/e2pool" "$mod"
     if [[ ! -d $work/build ]]; then
         mkdir "$work/build"

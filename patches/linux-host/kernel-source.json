@@ -13,10 +13,13 @@
   ],
   "patch_order": [
     "cxl-static-capacity.patch",
-    "kvm-dax-state.patch"
+    "kvm-dax-state.patch",
+    "01-kvm-dax-extents.patch",
+    "02-kvm-dax-handoff.patch",
+    "03-kvm-dax-tier.patch"
   ],
   "source_checkout_in_git": false,
-  "archive_requirement": "Use the supplied unmodified DCD base. Apply both patches in patch_order.",
+  "archive_requirement": "Use the supplied unmodified DCD base. Apply patches in patch_order.",
   "tar_archive": "/home/ijkim/kernel-src-dl/dcd-v3-2023-10-30.tar.gz",
   "tar_commit": "d3da9e88296217b17eb067531b48dfd0211393c9",
   "archive_url": "https://codeload.github.com/weiny2/linux-kernel/tar.gz/d3da9e88296217b17eb067531b48dfd0211393c9"
