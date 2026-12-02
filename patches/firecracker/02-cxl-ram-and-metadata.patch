@@ -1,6 +1,6 @@
 diff --git a/src/vmm/src/cxl_ram.rs b/src/vmm/src/cxl_ram.rs
 new file mode 100644
-index 0000000..fe8cf53
+index 0000000..7c18138
 --- /dev/null
 +++ b/src/vmm/src/cxl_ram.rs
 @@ -0,0 +1,976 @@
@@ -144,7 +144,7 @@ index 0000000..fe8cf53
 +unsafe impl Sync for View {} // Shared aliases used for disjoint cache operations, not Rust references.
 +unsafe impl Send for View {} // Access serialized by STATE or noncoherent's mutex.
 +impl Drop for View {fn drop(&mut self) {unsafe {libc::munmap(self.ptr,self.bytes);}}}
-+fn map(file:&File, offset:u64, bytes:usize, at:Option<usize>, flags:i32)->io::Result<*mut libc::c_void> {
++pub(crate) fn map(file:&File, offset:u64, bytes:usize, at:Option<usize>, flags:i32)->io::Result<*mut libc::c_void> {
 +    let p=unsafe {libc::mmap(at.unwrap_or(0) as *mut _,bytes,libc::PROT_READ|libc::PROT_WRITE,
 +        flags|if at.is_some(){libc::MAP_FIXED}else{0},file.as_raw_fd(),offset as libc::off_t)};
 +    if p==libc::MAP_FAILED {Err(io::Error::last_os_error())} else {Ok(p)}
@@ -169,7 +169,7 @@ index 0000000..fe8cf53
 +pub(crate) fn home_view()->io::Result<std::sync::Arc<View>> {
 +    static HOME:OnceLock<Mutex<Option<std::sync::Arc<View>>>>=OnceLock::new();
 +    let mut guard=HOME.get_or_init(||Mutex::new(None)).lock().unwrap();
-+    if guard.is_none() {let (ptr,bytes)=crate::metal::pool_view()?;*guard=Some(std::sync::Arc::new(View{ptr,bytes}));}
++    if guard.is_none() { *guard = Some(std::sync::Arc::new(crate::metal::pool_view()?)); }
 +    Ok(guard.as_ref().unwrap().clone())
 +}
 +struct Active {manifest:Manifest, home:std::sync::Arc<View>, metadata:View, local:BTreeSet<u64>}

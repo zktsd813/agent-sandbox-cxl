@@ -379,15 +379,15 @@ index 0000000..d9edf19
 +}
 diff --git a/src/vmm/src/metal.rs b/src/vmm/src/metal.rs
 new file mode 100644
-index 0000000..82ce692
+index 0000000..3eba2de
 --- /dev/null
 +++ b/src/vmm/src/metal.rs
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,44 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Bare-metal DAX pool geometry and mappings.
 +use std::io;
 +use std::fs::OpenOptions;
-+use std::os::fd::AsRawFd;
++use crate::cxl_ram::{View, map};
 +fn invalid(s: impl ToString)->io::Error {io::Error::other(s.to_string())}
 +pub(crate) fn devices()->Option<Vec<String>> {std::env::var("FC_METAL_DAX_DEVICES").ok().map(|s|s.split(',').map(str::to_owned).collect())}
 +pub(crate) fn pool_geometry(path:&str)->io::Result<Option<(u64,u64)>> {
@@ -411,23 +411,19 @@ index 0000000..82ce692
 +    if relative.checked_add(64<<20).is_none_or(|e|e>n) {return Err(invalid("metadata crosses DAX"));}
 +    Ok(relative)
 +}
-+pub(crate) fn pool_view()->io::Result<(*mut libc::c_void,usize)> {
++pub(crate) fn pool_view() -> io::Result<View> {
 +    let ds=devices().ok_or_else(||invalid("no metal devices"))?;
 +    let (_,size)=pool_geometry(&ds[0])?.unwrap();
 +    let ptr=unsafe {libc::mmap(std::ptr::null_mut(),size as usize,libc::PROT_NONE,libc::MAP_PRIVATE|libc::MAP_ANONYMOUS,-1,0)};
 +    if ptr==libc::MAP_FAILED {return Err(io::Error::last_os_error())}
-+    let result=(|| {
-+        let mut offset=0usize;
-+        for d in ds {
-+            let (_,n)=crate::cxl_ram::dax_device_geometry(&d)?;
-+            let f=OpenOptions::new().read(true).write(true).open(d)?;
-+            let dest=unsafe {ptr.cast::<u8>().add(offset).cast()};
-+            let p=unsafe {libc::mmap(dest,n as usize,libc::PROT_READ|libc::PROT_WRITE,libc::MAP_SHARED|libc::MAP_FIXED|libc::MAP_POPULATE,f.as_raw_fd(),0)};
-+            if p!=dest {return Err(io::Error::last_os_error())}
-+            offset+=n as usize;
-+        }
-+        Ok((ptr,size as usize))
-+    })();
-+    if result.is_err() {unsafe {libc::munmap(ptr,size as usize);}}
-+    result
++    let view = View { ptr, bytes: size as usize };
++    let mut offset = 0;
++    for device in ds {
++        let (_, bytes) = crate::cxl_ram::dax_device_geometry(&device)?;
++        let file = OpenOptions::new().read(true).write(true).open(device)?;
++        map(&file, 0, bytes as usize, Some(ptr as usize + offset),
++            libc::MAP_SHARED | libc::MAP_POPULATE)?;
++        offset += bytes as usize;
++    }
++    Ok(view)
 +}
