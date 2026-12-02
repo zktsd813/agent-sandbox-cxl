@@ -1,6 +1,4 @@
 {
   "base_version": "6.12.119",
-  "archive_url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.119.tar.xz",
-  "reference_patch_end": "0013",
-  "live_patch_end": "0018"
+  "archive_url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.119.tar.xz"
 }

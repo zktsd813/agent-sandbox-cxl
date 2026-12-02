@@ -1,29 +1,10 @@
-From: Codex <codex@openai.com>
-Subject: [PATCH 3/3] mm: defer hot unmapped page-cache promotion to task work
+Subject: [PATCH] mm: promote hot unmapped page-cache folios
 
-Buffered read/write access cannot trigger NUMA hint faults. Add an opt-in
-pagecache_promotion control and collect clean, unmapped lower-tier file
-folios on repeated LRU access. Bound isolation to 512 base pages per
-syscall, then revalidate and migrate to guest node 0 from task_work using
-normal NUMA watermarks, the shared promotion budget and MR_NUMA_MISPLACED.
-
-Based on the folio_mark_accessed/task_work design discussed by Gregory
-Price in RFC v4, with conservative busy/refcount filters and this ABI:
-https://lore.kernel.org/all/20250411221111.493193-1-gourry@gourry.net/
-
-The control defaults to zero and requires NUMA memory tiering. Three
-vmstat counters account queued, migrated and rejected base pages.
-Existing mapped NUMA migration and demote_all behavior are preserved.
-No Kconfig changes.
-
-Signed-off-by: Codex <codex@openai.com>
----
 diff --git a/Documentation/ABI/testing/sysfs-kernel-mm-numa b/Documentation/ABI/testing/sysfs-kernel-mm-numa
+index 77e559d..197fe77 100644
 --- a/Documentation/ABI/testing/sysfs-kernel-mm-numa
 +++ b/Documentation/ABI/testing/sysfs-kernel-mm-numa
-@@ -22,3 +22,22 @@
- 		the guarantees of cpusets.  This should not be enabled
- 		on systems which need strict cpuset location
+@@ -24 +24,20 @@ Description:	Enable/disable demoting pages during reclaim
  		guarantees.
 +
 +What:		/sys/kernel/mm/numa/pagecache_promotion
@@ -45,100 +26,73 @@ diff --git a/Documentation/ABI/testing/sysfs-kernel-mm-numa b/Documentation/ABI/
 +		/proc/vmstat pgpromote_pagecache_{candidate,success,fail} count
 +		base pages queued, migrated, or rejected after queueing.
 diff --git a/include/linux/memory-tiers.h b/include/linux/memory-tiers.h
+index 7a80579..a5e52c3 100644
 --- a/include/linux/memory-tiers.h
 +++ b/include/linux/memory-tiers.h
-@@ -37,6 +37,7 @@
- 
- #ifdef CONFIG_NUMA
+@@ -39,2 +39,3 @@ struct access_coordinate;
  extern bool numa_demotion_enabled;
 +extern bool numa_pagecache_promotion_enabled;
  extern struct memory_dev_type *default_dram_type;
- extern nodemask_t default_dram_nodes;
- struct memory_dev_type *alloc_memory_type(int adistance);
 diff --git a/include/linux/migrate.h b/include/linux/migrate.h
+index 002e49b..b8b26d8 100644
 --- a/include/linux/migrate.h
 +++ b/include/linux/migrate.h
-@@ -142,11 +142,14 @@
- }
- 
+@@ -144,2 +144,4 @@ const struct movable_operations *page_movable_ops(struct page *page)
  #ifdef CONFIG_NUMA_BALANCING
 +void folio_pagecache_promotion(struct folio *folio);
 +void init_pagecache_promotion(struct task_struct *task);
  int migrate_misplaced_folio_prepare(struct folio *folio,
- 		struct vm_area_struct *vma, int node);
- int migrate_misplaced_folio(struct folio *folio, struct vm_area_struct *vma,
- 			   int node);
+@@ -149,2 +151,3 @@ int migrate_misplaced_folio(struct folio *folio, struct vm_area_struct *vma,
  #else
 +static inline void folio_pagecache_promotion(struct folio *folio) { }
  static inline int migrate_misplaced_folio_prepare(struct folio *folio,
- 		struct vm_area_struct *vma, int node)
- {
-diff --git a/include/linux/sched/numa_balancing.h b/include/linux/sched/numa_balancing.h
---- a/include/linux/sched/numa_balancing.h
-+++ b/include/linux/sched/numa_balancing.h
-@@ -26,6 +26,7 @@
- };
- 
- #ifdef CONFIG_NUMA_BALANCING
-+bool numa_pagecache_promotion_allowed(struct folio *folio, int node);
- extern void task_numa_fault(int last_node, int node, int pages, int flags);
- extern pid_t task_numa_group_id(struct task_struct *p);
- extern void set_numabalancing_state(bool enabled);
 diff --git a/include/linux/sched.h b/include/linux/sched.h
+index 1c584a1..43dbe05 100644
 --- a/include/linux/sched.h
 +++ b/include/linux/sched.h
-@@ -1363,6 +1363,10 @@
- 	unsigned long			numa_faults_locality[3];
- 
+@@ -1365,2 +1365,6 @@ struct task_struct {
  	unsigned long			numa_pages_migrated;
 +
 +	struct callback_head		pagecache_promo_work;
 +	struct list_head		pagecache_promo_list;
 +	unsigned int			pagecache_promo_pages;
  #endif /* CONFIG_NUMA_BALANCING */
- 
- #ifdef CONFIG_RSEQ
+diff --git a/include/linux/sched/numa_balancing.h b/include/linux/sched/numa_balancing.h
+index 52b22c5..1a7458f 100644
+--- a/include/linux/sched/numa_balancing.h
++++ b/include/linux/sched/numa_balancing.h
+@@ -28,2 +28,3 @@ enum numa_vmaskip_reason {
+ #ifdef CONFIG_NUMA_BALANCING
++bool numa_pagecache_promotion_allowed(struct folio *folio, int node);
+ extern void task_numa_fault(int last_node, int node, int pages, int flags);
 diff --git a/include/linux/vm_event_item.h b/include/linux/vm_event_item.h
+index f70d095..ed62a7f 100644
 --- a/include/linux/vm_event_item.h
 +++ b/include/linux/vm_event_item.h
-@@ -64,6 +64,9 @@
- 		NUMA_HINT_FAULTS,
- 		NUMA_HINT_FAULTS_LOCAL,
+@@ -66,2 +66,5 @@ enum vm_event_item { PGPGIN, PGPGOUT, PSWPIN, PSWPOUT,
  		NUMA_PAGE_MIGRATE,
 +		PGPROMOTE_PAGECACHE_CANDIDATE,
 +		PGPROMOTE_PAGECACHE_SUCCESS,
 +		PGPROMOTE_PAGECACHE_FAIL,
  #endif
- #ifdef CONFIG_MIGRATION
- 		PGMIGRATE_SUCCESS, PGMIGRATE_FAIL,
 diff --git a/init/init_task.c b/init/init_task.c
+index 136a823..070eabb 100644
 --- a/init/init_task.c
 +++ b/init/init_task.c
-@@ -186,6 +186,7 @@
- 	.numa_preferred_nid = NUMA_NO_NODE,
- 	.numa_group	= NULL,
+@@ -188,2 +188,3 @@ struct task_struct init_task __aligned(L1_CACHE_BYTES) = {
  	.numa_faults	= NULL,
 +	.pagecache_promo_list = LIST_HEAD_INIT(init_task.pagecache_promo_list),
  #endif
- #if defined(CONFIG_KASAN_GENERIC) || defined(CONFIG_KASAN_SW_TAGS)
- 	.kasan_depth	= 1,
 diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 020a39f..710e311 100644
 --- a/kernel/sched/fair.c
 +++ b/kernel/sched/fair.c
-@@ -42,6 +42,7 @@
- #include <linux/interrupt.h>
- #include <linux/memory-tiers.h>
+@@ -44,2 +44,3 @@
  #include <linux/mempolicy.h>
 +#include <linux/migrate.h>
  #include <linux/mutex_api.h>
- #include <linux/profile.h>
- #include <linux/psi.h>
-@@ -1891,6 +1892,27 @@
- 	if (nr_cand - pgdat->nbp_rl_nr_cand >= rate_limit)
- 		return true;
- 	return false;
-+}
-+
+@@ -1895,2 +1896,23 @@ static bool numa_promotion_rate_limit(struct pglist_data *pgdat,
+ 
 +/*
 + * Buffered accesses supply their own LRU hotness signal, not a hint-fault
 + * timestamp. Share the destination's rate budget with mapped-page promotion.
@@ -158,31 +112,22 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
 +	rate_limit = (unsigned long)READ_ONCE(sysctl_numa_balancing_promote_rate_limit)
 +		     << (20 - PAGE_SHIFT);
 +	return !numa_promotion_rate_limit(pgdat, rate_limit, folio_nr_pages(folio));
- }
- 
++}
++
  #define NUMA_MIGRATION_ADJUST_STEPS	16
-@@ -3581,6 +3603,7 @@
- 	p->last_sum_exec_runtime	= 0;
- 
+@@ -3583,2 +3605,3 @@ void init_numa_balancing(unsigned long clone_flags, struct task_struct *p)
  	init_task_work(&p->numa_work, task_numa_work);
 +	init_pagecache_promotion(p);
  
- 	/* New address space, reset the preferred nid */
- 	if (!(clone_flags & CLONE_VM)) {
 diff --git a/mm/memory-tiers.c b/mm/memory-tiers.c
+index a8733cd..73ee8b2 100644
 --- a/mm/memory-tiers.c
 +++ b/mm/memory-tiers.c
-@@ -932,6 +932,7 @@
- subsys_initcall(memory_tier_init);
- 
+@@ -934,2 +934,3 @@ subsys_initcall(memory_tier_init);
  bool numa_demotion_enabled = false;
 +bool numa_pagecache_promotion_enabled;
  
- #ifdef CONFIG_MIGRATION
- #ifdef CONFIG_SYSFS
-@@ -954,11 +955,37 @@
- 	return count;
- }
+@@ -956,2 +957,25 @@ static ssize_t demotion_enabled_store(struct kobject *kobj,
  
 +#ifdef CONFIG_NUMA_BALANCING
 +static ssize_t pagecache_promotion_show(struct kobject *kobj,
@@ -208,31 +153,22 @@ diff --git a/mm/memory-tiers.c b/mm/memory-tiers.c
 +#endif
 +
  static struct kobj_attribute numa_demotion_enabled_attr =
- 	__ATTR_RW(demotion_enabled);
- 
- static struct attribute *numa_attrs[] = {
+@@ -961,2 +985,5 @@ static struct attribute *numa_attrs[] = {
  	&numa_demotion_enabled_attr.attr,
 +#ifdef CONFIG_NUMA_BALANCING
 +	&numa_pagecache_promotion_attr.attr,
 +#endif
  	NULL,
- };
- 
 diff --git a/mm/migrate.c b/mm/migrate.c
+index 2e8277e..f68f8f6 100644
 --- a/mm/migrate.c
 +++ b/mm/migrate.c
-@@ -45,6 +45,8 @@
- #include <linux/sched/sysctl.h>
- #include <linux/memory-tiers.h>
+@@ -47,2 +47,4 @@
  #include <linux/pagewalk.h>
 +#include <linux/sched/numa_balancing.h>
 +#include <linux/task_work.h>
  
- #include <asm/tlbflush.h>
- 
-@@ -2788,11 +2790,8 @@
- 	return __folio_alloc_node(gfp, order, nid);
- }
+@@ -2884,7 +2886,4 @@ struct folio *pv_promote_alloc(struct folio *src, unsigned long nid)
  
 -/*
 - * Prepare for calling migrate_misplaced_folio() by isolating the folio if
@@ -242,20 +178,12 @@ diff --git a/mm/migrate.c b/mm/migrate.c
 +/* A NULL VMA is used by deferred, unmapped page-cache promotion. */
 +static int migrate_misplaced_folio_check(struct folio *folio,
  		struct vm_area_struct *vma, int node)
- {
- 	int nr_pages = folio_nr_pages(folio);
-@@ -2807,7 +2806,7 @@
- 		 * See folio_likely_mapped_shared() on possible imprecision
- 		 * when we cannot easily detect if a folio is shared.
+@@ -2903,3 +2902,3 @@ int migrate_misplaced_folio_prepare(struct folio *folio,
  		 */
 -		if ((vma->vm_flags & VM_EXEC) &&
 +		if (vma && (vma->vm_flags & VM_EXEC) &&
  		    folio_likely_mapped_shared(folio))
- 			return -EACCES;
- 
-@@ -2843,6 +2842,21 @@
- 		return -EAGAIN;
- 	}
+@@ -2940,2 +2939,17 @@ int migrate_misplaced_folio_prepare(struct folio *folio,
  
 +	return 0;
 +}
@@ -273,19 +201,11 @@ diff --git a/mm/migrate.c b/mm/migrate.c
 +	if (ret)
 +		return ret;
  	if (!folio_isolate_lru(folio))
- 		return -EAGAIN;
- 
-@@ -2865,6 +2879,7 @@
- 	int nr_remaining;
- 	unsigned int nr_succeeded;
+@@ -2962,2 +2976,3 @@ int migrate_misplaced_folio(struct folio *folio, struct vm_area_struct *vma,
  	int src_node = folio_nid(folio);
 +	int nr_pages = folio_nr_pages(folio);
  	LIST_HEAD(migratepages);
- 	struct mem_cgroup *memcg = get_mem_cgroup_from_folio(folio);
- 	struct lruvec *lruvec = mem_cgroup_lruvec(memcg, pgdat);
-@@ -2883,9 +2898,123 @@
- 		    && node_is_toptier(node))
- 			mod_lruvec_state(lruvec, PGPROMOTE_SUCCESS, nr_succeeded);
+@@ -2980,2 +2995,7 @@ int migrate_misplaced_folio(struct folio *folio, struct vm_area_struct *vma,
  	}
 +	/* NULL VMA denotes our page-cache path; count partial large-folio moves. */
 +	if (!vma) {
@@ -293,8 +213,7 @@ diff --git a/mm/migrate.c b/mm/migrate.c
 +		count_vm_events(PGPROMOTE_PAGECACHE_FAIL, nr_pages - nr_succeeded);
 +	}
  	mem_cgroup_put(memcg);
- 	BUG_ON(!list_empty(&migratepages));
- 	return nr_remaining ? -EAGAIN : 0;
+@@ -2984,2 +3004,111 @@ int migrate_misplaced_folio(struct folio *folio, struct vm_area_struct *vma,
  }
 +
 +/* Bound isolated memory and return-to-userspace work per syscall (2 MiB). */
@@ -406,48 +325,33 @@ diff --git a/mm/migrate.c b/mm/migrate.c
 +	count_vm_events(PGPROMOTE_PAGECACHE_CANDIDATE, nr_pages);
 +}
  #endif /* CONFIG_NUMA_BALANCING */
- #endif /* CONFIG_NUMA */
 diff --git a/mm/swap.c b/mm/swap.c
+index ff84691..9bfa518 100644
 --- a/mm/swap.c
 +++ b/mm/swap.c
-@@ -37,6 +37,7 @@
- #include <linux/page_idle.h>
- #include <linux/local_lock.h>
+@@ -39,2 +39,3 @@
  #include <linux/buffer_head.h>
 +#include <linux/migrate.h>
  
- #include "internal.h"
+@@ -430,2 +431,5 @@ static void folio_inc_refs(struct folio *folio)
  
-@@ -427,6 +428,9 @@
- 		folio_set_workingset(folio);
- 		return;
- 	}
-+
 +	/* Repeated descriptor accesses are the MGLRU hotness signal. */
 +	folio_pagecache_promotion(folio);
- 
++
  	/* see the comment on MAX_NR_TIERS */
- 	do {
-@@ -485,6 +489,9 @@
- 			__lru_cache_activate_folio(folio);
- 		folio_clear_referenced(folio);
+@@ -487,2 +491,5 @@ void folio_mark_accessed(struct folio *folio)
  		workingset_activation(folio);
 +	} else {
 +		/* Already active AND referenced: stronger than a single read. */
 +		folio_pagecache_promotion(folio);
  	}
- 	if (folio_test_idle(folio))
- 		folio_clear_idle(folio);
 diff --git a/mm/vmstat.c b/mm/vmstat.c
+index 3ca572c..7ec34e0 100644
 --- a/mm/vmstat.c
 +++ b/mm/vmstat.c
-@@ -1338,6 +1338,9 @@
- 	"numa_hint_faults",
- 	"numa_hint_faults_local",
+@@ -1340,2 +1340,5 @@ const char * const vmstat_text[] = {
  	"numa_pages_migrated",
 +	"pgpromote_pagecache_candidate",
 +	"pgpromote_pagecache_success",
 +	"pgpromote_pagecache_fail",
  #endif
- #ifdef CONFIG_MIGRATION
- 	"pgmigrate_success",

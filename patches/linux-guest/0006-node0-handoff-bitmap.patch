@@ -1,19 +1,4 @@
-From 17c0bbd6ca4ed5349df7f026ff740c779ce42c41 Mon Sep 17 00:00:00 2001
-From: Codex <codex@openai.com>
-Date: Sat, 28 Nov 2026 05:19:09 +0000
-Subject: [PATCH] mm: publish a node 0 hand-off bitmap without reclaiming slab
-
----
- .../ABI/testing/sysfs-kernel-mm-pv-handoff    |  18 ++
- fs/Makefile                                   |   1 +
- fs/pv_handoff.c                               | 218 ++++++++++++++++++
- include/linux/pv_handoff.h                    |  13 ++
- mm/Kconfig                                    |   8 +
- mm/mm_init.c                                  |   2 +
- 6 files changed, 260 insertions(+)
- create mode 100644 Documentation/ABI/testing/sysfs-kernel-mm-pv-handoff
- create mode 100644 fs/pv_handoff.c
- create mode 100644 include/linux/pv_handoff.h
+Subject: [PATCH] mm: publish the node 0 hand-off bitmap
 
 diff --git a/Documentation/ABI/testing/sysfs-kernel-mm-pv-handoff b/Documentation/ABI/testing/sysfs-kernel-mm-pv-handoff
 new file mode 100644

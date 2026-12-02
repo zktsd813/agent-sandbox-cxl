@@ -1,28 +1,4 @@
-From 49659e614ed4327114bd8b8ccd84cd3c845d5f81 Mon Sep 17 00:00:00 2001
-From: Codex <codex@openai.com>
-Date: Fri, 27 Nov 2026 06:25:07 +0000
-Subject: [PATCH] mm: batch tiering hint promotions on a sleeping guest worker
-
-Restore the slow mapping at PTE and PMD hint faults after the normal
-NUMA policy and migration preparation. A single guest thread drains
-bounded per-target queues through migrate_pages and the existing PVCP
-COPY protocol. Run its sleepable stream I/O on this thread to measure
-the full guest migration CPU cost. Preserve success charges per memcg
-and destination, and drain accepted promotions across demote_all.
-
-Signed-off-by: Codex <codex@openai.com>
----
- mm/Makefile      |   1 +
- mm/huge_memory.c |  17 ++-
- mm/memory.c      |  19 ++-
- mm/migrate.c     |  37 ++++++
- mm/page_idle.c   |   3 +
- mm/pv_copy.c     |  26 +++-
- mm/pv_promote.c  | 339 +++++++++++++++++++++++++++++++++++++++++++++++
- mm/pv_promote.h  |  24 ++++
- 8 files changed, 454 insertions(+), 12 deletions(-)
- create mode 100644 mm/pv_promote.c
- create mode 100644 mm/pv_promote.h
+Subject: [PATCH] mm: batch NUMA hint promotion on a guest worker
 
 diff --git a/mm/Makefile b/mm/Makefile
 index fb6003f..01d537e 100644
@@ -96,7 +72,7 @@ index 6cd88cd..eeb027e 100644
  	}
  out_map:
  	/* Restore the PMD */
-@@ -2006,6 +2015,8 @@ vm_fault_t do_huge_pmd_numa_page(struct vm_fault *vmf)
+@@ -2006,6 +2015,8 @@ out_map:
  
  	if (nid != NUMA_NO_NODE)
  		task_numa_fault(last_cpupid, nid, HPAGE_PMD_NR, flags);
@@ -169,7 +145,7 @@ index 37b039c..81329a0 100644
  	}
  out_map:
  	/*
-@@ -5687,6 +5696,8 @@ static vm_fault_t do_numa_page(struct vm_fault *vmf)
+@@ -5687,6 +5696,8 @@ out_map:
  
  	if (nid != NUMA_NO_NODE)
  		task_numa_fault(last_cpupid, nid, nr_pages, flags);
@@ -179,10 +155,10 @@ index 37b039c..81329a0 100644
  }
  
 diff --git a/mm/migrate.c b/mm/migrate.c
-index 1ee1e7f..f68f8f6 100644
+index 1c2e9fa..ed091bb 100644
 --- a/mm/migrate.c
 +++ b/mm/migrate.c
-@@ -54,6 +54,7 @@
+@@ -52,6 +52,7 @@
  
  #include "internal.h"
  #include "pv_balloon.h"
@@ -190,7 +166,7 @@ index 1ee1e7f..f68f8f6 100644
  
  bool isolate_movable_page(struct page *page, isolate_mode_t mode)
  {
-@@ -1206,6 +1207,28 @@ static void migrate_folio_done(struct folio *src,
+@@ -1204,6 +1205,28 @@ static void migrate_folio_done(struct folio *src,
  		folio_put(src);
  }
  
@@ -219,7 +195,7 @@ index 1ee1e7f..f68f8f6 100644
  /* Obtain the lock on page, remove all ptes. */
  static int migrate_folio_unmap(new_folio_t get_new_folio,
  		free_folio_t put_new_folio, unsigned long private,
-@@ -1222,6 +1245,7 @@ static int migrate_folio_unmap(new_folio_t get_new_folio,
+@@ -1220,6 +1243,7 @@ static int migrate_folio_unmap(new_folio_t get_new_folio,
  
  	if (folio_ref_count(src) == 1) {
  		/* Folio was freed from under us. So we are done. */
@@ -227,15 +203,15 @@ index 1ee1e7f..f68f8f6 100644
  		folio_clear_active(src);
  		folio_clear_unevictable(src);
  		/* free_pages_prepare() will clear PG_isolated. */
-@@ -1429,6 +1453,7 @@ static int migrate_folio_move(free_folio_t put_new_folio, unsigned long private,
+@@ -1425,6 +1449,7 @@ static int migrate_folio_move(free_folio_t put_new_folio, unsigned long private,
+ 		deferred_split_folio(dst, src_partially_mapped);
+ 
  out_unlock_both:
- 	/* Both folios are still locked and dst has its migration reference. */
- 	page_idle_record_migration(src, dst, reason);
 +	account_batch_promotion(dst, folio_nid(src), folio_nid(dst), reason);
  	folio_unlock(dst);
  	set_page_owner_migrate_reason(&dst->page, reason);
  	/*
-@@ -2847,6 +2872,18 @@ static struct folio *alloc_misplaced_dst_folio(struct folio *src,
+@@ -2841,6 +2866,18 @@ static struct folio *alloc_misplaced_dst_folio(struct folio *src,
  	return dst;
  }
  
@@ -251,22 +227,22 @@ index 1ee1e7f..f68f8f6 100644
 +	return alloc_misplaced_dst_folio(src, nid);
 +}
 +
- /* A NULL VMA is used by deferred, unmapped page-cache promotion. */
- static int migrate_misplaced_folio_check(struct folio *folio,
- 		struct vm_area_struct *vma, int node)
+ /*
+  * Prepare for calling migrate_misplaced_folio() by isolating the folio if
+  * permitted. Must be called with the PTL still held.
 diff --git a/mm/page_idle.c b/mm/page_idle.c
-index 4d45c8d..c8e3d28 100644
+index db9b5d5..198734e 100644
 --- a/mm/page_idle.c
 +++ b/mm/page_idle.c
-@@ -24,6 +24,7 @@
- #include <linux/sort.h>
+@@ -23,6 +23,7 @@
+ #include <linux/string.h>
  
  #include "demote_scan.h"
 +#include "pv_promote.h"
  
  #include "internal.h"
  #include "pv_balloon.h"
-@@ -833,6 +834,7 @@ static ssize_t demote_all_store(struct kobject *kobj,
+@@ -308,6 +309,7 @@ static ssize_t demote_all_store(struct kobject *kobj,
  		return -EINVAL;
  	mtc.nid = to;
  	mutex_lock(&turn_lock);
@@ -274,7 +250,7 @@ index 4d45c8d..c8e3d28 100644
  	balloon = pv_balloon_demote_begin(from, to);
  	start = ktime_get_ns();
  	pv_copy_snapshot(&before);
-@@ -909,6 +911,7 @@ static ssize_t demote_all_store(struct kobject *kobj,
+@@ -376,6 +378,7 @@ finish:
  		 after.fallback_pages - before.fallback_pages);
  	if (balloon)
  		pv_balloon_demote_end(from, to);
@@ -282,8 +258,24 @@ index 4d45c8d..c8e3d28 100644
  	mutex_unlock(&turn_lock);
  	return err ? err : count;
  }
+@@ -447,6 +450,7 @@ static ssize_t demote_idle_store(struct kobject *kobj,
+ 	mtc.nid = to;
+ 	mutex_lock(&turn_lock);
+ 	start = ktime_get_ns();
++	pv_promote_pause();
+ 	balloon = pv_balloon_demote_begin(from, to);
+ 	pv_copy_snapshot(&before);
+ 	batch_limit = pv_copy_bulk_pages();
+@@ -527,6 +531,7 @@ out:
+ 	pv_copy_snapshot(&after);
+ 	if (balloon)
+ 		pv_balloon_demote_end(from, to);
++	pv_promote_resume();
+ 
+ 	if (!err)
+ 		snprintf(demote_idle_result, sizeof(demote_idle_result),
 diff --git a/mm/pv_copy.c b/mm/pv_copy.c
-index 2b8c7c9..e7dcb89 100644
+index d1c7a17..7acea0b 100644
 --- a/mm/pv_copy.c
 +++ b/mm/pv_copy.c
 @@ -19,6 +19,7 @@
@@ -312,7 +304,7 @@ index 2b8c7c9..e7dcb89 100644
  	totals.entries += n;
  	totals.bytes += bytes;
  	bulk.max_request_entries = max_t(u64, bulk.max_request_entries, n);
-@@ -329,7 +332,15 @@ static bool pv_copy_request(struct pvcp_entry *entries, unsigned int n,
+@@ -330,7 +333,15 @@ static bool pv_copy_request(struct pvcp_entry *entries, unsigned int n,
  		.op = PVCP_COPY, .entries = entries, .n = n, .bytes = bytes, .pages = pages,
  	};
  
@@ -329,7 +321,7 @@ index 2b8c7c9..e7dcb89 100644
  	*quarantine = req.quarantine;
  	return req.success;
  }
-@@ -448,6 +459,7 @@ static void pv_copy_pipeline_work(struct work_struct *work)
+@@ -449,6 +460,7 @@ static void pv_copy_pipeline_work(struct work_struct *work)
  			hdr.seq = cpu_to_le32(req->seq);
  			hdr.n = cpu_to_le32(req->n);
  			totals.requests++;
@@ -337,7 +329,7 @@ index 2b8c7c9..e7dcb89 100644
  			totals.entries += req->n;
  			totals.bytes += req->bytes;
  			bulk.max_request_entries = max_t(u64, bulk.max_request_entries, req->n);
-@@ -544,9 +556,13 @@ void pv_copy_batch(struct pv_copy_pair *pairs, unsigned int n)
+@@ -545,9 +557,13 @@ void pv_copy_batch(struct pv_copy_pair *pairs, unsigned int n)
  		}
  		init_completion(&p.done);
  		INIT_WORK_ONSTACK(&p.work, pv_copy_pipeline_work);
@@ -729,6 +721,3 @@ index 0000000..efc6251
 +static inline void pv_promote_fault_end(u64 start) { }
 +#endif
 +#endif
--- 
-2.43.0
-

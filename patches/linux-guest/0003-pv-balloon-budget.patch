@@ -1,0 +1,1643 @@
+Subject: [PATCH] mm: share DRAM budget and return free pages over vsock
+
+diff --git a/Documentation/ABI/testing/sysfs-kernel-mm-pv-balloon b/Documentation/ABI/testing/sysfs-kernel-mm-pv-balloon
+new file mode 100644
+index 0000000..0bc9c30
+--- /dev/null
++++ b/Documentation/ABI/testing/sysfs-kernel-mm-pv-balloon
+@@ -0,0 +1,90 @@
++What:		/sys/kernel/mm/pv_balloon/enabled
++Date:		November 2026
++Contact:	Linux memory management list <linux-mm@kvack.org>
++Description:
++		Enable per-node balloons on 4 KiB guests (default 0). The
++		ordered worker queue is created at boot. Disabling stops
++		target growth and SYNC, releases acknowledged pages, and
++		retries outstanding discards until acknowledged. Configured
++		targets survive a disable.
++
++What:		/sys/kernel/mm/pv_balloon/mode_node<N>
++What:		/sys/kernel/mm/pv_balloon/target_node<N>
++Date:		November 2026
++Contact:	Linux memory management list <linux-mm@kvack.org>
++Description:
++		A possible node has a mode (guest, the default, or host) and
++		a target in base pages (default 0). Guest-mode writes publish
++		an asynchronous target. In host mode an acknowledged SYNC
++		sets it only when response flags bit 0 is set. The wire format
++		addresses node IDs 0..7 by position; holes have zero counters.
++		SYNC free is the node's free pages above the sum of its zone
++		high watermarks, clamped to zero. Held includes pending pages
++		and total counts managed pages.
++		Node 1 in either mode prefers 2 MiB allocations with a 4 KiB
++		fallback and coalesces adjacent pages in DISCARD requests
++		of up to 256 MiB.
++
++What:		/sys/kernel/mm/pv_balloon/sync_ms
++What:		/sys/kernel/mm/pv_balloon/pressure_hold_ms
++What:		/sys/kernel/mm/pv_balloon/node0_after_demote_floor
++Date:		November 2026
++Contact:	Linux memory management list <linux-mm@kvack.org>
++Description:
++		sync_ms is the positive SYNC/retry interval in milliseconds
++		(default 100). A host-mode guest also sends a fresh SYNC at the
++		end of demote_all. All target growth leaves the sum of the
++		node's zone high watermarks free. A nonnegative floor reserves
++		that many additional node-0 pages and grows the node-0 balloon
++		to this limit after a 0-to-1 demote_all (-1 disables the floor).
++		Before that scan the worker releases acknowledged node-1 pages
++		to cover the difference between source LRU pages and destination
++		pages free above high. Regular target reconciliation resumes after
++		the scan and the post-demote boundary.
++
++		The NUMA-aware shrinker releases acknowledged pages on its
++		node. The global OOM notifier releases them on all nodes.
++		Each such release pauses new allocations on the affected node
++		for pressure_hold_ms milliseconds (default 1000, zero disables
++		the pause). On node 1 the pause also follows target-driven and
++		pre-demotion releases and survives mode switches. Pending
++		discards continue through their normal ACK.
++
++What:		/sys/kernel/mm/pv_balloon/stats
++Date:		November 2026
++Contact:	Linux memory management list <linux-mm@kvack.org>
++Description:
++		One whitespace-separated ASCII line. Global columns are
++		inflate_calls, inflate_pages, inflate_ns, inflate_failures,
++		deflate_calls, deflate_pages, deflate_ns, discard_requests,
++		discard_bytes, discard_status1, discard_status2,
++		discard_transport_errors, discard_host_ns, sync_requests,
++		sync_errors, demote_pre_deflate_pages, demote_post_inflate_pages,
++		promotion_nospace_pages, shrinker_deflate_pages, oom_deflate_pages
++		and watermark_stops. Each node ID from 0 to nr_node_ids-1
++		then contributes held, returned, pending, target and last applied
++		SYNC target in pages. Held equals returned plus pending.
++
++		Calls count allocation/free batches and pages count actual pages.
++		Inflation time includes allocation, reporting and retries while
++		the worker is active. Deflation time covers allocator returns.
++		Discard bytes count every attempted request, including retries.
++		Host time sums valid DISCARD responses. Boundary counts accumulate
++		pages actually released/allocated. Promotion failures count base
++		pages rejected by the node-0 watermark/allocation checks during
++		a lower-tier NUMA promotion while node 0 holds balloon pages.
++		Shrinker and OOM counts are pages actually released (included
++		in deflate_pages). Watermark stops count inflation attempts cut
++		short at the high-plus-floor limit and post-demote boundaries
++		that reached the limit.
++
++What:		/sys/kernel/mm/pv_balloon/stats_node<N>
++Date:		December 2026
++Contact:	Linux memory management list <linux-mm@kvack.org>
++Description:
++		One line of cumulative key=value counters for this balloon.
++		inflate_calls and deflate_calls count batches. inflate_pages
++		and deflate_pages count 4 KiB pages. inflate_2m_chunks counts
++		2 MiB allocations included in inflate_pages. discard_requests
++		and discard_bytes count attempted balloon DISCARDs, including
++		retries. Page reporting has its own counters in report_stats.
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 644b8d3..93875cb 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -14857,6 +14857,7 @@ S:	Maintained
+ W:	http://www.linux-mm.org
+ T:	git git://git.kernel.org/pub/scm/linux/kernel/git/akpm/mm
+ T:	quilt git://git.kernel.org/pub/scm/linux/kernel/git/akpm/25-new
++F:	Documentation/ABI/testing/sysfs-kernel-mm-pv-balloon
+ F:	include/linux/gfp.h
+ F:	include/linux/gfp_types.h
+ F:	include/linux/memfd.h
+diff --git a/mm/Makefile b/mm/Makefile
+index a8a75f0..fb6003f 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -147,3 +147,6 @@ obj-$(CONFIG_EXECMEM) += execmem.o
+ obj-$(CONFIG_TMPFS_QUOTA) += shmem_quota.o
+ 
+ obj-$(CONFIG_MIGRATION) += pv_copy.o
++ifdef CONFIG_NUMA
++obj-$(CONFIG_MIGRATION) += pv_balloon.o
++endif
+diff --git a/mm/migrate.c b/mm/migrate.c
+index 6b7db57..1c2e9fa 100644
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -51,6 +51,7 @@
+ #include <trace/events/migrate.h>
+ 
+ #include "internal.h"
++#include "pv_balloon.h"
+ 
+ bool isolate_movable_page(struct page *page, isolate_mode_t mode)
+ {
+@@ -2822,6 +2823,7 @@ static bool migrate_balanced_pgdat(struct pglist_data *pgdat,
+ static struct folio *alloc_misplaced_dst_folio(struct folio *src,
+ 					   unsigned long data)
+ {
++	struct folio *dst;
+ 	int nid = (int) data;
+ 	int order = folio_order(src);
+ 	gfp_t gfp = __GFP_THISNODE;
+@@ -2833,7 +2835,10 @@ static struct folio *alloc_misplaced_dst_folio(struct folio *src,
+ 			__GFP_NOWARN;
+ 		gfp &= ~__GFP_RECLAIM;
+ 	}
+-	return __folio_alloc_node(gfp, order, nid);
++	dst = __folio_alloc_node(gfp, order, nid);
++	if (!dst)
++		pv_balloon_promotion_nospace(folio_nid(src), nid, folio_nr_pages(src));
++	return dst;
+ }
+ 
+ /*
+@@ -2872,6 +2877,7 @@ int migrate_misplaced_folio_prepare(struct folio *folio,
+ 	if (!migrate_balanced_pgdat(pgdat, nr_pages)) {
+ 		int z;
+ 
++		pv_balloon_promotion_nospace(folio_nid(folio), node, nr_pages);
+ 		if (!(sysctl_numa_balancing_mode & NUMA_BALANCING_MEMORY_TIERING))
+ 			return -EAGAIN;
+ 		for (z = pgdat->nr_zones - 1; z >= 0; z--) {
+diff --git a/mm/page_idle.c b/mm/page_idle.c
+index c123638..db9b5d5 100644
+--- a/mm/page_idle.c
++++ b/mm/page_idle.c
+@@ -25,6 +25,7 @@
+ #include "demote_scan.h"
+ 
+ #include "internal.h"
++#include "pv_balloon.h"
+ 
+ #define BITMAP_CHUNK_SIZE	sizeof(u64)
+ #define BITMAP_CHUNK_BITS	(BITMAP_CHUNK_SIZE * BITS_PER_BYTE)
+@@ -290,7 +291,7 @@ static ssize_t demote_all_store(struct kobject *kobj,
+ 	unsigned int batch_limit;
+ 	struct demote_scan scan = {};
+ 	unsigned long index = 0;
+-	bool use_lru;
++	bool use_lru, balloon;
+ 	int err = 0;
+ 	int from, to, drop_clean = 0, fields, consumed = 0;
+ 	char extra;
+@@ -307,6 +308,7 @@ static ssize_t demote_all_store(struct kobject *kobj,
+ 		return -EINVAL;
+ 	mtc.nid = to;
+ 	mutex_lock(&turn_lock);
++	balloon = pv_balloon_demote_begin(from, to);
+ 	start = ktime_get_ns();
+ 	pv_copy_snapshot(&before);
+ 	/* Snapshot once: sysfs writes cannot resize a running demote_all. */
+@@ -372,6 +374,8 @@ finish:
+ 		 after.host_wall_ns - before.host_wall_ns,
+ 		 after.host_cpu_ns - before.host_cpu_ns,
+ 		 after.fallback_pages - before.fallback_pages);
++	if (balloon)
++		pv_balloon_demote_end(from, to);
+ 	mutex_unlock(&turn_lock);
+ 	return err ? err : count;
+ }
+@@ -423,7 +427,7 @@ static ssize_t demote_idle_store(struct kobject *kobj,
+ 	struct pv_copy_stats before, after;
+ 	struct demote_scan scan = {};
+ 	unsigned int batch_limit;
+-	bool use_lru, valid;
++	bool use_lru, balloon, valid;
+ 	int argc, from, to, err = 0;
+ 	char **argv;
+ 	LIST_HEAD(folios);
+@@ -443,6 +447,7 @@ static ssize_t demote_idle_store(struct kobject *kobj,
+ 	mtc.nid = to;
+ 	mutex_lock(&turn_lock);
+ 	start = ktime_get_ns();
++	balloon = pv_balloon_demote_begin(from, to);
+ 	pv_copy_snapshot(&before);
+ 	batch_limit = pv_copy_bulk_pages();
+ 
+@@ -520,6 +525,8 @@ out:
+ 	mark_ns = ktime_get_ns() - mark_start - migrate_ns;
+ 	pv_copy_demote_account(batches);
+ 	pv_copy_snapshot(&after);
++	if (balloon)
++		pv_balloon_demote_end(from, to);
+ 
+ 	if (!err)
+ 		snprintf(demote_idle_result, sizeof(demote_idle_result),
+diff --git a/mm/pv_balloon.c b/mm/pv_balloon.c
+new file mode 100644
+index 0000000..edd0277
+--- /dev/null
++++ b/mm/pv_balloon.c
+@@ -0,0 +1,1227 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Per-NUMA-node balloons for PVCP guests with shared 4 KiB memfd backends. */
++#include <linux/init.h>
++#include <linux/ktime.h>
++#include <linux/list_sort.h>
++#include <linux/memory-tiers.h>
++#include <linux/memory_hotplug.h>
++#include <linux/mm.h>
++#include <linux/mutex.h>
++#include <linux/notifier.h>
++#include <linux/oom.h>
++#include <linux/sched/sysctl.h>
++#include <linux/seq_buf.h>
++#include <linux/shrinker.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/swap.h>
++#include <linux/sysfs.h>
++#include <linux/vmstat.h>
++#include <linux/workqueue.h>
++#ifdef CONFIG_PAGE_REPORTING
++#include <linux/delay.h>
++#include <linux/page_reporting.h>
++#include <linux/scatterlist.h>
++#endif
++
++#include "pv_balloon.h"
++
++#define BATCH_PAGES	1024
++#define LARGE_BATCH_PAGES	(SZ_256M >> PAGE_SHIFT)
++#define LARGE_ORDER		get_order(SZ_2M)
++#define SYNC_NODES	8
++#define BUDGET_CHECK_MS	10
++#define BUDGET_RETRY_MS	20
++#define BUDGET_HEARTBEAT_MS	1000
++#define BUDGET_GRANT_MS	50
++#define GLOBAL_FIELDS	21
++#define BUDGET_FIELDS	5
++#define NODE_FIELDS	5
++
++struct balloon_node {
++	struct list_head pending_list, returned_list;
++	unsigned long returned, pending, target, last_sync_target;
++	unsigned long retry_at, pressure_until;
++	bool backoff, singles, host;
++	unsigned int generation;
++	u64 inflate_calls, inflate_pages, inflate_2m_chunks;
++	u64 deflate_calls, deflate_pages;
++	u64 discard_requests, discard_bytes;
++	struct kobj_attribute mode_attr, target_attr, stats_attr;
++	char mode_name[24], target_name[24], stats_name[24];
++};
++
++static struct balloon_node nodes[MAX_NUMNODES];
++/* A rejected coalesced range may need retrying as individual 4 KiB entries. */
++static struct pvcp_entry ranges[LARGE_BATCH_PAGES];
++static struct workqueue_struct *balloon_wq;
++static DEFINE_MUTEX(balloon_lock);
++/* Reclaim takes only pages_lock. Never wait for I/O, hotplug, or direct
++ * reclaim under it. It serializes a bounded inflate batch with pressure
++ * deflation and protects the returned lists, counts and deflate stats.
++ */
++static DEFINE_MUTEX(pages_lock);
++/* The sysfs submitter never waits on the worker's allocation or I/O. */
++static DEFINE_SPINLOCK(return_lock);
++static bool enabled, demoting, budget, budget_target_valid;
++static unsigned int sync_ms = 100;
++static unsigned int budget_low_mib = 32;
++static unsigned int pressure_hold_ms = 1000;
++static unsigned long next_sync, next_budget_check, grant_until;
++static long node0_after_demote_floor = -1;
++static atomic64_t promotion_nospace;
++static u64 return_start_ns;
++static unsigned long return_target;
++static bool returning;
++static struct {
++	u64 inflate_calls, inflate_pages, inflate_ns, inflate_failures;
++	u64 deflate_calls, deflate_pages, deflate_ns;
++	u64 discard_requests, discard_bytes, discard_status1, discard_status2;
++	u64 discard_transport_errors, discard_host_ns;
++	u64 sync_requests, sync_errors;
++	u64 demote_pre_deflate_pages, demote_post_inflate_pages;
++	u64 shrinker_deflate_pages, oom_deflate_pages, watermark_stops;
++	u64 budget_return_calls, budget_return_ns, budget_return_pages, budget_grant_pages;
++	u64 budget_shrinker_blocked;
++} stats;
++static struct {
++	u64 syncs, low_syncs, heartbeat_syncs;
++	u64 return_requests, return_bg_ns;
++	u64 inflate_2m_chunks, inflate_4k_pages, discard_requests;
++} budget_stats;
++
++static void balloon_workfn(struct work_struct *work);
++static DECLARE_DELAYED_WORK(balloon_work, balloon_workfn);
++
++/* Only balloon_wq touches pending lists or the range buffer. Neither lock
++ * is held during a socket wait, including at a demote_all boundary.
++ */
++static void kick(void)
++{
++	mod_delayed_work(balloon_wq, &balloon_work, 0);
++}
++
++static unsigned long held_pages(struct balloon_node *bn)
++{
++	return READ_ONCE(bn->pending) + READ_ONCE(bn->returned);
++}
++
++static unsigned long until(unsigned long deadline)
++{
++	unsigned long now = jiffies;
++
++	return time_after(deadline, now) ? deadline - now : 0;
++}
++
++/* Caller holds the memory hotplug read lock. Include per-CPU vmstat
++ * deltas when sizing a batch close to the watermarks.
++ */
++static unsigned long free_above_high(int nid)
++{
++	pg_data_t *pgdat = NODE_DATA(nid);
++	unsigned long free = 0, high = 0;
++	int z;
++
++	for (z = 0; z < MAX_NR_ZONES; z++) {
++		struct zone *zone = &pgdat->node_zones[z];
++
++		high += high_wmark_pages(zone);
++		if (managed_zone(zone))
++			free += zone_page_state_snapshot(zone, NR_FREE_PAGES);
++	}
++	return free - min(free, high);
++}
++
++static unsigned long inflate_room(int nid)
++{
++	unsigned long free = free_above_high(nid);
++	unsigned long floor = nid == 0 && !budget ? max(0L, node0_after_demote_floor) : 0;
++
++	return free - min(free, floor);
++}
++
++static bool large_batch(struct balloon_node *bn)
++{
++	return bn == &nodes[1] || (bn == &nodes[0] && budget);
++}
++
++void pv_balloon_promotion_nospace(int from, int to, unsigned long pages)
++{
++	/* The fault path may hold a PTL. Count observed allocation/watermark
++	 * failures towards node 0 while it holds pages, without taking a mutex.
++	 */
++	if (READ_ONCE(enabled) && to == 0 && from != to && held_pages(&nodes[0]) &&
++	    (sysctl_numa_balancing_mode & NUMA_BALANCING_MEMORY_TIERING) &&
++	    !node_is_toptier(from) && node_is_toptier(to))
++		atomic64_add(pages, &promotion_nospace);
++}
++
++static int inflate(struct balloon_node *bn, unsigned long want)
++{
++	/* Take free pages only. A short batch is retried after backoff. */
++	gfp_t gfp = (GFP_HIGHUSER_MOVABLE & ~__GFP_DIRECT_RECLAIM) |
++		    __GFP_THISNODE | __GFP_NOWARN | __GFP_NOMEMALLOC;
++	int nid = bn - nodes;
++	bool try_large = large_batch(bn);
++	unsigned long limit, nr = 0, chunks = 0;
++	int ret = -EAGAIN;
++
++	/*
++	 * The allocator reference pins each chunk. __GFP_MOVABLE selects
++	 * a migratetype, it does not set PageMovable or put the page on an LRU.
++	 * Neither compaction, hot-remove, demote_all nor kswapd may migrate it.
++	 * Offlining a block containing a held page can require draining it first.
++	 * No list links or other guest metadata live in the punched page data.
++	 */
++	get_online_mems();
++	mutex_lock(&pages_lock);
++	if (until(bn->pressure_until))
++		goto out;
++	if (node_state(nid, N_MEMORY)) {
++		limit = min(want, inflate_room(nid));
++		while (nr < limit) {
++			struct page *page = NULL;
++			unsigned int order = 0;
++
++			if (try_large && limit - nr >= (1UL << LARGE_ORDER)) {
++				page = alloc_pages_node(nid, (gfp & ~__GFP_RECLAIM) |
++						       __GFP_NORETRY, LARGE_ORDER);
++				if (page) {
++					order = LARGE_ORDER;
++					chunks++;
++				} else {
++					try_large = false;
++				}
++			}
++			if (!page)
++				page = alloc_pages_node(nid, gfp, 0);
++			if (!page)
++				break;
++			set_page_private(page, order);
++			list_add_tail(&page->lru, &bn->pending_list);
++			nr += 1UL << order;
++		}
++		stats.watermark_stops += nr == limit && limit < want;
++	}
++	WRITE_ONCE(bn->pending, bn->pending + nr);
++	bn->inflate_calls++;
++	bn->inflate_pages += nr;
++	bn->inflate_2m_chunks += chunks;
++	if (!nid && budget) {
++		budget_stats.inflate_2m_chunks += chunks;
++		budget_stats.inflate_4k_pages += nr - (chunks << LARGE_ORDER);
++	}
++	stats.inflate_calls++;
++	stats.inflate_pages += nr;
++	stats.inflate_failures += nr != want;
++	ret = nr;
++out:
++	mutex_unlock(&pages_lock);
++	put_online_mems();
++	return ret;
++}
++
++static unsigned long deflate(struct balloon_node *bn, unsigned long want, bool pressure)
++{
++	unsigned long nr = min(want, bn->returned);
++	unsigned long freed = 0;
++
++	lockdep_assert_held(&pages_lock);
++	while (freed < nr) {
++		unsigned long limit = min(nr - freed, BATCH_PAGES);
++		unsigned long batch = 0;
++		u64 start = ktime_get_ns();
++
++		/* A partial last chunk releases the whole allocation. */
++		while (batch < limit) {
++			struct page *page = list_first_entry(&bn->returned_list, struct page, lru);
++			unsigned int order = page_private(page);
++
++			list_del(&page->lru);
++			set_page_private(page, 0);
++			__free_pages(page, order);
++			batch += 1UL << order;
++		}
++		WRITE_ONCE(bn->returned, bn->returned - batch);
++		bn->deflate_calls++;
++		stats.deflate_calls++;
++		stats.deflate_pages += batch;
++		stats.deflate_ns += ktime_get_ns() - start;
++		freed += batch;
++		if (freed < nr)
++			cond_resched();
++	}
++	bn->deflate_pages += freed;
++	/* Keep the CXL headroom across the host/guest switches at boundaries. */
++	if (freed && (pressure || bn == &nodes[1])) {
++		unsigned long hold = msecs_to_jiffies(READ_ONCE(pressure_hold_ms));
++
++		WRITE_ONCE(bn->pressure_until, jiffies + hold);
++	}
++	return freed;
++}
++
++static unsigned long balloon_count(struct shrinker *shrinker, struct shrink_control *sc)
++{
++	return READ_ONCE(nodes[sc->nid].returned) ?: SHRINK_EMPTY;
++}
++
++static unsigned long balloon_scan(struct shrinker *shrinker, struct shrink_control *sc)
++{
++	unsigned long freed;
++
++	mutex_lock(&pages_lock);
++	if (sc->nid == 0 && budget) {
++		stats.budget_shrinker_blocked++;
++		mutex_unlock(&pages_lock);
++		return SHRINK_STOP;
++	}
++	freed = deflate(&nodes[sc->nid], sc->nr_to_scan, true);
++	stats.shrinker_deflate_pages += freed;
++	mutex_unlock(&pages_lock);
++	if (freed) {
++		mm_account_reclaimed_pages(freed);
++		kick();
++	}
++	return freed;
++}
++
++static int balloon_oom(struct notifier_block *nb, unsigned long action, void *data)
++{
++	unsigned long *released = data, freed = 0;
++	int nid;
++
++	mutex_lock(&pages_lock);
++	for_each_node(nid)
++		freed += deflate(&nodes[nid], ULONG_MAX, true);
++	stats.oom_deflate_pages += freed;
++	mutex_unlock(&pages_lock);
++	if (freed) {
++		*released += freed;
++		kick();
++	}
++	return NOTIFY_OK;
++}
++
++static struct notifier_block balloon_oom_nb = { .notifier_call = balloon_oom };
++
++static int compare_pfns(void *priv, const struct list_head *a, const struct list_head *b)
++{
++	unsigned long p = page_to_pfn(list_entry(a, struct page, lru));
++	unsigned long q = page_to_pfn(list_entry(b, struct page, lru));
++
++	return (p > q) - (p < q);
++}
++
++static int discard(struct balloon_node *bn)
++{
++	unsigned int n = 0;
++	struct page *page;
++	u64 max_range = large_batch(bn) ? SZ_256M : SZ_2M;
++	u64 bytes = (u64)bn->pending << PAGE_SHIFT;
++	u64 host_ns;
++	int rc;
++
++	/* One backend per node. RAM holes break PFN adjacency. If a host has
++	 * an additional flat-map boundary, a reject retries individual pages.
++	 */
++	list_sort(NULL, &bn->pending_list, compare_pfns);
++	list_for_each_entry(page, &bn->pending_list, lru) {
++		u64 gpa = PFN_PHYS(page_to_pfn(page));
++		u64 len = (u64)PAGE_SIZE << page_private(page);
++		struct pvcp_entry *prev = n ? &ranges[n - 1] : NULL;
++
++		if (!bn->singles && prev && le64_to_cpu(prev->len) + len <= max_range &&
++		    le64_to_cpu(prev->src_gpa) + le64_to_cpu(prev->len) == gpa) {
++			le64_add_cpu(&prev->len, len);
++		} else {
++			u64 step = bn->singles ? PAGE_SIZE : len;
++			u64 end = gpa + len;
++
++			for (; gpa < end; gpa += step)
++				ranges[n++] = (struct pvcp_entry) {
++					.src_gpa = cpu_to_le64(gpa), .len = cpu_to_le64(step),
++				};
++		}
++	}
++	budget_stats.discard_requests += bn == &nodes[0] && budget;
++	bn->discard_requests++;
++	bn->discard_bytes += bytes;
++	stats.discard_requests++;
++	stats.discard_bytes += bytes;
++	mutex_unlock(&balloon_lock);
++	rc = pv_copy_control(PVCP_DISCARD, ranges, n, bytes, 0, &host_ns);
++	mutex_lock(&balloon_lock);
++	stats.discard_host_ns += host_ns;
++	stats.discard_status1 += rc == 1;
++	stats.discard_status2 += rc == 2;
++	stats.discard_transport_errors += rc < 0;
++	if (rc == 1)
++		bn->singles = true;
++	if (!rc) {
++		/*
++		 * Only a complete status-0 ACK proves all punches finished.
++		 * Status 2 may describe a punched prefix; EOF may lose an ACK.
++		 * Keep the WHOLE batch pinned in either case. Retrying a hole is
++		 * idempotent. The per-CID host must finish the old stream before
++		 * servicing its replacement. Thus a later full ACK fences both
++		 * attempts before any of these pages can reach the allocator.
++		 */
++		mutex_lock(&pages_lock);
++		list_splice_tail_init(&bn->pending_list, &bn->returned_list);
++		WRITE_ONCE(bn->returned, bn->returned + bn->pending);
++		WRITE_ONCE(bn->pending, 0);
++		mutex_unlock(&pages_lock);
++		bn->singles = false;
++	}
++	return rc;
++}
++
++static bool host_controlled(int nid)
++{
++	return READ_ONCE(nodes[nid].host) || (nid == 0 && READ_ONCE(budget));
++}
++
++static bool host_mode(void)
++{
++	int nid;
++
++	if (enabled)
++		for_each_node_state(nid, N_MEMORY)
++			if (host_controlled(nid))
++				return true;
++	return false;
++}
++
++static bool budget_low_free(void)
++{
++	bool low;
++
++	if (until(grant_until) && held_pages(&nodes[0]) > nodes[0].target)
++		return false;
++	get_online_mems();
++	low = node_state(0, N_MEMORY) &&
++	      free_above_high(0) < (u64)READ_ONCE(budget_low_mib) * (SZ_1M >> PAGE_SHIFT);
++	put_online_mems();
++	return low;
++}
++
++static bool sync_targets(u64 flags)
++{
++	struct pvcp_entry entries[SYNC_NODES] = {};
++	unsigned int generation[SYNC_NODES];
++	unsigned int n = 0;
++	struct sysinfo si;
++	int nid, rc = -E2BIG;
++	u64 host_ns;
++	bool node0_valid = false;
++
++	next_sync = jiffies + msecs_to_jiffies(budget ? BUDGET_HEARTBEAT_MS : sync_ms);
++	stats.sync_requests++;
++	budget_stats.syncs += budget;
++	get_online_mems();
++	mutex_lock(&pages_lock);
++	for_each_node_state(nid, N_MEMORY) {
++		if (nid >= SYNC_NODES)
++			goto unlock_mems;
++		n = nid + 1;
++		si_meminfo_node(&si, nid);
++		entries[nid].src_gpa = cpu_to_le64(free_above_high(nid));
++		entries[nid].dst_gpa = cpu_to_le64(held_pages(&nodes[nid]));
++		entries[nid].len = cpu_to_le64(si.totalram);
++	}
++	for (nid = 0; nid < n; nid++)
++		generation[nid] = nodes[nid].generation;
++	mutex_unlock(&pages_lock);
++	put_online_mems();
++	mutex_unlock(&balloon_lock);
++	rc = pv_copy_control(PVCP_SYNC, entries, n, 0, flags, &host_ns);
++	mutex_lock(&balloon_lock);
++	if (!rc) {
++		for (nid = 0; nid < n; nid++) {
++			struct balloon_node *bn = &nodes[nid];
++			u64 value = le64_to_cpu(entries[nid].src_gpa);
++
++			if (!enabled || !host_controlled(nid) || generation[nid] != bn->generation ||
++			    !(le64_to_cpu(entries[nid].dst_gpa) & BIT_ULL(0)))
++				continue;
++			bn->target = min_t(u64, value, ULONG_MAX);
++			if (!nid && budget && bn->target < bn->last_sync_target)
++				grant_until = jiffies + msecs_to_jiffies(BUDGET_GRANT_MS);
++			bn->last_sync_target = bn->target;
++			if (!nid) {
++				node0_valid = true;
++				budget_target_valid = budget;
++			}
++		}
++	}
++	goto out;
++unlock_mems:
++	mutex_unlock(&pages_lock);
++	put_online_mems();
++out:
++	stats.sync_errors += !!rc;
++	return node0_valid;
++}
++
++/* One allocation attempt per pass. Report a short allocation before sleeping;
++ * never allocate a second pending batch while the first is unacknowledged.
++ */
++static bool grow_or_retry(struct balloon_node *bn, unsigned long want)
++{
++	u64 start = ktime_get_ns();
++	unsigned long held = held_pages(bn);
++	bool failed = false;
++
++	if (!bn->pending && held < want) {
++		unsigned long batch = large_batch(bn) ? LARGE_BATCH_PAGES : BATCH_PAGES;
++		unsigned long nr = min(want - held, batch);
++		int allocated = inflate(bn, nr);
++
++		/* Pressure has its own deadline, independent of retry backoff. */
++		if (allocated == -EAGAIN)
++			return false;
++		if (bn == &nodes[0] && returning && return_target > held)
++			stats.budget_return_pages += min_t(unsigned long, allocated,
++							   return_target - held);
++		failed = allocated != nr;
++	}
++	if (bn->pending && discard(bn))
++		failed = true;
++	stats.inflate_ns += ktime_get_ns() - start;
++	bn->backoff = failed;
++	if (failed)
++		bn->retry_at = jiffies + msecs_to_jiffies(budget ? BUDGET_RETRY_MS : sync_ms);
++	return !failed;
++}
++
++static unsigned long grow_delay(struct balloon_node *bn)
++{
++	unsigned long retry = bn->backoff ? until(bn->retry_at) : 0;
++
++	/* A hold prevents new allocations. Pending DISCARD still needs its ACK. */
++	return bn->pending ? retry : max(retry, until(READ_ONCE(bn->pressure_until)));
++}
++
++static unsigned long balloon_target(struct balloon_node *bn)
++{
++	if (!enabled)
++		return 0;
++	if (bn == &nodes[0] && budget && !budget_target_valid)
++		return held_pages(bn);
++	return bn->target;
++}
++
++static void finish_return(u64 start, bool complete)
++{
++	returning = false;
++	spin_lock(&return_lock);
++	if (return_start_ns == start) {
++		if (complete)
++			budget_stats.return_bg_ns += ktime_get_ns() - start;
++		return_start_ns = 0;
++	}
++	spin_unlock(&return_lock);
++}
++
++static void balloon_workfn(struct work_struct *work)
++{
++	unsigned long delay = MAX_JIFFY_OFFSET;
++	u64 start;
++	int nid;
++
++	mutex_lock(&balloon_lock);
++	spin_lock(&return_lock);
++	start = return_start_ns;
++	spin_unlock(&return_lock);
++	if (start && !returning) {
++		if (sync_targets(PVCP_SYNC_F_RETURN)) {
++			returning = true;
++			return_target = nodes[0].target;
++		} else {
++			finish_return(start, false);
++		}
++	} else if (host_mode()) {
++		if (!until(next_sync)) {
++			budget_stats.heartbeat_syncs += budget;
++			sync_targets(0);
++		} else if (budget && !until(next_budget_check)) {
++			next_budget_check = jiffies + msecs_to_jiffies(BUDGET_CHECK_MS);
++			if (budget_low_free()) {
++				budget_stats.low_syncs++;
++				sync_targets(0);
++			}
++		}
++	}
++	for_each_node(nid) {
++		struct balloon_node *bn = &nodes[nid];
++		unsigned long held, want;
++
++		if (demoting)
++			break;
++		mutex_lock(&pages_lock);
++		held = held_pages(bn);
++		want = balloon_target(bn);
++		if (held > want) {
++			unsigned long freed = deflate(bn, min(held - want, BATCH_PAGES), false);
++
++			if (!nid && budget && enabled)
++				stats.budget_grant_pages += freed;
++		}
++		mutex_unlock(&pages_lock);
++		if ((bn->pending || held_pages(bn) < want) && !grow_delay(bn))
++			grow_or_retry(bn, want);
++		want = balloon_target(bn);
++		held = held_pages(bn);
++		/* Wait for the DISCARD ACK as well as the allocation. */
++		if (!nid && returning && !bn->pending &&
++		    (held == want || (want > return_target && held >= return_target)))
++			finish_return(start, true);
++		if (held > want && held > bn->pending)
++			delay = 0;
++		if (bn->pending || held < want)
++			delay = min(delay, grow_delay(bn));
++		cond_resched();
++	}
++	if (host_mode()) {
++		delay = min(delay, until(next_sync));
++		if (budget)
++			delay = min(delay, until(next_budget_check));
++	}
++	/* A concurrent setter may already have queued an immediate pass. */
++	if (delay != MAX_JIFFY_OFFSET)
++		queue_delayed_work(balloon_wq, &balloon_work, delay);
++	mutex_unlock(&balloon_lock);
++}
++
++struct demote_boundary {
++	struct work_struct work;
++	bool begin, forward;
++};
++
++/* PCP pages can be on a different CPU from the scan worker. Publish them
++ * to the buddy before migration or the final NR_FREE_PAGES measurement.
++ * The caller stabilizes the zone array with get_online_mems().
++ */
++static void drain_node(int nid)
++{
++	struct pglist_data *pgdat = NODE_DATA(nid);
++	int z;
++
++	for (z = 0; z < pgdat->nr_zones; z++)
++		if (managed_zone(&pgdat->node_zones[z]))
++			drain_all_pages(&pgdat->node_zones[z]);
++}
++
++static void demote_prepare(void)
++{
++	unsigned long movable = 0, free, need, released;
++	enum lru_list lru;
++
++	if (!READ_ONCE(nodes[1].returned))
++		return;
++	lru_add_drain_all();
++	get_online_mems();
++	if (!node_state(0, N_MEMORY) || !node_state(1, N_MEMORY))
++		goto out;
++	for_each_lru(lru)
++		movable += node_page_state(NODE_DATA(0), NR_LRU_BASE + lru);
++	mutex_lock(&pages_lock);
++	free = free_above_high(1);
++	need = movable - min(movable, free);
++	released = deflate(&nodes[1], need, false);
++	mutex_unlock(&pages_lock);
++	if (released)
++		drain_node(1);
++	stats.demote_pre_deflate_pages += released;
++out:
++	put_online_mems();
++}
++
++static void demote_finish(void)
++{
++	struct balloon_node *bn = &nodes[0];
++	unsigned int generation = bn->generation;
++	u64 before = stats.inflate_pages;
++
++	while (enabled && !budget && generation == bn->generation && node0_after_demote_floor >= 0) {
++		unsigned long room;
++
++		get_online_mems();
++		if (!node_state(0, N_MEMORY)) {
++			put_online_mems();
++			break;
++		}
++		mutex_lock(&pages_lock);
++		room = inflate_room(0);
++		if (!room) {
++			mutex_unlock(&pages_lock);
++			drain_node(0);
++			mutex_lock(&pages_lock);
++			room = inflate_room(0);
++		}
++		bn->target = held_pages(bn) + room;
++		mutex_unlock(&pages_lock);
++		put_online_mems();
++		/* Migration can leave source pages on per-CPU lists. Re-read
++		 * free after each batch as they reach the buddy. A concurrent
++		 * guest target write supersedes this boundary's target.
++		 */
++		if (!room) {
++			stats.watermark_stops++;
++			break;
++		}
++		if (!grow_or_retry(bn, bn->target))
++			break;
++		cond_resched();
++	}
++	stats.demote_post_inflate_pages += stats.inflate_pages - before;
++}
++
++static void demote_boundary_work(struct work_struct *work)
++{
++	struct demote_boundary *b = container_of(work, struct demote_boundary, work);
++
++	mutex_lock(&balloon_lock);
++	demoting = b->begin;
++	if (enabled && b->forward) {
++		if (b->begin)
++			demote_prepare();
++		else
++			demote_finish();
++	}
++	if (!b->begin) {
++		if (!budget && host_mode())
++			sync_targets(0);
++		kick();
++	}
++	mutex_unlock(&balloon_lock);
++}
++
++static void run_boundary(int from, int to, bool begin)
++{
++	struct demote_boundary b = { .begin = begin, .forward = from == 0 && to == 1 };
++
++	INIT_WORK_ONSTACK(&b.work, demote_boundary_work);
++	queue_work(balloon_wq, &b.work);
++	flush_work(&b.work);
++	destroy_work_on_stack(&b.work);
++}
++
++bool pv_balloon_demote_begin(int from, int to)
++{
++	/* turn_lock pairs the two boundaries for this scan. */
++	if (!smp_load_acquire(&enabled))
++		return false;
++	run_boundary(from, to, true);
++	return true;
++}
++
++void pv_balloon_demote_end(int from, int to)
++{
++	run_boundary(from, to, false);
++}
++
++static ssize_t enabled_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%u\n", READ_ONCE(enabled));
++}
++
++static ssize_t enabled_store(struct kobject *kobj, struct kobj_attribute *attr,
++			     const char *buf, size_t count)
++{
++	bool value;
++	int nid;
++
++	if (kstrtobool(buf, &value))
++		return -EINVAL;
++	if (value && PAGE_SIZE != SZ_4K)
++		return -EOPNOTSUPP;
++	mutex_lock(&balloon_lock);
++	if (enabled != value) {
++		for_each_node(nid)
++			nodes[nid].generation++;
++		budget_target_valid = returning = false;
++		spin_lock(&return_lock);
++		return_start_ns = 0;
++		smp_store_release(&enabled, value);
++		spin_unlock(&return_lock);
++		next_sync = next_budget_check = grant_until = jiffies;
++		kick();
++	}
++	mutex_unlock(&balloon_lock);
++	return count;
++}
++
++static ssize_t sync_ms_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%u\n", READ_ONCE(sync_ms));
++}
++
++static ssize_t sync_ms_store(struct kobject *kobj, struct kobj_attribute *attr,
++			     const char *buf, size_t count)
++{
++	unsigned int value;
++
++	if (kstrtouint(buf, 0, &value) || !value)
++		return -EINVAL;
++	mutex_lock(&balloon_lock);
++	WRITE_ONCE(sync_ms, value);
++	if (!budget) {
++		next_sync = jiffies;
++		kick();
++	}
++	mutex_unlock(&balloon_lock);
++	return count;
++}
++
++static ssize_t node0_after_demote_floor_show(struct kobject *kobj,
++					     struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%ld\n", READ_ONCE(node0_after_demote_floor));
++}
++
++static ssize_t pressure_hold_ms_show(struct kobject *kobj,
++				     struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%u\n", READ_ONCE(pressure_hold_ms));
++}
++
++static ssize_t pressure_hold_ms_store(struct kobject *kobj, struct kobj_attribute *attr,
++				      const char *buf, size_t count)
++{
++	unsigned int value;
++
++	if (kstrtouint(buf, 0, &value))
++		return -EINVAL;
++	WRITE_ONCE(pressure_hold_ms, value);
++	return count;
++}
++
++static ssize_t node0_after_demote_floor_store(struct kobject *kobj, struct kobj_attribute *attr,
++					      const char *buf, size_t count)
++{
++	long value;
++
++	if (kstrtol(buf, 0, &value) || value < -1)
++		return -EINVAL;
++	mutex_lock(&balloon_lock);
++	WRITE_ONCE(node0_after_demote_floor, value);
++	mutex_unlock(&balloon_lock);
++	return count;
++}
++
++static ssize_t mode_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	struct balloon_node *bn = container_of(attr, struct balloon_node, mode_attr);
++
++	return sysfs_emit(buf, "%s\n", host_controlled(bn - nodes) ? "host" : "guest");
++}
++
++static ssize_t mode_store(struct kobject *kobj, struct kobj_attribute *attr,
++			  const char *buf, size_t count)
++{
++	struct balloon_node *bn = container_of(attr, struct balloon_node, mode_attr);
++	bool host = sysfs_streq(buf, "host");
++	int nid;
++
++	if (!host && !sysfs_streq(buf, "guest"))
++		return -EINVAL;
++	if (host)
++		for_each_node_state(nid, N_MEMORY)
++			if (nid >= SYNC_NODES)
++				return -EOPNOTSUPP;
++	mutex_lock(&balloon_lock);
++	WRITE_ONCE(bn->host, host);
++	if (bn != &nodes[0] || !budget)
++		bn->generation++;
++	if (!budget)
++		next_sync = jiffies;
++	kick();
++	mutex_unlock(&balloon_lock);
++	return count;
++}
++
++static ssize_t target_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	struct balloon_node *bn = container_of(attr, struct balloon_node, target_attr);
++	ssize_t len;
++
++	mutex_lock(&balloon_lock);
++	len = sysfs_emit(buf, "%lu\n", bn->target);
++	mutex_unlock(&balloon_lock);
++	return len;
++}
++
++static ssize_t target_store(struct kobject *kobj, struct kobj_attribute *attr,
++			    const char *buf, size_t count)
++{
++	struct balloon_node *bn = container_of(attr, struct balloon_node, target_attr);
++	unsigned long value;
++
++	if (kstrtoul(buf, 0, &value))
++		return -EINVAL;
++	mutex_lock(&balloon_lock);
++	if (bn == &nodes[0] && budget) {
++		mutex_unlock(&balloon_lock);
++		return count;
++	}
++	if (bn->host) {
++		mutex_unlock(&balloon_lock);
++		return -EBUSY;
++	}
++	bn->target = value;
++	bn->generation++;
++	kick();
++	mutex_unlock(&balloon_lock);
++	return count;
++}
++
++static ssize_t node_stats_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	struct balloon_node *bn = container_of(attr, struct balloon_node, stats_attr);
++	ssize_t len;
++
++	mutex_lock(&balloon_lock);
++	mutex_lock(&pages_lock);
++	len = sysfs_emit(buf,
++			 "inflate_calls=%llu inflate_pages=%llu inflate_2m_chunks=%llu deflate_calls=%llu deflate_pages=%llu discard_requests=%llu discard_bytes=%llu\n",
++			 bn->inflate_calls, bn->inflate_pages, bn->inflate_2m_chunks,
++			 bn->deflate_calls, bn->deflate_pages,
++			 bn->discard_requests, bn->discard_bytes);
++	mutex_unlock(&pages_lock);
++	mutex_unlock(&balloon_lock);
++	return len;
++}
++
++static ssize_t budget_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%u\n", READ_ONCE(budget));
++}
++
++static ssize_t budget_store(struct kobject *kobj, struct kobj_attribute *attr,
++			    const char *buf, size_t count)
++{
++	bool value;
++
++	if (kstrtobool(buf, &value))
++		return -EINVAL;
++	mutex_lock(&balloon_lock);
++	if (budget != value) {
++		mutex_lock(&pages_lock);
++		spin_lock(&return_lock);
++		WRITE_ONCE(budget, value);
++		return_start_ns = 0;
++		spin_unlock(&return_lock);
++		mutex_unlock(&pages_lock);
++		nodes[0].generation++;
++		budget_target_valid = returning = false;
++		next_sync = next_budget_check = grant_until = jiffies;
++		kick();
++	}
++	mutex_unlock(&balloon_lock);
++	return count;
++}
++
++static ssize_t budget_low_mib_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%u\n", READ_ONCE(budget_low_mib));
++}
++
++static ssize_t budget_low_mib_store(struct kobject *kobj, struct kobj_attribute *attr,
++				    const char *buf, size_t count)
++{
++	unsigned int value;
++
++	if (kstrtouint(buf, 0, &value))
++		return -EINVAL;
++	WRITE_ONCE(budget_low_mib, value);
++	return count;
++}
++
++static ssize_t return_now_store(struct kobject *kobj, struct kobj_attribute *attr,
++				const char *buf, size_t count)
++{
++	u64 start = ktime_get_ns();
++
++	if (!sysfs_streq(buf, "1"))
++		return -EINVAL;
++	spin_lock(&return_lock);
++	if (!budget) {
++		spin_unlock(&return_lock);
++		return -EINVAL;
++	}
++	stats.budget_return_calls++;
++	if (!return_start_ns) {
++		return_start_ns = start;
++		budget_stats.return_requests++;
++		kick();
++	}
++	/* Preserve the legacy field as time spent by the sysfs caller. */
++	stats.budget_return_ns += ktime_get_ns() - start;
++	spin_unlock(&return_lock);
++	return count;
++}
++
++static ssize_t budget_stats_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	typeof(budget_stats) snapshot;
++
++	mutex_lock(&balloon_lock);
++	spin_lock(&return_lock);
++	snapshot = budget_stats;
++	spin_unlock(&return_lock);
++	mutex_unlock(&balloon_lock);
++	return sysfs_emit(buf, "budget_syncs=%llu budget_low_syncs=%llu "
++			  "budget_heartbeat_syncs=%llu budget_return_requests=%llu "
++			  "budget_return_bg_ns=%llu budget_inflate_2m_chunks=%llu "
++			  "budget_inflate_4k_pages=%llu budget_discard_requests=%llu\n",
++			  snapshot.syncs, snapshot.low_syncs, snapshot.heartbeat_syncs,
++			  snapshot.return_requests, snapshot.return_bg_ns,
++			  snapshot.inflate_2m_chunks, snapshot.inflate_4k_pages,
++			  snapshot.discard_requests);
++}
++
++/* Fixed-width text keeps offsets stable across reads in the same mode.
++ * A two-tier guest gets a single coherent snapshot.
++ */
++static ssize_t stats_read(struct file *file, struct kobject *kobj, struct bin_attribute *attr,
++			  char *buf, loff_t pos, size_t count)
++{
++	struct seq_buf s;
++	char *data;
++	ssize_t len;
++	u64 return_calls, return_ns;
++	int nid, i;
++
++	data = kvmalloc(attr->size + 1, GFP_KERNEL);
++	if (!data)
++		return -ENOMEM;
++	seq_buf_init(&s, data, attr->size + 1);
++	mutex_lock(&balloon_lock);
++	mutex_lock(&pages_lock);
++	spin_lock(&return_lock);
++	return_calls = stats.budget_return_calls;
++	return_ns = stats.budget_return_ns;
++	spin_unlock(&return_lock);
++	{
++		u64 fields[] = {
++			stats.inflate_calls, stats.inflate_pages, stats.inflate_ns,
++			stats.inflate_failures, stats.deflate_calls, stats.deflate_pages,
++			stats.deflate_ns, stats.discard_requests, stats.discard_bytes,
++			stats.discard_status1, stats.discard_status2,
++			stats.discard_transport_errors,
++			stats.discard_host_ns, stats.sync_requests, stats.sync_errors,
++			stats.demote_pre_deflate_pages, stats.demote_post_inflate_pages,
++			atomic64_read(&promotion_nospace),
++			stats.shrinker_deflate_pages, stats.oom_deflate_pages,
++			stats.watermark_stops,
++			return_calls, stats.budget_return_pages,
++			return_ns, stats.budget_grant_pages,
++			stats.budget_shrinker_blocked,
++		};
++
++		static_assert(ARRAY_SIZE(fields) == GLOBAL_FIELDS + BUDGET_FIELDS);
++		/* Legacy readers expect exactly GLOBAL_FIELDS before the nodes. */
++		for (i = 0; i < (budget ? ARRAY_SIZE(fields) : GLOBAL_FIELDS); i++)
++			seq_buf_printf(&s, "%20llu ", fields[i]);
++	}
++	for (nid = 0; nid < nr_node_ids; nid++) {
++		struct balloon_node *bn = &nodes[nid];
++
++		seq_buf_printf(&s, "%20lu %20lu %20lu %20lu %20lu ",
++			       held_pages(bn), bn->returned, bn->pending,
++			       bn->target, bn->last_sync_target);
++	}
++	mutex_unlock(&pages_lock);
++	mutex_unlock(&balloon_lock);
++	len = seq_buf_used(&s);
++	data[len - 1] = '\n';
++	len = memory_read_from_buffer(buf, count, &pos, data, len);
++	kvfree(data);
++	return len;
++}
++
++#ifdef CONFIG_PAGE_REPORTING
++/*
++ * Free page reporting: return free blocks of page_reporting_order (default
++ * pageblock order, 2 MiB) to the host with the balloon's DISCARD. The core
++ * marks a reported block and skips it until it is allocated again, so a
++ * block whose backing the host already dropped is not reported twice.
++ */
++static DEFINE_MUTEX(report_lock);
++static bool reporting;
++static struct pvcp_entry report_ranges[PAGE_REPORTING_CAPACITY];
++static struct {
++	u64 calls, pages, ns, host_ns, rejects, retries, errors;
++} rstats;
++
++static int pv_report(struct page_reporting_dev_info *prdev,
++		     struct scatterlist *sgl, unsigned int nents)
++{
++	struct scatterlist *sg;
++	u64 bytes = 0, host_ns = 0, start = ktime_get_ns();
++	unsigned int i, tries;
++	int rc;
++
++	for_each_sg(sgl, sg, nents, i) {
++		report_ranges[i] = (struct pvcp_entry) {
++			.src_gpa = cpu_to_le64(PFN_PHYS(page_to_pfn(sg_page(sg)))),
++			.len = cpu_to_le64(sg->length),
++		};
++		bytes += sg->length;
++	}
++	/*
++	 * A lost ACK may leave the host still punching. The pages must not
++	 * reach the allocator before a later request on the new stream fences
++	 * it, so retry the same idempotent DISCARD after a transport error.
++	 */
++	for (tries = 0; ; tries++) {
++		rc = pv_copy_control(PVCP_DISCARD, report_ranges, nents, bytes, 0, &host_ns);
++		if (rc >= 0 || tries >= 100)
++			break;
++		rstats.retries++;
++		msleep(10);
++	}
++	rstats.calls++;
++	rstats.ns += ktime_get_ns() - start;
++	rstats.host_ns += host_ns;
++	if (rc) {
++		if (rc > 0)
++			rstats.rejects++;
++		else
++			rstats.errors++;
++		return -EIO;
++	}
++	rstats.pages += bytes >> PAGE_SHIFT;
++	return 0;
++}
++
++static struct page_reporting_dev_info pv_prdev = { .report = pv_report };
++
++static ssize_t reporting_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%u\n", READ_ONCE(reporting));
++}
++
++static ssize_t reporting_store(struct kobject *kobj, struct kobj_attribute *attr,
++			       const char *buf, size_t count)
++{
++	bool value;
++	int rc = 0;
++
++	if (kstrtobool(buf, &value))
++		return -EINVAL;
++	mutex_lock(&report_lock);
++	if (value && !reporting) {
++		rc = page_reporting_register(&pv_prdev);
++		if (!rc)
++			WRITE_ONCE(reporting, true);
++	} else if (!value && reporting) {
++		page_reporting_unregister(&pv_prdev);
++		WRITE_ONCE(reporting, false);
++	}
++	mutex_unlock(&report_lock);
++	return rc ? rc : count;
++}
++
++/* calls pages ns host_ns rejects retries errors (cumulative) */
++static ssize_t report_stats_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%llu %llu %llu %llu %llu %llu %llu\n", rstats.calls, rstats.pages,
++			  rstats.ns, rstats.host_ns, rstats.rejects, rstats.retries, rstats.errors);
++}
++
++static struct kobj_attribute reporting_attr = __ATTR_RW(reporting);
++static struct kobj_attribute report_stats_attr = __ATTR_RO(report_stats);
++#define REPORT_ATTRS &reporting_attr.attr, &report_stats_attr.attr,
++#else
++#define REPORT_ATTRS
++#endif
++
++static struct kobj_attribute enabled_attr = __ATTR_RW(enabled);
++static struct kobj_attribute sync_ms_attr = __ATTR_RW(sync_ms);
++static struct kobj_attribute pressure_hold_ms_attr = __ATTR_RW(pressure_hold_ms);
++static struct kobj_attribute floor_attr = __ATTR_RW(node0_after_demote_floor);
++static struct kobj_attribute budget_attr = __ATTR_RW(budget);
++static struct kobj_attribute budget_low_mib_attr = __ATTR_RW(budget_low_mib);
++static struct kobj_attribute budget_stats_attr = __ATTR_RO(budget_stats);
++static struct kobj_attribute return_now_attr = __ATTR_WO(return_now);
++static struct bin_attribute stats_attr = __BIN_ATTR_RO(stats, 0);
++static struct attribute *balloon_attrs[] = {
++	&enabled_attr.attr, &sync_ms_attr.attr, &pressure_hold_ms_attr.attr, &floor_attr.attr,
++	&budget_attr.attr, &budget_low_mib_attr.attr, &budget_stats_attr.attr, &return_now_attr.attr,
++	REPORT_ATTRS NULL,
++};
++static struct bin_attribute *balloon_bin_attrs[] = { &stats_attr, NULL };
++static const struct attribute_group balloon_group = {
++	.attrs = balloon_attrs,
++	.bin_attrs = balloon_bin_attrs,
++};
++
++int __init pv_balloon_init(void)
++{
++	struct kobject *kobj;
++	struct shrinker *shrinker;
++	int nid, rc;
++
++	balloon_wq = alloc_ordered_workqueue("pv_balloon", WQ_MEM_RECLAIM);
++	if (!balloon_wq)
++		return -ENOMEM;
++	kobj = kobject_create_and_add("pv_balloon", mm_kobj);
++	if (!kobj) {
++		rc = -ENOMEM;
++		goto destroy_wq;
++	}
++	stats_attr.size = 21 * (GLOBAL_FIELDS + BUDGET_FIELDS + nr_node_ids * NODE_FIELDS);
++	for_each_node(nid) {
++		struct balloon_node *bn = &nodes[nid];
++
++		INIT_LIST_HEAD(&bn->pending_list);
++		INIT_LIST_HEAD(&bn->returned_list);
++		bn->pressure_until = jiffies;
++		snprintf(bn->mode_name, sizeof(bn->mode_name), "mode_node%d", nid);
++		snprintf(bn->target_name, sizeof(bn->target_name), "target_node%d", nid);
++		snprintf(bn->stats_name, sizeof(bn->stats_name), "stats_node%d", nid);
++		bn->mode_attr = (struct kobj_attribute)__ATTR_RW(mode);
++		bn->target_attr = (struct kobj_attribute)__ATTR_RW(target);
++		bn->stats_attr = (struct kobj_attribute)__ATTR_RO(node_stats);
++		bn->mode_attr.attr.name = bn->mode_name;
++		bn->target_attr.attr.name = bn->target_name;
++		bn->stats_attr.attr.name = bn->stats_name;
++		sysfs_attr_init(&bn->mode_attr.attr);
++		sysfs_attr_init(&bn->target_attr.attr);
++		sysfs_attr_init(&bn->stats_attr.attr);
++		rc = sysfs_create_file(kobj, &bn->mode_attr.attr);
++		if (!rc)
++			rc = sysfs_create_file(kobj, &bn->target_attr.attr);
++		if (!rc)
++			rc = sysfs_create_file(kobj, &bn->stats_attr.attr);
++		if (rc)
++			goto fail;
++	}
++	shrinker = shrinker_alloc(SHRINKER_NUMA_AWARE, "pv_balloon");
++	if (!shrinker) {
++		rc = -ENOMEM;
++		goto fail;
++	}
++	shrinker->count_objects = balloon_count;
++	shrinker->scan_objects = balloon_scan;
++	shrinker->seeks = DEFAULT_SEEKS;
++	rc = register_oom_notifier(&balloon_oom_nb);
++	if (rc)
++		goto free_shrinker;
++	shrinker_register(shrinker);
++	rc = sysfs_create_group(kobj, &balloon_group);
++	if (!rc)
++		return 0;
++	unregister_oom_notifier(&balloon_oom_nb);
++free_shrinker:
++	shrinker_free(shrinker);
++fail:
++	kobject_put(kobj);
++destroy_wq:
++	destroy_workqueue(balloon_wq);
++	return rc;
++}
+diff --git a/mm/pv_balloon.h b/mm/pv_balloon.h
+new file mode 100644
+index 0000000..2a6a053
+--- /dev/null
++++ b/mm/pv_balloon.h
+@@ -0,0 +1,33 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _MM_PV_BALLOON_H
++#define _MM_PV_BALLOON_H
++
++#include <linux/types.h>
++
++enum pvcp_op {
++	PVCP_COPY = 1,
++	PVCP_DISCARD,
++	PVCP_SYNC,
++};
++
++#define PVCP_SYNC_F_RETURN 1ull
++
++struct pvcp_entry {
++	__le64 src_gpa, dst_gpa, len;
++};
++
++int pv_copy_control(enum pvcp_op op, struct pvcp_entry *entries,
++		    unsigned int n, u64 bytes, u64 flags, u64 *host_ns);
++
++#ifdef CONFIG_NUMA
++int pv_balloon_init(void);
++bool pv_balloon_demote_begin(int from, int to);
++void pv_balloon_demote_end(int from, int to);
++void pv_balloon_promotion_nospace(int from, int to, unsigned long pages);
++#else
++static inline int pv_balloon_init(void) { return 0; }
++static inline bool pv_balloon_demote_begin(int from, int to) { return false; }
++static inline void pv_balloon_demote_end(int from, int to) {}
++#endif
++
++#endif
+diff --git a/mm/pv_copy.c b/mm/pv_copy.c
+index ec3ae00..d1c7a17 100644
+--- a/mm/pv_copy.c
++++ b/mm/pv_copy.c
+@@ -18,8 +18,9 @@
+ #include <net/net_namespace.h>
+ #include <net/sock.h>
+ 
++#include "pv_balloon.h"
++
+ #define PVCP_MAGIC 0x50564350
+-#define PVCP_COPY 1
+ #define PVCP_MAX_ENTRIES 1024
+ #define PVCP_MAX_LEN SZ_2M
+ 
+@@ -30,10 +31,6 @@ struct pvcp_req_hdr {
+ 	__le64 flags;
+ };
+ 
+-struct pvcp_entry {
+-	__le64 src_gpa, dst_gpa, len;
+-};
+-
+ struct pvcp_resp {
+ 	__le32 magic;
+ 	__le16 version, status;
+@@ -233,12 +230,61 @@ static bool pv_copy_request_sync(struct pvcp_entry *entries, unsigned int n,
+ 	return success;
+ }
+ 
++/*
++ * The COPY serial worker and the entire COPY pipeline use this same lock,
++ * socket and sequence space. Consume the complete SYNC tail before unlocking.
++ * A malformed/short record invalidates the stream, including a partial tail.
++ * Status 1/2 leaves a DISCARD batch owned by the balloon worker for retry.
++ */
++static int pv_copy_control_sync(enum pvcp_op op, struct pvcp_entry *entries,
++				unsigned int n, u64 bytes, u64 flags, u64 *host_ns)
++{
++	struct pvcp_req_hdr hdr = {
++		.magic = cpu_to_le32(PVCP_MAGIC),
++		.version = cpu_to_le16(1),
++		.op = cpu_to_le16(op),
++		.n = cpu_to_le32(n),
++		.flags = cpu_to_le64(flags),
++	};
++	struct pvcp_resp resp;
++	int rc;
++
++	mutex_lock(&pv_copy_lock);
++	hdr.seq = cpu_to_le32(++sequence);
++	rc = pv_copy_connect();
++	if (!rc)
++		rc = pv_copy_io(&hdr, sizeof(hdr), true);
++	if (!rc)
++		rc = pv_copy_io(entries, n * sizeof(*entries), true);
++	if (!rc)
++		rc = pv_copy_io(&resp, sizeof(resp), false);
++	if (!rc) {
++		rc = le16_to_cpu(resp.status);
++		if (resp.magic != hdr.magic || resp.version != hdr.version ||
++		    resp.seq != hdr.seq || rc > 2 || le32_to_cpu(resp.n_done) > n ||
++		    (!rc && (resp.n_done != hdr.n ||
++			     (op == PVCP_DISCARD && le64_to_cpu(resp.bytes) != bytes))))
++			rc = -EPROTO;
++		else
++			*host_ns = le64_to_cpu(resp.host_wall_ns);
++	}
++	if (!rc && op == PVCP_SYNC)
++		rc = pv_copy_io(entries, n * sizeof(*entries), false);
++	if (rc < 0)
++		pv_copy_disconnect();
++	mutex_unlock(&pv_copy_lock);
++	return rc;
++}
++
+ struct pv_copy_work {
++	enum pvcp_op op;
++	int status;
++	u64 host_ns;
+ 	struct work_struct work;
+ 	struct completion done;
+ 	struct pvcp_entry *entries;
+ 	unsigned int n;
+-	u64 bytes;
++	u64 bytes, flags;
+ 	unsigned long pages;
+ 	bool success;
+ 	bool quarantine;
+@@ -249,8 +295,12 @@ static void pv_copy_workfn(struct work_struct *work)
+ 	struct pv_copy_work *req = container_of(work, struct pv_copy_work, work);
+ 	unsigned int noreclaim = memalloc_noreclaim_save();
+ 
+-	req->success = pv_copy_request_sync(req->entries, req->n, req->bytes,
+-					    req->pages, &req->quarantine);
++	if (req->op == PVCP_COPY)
++		req->success = pv_copy_request_sync(req->entries, req->n, req->bytes,
++						    req->pages, &req->quarantine);
++	else
++		req->status = pv_copy_control_sync(req->op, req->entries, req->n,
++						   req->bytes, req->flags, &req->host_ns);
+ 	memalloc_noreclaim_restore(noreclaim);
+ 	complete(&req->done);
+ }
+@@ -277,7 +327,7 @@ static bool pv_copy_request(struct pvcp_entry *entries, unsigned int n,
+ 			    u64 bytes, unsigned long pages, bool *quarantine)
+ {
+ 	struct pv_copy_work req = {
+-		.entries = entries, .n = n, .bytes = bytes, .pages = pages,
++		.op = PVCP_COPY, .entries = entries, .n = n, .bytes = bytes, .pages = pages,
+ 	};
+ 
+ 	pv_copy_run_work(&req);
+@@ -285,6 +335,18 @@ static bool pv_copy_request(struct pvcp_entry *entries, unsigned int n,
+ 	return req.success;
+ }
+ 
++int pv_copy_control(enum pvcp_op op, struct pvcp_entry *entries,
++		    unsigned int n, u64 bytes, u64 flags, u64 *host_ns)
++{
++	struct pv_copy_work req = {
++		.op = op, .entries = entries, .n = n, .bytes = bytes, .flags = flags,
++	};
++
++	pv_copy_run_work(&req);
++	*host_ns = req.host_ns;
++	return req.status;
++}
++
+ struct pv_copy_pending {
+ 	unsigned int first, end, n;
+ 	u32 seq;
+@@ -657,8 +719,11 @@ static int __init pv_copy_init(void)
+ 	if (!pv_copy_wq)
+ 		return -ENOMEM;
+ 	rc = sysfs_create_group(mm_kobj, &pv_copy_group);
+-	if (rc)
++	if (rc) {
+ 		destroy_workqueue(pv_copy_wq);
+-	return rc;
++		return rc;
++	}
++	/* The balloon worker synchronously waits for work on pv_copy_wq. */
++	return pv_balloon_init();
+ }
+ subsys_initcall(pv_copy_init);

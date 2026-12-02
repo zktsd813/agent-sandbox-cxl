@@ -1,11 +1,4 @@
-From 1431a54ca8d0a053185e12f4cfbd7772dd1eca80 Mon Sep 17 00:00:00 2001
-From: Codex <codex@openai.com>
-Date: Sat, 28 Nov 2026 05:19:09 +0000
-Subject: [PATCH] mm: optionally allocate node zero boot vmemmap on node one
-
----
- mm/sparse.c | 15 ++++++++++++++-
- 1 file changed, 14 insertions(+), 1 deletion(-)
+Subject: [PATCH] mm: allow node 0 boot vmemmap on node 1
 
 diff --git a/mm/sparse.c b/mm/sparse.c
 index c53a047..01b2551 100644

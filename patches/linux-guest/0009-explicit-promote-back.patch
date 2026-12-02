@@ -1,77 +1,59 @@
-From: Codex <codex@openai.com>
-Subject: [PATCH 4/4] mm: opt-in bitmap tracking for explicit promote-back
+Subject: [PATCH] mm: support explicit return of demoted folios
 
-Track demote_all destination head PFNs in permanent per-node bitmaps.
-The disabled hooks only read the tracking switch. Unrecorded frees only
-check a bit; matching free/migration hooks atomically invalidate identity.
-Zero maps in bulk, fence matching-hook accounting with RCU, and validate
-references and folio locks before return. Keep MR_PROMOTE_BACK separate
-from NUMA promotion and stop without reclaim or splitting on pressure.
-
-Signed-off-by: Codex <codex@openai.com>
-
-Base: Linux 6.12.119 + turn patch + pv-demote patches 0001-0003.
----
 diff --git a/include/linux/migrate_mode.h b/include/linux/migrate_mode.h
+index 265c432..9581f2f 100644
 --- a/include/linux/migrate_mode.h
 +++ b/include/linux/migrate_mode.h
-@@ -25,6 +25,7 @@
- 	MR_LONGTERM_PIN,
- 	MR_DEMOTION,
+@@ -27,2 +27,3 @@ enum migrate_reason {
  	MR_DAMON,
 +	MR_PROMOTE_BACK,		/* explicit return of demote_all destinations */
  	MR_TYPES
- };
- 
 diff --git a/include/linux/page_idle.h b/include/linux/page_idle.h
+index f6acaa7..88abadd 100644
 --- a/include/linux/page_idle.h
 +++ b/include/linux/page_idle.h
-@@ -5,6 +5,17 @@
- #include <linux/bitops.h>
- #include <linux/page-flags.h>
+@@ -7,2 +7,3 @@
  #include <linux/page_ext.h>
 +#include <linux/migrate_mode.h>
-+
-+#if defined(CONFIG_IDLE_PAGE_TRACKING)
+ 
+@@ -11,2 +12,5 @@ void demote_unevictable_add(struct folio *folio);
+ void demote_unevictable_del(struct folio *folio);
 +void page_idle_record_migration(struct folio *src, struct folio *dst,
 +				enum migrate_reason reason);
 +void page_idle_record_free(struct page *page, unsigned int order);
-+#else
+ #else
+@@ -14,2 +18,5 @@ static inline void demote_unevictable_add(struct folio *folio) { }
+ static inline void demote_unevictable_del(struct folio *folio) { }
 +static inline void page_idle_record_migration(struct folio *src,
 +					      struct folio *dst, enum migrate_reason reason) { }
 +static inline void page_idle_record_free(struct page *page, unsigned int order) { }
-+#endif
- 
- #if defined(CONFIG_PAGE_IDLE_FLAG) && !defined(CONFIG_64BIT)
- /*
+ #endif
 diff --git a/include/trace/events/migrate.h b/include/trace/events/migrate.h
+index cd01dd7..2da8fc5 100644
 --- a/include/trace/events/migrate.h
 +++ b/include/trace/events/migrate.h
-@@ -23,7 +23,8 @@
- 	EM( MR_CONTIG_RANGE,	"contig_range")			\
- 	EM( MR_LONGTERM_PIN,	"longterm_pin")			\
+@@ -25,3 +25,4 @@
  	EM( MR_DEMOTION,	"demotion")			\
 -	EMe(MR_DAMON,		"damon")
 +	EM(MR_DAMON,		"damon")			\
 +	EMe(MR_PROMOTE_BACK,	"promote_back")
  
- /*
-  * First define the enums in the above macros to be exported to userspace
 diff --git a/mm/migrate.c b/mm/migrate.c
+index ed091bb..2e8277e 100644
 --- a/mm/migrate.c
 +++ b/mm/migrate.c
-@@ -1428,2 +1428,4 @@
+@@ -1451,2 +1451,4 @@ static int migrate_folio_move(free_folio_t put_new_folio, unsigned long private,
  out_unlock_both:
 +	/* Both folios are still locked and dst has its migration reference. */
 +	page_idle_record_migration(src, dst, reason);
- 	folio_unlock(dst);
-@@ -1883,3 +1885,4 @@
+ 	account_batch_promotion(dst, folio_nid(src), folio_nid(dst), reason);
+@@ -1919,3 +1921,4 @@ static int migrate_pages_batch(struct list_head *from,
  	LIST_HEAD(dst_folios);
 -	bool nosplit = (reason == MR_NUMA_MISPLACED);
 +	/* Explicit return must preserve recorded folio identity on ENOMEM. */
 +	bool nosplit = (reason == MR_NUMA_MISPLACED || reason == MR_PROMOTE_BACK);
  	struct pv_copy_pair *copy_pairs = NULL;
-@@ -1925,5 +1928,5 @@
+@@ -1961,5 +1964,5 @@ static int migrate_pages_batch(struct list_head *from,
  			 */
 -			if (nr_pages > 2 &&
 -			   !list_empty(&folio->_deferred_list) &&
@@ -80,48 +62,34 @@ diff --git a/mm/migrate.c b/mm/migrate.c
 +			    !list_empty(&folio->_deferred_list) &&
 +			    folio_test_partially_mapped(folio)) {
  				if (!try_split_folio(folio, split_folios, mode)) {
-@@ -1950,3 +1953,4 @@
+@@ -1986,3 +1989,4 @@ static int migrate_pages_batch(struct list_head *from,
  				stats->nr_thp_failed++;
 -				if (!try_split_folio(folio, split_folios, mode)) {
 +				if (reason != MR_PROMOTE_BACK &&
 +				    !try_split_folio(folio, split_folios, mode)) {
  					stats->nr_thp_split++;
 diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 51a1aad..dd207e0 100644
 --- a/mm/page_alloc.c
 +++ b/mm/page_alloc.c
-@@ -17,6 +17,7 @@
- 
- #include <linux/stddef.h>
+@@ -19,2 +19,3 @@
  #include <linux/mm.h>
 +#include <linux/page_idle.h>
  #include <linux/highmem.h>
- #include <linux/interrupt.h>
- #include <linux/jiffies.h>
-@@ -1095,6 +1096,8 @@
- 	VM_BUG_ON_PAGE(PageTail(page), page);
- 
+@@ -1097,2 +1098,4 @@ __always_inline bool free_pages_prepare(struct page *page,
  	trace_mm_page_free(page, order);
 +	/* Invalidate before the allocator can hand this PFN to a new owner. */
 +	page_idle_record_free(page, order);
  	kmsan_free_page(page, order);
- 
- 	if (memcg_kmem_online() && PageMemcgKmem(page))
 diff --git a/mm/page_idle.c b/mm/page_idle.c
+index 6d5c15f..8ffc657 100644
 --- a/mm/page_idle.c
 +++ b/mm/page_idle.c
-@@ -17,6 +17,9 @@
- #include <linux/slab.h>
- #include <linux/ktime.h>
- #include <linux/pv_copy.h>
-+#include <linux/bitmap.h>
+@@ -20,2 +20,3 @@
+ #include <linux/bitmap.h>
 +#include <linux/rcupdate.h>
-+#include <linux/vmalloc.h>
- 
- #include "internal.h"
- 
-@@ -218,6 +221,360 @@
-  * failed_folios elapsed_ns (overlap = touched in this turn and in the previous one).
-  */
+ #include <linux/vmalloc.h>
+@@ -230,2 +231,355 @@
  static DEFINE_MUTEX(turn_lock);
 +
 +/*
@@ -476,37 +444,31 @@ diff --git a/mm/page_idle.c b/mm/page_idle.c
 +	__ATTR(promote_back_track, 0600, promote_back_track_show, promote_back_track_store);
 +static struct kobj_attribute page_idle_promote_back_records_attr =
 +	__ATTR_RO(promote_back_records);
-+
- static u8 *turn_state[MAX_NUMNODES];	/* per pfn: bit 7 touched last turn, bits 0-3 untouched turns */
- static char turn_result[160];
  
-@@ -387,6 +744,10 @@
- 	mutex_lock(&turn_lock);
- 	start = ktime_get_ns();
- 	pv_copy_snapshot(&before);
+@@ -490,2 +844,6 @@ static ssize_t demote_all_store(struct kobject *kobj,
+ 	batch_limit = pv_copy_bulk_pages();
 +	if (READ_ONCE(pb_track)) {
 +		pb_reset();
 +		WRITE_ONCE(pb_collector, current);
 +	}
  	/* Flush per-CPU additions so a just-written workload is visible. */
- 	lru_add_drain_all();
- 	end = node_end_pfn(from);
-@@ -427,6 +788,7 @@
- 	}
- 	if (!list_empty(&folios))
- 		demote_all_batch(&folios, &mtc, &migrated);
+@@ -545 +903,2 @@ finish:
 +	WRITE_ONCE(pb_collector, NULL);
- 	pv_copy_snapshot(&after);
- 	snprintf(demote_all_result, sizeof(demote_all_result),
- 		 "%lu %lu %lu %lu %lu %llu %llu %llu %llu %llu %llu",
-@@ -446,7 +808,10 @@
- static struct attribute *page_idle_attrs[] = {
- 	&page_idle_turn_attr.attr,
- 	&page_idle_demote_all_attr.attr,
+ 	pv_copy_demote_account(batches);
+@@ -632,2 +991,6 @@ static ssize_t demote_idle_store(struct kobject *kobj,
+ 	batch_limit = pv_copy_bulk_pages();
++	if (READ_ONCE(pb_track)) {
++		pb_reset();
++		WRITE_ONCE(pb_collector, current);
++	}
+ 
+@@ -705,2 +1068,3 @@ out:
+ 	mark_ns = ktime_get_ns() - mark_start - migrate_ns;
++	WRITE_ONCE(pb_collector, NULL);
+ 	pv_copy_demote_account(batches);
+@@ -738,2 +1102,5 @@ static struct attribute *page_idle_attrs[] = {
+ 	&page_idle_demote_idle_attr.attr,
 +	&page_idle_promote_back_attr.attr,
 +	&page_idle_promote_back_track_attr.attr,
 +	&page_idle_promote_back_records_attr.attr,
  	NULL,
- };
- 
- static const struct attribute_group page_idle_attr_group = {

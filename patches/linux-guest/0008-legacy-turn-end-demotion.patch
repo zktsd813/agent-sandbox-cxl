@@ -1,19 +1,10 @@
+Subject: [PATCH] mm: demote folios after consecutive idle turns
+
+diff --git a/mm/page_idle.c b/mm/page_idle.c
+index 0c3673d..6d5c15f 100644
 --- a/mm/page_idle.c
 +++ b/mm/page_idle.c
-@@ -12,6 +12,10 @@
- #include <linux/mmu_notifier.h>
- #include <linux/page_ext.h>
- #include <linux/page_idle.h>
-+#include <linux/migrate.h>
-+#include <linux/mutex.h>
-+#include <linux/slab.h>
-+#include <linux/ktime.h>
- 
- #include "internal.h"
- 
-@@ -202,7 +206,123 @@
- 	NULL,
- };
+@@ -219,4 +219,114 @@ static struct bin_attribute *page_idle_bin_attrs[] = {
  
 +/*
 + * Turn-end demotion for the tier-ratio experiment (2026-11-24, not upstream).
@@ -25,7 +16,8 @@
 + * Read returns the last result: node scanned_pages touched_pages overlap_pages isolated_pages migrated_pages
 + * failed_folios elapsed_ns (overlap = touched in this turn and in the previous one).
 + */
-+static DEFINE_MUTEX(turn_lock);
+ static DEFINE_MUTEX(turn_lock);
+ 
 +static u8 *turn_state[MAX_NUMNODES];	/* per pfn: bit 7 touched last turn, bits 0-3 untouched turns */
 +static char turn_result[160];
 +
@@ -125,13 +117,8 @@
 +
 +static struct kobj_attribute page_idle_turn_attr = __ATTR(turn, 0600, turn_show, turn_store);
 +
-+static struct attribute *page_idle_attrs[] = {
-+	&page_idle_turn_attr.attr,
-+	NULL,
-+};
 +
- static const struct attribute_group page_idle_attr_group = {
-+	.attrs = page_idle_attrs,
- 	.bin_attrs = page_idle_bin_attrs,
- 	.name = "page_idle",
- };
+ /*
+@@ -626 +736,2 @@ static struct attribute *page_idle_attrs[] = {
++	&page_idle_turn_attr.attr,
+ 	&page_idle_demote_all_attr.attr,

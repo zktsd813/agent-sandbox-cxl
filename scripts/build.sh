@@ -98,23 +98,15 @@ native() {
 }
 
 guest() {
-    local variant=$1 dest=$2 p
-    local pins=$repo/patches/linux-guest/source.json src=$d/guest-$1-src out=$d/guest-$1-build
-    local end config=$repo/patches/linux-guest/guest.config
+    local variant=$1 dest=$2 patches=$repo/patches/linux-guest
+    local pins=$patches/source.json src=$d/linux-guest-$variant-src out=$d/linux-guest-$variant-build
+    local config=$patches/guest.config
+    local -a series=("$patches"/[0-9]*.patch "$patches/reference/pool-fixtures.patch")
     if [[ $variant == 56 ]]; then
-        end=$(pin "$pins" reference_patch_end)
-        config=$repo/patches/linux-guest/guest-56.config
-    else
-        end=$(pin "$pins" live_patch_end)
+        config=$patches/guest-56.config
+        series=("$patches"/reference/{guest-56,pool-fixtures}.patch)
     fi
     local archive=$d/downloads/linux-$(pin "$pins" base_version).tar.xz
-    local -a series=()
-    for p in "$repo"/patches/linux-guest/[0-9]*.patch; do
-        local name=${p##*/}
-        if [[ ${name%%-*} > $end ]]; then break; fi
-        series+=("$p")
-    done
-    series+=("$repo/patches/linux-guest/bundle-pool-fixtures.patch")
     download "$(pin "$pins" archive_url)" "$archive"
     prepare_source "$src" "$archive" "${series[@]}"
     mkdir -p "$out" "$dest"
