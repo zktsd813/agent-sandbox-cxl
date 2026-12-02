@@ -1,0 +1,25 @@
+runs:
+  DRAM       /Serverless/agent-sandbox-cxl/wt48/step/physical/20261201T044811Z/dram/20261201T044811Z-1355137-two-host  host DRAM time mean 15.61 GiB
+  trad       /Serverless/agent-sandbox-cxl/wt48/step/physical/20261201T044811Z/trad-1024/20261201T045909Z-1361185-two-host
+  step       /Serverless/agent-sandbox-cxl/wt48/step/physical/20261201T044811Z/step-1024/20261201T051018Z-1367075-two-host
+  idle       /Serverless/agent-sandbox-cxl/wt48/step/physical/20261201T044811Z/idle-1024/20261201T052128Z-1372896-two-host
+
+## weighted slowdown (sum of command time / DRAM-only), all VMs
+  trad        1.634   coverage  1.00  VMs 16  failures 0
+  step        1.480   coverage  1.00  VMs 16  failures 0
+  idle        1.513   coverage  1.00  VMs 16  failures 0
+
+## mean of per-VM slowdowns (every VM slot equal)
+  trad        1.549
+  step        1.386
+  idle        1.424
+
+## host DRAM held by all VMs (GiB): time mean / max
+  trad         7.13   9.60
+  step         4.47  13.76
+  idle         4.84  13.83
+
+## weighted slowdown by VM kind
+  trad       coding 1.053  rl 2.056  terminal 1.011
+  step       coding 1.295  rl 1.626  terminal 1.016
+  idle       coding 1.271  rl 1.699  terminal 1.002

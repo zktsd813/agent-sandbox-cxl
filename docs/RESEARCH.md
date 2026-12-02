@@ -7,7 +7,7 @@
 
 ## 0. 한눈에
 
-**시나리오(2026-11-22, 계속 고침).** 네 단계다. VM 수는 메모리가 막는다 → CXL로 메모리를 늘린다 → CXL pool로 노드 사이 메모리 불균형을 푼다 → CPU 불균형은 무거운 명령이 시작될 때 hand-off로 푼다. 설정은 container와 VM이 섞인 노드의 VM 몫이다(후보). LLM 대기가 sandbox 시간의 92%면 DRAM만 쓸 때의 약 2배다(simulator). 이겨야 할 대안은 snapshot·pause다. 11-19 microVM 실측에서는 RL, SWE, code interpreter 모두 메모리가 먼저 막혔다(그때 CPU 9~40%). 압축·중복 제거·snapshot이 메모리를 크게 줄였다. 전체와 검증할 것은 1.1.
+**시나리오(2026-11-26, 계속 고침).** 대부분은 CXL pooling이 풀고, 나머지를 hand-off가 받는다. 서버는 CPU가 절반쯤 놀 때 메모리가 먼저 차고, 여러 서버가 같이 쓰는 CXL pool에 쉬는 상태를 내리면 VM을 1.2~2.6배 넣는다. 그만큼 넣으면 CPU가 차서 가끔 한 노드만 넘치고, 메모리가 이미 pool에 있으므로 hand-off가 그 넘침을 받는다. "pool 80 : hand-off 20"은 논문에서 pool을 앞세운다는 뜻이고 맞출 비율이 아니다(사용자, 11-27 바로잡음). 평가의 주 묶음은 여섯 재료(긴 coding, 다언어 RL group, 데스크톱, 브라우저, Terminal-Bench, Android 2%)를 다 섞은 묶음이고(사용자, 11-27), 단계 하나씩을 세게 보이는 보조 묶음 셋과 함께 [workload-bundle-20261127](results/workload-bundle-20261127/README.md)에 있다. 순서는 그대로 네 단계다. VM 수는 메모리가 막는다 → CXL로 메모리를 늘린다 → CXL pool로 노드 사이 메모리 불균형을 푼다 → CPU 불균형은 무거운 명령이 시작될 때 hand-off로 푼다. 설정은 container와 VM이 섞인 노드의 VM 몫이다(후보). LLM 대기가 sandbox 시간의 92%면 DRAM만 쓸 때의 약 2배다(simulator). 이겨야 할 대안은 snapshot·pause다. 11-19 microVM 실측에서는 RL, SWE, code interpreter 모두 메모리가 먼저 막혔다(그때 CPU 9~40%). 압축·중복 제거·snapshot이 메모리를 크게 줄였다. 전체와 검증할 것은 1.1.
 
 **목표.** 여러 서버가 CXL 메모리 하나를 같이 쓸 때, 실행 중인 sandbox VM을 다른 서버로 몇 ms 만에 옮긴다(hand-off). 그리고 이것이 기존 VM migration보다 빠르고 쓸모 있다는 것을 실험으로 보인다.
 
@@ -37,9 +37,35 @@
 
 ## 1. 문제와 시나리오
 
-### 1.1 현재 시나리오 (2026-11-18, 계속 고침)
+### 1.1 현재 시나리오 (2026-11-18 시작, 11-26 고침)
 
 사용자와 함께 계속 고치는 절이다. 고칠 때는 이 절을 바꾸고 맨 아래 "고친 이력"에 한 줄을 더한다.
+
+**11-27 바로잡음**(사용자). "80 : 20"은 맞추거나 계산해 낼 비율이 아니라, 논문을 쓸 때 pool 쪽을 강하게 하라는 뜻이다. pool은 노드별 expander가 하는 일을 다 하고, 메모리 쏠림에서 CXL을 아끼며, hand-off를 가능하게 한다. 평가는 workload를 둘로 나눠 보인다. 쏠림이 심한 workload에서는 pooling과 hand-off를, 나머지에서는 밀도 증가를 보인다. 고른 묶음은 [workload-bundle-20261127](results/workload-bundle-20261127/README.md)에 있다. 주 묶음은 여섯 재료를 다 섞은 묶음으로 정했다(사용자, 11-27). 메모리가 먼저 막히고 두 쏠림이 한 실행에 있다(64코어 노드, DRAM 6 GiB/코어: CPU 25% → pool 65% → hand-off 90%) [계산]. 밀도·pool·hand-off 묶음은 단계 하나씩을 세게 보이는 보조 묶음이다. 아래 "몫" 표는 참고로만 남긴다(Copilot 기록의 시각을 시작으로 잘못 읽은 11-26 첫 계산이다. 고친 계산과 그날 밤 실측은 [core-trace-v2-20261126](results/core-trace-v2-20261126/README.md)).
+
+**11-26: 무게를 pooling으로 옮겼다**(사용자). 원문: "대부분(80%)의 경우 CXL pooling으로 풀고 나머지 20% 정도를 hand off로 해결. 그래도 이 handoff 파트를 버리기에는 아까울꺼 같어, pooling 쪽을 조금 더 강조하자". 네 단계의 순서는 그대로 두고, 2~3단계(CXL pool)를 주된 기여로, 4단계(hand-off)를 pool 위에서만 싸게 되는 두 번째 단계로 둔다. 근거와 표는 [core-scenario-20261126](results/core-scenario-20261126/README.md) 7~8절에 있다.
+- **몫** [계산, GitHub Copilot 운영 기록의 시각 + microVM 실측의 CPU 폭, vCPU 4개, tool 뒤 15분 살려 둠, sandbox 1 GiB]. 넘친 CPU가 수요의 1%를 넘지 않게 채운다고 둔다.
+
+  | 노드 | DRAM/코어 | DRAM만 | + pool | + hand-off | pool : hand-off |
+  |---|---|---|---|---|---|
+  | 32코어 | 6 GiB | CPU 50% | 72% | 90% | 55 : 45 |
+  | 64코어 | 4 GiB | 33% | 81% | 90% | 84 : 16 |
+  | 64코어 | 6 GiB | 50% | 81% | 90% | 77 : 23 |
+  | 96코어 | 6 GiB | 50% | 86% | 90% | 90 : 10 |
+  | 192코어 | 6 GiB | 50% | 90% | 90% | 100 : 0 |
+
+  11-25 simulator(Docker 재생, DRAM 2 + CXL 2 GiB/코어)를 같은 식으로 바꾸면 32 / 48 / 96 / 192코어에서 65 : 35 / 71 : 29 / 83 : 17 / 89 : 11이다 [sim].
+- **pooling이 하는 일**
+  - 용량: DRAM만으로는 CPU 33~67%에서 메모리가 찬다. pool로 72~86%까지 간다.
+  - 쉬는 상태를 내려도 느려지지 않는다: step 끝 demotion으로 VM이 쥔 DRAM이 61% 줄고(자동 tiering보다 41% 적다), 무거운 명령은 +2.7%다 [실측 한 번씩, [pv-demote 캠페인](results/pv-demote-20261125/campaign/README.md)].
+  - pause가 못 받는 짧은 대기를 받는다: turn 안 대기 P50 5.8초, P95 46초 [문헌]. 운영 서비스는 5~15분을 살려 둔다 [문헌].
+  - 노드 사이 메모리 쏠림을 받는다: 노드마다 남길 여유 22~31%가 pool에서는 6~8%다 [sim 11-19].
+  - hand-off의 전제다: 메모리와 EPT가 pool에 있어 옮길 것이 없다.
+- **hand-off가 맡는 나머지**: pool만으로 닿는 사용률에서 90%까지의 마지막 구간, 그리고 pool만 쓸 때 넘친 노드에서 도는 수요(CPU 80%에서 32 / 64 / 96코어 23 / 13 / 5%)다. 작은 노드와 vCPU가 많은 VM에서 몫이 커진다.
+- **조심할 것**
+  - 옮기지 않으면 pool과 노드별 expander의 처리량은 같다(차이 0~3%) [sim 11-25]. pool이어야 하는 이유는 메모리 쏠림과 hand-off의 전제, 둘이다.
+  - 80 : 20은 64코어 노드의 값이고, 긴 tool 호출의 CPU·sandbox 메모리·넘침 1% 선·상한 90%가 가정이다. 모두 계산이고 실측이 아니다.
+- **trace**: 운영에 가장 가까운 것은 Copilot 운영 기록의 시각을 입힌 coding session이다. 두 조건이 함께 서는 곳은 tool 사이에 1~15분 살려 두는 서비스, vCPU 4개 이상, 96코어 이하 노드다. 데스크톱 + Android 혼합은 두 번째 trace로 둔다(운영 시각 기록이 없다).
 
 **11-22: 핵심을 네 단계로 정리했다**(사용자). VM 수는 메모리가 막는다 → CXL로 메모리를 늘린다 → CXL pool로 메모리 불균형을 푼다 → CPU 불균형은 hand-off로 푼다. 아래 "핵심"이 이것이다. 단계별 근거, 빠진 것, 실험 7개는 [mixed-node-vm-20261122](results/mixed-node-vm-20261122/README.md)에 있다.
 - 설정(후보): container와 VM이 섞인 노드의 VM 몫만 다룬다. 작은 일은 container가 맡고, VM은 kernel 격리나 full OS(데스크톱, Android, Windows)가 필요한 일에 쓴다. DSec도 격리와 OS 기능으로 나누고, SWE는 container 쪽이다. 이 설정은 핵심이 아니라 네 단계를 강하게 하는 배경이다.
@@ -227,6 +253,7 @@ storage는 DSec처럼 image layer를 읽기 전용 EROFS로 두고, 한 노드�
   - 상주 메모리 기준으로 GRPO group과 image 묶음을 넣으면(96코어) CPU 천장이 12~16% 오르고, image 묶음 크기와 거의 관계없다 [sim 11-18, [image-capacity-20261118](results/image-capacity-20261118/README.md)].
   - 노드 2개에서 CPU만 옮긴 실측에서는 60 ms 이동이 공유 pool과의 대기 차이를 61~96% 되찾았다. 5초 이동은 10~14%였다. 명령 시간은 −6%다 [실측 11-05].
 - pool이 필요한 이유: 용량만 보면 노드별 CXL과 공유 pool의 결과가 같았다 [sim 11-16, 11-18]. 무거운 명령마다 복사 없이 노드를 다시 고르려면 노드들이 같은 메모리를 봐야 한다. pool은 2단계 때문에 필요하다.
+  - 11-25 공정 비교에서 처리량으로는 pool의 몫이 서지 않았다 [sim, [expander-vs-pool-20261125](results/expander-vs-pool-20261125/README.md)]. 노드별 CXL에 두 가지를 더하면 pool + hand-off와 처리량이 같았다(중앙값 비 0.99~1.00, 16노드 × 32~192코어, 시나리오 A·B). 하나는 쉬는 VM의 network 재배치, 다른 하나는 무거운 명령 시작 때의 100G 복사 이동이다. 둘 다 NIC 공유, 복사 CPU, 재배치 중 멈춤 없이 잡은 값이다. pool에 남는 차이는 무거운 명령 p99(1.2 대 1.5~1.8)와 network 사용(노드당 평균 6~39 Gbit/s 대 0)이다. 그래서 pool의 근거는 이 비용을 실측으로 넣어야 선다.
 
 **이겨야 할 대안.** 셋 다 무거운 명령 시작 때 노드를 다시 고를 수 있다. 차이는 한 번 다시 고르는 비용과, 용량을 얻는 방법이다.
 - **snapshot·pause로 용량 얻기**: LLM 대기 중에 snapshot을 떠서 DRAM을 비우고, 다음 명령에서 복원한다(E2B, DSec, Firecracker). snapshot을 공유 저장소에 두면 복원할 노드도 고를 수 있다.
@@ -252,6 +279,7 @@ storage는 DSec처럼 image layer를 읽기 전용 EROFS로 두고, 한 노드�
    - simulator의 sandbox당 메모리는 Docker 기록의 high-water mark(1.2~1.6 GiB)다. microVM의 실제 상주, 압축 뒤 상주는 아직 모른다. 실제 RL의 LLM 대기 비율과 sandbox당 CPU도 workload마다 다르다.
    - 확인: microVM sandbox의 상주 메모리를 zswap·KSM을 켠 상태에서 잰다(host 설정 변경이라 사용자 승인 뒤). 메모리로 막히는 sandbox 수와 CPU로 막히는 수를 비교한다. 운영 서버의 DRAM/코어, sandbox 크기, LLM 대기 비율은 공개 자료에서 찾는다.
    - 결과(11-19) [실측, [sandbox-footprint-20261118](results/sandbox-footprint-20261118/README.md)]: 줄이기 없이는 세 종류 모두 메모리가 먼저 막혔다(CPU 9~40%). 압축만 계산으로 빼면 교차점이 RL 7~13, SWE 3.7~4.6, CI 8.6~9.2 GiB/코어로 내려간다. 압축과 같은 내용 합치기를 모두 하면 RL 3~5, SWE 1.5~1.9, CI 2.3~2.4 GiB/코어다(상한). 다른 task가 섞인 fleet에서 합치기 몫은 더 작을 것이다. zswap·KSM을 켠 실측은 아직이다.
+   - 공개 자료(11-25) [문헌, [memory-first-servers-20261125](results/memory-first-servers-20261125/README.md)]: 실제 host의 물리 코어당 메모리는 sandbox 운영자 4~8 GB다. Cloudflare Gen 12·13은 "4 GB per CPU core"라고 밝히고, DSec 시험 노드, Sandman, AWS RL 글은 약 8이다. Azure 범용 host는 10~12, Oracle bare metal은 12~16이다. "메모리가 먼저 막힌다"는 운영자가 직접 쓴다(Sandman, VenusRL, Railway, DSec, Meta 서버 43.7%, VMware). 다만 sandbox 쪽 대부분은 요청량 예약 기준이다. Sandman의 실제 메모리 사용은 요청의 1.9%, VenusRL은 노드의 약 8%다. 실제 사용량 기준으로도 막는다는 진술은 DSec("resident costs directly limit cluster capacity")이다. 우리 교차점과 맞대면 8 GB host에서 RL·CI는 메모리, SWE(vCPU 1)는 CPU가 먼저다. 반대 증거로 AWS RL 글은 vCPU당 4 GiB에서 모두 vCPU-bound였다(guest 128 MiB, 모두 동시에 바쁨). 업계의 첫 대응은 overcommit·tiering(VMware NVMe, Red Hat, TMO)이라, zswap·KSM 실측이 남은 핵심 확인이다.
 2. **생성 때 배치만으로 정말 못 푸는가.**
    - 근거: 7가지 배치가 1.10~1.12배 [sim 11-18]. burst가 늦게 온다 [실측 11-05].
    - 무너지는 조건: RL은 같은 task를 epoch마다 다시 돌리므로 task별 CPU 사용을 미리 안다. 이 값으로 배치하면 불균형이 많이 줄 수 있다. 또 GRPO group을 넣으면 불균형 대부분이 group 몰림이고, 형제를 나누는 배치로 풀릴 수 있다.
@@ -327,6 +355,9 @@ simulator는 1차 현상을 보고 규모를 넓히는 데만 쓰고, 결론은 
 - 11-19(2): swap을 sandbox가 계속 들어오는 조건으로 다시 쟀다(RL은 1.5배까지 싸고, SWE는 1.1배부터 무너진다). 노드 배치 불균형 simulator를 넣었다. 사용자 판단으로 배치는 지금 보이는 값으로 하고(예측 규칙 제외), 남는 쏠림을 CXL pooling과 hand-off로 완화하는 방향으로 정했다. 핵심 다섯 줄은 그대로다.
 - 11-22: 사용자 제안. 작은 일은 container가 맡고, 우리는 container와 섞인 노드의 VM 몫(full OS VM, 격리가 필요한 microVM)만 다룬다. 시나리오와 실험 계획을 [mixed-node-vm-20261122](results/mixed-node-vm-20261122/README.md)에 후보로 적었다.
 - 11-22(2): 사용자 지적. 핵심은 container/VM 구분이 아니라 네 단계다. VM 수는 메모리가 막는다 → CXL로 메모리를 늘린다 → CXL pool로 메모리 불균형을 푼다 → CPU 불균형은 hand-off로 푼다. 핵심을 이 순서로 고쳤고, container/VM 혼재 노드는 네 단계를 강하게 하는 설정(후보)으로 내렸다. 같은 날 bud05 `/`가 99%라 hand-off lab 실행 원자료(`implementation/virtual_machine/.local`의 `run*`, `runs/`, 151 GB)를 지웠다(사용자). lab 빌드 산출물 20 GB는 남겼다.
+- 11-26: 사용자 제안. 무게를 pooling으로 옮긴다. 이득의 약 80%는 CXL pool(용량, 쉬는 상태 내리기, 메모리 쏠림), 약 20%는 hand-off(CPU 쏠림)다. 몫은 Copilot 운영 기록의 시각에 microVM 실측을 입힌 계산이고 64코어 노드의 값이다. hand-off는 pool 위의 두 번째 단계로 남긴다 ([core-scenario-20261126](results/core-scenario-20261126/README.md) 7~8절).
+- 11-27: 사용자 바로잡음. "80 : 20"은 비율 목표가 아니라 pool을 앞세운다는 뜻이다. 요청은 trace 하나를 고정해 돌리는 것이 아니라 시나리오에 맞는 trace·workload 묶음을 찾는 것이다. 쏠림이 심한 workload에서 pooling과 hand-off를, 나머지에서 밀도 증가를 보인다 ([workload-bundle-20261127](results/workload-bundle-20261127/README.md)).
+- 11-27(2): 사용자 결정. 평가의 주 묶음은 여섯 재료를 다 섞은 묶음이다. 나머지 세 묶음(밀도, pool, hand-off)은 따로 정리해 보조로 둔다([workload-bundle-20261127](results/workload-bundle-20261127/README.md) 0.2~0.3절).
 
 ### 1.2 처음 주장 (2026-10-16)
 
@@ -510,6 +541,7 @@ hand-off가 필요한지를 확인하려고 10-14부터 11-09까지 잰 결과�
 | 10-14 | 다언어 264 trace를 Docker로, 대기 없이 DRAM(node 0)과 CXL(node 2)에서 1회씩 | 비교 가능한 211쌍에서 trace 시간 증가는 기하평균 13.2%, 중앙값 11.2%, p95 42.8%, 최대 79.9%다. 명령 단위(10,807개)는 p50 1.018, p95 1.215, 최대 3.54다. instructions 가중 LLC MPKI는 DRAM 1.54 / CXL 1.48로 낮다 | [numa-immediate-20261014](results/numa-immediate-20261014/README.md) |
 | 10-21 | 같은 trace에서 명령마다 새로 쓴 4KB page 범위 | call당 p50 2.0 MB, p95 315 MB, p99 1,983 MB. flush할 cache line 수나 이동 시간으로 바로 바꿀 수 없다 | [write-pages-node1-20261021](results/write-pages-node1-20261021/write-report.md) |
 | 11-13 | bud05 DCD(node 2), Docker, 무거운 명령 15개(7개 언어) × 전부 DRAM / 전부 CXL / 이전 상태만 CXL × 3회, 순서 무작위 | 명령 시간 tax(명령 CPU 가중): 전부 CXL +56%(CPU 시간 +84%), 이전 상태만 CXL +2.0%(CPU 시간 +0.2%). 이전 상태는 중앙값 59 MiB, 최대 422 MiB | [motivation-scenarios-20261113](results/motivation-scenarios-20261113/README.md) 3.12 |
+| 11-24 | bud05 QEMU VM, guest가 DRAM node 0 + CPU 없는 CXL node 1(DCD)을 봄, `numa_balancing=2`. 10 workload(Python RL, 코드 인터프리터, SWE build 8개) × node 0 크기 × 3회, 169회 | 무거운 명령 tax는 node 1 비중이 아니라 node 0의 절대 크기가 정한다. (명령이 DRAM에서 쓴 anon + page cache) ÷ node 0이 1 이하면 +0.2~0.8%, 2~3이면 +18%, 5 초과면 +50%. tax 5% 이하의 node 0은 Python RL 128 MiB ~ lucene 3.75 GiB(node 1 50~94%). node 1을 DRAM에 두면 tax가 거의 0이라 원인은 CXL 지연이다. turn 끝 demotion은 앞 turn의 page cache가 node 0을 막는 경우만 고친다 | [tier-ratio-20261124](results/tier-ratio-20261124/README.md), 쉬운 설명 [EXPLAINER](results/tier-ratio-20261124/EXPLAINER.md) |
 | 11-05 | 고정 clock Docker, CPU를 넓게 쓰는 trace 24개 / 좁게 쓰는 trace 24개 | tax 중앙값은 넓은 쪽 1.14, 좁은 쪽 1.02다. 넓은 sandbox를 늘 CXL에 두고 hand-off해도 tool 시간은 약 1.14(p90 1.35)로, 지금의 1.45보다 낫다 | [cap-sweep-20261104](results/cap-sweep-20261104/README.md) 8.5 |
 
 주의:
@@ -520,6 +552,9 @@ hand-off가 필요한지를 확인하려고 10-14부터 11-09까지 잰 결과�
 
 | 날짜 | 측정 | 결과 | 원자료 |
 |---|---|---|---|
+| 11-25 | 공정 비교 simulator(fairsim): 16노드 × 32/48/96/192코어, DRAM 2·4 + 같은 양 CXL, vCPU 2/4/8, 대기 ×1/2/4, 상주 메모리 overcommit 받기, tax 곡선(11-24), 시나리오 A(전부 CXL)·B(예측 못 할 30%만). 11-05 실측과 노드 분할 손실 0.11 대 0.10 | CXL 용량은 DRAM 2 GiB/코어에서 ×1.94~2.38, 4 GiB에서 ×1.00~1.03. 이동 없으면 pool = expander. 용량을 늘리면 CPU가 67~91% 차고 쏠려 넘친 수요 1.3~6.8%. 무거운 명령 시작 때 옮기면 +4~31%(작은 노드, 빠듯한 메모리일수록 큼). 100G 복사 + 쉬는 VM 재배치가 pool + hand-off와 처리량 같음. 차이는 p99와 network 6~39 Gbit/s/노드 | [expander-vs-pool-20261125](results/expander-vs-pool-20261125/README.md) |
+| 11-25 | 노드 2개를 50:90과 70:70으로 고정한 계산·simulator·문헌 | 옮기지 못하면 70:70이 낫다(48코어 1.112 대 1.020, 메모리 p99 108~120% 대 86~87%, 받을 수 있는 부하 81%). 옮기면 같다. 성능 밖 요소(전력, 장애 여유, 생성 burst)도 대부분 70:70 쪽 | [node-balance-20261125](results/node-balance-20261125/README.md) |
+| 11-25 | 첫 배치 규칙 25개(무작위, 돌아가며, 지금 CPU·메모리·max·합, 2·3·4개 뽑기와 전체, sandbox 수, E2B 점수, Hermod식, best-fit, 예측·oracle 참고) × pool·expander·DRAM만 × 옮기기 유무, GRPO group 8개 형제 규칙 5가지, locality 배치 12개. simulator(fairsim 사본)와 문헌·업계 코드 | 지금 값으로 전체에서 가장 덜 바쁜 곳을 고르면 방금 놓은 sandbox가 약 1분 안 보여 몰린다(0.61~0.95). 2~4개 뽑기나 바로 세는 값(sandbox 수, E2B 점수)은 서로 1~4% 안. 몰아넣기 0.49~0.92, Hermod식 0.17~0.30. 형제를 무시하면 group이 몰려 0.57~0.74, 떼어 두면 1.01~1.12. oracle은 pool에서 +3~5%, DRAM만에서 +12~25%. hand-off가 있으면 모든 규칙이 칸마다 3% 안(1.03~1.22), 형제 모으기도 손해 없음. locality 배치(같은 task 노드 우선, CH-BL, Kubernetes ImageLocality 점수 등 12개, 노드별 page cache와 첫 읽기 모형): 업계는 부하에 묶어 약하게만 쓰거나 안 쓴다. 옮기지 않으면 0.26~0.91(pool)·0.40~0.76(DRAM만)로 손해, hand-off를 더하면 +16%~4.5배로 퍼뜨리기 + hand-off와 같음. 보통 hand-off는 옮긴 것의 62~70%가 image를 다시 읽고, 형제를 보는 hand-off는 17~39%. 메모리가 먼저 막힐 때만 locality + hand-off가 hand-off만보다 +3~8%. 실측(bud05, trace 9개): 형제가 읽어 둔 image page를 쓰면 아끼는 시간은 명령 시간의 2.3%(sandbox당 0.2~1.3초, 로컬 NVMe) | [placement-policy-20261125](results/placement-policy-20261125/README.md) |
 | 10-20~21 | optane 서버, 4 node × 5코어, 짧은 trace 67개 microVM pilot과 simulator | 코어당 sandbox 2.8 / 4.2 / 5.4개에서 대기/CPU 2.9 / 18.1 / 54.7%. simulator에서 10 ms hand-off는 59~90%를, 2 GiB pre-copy migration은 7~23%를 되찾는다 | `docs-pre-merge:experiments/contention/RESULTS-20261021.md` |
 | 10-21 | 192코어 node 16대 fleet simulator | 사용률 80%에서 잃은 CPU 1.2~3.7%이고, 그중 노드 사이 몫은 6~35%다. migration은 최선 44%, hand-off는 92%를 되찾는다. step 지연 1.0006~1.011 | `docs-pre-merge:experiments/contention/RESULTS-fleet.md` |
 | 10-14 | Preact trace 55 명령을 microVM 1 vCPU와 2 vCPU로 | 계측 구간 86.72 / 66.52초, guest runqueue 대기 185.83 / 115.78초. 2 vCPU에서 reschedule IPI 27,500회. 1회씩 | `docs-pre-merge:docs/microvm-scheduling.md` |

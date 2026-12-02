@@ -1,0 +1,30 @@
+== m1-cache-dsa-rtt  type=cache engine=dsa probes=rtt node1=host0 ok=True
+  r1 migrated 131867 (0.503 GiB) failed 12 kernel 393.5 ms = 0.782 s/GiB | pv req 258 host wall 0.351 s/GiB host cpu 0.108
+    top  s/GiB: lru_drain 0.000  scan_isolate 0.023  migrate_pages 0.758  putback 0.000  migrate_outside_batch 0.002  (total 0.782)
+    batch s/GiB: copy_prep 0.007  move 0.053  pv_copy_wait 0.681  tlb_flush 0.000  unmap 0.016
+    func s/GiB: wait_for_completion 0.671(261)  flush_work 0.001(264)
+    pv request: dispatch n=258 med 15 us sum 0.024 s/GiB  send n=258 med 10 us sum 0.005 s/GiB  recv_wait n=258 med 1149 us sum 0.576 s/GiB  wake_back n=258 med 151 us sum 0.072 s/GiB  caller_total n=270 med 1358 us sum 0.681 s/GiB
+    host: window 696 ms, vCPU run 122 ms, pvcopyd run 62 ms | net exits 7351: halt 2710 irq 97 io 197 mmio 0 EPT faults 377 (fixed 377) tlb_flush 0 hypercalls 0
+    vmstat: pgfault=441 pgmigrate_success=131867 pgmigrate_fail=12
+  r2 migrated 131312 (0.501 GiB) failed 11 kernel 391.8 ms = 0.782 s/GiB | pv req 257 host wall 0.351 s/GiB host cpu 0.108
+    top  s/GiB: lru_drain 0.000  scan_isolate 0.023  migrate_pages 0.759  putback 0.000  migrate_outside_batch 0.002  (total 0.782)
+    batch s/GiB: copy_prep 0.007  move 0.053  pv_copy_wait 0.681  tlb_flush 0.000  unmap 0.015
+    func s/GiB: wait_for_completion 0.671(261)  flush_work 0.001(263)
+    pv request: dispatch n=257 med 16 us sum 0.026 s/GiB  send n=257 med 10 us sum 0.006 s/GiB  recv_wait n=257 med 1170 us sum 0.576 s/GiB  wake_back n=257 med 151 us sum 0.070 s/GiB  caller_total n=268 med 1364 us sum 0.681 s/GiB
+    host: window 696 ms, vCPU run 123 ms, pvcopyd run 63 ms | net exits 7313: halt 2701 irq 111 io 216 mmio 0 EPT faults 180 (fixed 180) tlb_flush 0 hypercalls 0
+    vmstat: pgfault=442 pgmigrate_success=131312 pgmigrate_fail=11
+== m1-anon-dsa-rtt  type=anon engine=dsa probes=rtt node1=host0 ok=True
+  r1 migrated 131883 (0.503 GiB) failed 3 kernel 420.1 ms = 0.835 s/GiB | pv req 258 host wall 0.353 s/GiB host cpu 0.109
+    top  s/GiB: lru_drain 0.000  scan_isolate 0.024  migrate_pages 0.811  putback 0.000  migrate_outside_batch 0.002  (total 0.835)
+    batch s/GiB: copy_prep 0.003  move 0.055  pv_copy_wait 0.708  tlb_flush 0.000  unmap 0.042
+    func s/GiB: wait_for_completion 0.699(261)  flush_work 0.001(262)
+    pv request: dispatch n=258 med 16 us sum 0.028 s/GiB  send n=258 med 13 us sum 0.006 s/GiB  recv_wait n=258 med 1196 us sum 0.600 s/GiB  wake_back n=258 med 151 us sum 0.071 s/GiB  caller_total n=261 med 1398 us sum 0.708 s/GiB
+    host: window 723 ms, vCPU run 138 ms, pvcopyd run 63 ms | net exits 7954: halt 2734 irq 57 io 254 mmio 0 EPT faults 518 (fixed 518) tlb_flush 0 hypercalls 0
+    vmstat: pgfault=441 pgmigrate_success=131883 pgmigrate_fail=3
+  r2 migrated 131319 (0.501 GiB) failed 5 kernel 420.9 ms = 0.840 s/GiB | pv req 257 host wall 0.353 s/GiB host cpu 0.109
+    top  s/GiB: lru_drain 0.000  scan_isolate 0.024  migrate_pages 0.816  putback 0.000  migrate_outside_batch 0.002  (total 0.840)
+    batch s/GiB: copy_prep 0.003  move 0.055  pv_copy_wait 0.713  tlb_flush 0.000  unmap 0.043
+    func s/GiB: wait_for_completion 0.704(260)  flush_work 0.001(262)
+    pv request: dispatch n=257 med 15 us sum 0.028 s/GiB  send n=257 med 10 us sum 0.006 s/GiB  recv_wait n=257 med 1199 us sum 0.603 s/GiB  wake_back n=257 med 153 us sum 0.074 s/GiB  caller_total n=262 med 1402 us sum 0.713 s/GiB
+    host: window 724 ms, vCPU run 134 ms, pvcopyd run 63 ms | net exits 7314: halt 2738 irq 55 io 179 mmio 0 EPT faults 148 (fixed 148) tlb_flush 0 hypercalls 0
+    vmstat: pgfault=442 pgmigrate_success=131319 pgmigrate_fail=5

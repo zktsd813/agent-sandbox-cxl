@@ -1,0 +1,68 @@
+excluded: -
+
+== heavy commands, settings=all
+A           settings=43 pooled_tax=+6.6% median_tax=+7.9% pooled_vsA=+0.0%
+B           settings=43 pooled_tax=+10.7% median_tax=+6.2% pooled_vsA=+4.4% median_vsA=-0.1% faster_than_A=22/43
+C           settings=43 pooled_tax=+9.2% median_tax=+6.2% pooled_vsA=+2.7% median_vsA=-0.3% faster_than_A=23/43
+P-sync-cpu  settings=43 pooled_tax=+10.5% median_tax=+7.2% pooled_vsA=+4.2% median_vsA=+0.2% faster_than_A=19/43
+P-sync      settings=43 pooled_tax=+9.6% median_tax=+7.7% pooled_vsA=+3.1% median_vsA=+0.8% faster_than_A=13/43
+P-bg-cpu    settings=43 pooled_tax=+10.5% median_tax=+9.4% pooled_vsA=+3.8% median_vsA=+2.0% faster_than_A=11/43
+P-bg        settings=43 pooled_tax=+14.2% median_tax=+12.3% pooled_vsA=+7.8% median_vsA=+3.9% faster_than_A=6/43
+
+== heavy commands, settings=half
+A           settings=20 pooled_tax=+11.1% median_tax=+10.0% pooled_vsA=+0.0%
+B           settings=20 pooled_tax=+14.1% median_tax=+9.4% pooled_vsA=+3.2% median_vsA=-1.1% faster_than_A=12/20
+C           settings=20 pooled_tax=+11.9% median_tax=+8.4% pooled_vsA=+0.7% median_vsA=-1.9% faster_than_A=13/20
+P-sync-cpu  settings=20 pooled_tax=+14.4% median_tax=+12.4% pooled_vsA=+3.0% median_vsA=+0.2% faster_than_A=9/20
+P-sync      settings=20 pooled_tax=+13.7% median_tax=+14.1% pooled_vsA=+2.5% median_vsA=+2.0% faster_than_A=3/20
+P-bg-cpu    settings=20 pooled_tax=+15.1% median_tax=+15.2% pooled_vsA=+3.9% median_vsA=+2.0% faster_than_A=7/20
+P-bg        settings=20 pooled_tax=+19.0% median_tax=+17.7% pooled_vsA=+7.5% median_vsA=+6.0% faster_than_A=2/20
+
+== heavy commands, settings=full
+A           settings=23 pooled_tax=+2.2% median_tax=+2.8% pooled_vsA=+0.0%
+B           settings=23 pooled_tax=+7.4% median_tax=+3.7% pooled_vsA=+5.5% median_vsA=+0.7% faster_than_A=10/23
+C           settings=23 pooled_tax=+6.6% median_tax=+3.1% pooled_vsA=+4.7% median_vsA=+0.9% faster_than_A=10/23
+P-sync-cpu  settings=23 pooled_tax=+6.8% median_tax=+2.1% pooled_vsA=+5.4% median_vsA=+0.2% faster_than_A=10/23
+P-sync      settings=23 pooled_tax=+5.4% median_tax=+3.7% pooled_vsA=+3.8% median_vsA=+0.1% faster_than_A=10/23
+P-bg-cpu    settings=23 pooled_tax=+5.8% median_tax=+5.4% pooled_vsA=+3.7% median_vsA=+2.0% faster_than_A=4/23
+P-bg        settings=23 pooled_tax=+9.5% median_tax=+8.7% pooled_vsA=+8.1% median_vsA=+3.0% faster_than_A=4/23
+
+== memory and cost, settings=all (DRAM reference counted once per setting)
+DRAM        n=45 n0@llm=0.377 n0@cmd=1.392 n0@all=0.609 n1@llm=0.000 n1@cmd=0.000 n1@all=0.000 GiB | cmd=1542s llm=5213s | demoted=0.0 promoted=0.0 auto_promoted=0.0 kswapd_demoted=0.0 gone=0.0 pfail=0.00 GiB nospace=0 | guest_cpu=4419 demote_guest_cpu=0.0 promote_guest_cpu=0.0 pvcopyd_cpu=0.0 demote_wall=0.0 promote_wall=0.0 bg_overlap=0.0 bg_tail=0.0 s
+A           n=45 n0@llm=0.232 n0@cmd=0.954 n0@all=0.404 n1@llm=0.140 n1@cmd=0.439 n1@all=0.211 GiB | cmd=1636s llm=5214s | demoted=0.0 promoted=0.0 auto_promoted=3.9 kswapd_demoted=19.4 gone=0.0 pfail=0.00 GiB nospace=0 | guest_cpu=4746 demote_guest_cpu=0.0 promote_guest_cpu=0.0 pvcopyd_cpu=0.0 demote_wall=0.0 promote_wall=0.0 bg_overlap=0.0 bg_tail=0.0 s
+B           n=45 n0@llm=0.062 n0@cmd=0.819 n0@all=0.247 n1@llm=0.289 n1@cmd=0.652 n1@all=0.377 GiB | cmd=1677s llm=5218s | demoted=29.0 promoted=0.0 auto_promoted=3.0 kswapd_demoted=13.7 gone=0.0 pfail=0.00 GiB nospace=0 | guest_cpu=4814 demote_guest_cpu=30.2 promote_guest_cpu=0.0 pvcopyd_cpu=0.0 demote_wall=31.2 promote_wall=0.0 bg_overlap=0.0 bg_tail=0.0 s
+C           n=45 n0@llm=0.062 n0@cmd=0.789 n0@all=0.238 n1@llm=0.290 n1@cmd=0.615 n1@all=0.369 GiB | cmd=1667s llm=5219s | demoted=29.5 promoted=0.0 auto_promoted=1.9 kswapd_demoted=10.2 gone=0.0 pfail=0.00 GiB nospace=0 | guest_cpu=4835 demote_guest_cpu=9.9 promote_guest_cpu=0.0 pvcopyd_cpu=4.0 demote_wall=34.2 promote_wall=0.0 bg_overlap=0.0 bg_tail=0.0 s
+P-sync-cpu  n=45 n0@llm=0.190 n0@cmd=1.002 n0@all=0.387 n1@llm=0.204 n1@cmd=0.474 n1@all=0.272 GiB | cmd=1676s llm=5245s | demoted=464.0 promoted=457.7 auto_promoted=4.5 kswapd_demoted=19.5 gone=6.3 pfail=0.02 GiB nospace=47 | guest_cpu=5376 demote_guest_cpu=356.4 promote_guest_cpu=253.4 pvcopyd_cpu=0.0 demote_wall=384.6 promote_wall=254.1 bg_overlap=0.0 bg_tail=0.0 s
+P-sync      n=45 n0@llm=0.193 n0@cmd=0.994 n0@all=0.386 n1@llm=0.220 n1@cmd=0.447 n1@all=0.278 GiB | cmd=1675s llm=5308s | demoted=488.2 promoted=481.4 auto_promoted=2.9 kswapd_demoted=13.5 gone=6.8 pfail=0.01 GiB nospace=29 | guest_cpu=5088 demote_guest_cpu=95.1 promote_guest_cpu=81.0 pvcopyd_cpu=98.6 demote_wall=489.9 promote_wall=401.7 bg_overlap=0.0 bg_tail=0.0 s
+P-bg-cpu    n=45 n0@llm=0.093 n0@cmd=0.940 n0@all=0.302 n1@llm=0.290 n1@cmd=0.479 n1@all=0.339 GiB | cmd=1706s llm=5239s | demoted=457.8 promoted=435.9 auto_promoted=4.2 kswapd_demoted=20.2 gone=8.9 pfail=0.07 GiB nospace=43 | guest_cpu=5431 demote_guest_cpu=346.9 promote_guest_cpu=253.7 pvcopyd_cpu=0.0 demote_wall=374.2 promote_wall=254.7 bg_overlap=81.3 bg_tail=173.4 s
+P-bg        n=45 n0@llm=0.109 n0@cmd=0.994 n0@all=0.333 n1@llm=0.297 n1@cmd=0.484 n1@all=0.347 GiB | cmd=1777s llm=5296s | demoted=486.3 promoted=463.3 auto_promoted=2.7 kswapd_demoted=13.7 gone=8.8 pfail=0.09 GiB nospace=74 | guest_cpu=5121 demote_guest_cpu=92.5 promote_guest_cpu=90.0 pvcopyd_cpu=96.8 demote_wall=485.4 promote_wall=406.3 bg_overlap=126.1 bg_tail=280.2 s
+
+== memory and cost, settings=half (DRAM reference counted once per setting)
+DRAM        n=20 n0@llm=0.393 n0@cmd=1.428 n0@all=0.635 n1@llm=0.000 n1@cmd=0.000 n1@all=0.000 GiB | cmd=749s llm=2450s | demoted=0.0 promoted=0.0 auto_promoted=0.0 kswapd_demoted=0.0 gone=0.0 pfail=0.00 GiB nospace=0 | guest_cpu=2200 demote_guest_cpu=0.0 promote_guest_cpu=0.0 pvcopyd_cpu=0.0 demote_wall=0.0 promote_wall=0.0 bg_overlap=0.0 bg_tail=0.0 s
+A           n=20 n0@llm=0.170 n0@cmd=0.761 n0@all=0.319 n1@llm=0.218 n1@cmd=0.688 n1@all=0.336 GiB | cmd=824s llm=2450s | demoted=0.0 promoted=0.0 auto_promoted=3.2 kswapd_demoted=15.7 gone=0.0 pfail=0.00 GiB nospace=0 | guest_cpu=2474 demote_guest_cpu=0.0 promote_guest_cpu=0.0 pvcopyd_cpu=0.0 demote_wall=0.0 promote_wall=0.0 bg_overlap=0.0 bg_tail=0.0 s
+B           n=20 n0@llm=0.058 n0@cmd=0.713 n0@all=0.224 n1@llm=0.322 n1@cmd=0.841 n1@all=0.454 GiB | cmd=835s llm=2451s | demoted=11.4 promoted=0.0 auto_promoted=2.8 kswapd_demoted=12.1 gone=0.0 pfail=0.00 GiB nospace=0 | guest_cpu=2475 demote_guest_cpu=11.4 promote_guest_cpu=0.0 pvcopyd_cpu=0.0 demote_wall=11.7 promote_wall=0.0 bg_overlap=0.0 bg_tail=0.0 s
+C           n=20 n0@llm=0.056 n0@cmd=0.663 n0@all=0.210 n1@llm=0.324 n1@cmd=0.762 n1@all=0.435 GiB | cmd=829s llm=2451s | demoted=11.2 promoted=0.0 auto_promoted=1.6 kswapd_demoted=8.8 gone=0.0 pfail=0.00 GiB nospace=0 | guest_cpu=2504 demote_guest_cpu=3.5 promote_guest_cpu=0.0 pvcopyd_cpu=1.8 demote_wall=12.6 promote_wall=0.0 bg_overlap=0.0 bg_tail=0.0 s
+P-sync-cpu  n=20 n0@llm=0.163 n0@cmd=0.794 n0@all=0.325 n1@llm=0.269 n1@cmd=0.724 n1@all=0.389 GiB | cmd=844s llm=2468s | demoted=166.4 promoted=166.2 auto_promoted=3.8 kswapd_demoted=15.7 gone=0.1 pfail=0.01 GiB nospace=26 | guest_cpu=2714 demote_guest_cpu=130.0 promote_guest_cpu=93.1 pvcopyd_cpu=0.0 demote_wall=143.0 promote_wall=93.5 bg_overlap=0.0 bg_tail=0.0 s
+P-sync      n=20 n0@llm=0.164 n0@cmd=0.784 n0@all=0.324 n1@llm=0.286 n1@cmd=0.689 n1@all=0.394 GiB | cmd=847s llm=2484s | demoted=180.6 promoted=180.4 auto_promoted=2.5 kswapd_demoted=10.5 gone=0.2 pfail=0.01 GiB nospace=14 | guest_cpu=2654 demote_guest_cpu=37.6 promote_guest_cpu=32.4 pvcopyd_cpu=37.2 demote_wall=185.4 promote_wall=151.6 bg_overlap=0.0 bg_tail=0.0 s
+P-bg-cpu    n=20 n0@llm=0.076 n0@cmd=0.761 n0@all=0.254 n1@llm=0.339 n1@cmd=0.738 n1@all=0.446 GiB | cmd=857s llm=2461s | demoted=154.7 promoted=148.5 auto_promoted=3.4 kswapd_demoted=16.9 gone=1.1 pfail=0.03 GiB nospace=20 | guest_cpu=2711 demote_guest_cpu=119.2 promote_guest_cpu=88.3 pvcopyd_cpu=0.0 demote_wall=131.7 promote_wall=88.8 bg_overlap=31.1 bg_tail=57.7 s
+P-bg        n=20 n0@llm=0.097 n0@cmd=0.806 n0@all=0.288 n1@llm=0.347 n1@cmd=0.733 n1@all=0.455 GiB | cmd=899s llm=2482s | demoted=189.0 promoted=181.6 auto_promoted=2.3 kswapd_demoted=10.9 gone=1.1 pfail=0.04 GiB nospace=36 | guest_cpu=2668 demote_guest_cpu=37.9 promote_guest_cpu=37.9 pvcopyd_cpu=38.1 demote_wall=192.9 promote_wall=162.5 bg_overlap=52.1 bg_tail=110.4 s
+
+== memory and cost, settings=full (DRAM reference counted once per setting)
+DRAM        n=25 n0@llm=0.363 n0@cmd=1.359 n0@all=0.585 n1@llm=0.000 n1@cmd=0.000 n1@all=0.000 GiB | cmd=794s llm=2763s | demoted=0.0 promoted=0.0 auto_promoted=0.0 kswapd_demoted=0.0 gone=0.0 pfail=0.00 GiB nospace=0 | guest_cpu=2219 demote_guest_cpu=0.0 promote_guest_cpu=0.0 pvcopyd_cpu=0.0 demote_wall=0.0 promote_wall=0.0 bg_overlap=0.0 bg_tail=0.0 s
+A           n=25 n0@llm=0.286 n0@cmd=1.149 n0@all=0.482 n1@llm=0.071 n1@cmd=0.185 n1@all=0.097 GiB | cmd=812s llm=2763s | demoted=0.0 promoted=0.0 auto_promoted=0.7 kswapd_demoted=3.7 gone=0.0 pfail=0.00 GiB nospace=0 | guest_cpu=2272 demote_guest_cpu=0.0 promote_guest_cpu=0.0 pvcopyd_cpu=0.0 demote_wall=0.0 promote_wall=0.0 bg_overlap=0.0 bg_tail=0.0 s
+B           n=25 n0@llm=0.067 n0@cmd=0.924 n0@all=0.267 n1@llm=0.259 n1@cmd=0.464 n1@all=0.307 GiB | cmd=843s llm=2766s | demoted=17.7 promoted=0.0 auto_promoted=0.3 kswapd_demoted=1.6 gone=0.0 pfail=0.00 GiB nospace=0 | guest_cpu=2339 demote_guest_cpu=18.8 promote_guest_cpu=0.0 pvcopyd_cpu=0.0 demote_wall=19.5 promote_wall=0.0 bg_overlap=0.0 bg_tail=0.0 s
+C           n=25 n0@llm=0.068 n0@cmd=0.913 n0@all=0.264 n1@llm=0.261 n1@cmd=0.469 n1@all=0.309 GiB | cmd=838s llm=2768s | demoted=18.4 promoted=0.0 auto_promoted=0.2 kswapd_demoted=1.3 gone=0.0 pfail=0.00 GiB nospace=0 | guest_cpu=2331 demote_guest_cpu=6.4 promote_guest_cpu=0.0 pvcopyd_cpu=2.3 demote_wall=21.6 promote_wall=0.0 bg_overlap=0.0 bg_tail=0.0 s
+P-sync-cpu  n=25 n0@llm=0.213 n0@cmd=1.213 n0@all=0.444 n1@llm=0.146 n1@cmd=0.219 n1@all=0.164 GiB | cmd=831s llm=2778s | demoted=297.6 promoted=291.4 auto_promoted=0.6 kswapd_demoted=3.8 gone=6.2 pfail=0.01 GiB nospace=21 | guest_cpu=2662 demote_guest_cpu=226.4 promote_guest_cpu=160.3 pvcopyd_cpu=0.0 demote_wall=241.6 promote_wall=160.6 bg_overlap=0.0 bg_tail=0.0 s
+P-sync      n=25 n0@llm=0.219 n0@cmd=1.208 n0@all=0.443 n1@llm=0.162 n1@cmd=0.200 n1@all=0.173 GiB | cmd=828s llm=2825s | demoted=307.5 promoted=300.9 auto_promoted=0.4 kswapd_demoted=2.9 gone=6.6 pfail=0.01 GiB nospace=15 | guest_cpu=2434 demote_guest_cpu=57.6 promote_guest_cpu=48.6 pvcopyd_cpu=61.5 demote_wall=304.5 promote_wall=250.2 bg_overlap=0.0 bg_tail=0.0 s
+P-bg-cpu    n=25 n0@llm=0.109 n0@cmd=1.121 n0@all=0.346 n1@llm=0.247 n1@cmd=0.218 n1@all=0.241 GiB | cmd=850s llm=2778s | demoted=303.2 promoted=287.4 auto_promoted=0.8 kswapd_demoted=3.3 gone=7.8 pfail=0.04 GiB nospace=23 | guest_cpu=2720 demote_guest_cpu=227.7 promote_guest_cpu=165.3 pvcopyd_cpu=0.0 demote_wall=242.5 promote_wall=165.9 bg_overlap=50.2 bg_tail=115.7 s
+P-bg        n=25 n0@llm=0.120 n0@cmd=1.186 n0@all=0.374 n1@llm=0.253 n1@cmd=0.229 n1@all=0.249 GiB | cmd=879s llm=2813s | demoted=297.2 promoted=281.8 auto_promoted=0.4 kswapd_demoted=2.8 gone=7.7 pfail=0.05 GiB nospace=38 | guest_cpu=2453 demote_guest_cpu=54.6 promote_guest_cpu=52.1 pvcopyd_cpu=58.7 demote_wall=292.5 promote_wall=243.7 bg_overlap=73.9 bg_tail=169.8 s
+
+== command start lateness (out/schedule.tsv) and per-step demotion (out/demote-all.tsv)
+DRAM        starts=1511 late>10ms=0 >100ms=0 >1s=0 max=3ms
+A           starts=2836 late>10ms=0 >100ms=0 >1s=0 max=3ms
+B           starts=2836 late>10ms=2 >100ms=2 >1s=1 max=2910ms | demote steps=2881 wall p50=1.2 p90=9 p99=155 max=4347 ms, MiB p50=0.1 p90=5 max=5602
+C           starts=2836 late>10ms=2 >100ms=2 >1s=1 max=4678ms | demote steps=2881 wall p50=1.7 p90=10 p99=174 max=6117 ms, MiB p50=0.1 p90=5 max=6204
+P-sync-cpu  starts=2836 late>10ms=44 >100ms=44 >1s=9 max=3121ms | demote steps=2881 wall p50=65.5 p90=289 p99=1144 max=4089 ms, MiB p50=72.9 p90=387 max=5313
+P-sync      starts=2836 late>10ms=98 >100ms=89 >1s=36 max=5062ms | demote steps=2881 wall p50=76.1 p90=379 p99=1452 max=5760 ms, MiB p50=67.8 p90=411 max=5765
+P-bg-cpu    starts=2836 late>10ms=37 >100ms=37 >1s=7 max=2816ms | demote steps=2881 wall p50=61.8 p90=272 p99=1192 max=4257 ms, MiB p50=72.8 p90=354 max=5967
+P-bg        starts=2836 late>10ms=81 >100ms=77 >1s=31 max=4358ms | demote steps=2881 wall p50=73.2 p90=362 p99=1440 max=5801 ms, MiB p50=68.7 p90=387 max=6057

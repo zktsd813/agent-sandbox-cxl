@@ -1,0 +1,139 @@
+{
+ "out": "/home/ijkim/agent-sandbox-cxl-latest/experiments/tier-ratio/.local/runs/pv-20261125",
+ "reps": 1,
+ "defaults": {
+  "mode": 2,
+  "vcpu_cpus": "20-27",
+  "vmm_cpus": "28-29",
+  "gap_cap": 2.0,
+  "timeout": 900,
+  "kernel": "/home/ijkim/agent-sandbox-cxl-wt/39d/.local/39d/out/bzImage",
+  "pv_dir": "/home/ijkim/agent-sandbox-cxl-wt/39c/experiments/pv-demote",
+  "pv_cpus": "30",
+  "pv_wq": "/dev/dsa/wq0.0",
+  "pv_wait": "sleep",
+  "no_lock": true
+ },
+ "runs": [
+  {
+   "name": "sharkdp__bat-562",
+   "vm_mib": 2048,
+   "node0_mib": 2048
+  },
+  {
+   "name": "sharkdp__bat-562",
+   "vm_mib": 2048,
+   "node0_mib": 1024,
+   "pv_condition": "A",
+   "drop_clean": 0
+  },
+  {
+   "name": "sharkdp__bat-562",
+   "vm_mib": 2048,
+   "node0_mib": 1024,
+   "pv_condition": "B",
+   "drop_clean": 0
+  },
+  {
+   "name": "sharkdp__bat-562",
+   "vm_mib": 2048,
+   "node0_mib": 1024,
+   "pv_condition": "C",
+   "drop_clean": 0
+  },
+  {
+   "name": "sharkdp__bat-562",
+   "vm_mib": 2048,
+   "node0_mib": 512,
+   "pv_condition": "A",
+   "drop_clean": 0
+  },
+  {
+   "name": "sharkdp__bat-562",
+   "vm_mib": 2048,
+   "node0_mib": 512,
+   "pv_condition": "B",
+   "drop_clean": 0
+  },
+  {
+   "name": "sharkdp__bat-562",
+   "vm_mib": 2048,
+   "node0_mib": 512,
+   "pv_condition": "C",
+   "drop_clean": 0
+  },
+  {
+   "name": "apache__druid-15402",
+   "vm_mib": 5632,
+   "node0_mib": 5632
+  },
+  {
+   "name": "apache__druid-15402",
+   "vm_mib": 5632,
+   "node0_mib": 2600,
+   "pv_condition": "A",
+   "drop_clean": 0
+  },
+  {
+   "name": "apache__druid-15402",
+   "vm_mib": 5632,
+   "node0_mib": 2600,
+   "pv_condition": "B",
+   "drop_clean": 0
+  },
+  {
+   "name": "apache__druid-15402",
+   "vm_mib": 5632,
+   "node0_mib": 2600,
+   "pv_condition": "C",
+   "drop_clean": 0
+  },
+  {
+   "name": "apache__druid-15402",
+   "vm_mib": 5632,
+   "node0_mib": 1300,
+   "pv_condition": "A",
+   "drop_clean": 0
+  },
+  {
+   "name": "apache__druid-15402",
+   "vm_mib": 5632,
+   "node0_mib": 1300,
+   "pv_condition": "B",
+   "drop_clean": 0
+  },
+  {
+   "name": "apache__druid-15402",
+   "vm_mib": 5632,
+   "node0_mib": 1300,
+   "pv_condition": "C",
+   "drop_clean": 0
+  },
+  {
+   "name": "zarr-developers__zarr-python-2755_13564",
+   "vm_mib": 2048,
+   "node0_mib": 2048
+  },
+  {
+   "name": "zarr-developers__zarr-python-2755_13564",
+   "vm_mib": 2048,
+   "node0_mib": 512,
+   "pv_condition": "A",
+   "drop_clean": 0
+  },
+  {
+   "name": "zarr-developers__zarr-python-2755_13564",
+   "vm_mib": 2048,
+   "node0_mib": 512,
+   "pv_condition": "B",
+   "drop_clean": 0
+  },
+  {
+   "name": "zarr-developers__zarr-python-2755_13564",
+   "vm_mib": 2048,
+   "node0_mib": 512,
+   "pv_condition": "C",
+   "drop_clean": 0
+  }
+ ]
+}

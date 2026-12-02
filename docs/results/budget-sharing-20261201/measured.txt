@@ -1,0 +1,65 @@
+runs:
+  DRAM           /Serverless/agent-sandbox-cxl/wt48/step/physical/20261201T044811Z/dram/20261201T044811Z-1355137-two-host
+  trad           /Serverless/agent-sandbox-cxl/wt48/step/physical/20261201T044811Z/trad-1024/20261201T045909Z-1361185-two-host
+  step           /Serverless/agent-sandbox-cxl/wt48/step/physical/20261201T044811Z/step-1024/20261201T051018Z-1367075-two-host
+  idle           /Serverless/agent-sandbox-cxl/wt48/step/physical/20261201T044811Z/idle-1024/20261201T052128Z-1372896-two-host
+
+## host DRAM held by all VMs (GiB): time mean / max / mean relative to trad
+  DRAM             15.61   31.21   2.19
+  trad              7.13    9.60   1.00
+  step              4.47   13.76   0.63
+  idle              4.84   13.83   0.68
+
+## host DRAM if node 0 were never returned (GiB, time mean of each VM life's highest host DRAM so far; a lower bound)
+  DRAM             15.61
+  trad              7.13
+  step              9.64
+  idle              9.95
+
+## host DRAM held by working / waiting VMs (GiB, time mean); VM count in brackets
+  DRAM           work:   3.14 ( 2.8)  wait<2:   3.40 ( 3.0)  wait2-10:   4.89 ( 5.0)  wait>=10:   4.18 ( 5.0)
+  trad           work:   2.10 ( 3.7)  wait<2:   1.53 ( 2.8)  wait2-10:   1.96 ( 4.6)  wait>=10:   1.54 ( 4.8)
+  step           work:   2.54 ( 3.4)  wait<2:   0.52 ( 3.1)  wait2-10:   0.84 ( 4.7)  wait>=10:   0.57 ( 4.7)
+  idle           work:   2.71 ( 3.6)  wait<2:   0.67 ( 2.9)  wait2-10:   0.89 ( 4.7)  wait>=10:   0.57 ( 4.7)
+
+## CXL share of working VMs' memory (host view)
+  DRAM            0.011
+  trad            0.598
+  step            0.419
+  idle            0.423
+
+## heavy commands (>= 1 s in DRAM run, same rc): time ratio vs DRAM (plain / DRAM-CPU-weighted, commands)
+  trad            1.666  1.782 89
+  step            1.502  1.541 89
+  idle            1.538  1.584 89
+
+## first command after a boundary op: time ratio vs DRAM (commands)
+  trad              nan 0
+  step            1.480 914
+  idle            1.611 535
+
+## boundary cost and CPU
+  DRAM           ops     0 guest wall    0.00 s  late starts   0.00 s  guest sys CPU   0.00  balloon inflate   0.00  host discard   0.00 s  mark   0.00 s  demoted   0.00 GiB  returned    0.00 GiB  VM cores busy   2951.9  commands 1734 (guest CPU 2872.5)  daemon CPU    8.6 core-s  cold share None  reported   0.00 GiB in 0 calls, guest   0.00 s, host   0.00 s, failed 0
+  trad           ops     0 guest wall    0.00 s  late starts   0.00 s  guest sys CPU   0.00  balloon inflate   0.00  host discard   0.00 s  mark   0.00 s  demoted   0.00 GiB  returned    0.00 GiB  VM cores busy   4929.5  commands 1655 (guest CPU 4769.7)  daemon CPU   49.9 core-s  cold share None  reported   0.00 GiB in 0 calls, guest   0.00 s, host   0.00 s, failed 0
+  step           ops  1625 guest wall  362.80 s  late starts  86.86 s  guest sys CPU   2.42  balloon inflate 177.36  host discard 129.14 s  mark   0.00 s  demoted   6.49 GiB  returned   77.47 GiB  VM cores busy   4290.3  commands 1625 (guest CPU 3916.1)  daemon CPU   53.8 core-s  cold share None  reported   0.00 GiB in 0 calls, guest   0.00 s, host   0.00 s, failed 0
+  idle           ops   669 guest wall  184.22 s  late starts  18.76 s  guest sys CPU   1.19  balloon inflate 101.14  host discard  74.45 s  mark   0.24 s  demoted   3.21 GiB  returned   53.83 GiB  VM cores busy   4379.8  commands 1678 (guest CPU 4049.6)  daemon CPU   52.8 core-s  cold share 0.29755915305999314  reported   0.00 GiB in 0 calls, guest   0.00 s, host   0.00 s, failed 0
+
+## guest page moves (GiB): promoted / promotion candidates / kswapd demoted / direct demoted / file refault
+  DRAM              0.00    0.00    0.00    0.00    0.00
+  trad              4.46   34.17    1.47    0.00    0.03
+  step              3.96   15.72    0.39    0.00    0.02
+  idle              3.38   15.91    0.54    0.00    0.02
+
+## new allocations that missed node 0 (GiB, guest numa_miss) / hint faults / allocation stalls
+  DRAM              0.00         0       0
+  trad             60.35  17571194       3
+  step             28.82   7864972      26
+  idle             30.12   8332139       8
+
+## guest node 0 per VM (MiB, time mean): kernel (used - anon - page cache) / anon / page cache
+  DRAM              369     99    141
+  trad              244     80     76
+  step             1701    115      3
+  idle             1678    120     13
+
+## node-0 pages not accessed since the previous count, at 2 s into a wait (count runs): share / mean GiB per counted VM / counts

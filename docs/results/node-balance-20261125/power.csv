@@ -1,0 +1,31 @@
+server,url,skewed,even,skewed_w,even_w,skewed_over_even
+"Dell HS5620, 2x Xeon Gold 6548Y, 256 GB",https://www.spec.org/power_ssj2008/results/res2024q2/power_ssj2008-20240408-01396.txt,30:70,50:50,686,660,0.0394
+"Dell HS5620, 2x Xeon Gold 6548Y, 256 GB",https://www.spec.org/power_ssj2008/results/res2024q2/power_ssj2008-20240408-01396.txt,50:90,70:70,913,846,0.0792
+"Dell HS5620, 2x Xeon Gold 6548Y, 256 GB",https://www.spec.org/power_ssj2008/results/res2024q2/power_ssj2008-20240408-01396.txt,60:80,70:70,867,846,0.0248
+"Dell HS5620, 2x Xeon Gold 6548Y, 256 GB",https://www.spec.org/power_ssj2008/results/res2024q2/power_ssj2008-20240408-01396.txt,75:95,85:85,1054,1083,-0.0268
+"Dell HS5620, 2x Xeon Gold 6548Y, 256 GB",https://www.spec.org/power_ssj2008/results/res2024q2/power_ssj2008-20240408-01396.txt,0:100,50:50,727,660,0.1015
+"Dell HS5620, 2x Xeon Gold 6548Y, 256 GB",https://www.spec.org/power_ssj2008/results/res2024q2/power_ssj2008-20240408-01396.txt,0(off):100,50:50,602,660,-0.0879
+"Fujitsu RX2540 M7, 2x Xeon Platinum 8592+, 512 GB",https://www.spec.org/power_ssj2008/results/res2024q2/power_ssj2008-20240312-01381.txt,30:70,50:50,1032,1010,0.0218
+"Fujitsu RX2540 M7, 2x Xeon Platinum 8592+, 512 GB",https://www.spec.org/power_ssj2008/results/res2024q2/power_ssj2008-20240312-01381.txt,50:90,70:70,1326,1244,0.0659
+"Fujitsu RX2540 M7, 2x Xeon Platinum 8592+, 512 GB",https://www.spec.org/power_ssj2008/results/res2024q2/power_ssj2008-20240312-01381.txt,60:80,70:70,1264,1244,0.0161
+"Fujitsu RX2540 M7, 2x Xeon Platinum 8592+, 512 GB",https://www.spec.org/power_ssj2008/results/res2024q2/power_ssj2008-20240312-01381.txt,75:95,85:85,1534,1525,0.0056
+"Fujitsu RX2540 M7, 2x Xeon Platinum 8592+, 512 GB",https://www.spec.org/power_ssj2008/results/res2024q2/power_ssj2008-20240312-01381.txt,0:100,50:50,1083,1010,0.0723
+"Fujitsu RX2540 M7, 2x Xeon Platinum 8592+, 512 GB",https://www.spec.org/power_ssj2008/results/res2024q2/power_ssj2008-20240312-01381.txt,0(off):100,50:50,920,1010,-0.0891
+"HPE DL380 Gen11, 2x Xeon Platinum 8592+, 256 GB, turbo off",https://www.spec.org/power_ssj2008/results/res2024q1/power_ssj2008-20240223-01375.txt,30:70,50:50,894,878,0.0182
+"HPE DL380 Gen11, 2x Xeon Platinum 8592+, 256 GB, turbo off",https://www.spec.org/power_ssj2008/results/res2024q1/power_ssj2008-20240223-01375.txt,50:90,70:70,1122,1078,0.0408
+"HPE DL380 Gen11, 2x Xeon Platinum 8592+, 256 GB, turbo off",https://www.spec.org/power_ssj2008/results/res2024q1/power_ssj2008-20240223-01375.txt,60:80,70:70,1085,1078,0.0065
+"HPE DL380 Gen11, 2x Xeon Platinum 8592+, 256 GB, turbo off",https://www.spec.org/power_ssj2008/results/res2024q1/power_ssj2008-20240223-01375.txt,75:95,85:85,1295,1281,0.0109
+"HPE DL380 Gen11, 2x Xeon Platinum 8592+, 256 GB, turbo off",https://www.spec.org/power_ssj2008/results/res2024q1/power_ssj2008-20240223-01375.txt,0:100,50:50,994,878,0.1321
+"HPE DL380 Gen11, 2x Xeon Platinum 8592+, 256 GB, turbo off",https://www.spec.org/power_ssj2008/results/res2024q1/power_ssj2008-20240223-01375.txt,0(off):100,50:50,770,878,-0.123
+"Fujitsu TX2550 M7, 2x Xeon Gold 6538Y+, 512 GB",https://www.spec.org/power_ssj2008/results/res2024q2/power_ssj2008-20240408-01397.txt,30:70,50:50,693,686,0.0102
+"Fujitsu TX2550 M7, 2x Xeon Gold 6538Y+, 512 GB",https://www.spec.org/power_ssj2008/results/res2024q2/power_ssj2008-20240408-01397.txt,50:90,70:70,924,826,0.1186
+"Fujitsu TX2550 M7, 2x Xeon Gold 6538Y+, 512 GB",https://www.spec.org/power_ssj2008/results/res2024q2/power_ssj2008-20240408-01397.txt,60:80,70:70,868,826,0.0508
+"Fujitsu TX2550 M7, 2x Xeon Gold 6538Y+, 512 GB",https://www.spec.org/power_ssj2008/results/res2024q2/power_ssj2008-20240408-01397.txt,75:95,85:85,1034,1071,-0.035
+"Fujitsu TX2550 M7, 2x Xeon Gold 6538Y+, 512 GB",https://www.spec.org/power_ssj2008/results/res2024q2/power_ssj2008-20240408-01397.txt,0:100,50:50,701,686,0.0219
+"Fujitsu TX2550 M7, 2x Xeon Gold 6538Y+, 512 GB",https://www.spec.org/power_ssj2008/results/res2024q2/power_ssj2008-20240408-01397.txt,0(off):100,50:50,583,686,-0.1501
+"Supermicro 741GE-TNRT, 2x Xeon Platinum 8592+, 1 TB",https://www.spec.org/power_ssj2008/results/res2024q1/power_ssj2008-20231120-01340.txt,30:70,50:50,1141,1078,0.0584
+"Supermicro 741GE-TNRT, 2x Xeon Platinum 8592+, 1 TB",https://www.spec.org/power_ssj2008/results/res2024q1/power_ssj2008-20231120-01340.txt,50:90,70:70,1409,1350,0.0437
+"Supermicro 741GE-TNRT, 2x Xeon Platinum 8592+, 1 TB",https://www.spec.org/power_ssj2008/results/res2024q1/power_ssj2008-20231120-01340.txt,60:80,70:70,1367,1350,0.0126
+"Supermicro 741GE-TNRT, 2x Xeon Platinum 8592+, 1 TB",https://www.spec.org/power_ssj2008/results/res2024q1/power_ssj2008-20231120-01340.txt,75:95,85:85,1667,1634,0.0202
+"Supermicro 741GE-TNRT, 2x Xeon Platinum 8592+, 1 TB",https://www.spec.org/power_ssj2008/results/res2024q1/power_ssj2008-20231120-01340.txt,0:100,50:50,1221,1078,0.1327
+"Supermicro 741GE-TNRT, 2x Xeon Platinum 8592+, 1 TB",https://www.spec.org/power_ssj2008/results/res2024q1/power_ssj2008-20231120-01340.txt,0(off):100,50:50,1025,1078,-0.0492

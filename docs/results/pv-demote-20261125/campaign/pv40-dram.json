@@ -1,0 +1,145 @@
+{
+ "out": "/home/ijkim/agent-sandbox-cxl-latest/experiments/tier-ratio/.local/runs/pv40",
+ "reps": 1,
+ "defaults": {
+  "mode": 2,
+  "vcpu_cpus": "20-27",
+  "vmm_cpus": "28-29",
+  "pv_cpus": "30",
+  "gap_cap": 2.0,
+  "timeout": 900,
+  "drop_clean": 0,
+  "kernel": "/home/ijkim/agent-sandbox-cxl-wt/40/.local/40/out/bzImage",
+  "pv_dir": "/home/ijkim/agent-sandbox-cxl-wt/40/experiments/pv-demote",
+  "pv_wq": "/dev/dsa/wq0.0",
+  "pv_wait": "sleep",
+  "no_lock": true
+ },
+ "runs": [
+  {
+   "name": "apache__druid-15402",
+   "vm_mib": 5632,
+   "node0_mib": 5632
+  },
+  {
+   "name": "apache__lucene-12022",
+   "vm_mib": 7680,
+   "node0_mib": 7680
+  },
+  {
+   "name": "ci-retool40",
+   "vm_mib": 1024,
+   "node0_mib": 1024
+  },
+  {
+   "name": "fmtlib__fmt-3901",
+   "vm_mib": 3072,
+   "node0_mib": 3072
+  },
+  {
+   "name": "gohugoio__hugo-12579",
+   "vm_mib": 4608,
+   "node0_mib": 4608
+  },
+  {
+   "name": "preactjs__preact-4182",
+   "vm_mib": 8192,
+   "node0_mib": 8192
+  },
+  {
+   "name": "projectlombok__lombok-3602",
+   "vm_mib": 2048,
+   "node0_mib": 2048
+  },
+  {
+   "name": "sharkdp__bat-562",
+   "vm_mib": 2048,
+   "node0_mib": 2048
+  },
+  {
+   "name": "tokio-rs__tokio-6603",
+   "vm_mib": 8192,
+   "node0_mib": 8192
+  },
+  {
+   "name": "zarr-developers__zarr-python-2755_13564",
+   "vm_mib": 2048,
+   "node0_mib": 2048
+  },
+  {
+   "name": "javaparser__javaparser-4561",
+   "vm_mib": 5632,
+   "node0_mib": 5632
+  },
+  {
+   "name": "google__gson-1100",
+   "vm_mib": 2048,
+   "node0_mib": 2048
+  },
+  {
+   "name": "tokio-rs__tokio-6724",
+   "vm_mib": 2048,
+   "node0_mib": 2048
+  },
+  {
+   "name": "caddyserver__caddy-5404",
+   "vm_mib": 2048,
+   "node0_mib": 2048
+  },
+  {
+   "name": "gin-gonic__gin-1805",
+   "vm_mib": 2048,
+   "node0_mib": 2048
+  },
+  {
+   "name": "nlohmann__json-4237",
+   "vm_mib": 2048,
+   "node0_mib": 2048
+  },
+  {
+   "name": "jqlang__jq-2919",
+   "vm_mib": 2048,
+   "node0_mib": 2048
+  },
+  {
+   "name": "redis__redis-10095",
+   "vm_mib": 2048,
+   "node0_mib": 2048
+  },
+  {
+   "name": "preactjs__preact-3562",
+   "vm_mib": 2048,
+   "node0_mib": 2048
+  },
+  {
+   "name": "laravel__framework-53949",
+   "vm_mib": 2048,
+   "node0_mib": 2048
+  },
+  {
+   "name": "rubocop__rubocop-13479",
+   "vm_mib": 2048,
+   "node0_mib": 2048
+  },
+  {
+   "name": "networkx__networkx-3072_14384",
+   "vm_mib": 2048,
+   "node0_mib": 2048
+  },
+  {
+   "name": "pennylaneai__pennylane-3369_13475",
+   "vm_mib": 2048,
+   "node0_mib": 2048
+  },
+  {
+   "name": "yt-project__yt-4638_14440",
+   "vm_mib": 2048,
+   "node0_mib": 2048
+  },
+  {
+   "name": "rasbt__mlxtend-765_14344",
+   "vm_mib": 2048,
+   "node0_mib": 2048
+  }
+ ]
+}

@@ -1,0 +1,50 @@
+runs:
+  DRAM       /Serverless/agent-sandbox-cxl/wt48/step/physical/20261201T085912Z/dram/20261201T085912Z-1521130-two-host  host DRAM time mean 48.46 GiB
+  trad736    /Serverless/agent-sandbox-cxl/wt48/step/fix-build/physical/20261201T150053Z/trad-736/20261201T150053Z-2002281-two-host
+  tradrss    /Serverless/agent-sandbox-cxl/wt48/step/fix-build/physical/20261201T150053Z/tradrss-46/20261201T151329Z-2011844-two-host
+  step       /Serverless/agent-sandbox-cxl/wt48/step/fix-build/physical/20261201T150053Z/step-576/20261201T152614Z-2037585-two-host
+  idle       /Serverless/agent-sandbox-cxl/wt48/step/fix-build/physical/20261201T150053Z/idle-576/20261201T153848Z-2045453-two-host
+
+## weighted slowdown (sum of command time / DRAM-only), all VMs
+  trad736     1.522   coverage  0.95  VMs 56  failures 0
+  tradrss     1.251   coverage  0.96  VMs 56  failures 0
+  step        1.092   coverage  0.97  VMs 56  failures 0
+  idle        1.079   coverage  0.98  VMs 56  failures 0
+
+## weighted slowdown including next-command start delay (boundary work not finished when the command was due)
+  trad736     1.522   start delay     0.0 s
+  tradrss     1.251   start delay     0.0 s
+  step        1.146   start delay   156.5 s
+  idle        1.095   start delay    46.3 s
+
+## mean of per-VM slowdowns (every VM slot equal)
+  trad736     1.342
+  tradrss     1.164
+  step        1.116
+  idle        1.081
+
+## host DRAM held by all VMs (GiB): time mean / max
+  trad736     17.27  19.92
+  tradrss     22.11  28.49
+  step        10.71  29.35
+  idle        11.98  29.25
+
+## CPU: busy host cores (mean / p90 of 1 s samples), vCPUs waiting for a core (mean cores, share of time > 1 core)
+  DRAM       busy  11.3 /  31.8   waiting  6.60 / 0.18
+  trad736    busy  16.5 /  31.7   waiting  6.75 / 0.35
+  tradrss    busy  13.3 /  30.5   waiting  4.64 / 0.23
+  step       busy  12.0 /  31.6   waiting  6.53 / 0.19
+  idle       busy  11.7 /  31.3   waiting  5.78 / 0.20
+
+## CPU core-seconds over the run: VMs (Firecracker) / host memory daemon / harness runner / guest CPU in boundary ops
+  DRAM           6583    17.6   25.4    0.0
+  trad736        9529   120.8   39.9    0.0
+  tradrss        7657   103.3   43.8    0.0
+  step           6554    63.2   59.4    9.0
+  idle           6516    66.8   47.8    6.5
+
+## weighted slowdown by VM kind
+  trad736    coding 1.350  rl 1.950  terminal 1.012
+  tradrss    coding 1.215  rl 1.369  terminal 1.011
+  step       coding 1.122  rl 1.050  terminal 1.004
+  idle       coding 1.095  rl 1.061  terminal 1.003

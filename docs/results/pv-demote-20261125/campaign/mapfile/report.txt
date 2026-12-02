@@ -1,0 +1,29 @@
+excluded: -
+
+== heavy commands, settings=all
+A           settings=43 pooled_tax=+6.5% median_tax=+6.4% pooled_vsA=+0.0%
+C           settings=43 pooled_tax=+9.6% median_tax=+6.9% pooled_vsA=+2.9% median_vsA=+0.2% faster_than_A=21/43
+
+== heavy commands, settings=half
+A           settings=20 pooled_tax=+8.7% median_tax=+10.0% pooled_vsA=+0.0%
+C           settings=20 pooled_tax=+10.8% median_tax=+11.4% pooled_vsA=+2.0% median_vsA=-0.1% faster_than_A=11/20
+
+== heavy commands, settings=full
+A           settings=23 pooled_tax=+4.3% median_tax=+2.2% pooled_vsA=+0.0%
+C           settings=23 pooled_tax=+8.4% median_tax=+4.0% pooled_vsA=+3.8% median_vsA=+0.4% faster_than_A=10/23
+
+== memory and cost, settings=all (DRAM reference counted once per setting)
+A           n=45 n0@llm=0.232 n0@cmd=0.988 n0@all=0.412 n1@llm=0.141 n1@cmd=0.421 n1@all=0.208 GiB | cmd=1634s llm=5214s | demoted=0.0 promoted=0.0 auto_promoted=11.4 kswapd_demoted=34.4 gone=0.0 pfail=0.00 GiB nospace=0 | guest_cpu=4694 demote_guest_cpu=0.0 promote_guest_cpu=0.0 pvcopyd_cpu=0.0 demote_wall=0.0 promote_wall=0.0 bg_overlap=0.0 bg_tail=0.0 s
+C           n=45 n0@llm=0.062 n0@cmd=0.881 n0@all=0.262 n1@llm=0.299 n1@cmd=0.564 n1@all=0.363 GiB | cmd=1679s llm=5220s | demoted=72.0 promoted=0.0 auto_promoted=49.6 kswapd_demoted=17.5 gone=0.0 pfail=0.00 GiB nospace=0 | guest_cpu=4815 demote_guest_cpu=17.4 promote_guest_cpu=0.0 pvcopyd_cpu=10.0 demote_wall=72.7 promote_wall=0.0 bg_overlap=0.0 bg_tail=0.0 s
+
+== memory and cost, settings=half (DRAM reference counted once per setting)
+A           n=20 n0@llm=0.182 n0@cmd=0.767 n0@all=0.328 n1@llm=0.206 n1@cmd=0.649 n1@all=0.316 GiB | cmd=812s llm=2450s | demoted=0.0 promoted=0.0 auto_promoted=9.7 kswapd_demoted=28.3 gone=0.0 pfail=0.00 GiB nospace=0 | guest_cpu=2428 demote_guest_cpu=0.0 promote_guest_cpu=0.0 pvcopyd_cpu=0.0 demote_wall=0.0 promote_wall=0.0 bg_overlap=0.0 bg_tail=0.0 s
+C           n=20 n0@llm=0.056 n0@cmd=0.707 n0@all=0.221 n1@llm=0.332 n1@cmd=0.725 n1@all=0.431 GiB | cmd=828s llm=2452s | demoted=29.4 promoted=0.0 auto_promoted=23.6 kswapd_demoted=14.7 gone=0.0 pfail=0.00 GiB nospace=0 | guest_cpu=2466 demote_guest_cpu=6.9 promote_guest_cpu=0.0 pvcopyd_cpu=4.6 demote_wall=29.5 promote_wall=0.0 bg_overlap=0.0 bg_tail=0.0 s
+
+== memory and cost, settings=full (DRAM reference counted once per setting)
+A           n=25 n0@llm=0.275 n0@cmd=1.206 n0@all=0.489 n1@llm=0.082 n1@cmd=0.197 n1@all=0.109 GiB | cmd=823s llm=2763s | demoted=0.0 promoted=0.0 auto_promoted=1.7 kswapd_demoted=6.1 gone=0.0 pfail=0.00 GiB nospace=0 | guest_cpu=2266 demote_guest_cpu=0.0 promote_guest_cpu=0.0 pvcopyd_cpu=0.0 demote_wall=0.0 promote_wall=0.0 bg_overlap=0.0 bg_tail=0.0 s
+C           n=25 n0@llm=0.068 n0@cmd=1.050 n0@all=0.299 n1@llm=0.269 n1@cmd=0.409 n1@all=0.302 GiB | cmd=851s llm=2768s | demoted=42.5 promoted=0.0 auto_promoted=26.0 kswapd_demoted=2.8 gone=0.0 pfail=0.00 GiB nospace=0 | guest_cpu=2349 demote_guest_cpu=10.6 promote_guest_cpu=0.0 pvcopyd_cpu=5.4 demote_wall=43.1 promote_wall=0.0 bg_overlap=0.0 bg_tail=0.0 s
+
+== command start lateness (out/schedule.tsv) and per-step demotion (out/demote-all.tsv)
+A           starts=2836 late>10ms=0 >100ms=0 >1s=0 max=4ms
+C           starts=2836 late>10ms=3 >100ms=2 >1s=2 max=4455ms | demote steps=2881 wall p50=6.2 p90=39 p99=333 max=5895 ms, MiB p50=4.4 p90=42 max=6037

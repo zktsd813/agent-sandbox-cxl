@@ -1,0 +1,42 @@
+runs:
+  DRAM       /Serverless/agent-sandbox-cxl/wt48/step/physical/20261201T072756Z/dram/20261201T072756Z-1455083-two-host  host DRAM time mean 43.05 GiB
+  trad       /Serverless/agent-sandbox-cxl/wt48/step/physical/20261201T073913Z/trad-320/20261201T073913Z-1462835-two-host
+  step       /Serverless/agent-sandbox-cxl/wt48/step/physical/20261201T073913Z/step-320/20261201T075155Z-1470380-two-host
+  idle       /Serverless/agent-sandbox-cxl/wt48/step/physical/20261201T073913Z/idle-320/20261201T080454Z-1494903-two-host
+
+## weighted slowdown (sum of command time / DRAM-only), all VMs
+  trad        2.509   coverage  0.88  VMs 48  failures 0
+  step        2.055   coverage  0.87  VMs 48  failures 0
+  idle        2.076   coverage  0.88  VMs 48  failures 0
+
+## weighted slowdown including next-command start delay (boundary work not finished when the command was due)
+  trad        2.509   start delay     0.0 s
+  step        2.382   start delay   671.4 s
+  idle        2.181   start delay   217.1 s
+
+## mean of per-VM slowdowns (every VM slot equal)
+  trad        2.477
+  step        1.974
+  idle        2.023
+
+## host DRAM held by all VMs (GiB): time mean / max
+  trad         4.99   5.17
+  step         5.92   7.16
+  idle         6.09   7.42
+
+## CPU: busy host cores (mean / p90 of 1 s samples), vCPUs waiting for a core (mean cores, share of time > 1 core)
+  DRAM       busy   9.4 /  29.2   waiting  3.25 / 0.13
+  trad       busy  20.8 /  32.0   waiting 10.91 / 0.50
+  step       busy  18.4 /  31.8   waiting  8.25 / 0.44
+  idle       busy  18.7 /  31.9   waiting  8.57 / 0.47
+
+## CPU core-seconds over the run: VMs (Firecracker) / host memory daemon / harness runner / guest CPU in boundary ops
+  DRAM           5222    16.8   22.9    0.0
+  trad          11007   179.9   46.7    0.0
+  step           9101   178.3   67.2    7.4
+  idle           9648   180.2   57.8    3.8
+
+## weighted slowdown by VM kind
+  trad       coding 2.346  rl 3.411  terminal 1.057
+  step       coding 1.956  rl 2.646  terminal 1.035
+  idle       coding 1.974  rl 2.693  terminal 1.016

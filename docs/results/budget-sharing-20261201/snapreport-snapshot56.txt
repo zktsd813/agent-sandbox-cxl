@@ -1,0 +1,35 @@
+## host DRAM charged against the cap (running VMs + snapshot page cache), GiB: time mean / max
+  cache         10.58  20.97
+  direct        18.76  30.24
+
+## snapshot page cache, GiB: time mean / max
+  cache          8.64  15.80
+  direct         0.00   0.00
+
+## NVMe over the window: read GiB, write GiB, read+write GiB/s, busy share
+  cache           360.3    425.8   1.38  1.00
+  direct          351.9    360.2   1.21  0.99
+
+## suspends and restores per second
+  cache          1.87   1.89   (counts 1065 / 1076)
+  direct         1.87   1.92   (counts 1103 / 1128)
+
+## suspend wall ms (median p90): total, pause, state, memory write, sync, process exit
+  cache        total  3113.3 15407.3 | pause     0.7     1.2 | state     1.1     1.5 | write   185.8   421.8 | sync     0.3     0.6 | exit    69.7   133.1
+  direct       total  9297.2 33439.4 | pause     0.7     1.0 | state     1.4     1.8 | write  8885.5 32925.7 | sync   343.8   532.7 | exit    49.7    71.4
+
+## restore wall ms (median p90): total, room wait, process start, image read, state load, resume
+  cache        total 17629.6 38146.6 | room  8937.5 29829.5 | start    36.9    97.4 | read  4786.0 13828.2 | load    20.8    36.1 | resume     4.5     7.1
+  direct       total  7058.9 16436.8 | room     0.1     0.1 | start    10.4    13.1 | read  6968.7 16385.7 | load    32.2    59.6 | resume     4.4     6.3
+
+## image MiB: written per suspend (median mean), read per restore (median mean)
+  cache            357     427 |     353     414
+  direct           232     320 |     231     316
+
+## share of the image in page cache at restore: mean, share of restores with >= 90%
+  cache         0.15  0.15
+  direct        0.00  0.00
+
+## CPU core-seconds in suspend / restore (runner thread + Firecracker process)
+  cache          315.0   439.3
+  direct         113.9   171.5

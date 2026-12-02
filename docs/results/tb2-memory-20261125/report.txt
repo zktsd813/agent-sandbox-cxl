@@ -1,0 +1,35 @@
+4807 chunks in 168 runs (85 tasks); typed chunks 4665
+  CPU >= 1 s n=  449 growth MiB p50   105 p90  1392 p99  2977 max   6559  (settled 95%)
+  CPU < 1 s  n= 4216 growth MiB p50     0 p90     8 p99   415 max   1040  (settled 100%)
+  growth >= 128 MiB: 270 chunks; rule catches 168 (69% of memory); rule positives 1190 of 4665; CPU < 1 s among them 60
+    by kind: {'other': 100, 'build/test/install': 48, 'interpreter': 122}  keys: [('python <<', 60), ('apt-get', 45), ('pip install', 30), ('python script', 30), ('python -c', 19), ('cat', 14), ('node', 11), ('vim', 9), ('gcc', 8), ('make', 4), ('uv run', 4), ('a.out', 4)]
+  growth >= 256 MiB: 214 chunks; rule catches 138 (70% of memory); rule positives 1190 of 4665; CPU < 1 s among them 47
+    by kind: {'other': 74, 'build/test/install': 33, 'interpreter': 107}  keys: [('python <<', 55), ('apt-get', 36), ('python script', 27), ('pip install', 19), ('python -c', 11), ('node', 11), ('cat', 11), ('vim', 7), ('gcc', 7), ('uv run', 4), ('make', 3), ('a.out', 3)]
+  growth >= 512 MiB: 149 chunks; rule catches 104 (72% of memory); rule positives 1190 of 4665; CPU < 1 s among them 32
+    by kind: {'other': 43, 'build/test/install': 19, 'interpreter': 87}  keys: [('python <<', 50), ('python script', 20), ('apt-get', 19), ('pip install', 13), ('node', 8), ('cat', 7), ('python -c', 6), ('uv run', 4), ('make', 2), ('mailman', 2), ('fg', 2), ('apt', 2)]
+  growth >= 256 MiB: time to half the peak p50 2.9 s, p90 27.8 s
+  early signal: growth >= 32 MiB within 1 s flags 466 chunks, catches 174 of 214 big (83% of their memory)
+  early signal: growth >= 64 MiB within 1 s flags 261 chunks, catches 145 of 214 big (70% of their memory)
+  early signal: growth >= 32 MiB within 2 s flags 493 chunks, catches 182 of 214 big (86% of their memory)
+  early signal: growth >= 64 MiB within 2 s flags 326 chunks, catches 170 of 214 big (81% of their memory)
+  predictors on 399 chunks with growth >= 64 MiB:
+    same command, last time                  usable  22%  covered  38%  spill  30.3%  provisioned/actual 0.85
+    same tool, max so far                    usable  66%  covered  58%  spill  30.4%  provisioned/actual 1.14
+    same task other model, same tool max     usable  73%  covered  40%  spill  47.3%  provisioned/actual 0.88
+    other tasks, same tool p90               usable  89%  covered  40%  spill  70.6%  provisioned/actual 0.79
+  growth >= 256 MiB: 214 chunks, 202.8 GiB, anon 74%, in 72 runs / 41 tasks; merged groups 52 (34% of memory)
+    interpreter  n=107 memory  58%  anon  94%  rule 105  early1>=32 100  CPU<1s  32  half-peak p50   0.8 s p90  11.0 s  reached in 1 s p50  60%
+    install      n= 62 memory  23%  anon  16%  rule  23  early1>=32  36  CPU<1s   0  half-peak p50  13.9 s p90  39.7 s  reached in 1 s p50   6%
+    build/test   n= 10 memory   3%  anon  77%  rule  10  early1>=32   9  CPU<1s   5  half-peak p50   0.5 s p90  80.0 s  reached in 1 s p50 100%
+    other        n= 35 memory  16%  anon  88%  rule   0  early1>=32  29  CPU<1s  10  half-peak p50   2.9 s p90  25.1 s  reached in 1 s p50  20%
+    by task category: software-engineering 37%, data-science 21%, model-training 11%, mathematics 9%, system-administration 7%, optimization 3%
+  rule + apt install: catches 177 of 214 (83% of memory); positives 1255 of 4665; precision 14% (rule alone 12%)
+  rule + apt OR growth >= 32 MiB in 1 s: 98% of memory; positives 1370; grown before the signal in chunks only the signal caught 5.3%
+  rule + apt OR growth >= 32 MiB in 2 s: 99% of memory; positives 1383; grown before the signal in chunks only the signal caught 6.8%
+  CPU < 1 s and growth >= 128 MiB: 60 chunks; tasks [('make-mips-interpreter', 21), ('path-tracing', 21), ('gpt2-codegolf', 8), ('break-filter-js-from-html', 5)]
+    chain (first available, order above)     usable  98%  covered  51%  spill  33.7%  provisioned/actual 1.09
+    chain x1.25                              usable  98%  covered  66%  spill  31.0%  provisioned/actual 1.36
+    same task max (this session + other model) usable  90%  covered  64%  spill  16.6%  provisioned/actual 1.39
+    max of all four                          usable  98%  covered  73%  spill  18.7%  provisioned/actual 1.70
+  first use of the tool in the session: 28% of the >= 64 MiB memory; same command again, this / last p10 0.76 p50 1.03 p90 113 (n=88)
+  OOM-killed chunks (rc 137): 15 in ['feal-linear-cryptanalysis', 'path-tracing', 'regex-chess', 'rstan-to-pystan']

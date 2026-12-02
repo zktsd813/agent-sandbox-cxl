@@ -1,0 +1,22 @@
+### exclude=none
+pv40 (promotion off)
+A: heavy=315 | CPU-weighted MiB: n1_file start=136 end=492 n1_anon start=0 end=18 n0_free start=1400 promoted=109 numa_miss=1348 | heavy sums GiB: promoted=3.9 numa_miss=56.2
+   run totals GiB: {'pgpromote_mapfile_candidate': 0.0, 'pgpromote_mapfile_success': 0.0, 'pgpromote_mapfile_hint': 0.0, 'pgpromote_pagecache_success': 0.0, 'pgpromote_success': 3.9, 'numa_hint_faults': 2018921}
+C: heavy=316 | CPU-weighted MiB: n1_file start=398 end=609 n1_anon start=7 end=25 n0_free start=1688 promoted=61 numa_miss=1300 | heavy sums GiB: promoted=1.9 numa_miss=46.9
+   run totals GiB: {'pgpromote_mapfile_candidate': 0.0, 'pgpromote_mapfile_success': 0.0, 'pgpromote_mapfile_hint': 0.0, 'pgpromote_pagecache_success': 0.0, 'pgpromote_success': 1.9, 'numa_hint_faults': 1484695}
+pv41mf (read() + mapped file promotion on)
+A: heavy=316 | CPU-weighted MiB: n1_file start=138 end=510 n1_anon start=0 end=23 n0_free start=1395 promoted=130 numa_miss=780 | heavy sums GiB: promoted=9.8 numa_miss=33.9
+   run totals GiB: {'pgpromote_mapfile_candidate': 7.3, 'pgpromote_mapfile_success': 7.3, 'pgpromote_mapfile_hint': 0.1, 'pgpromote_pagecache_success': 1.7, 'pgpromote_success': 11.4, 'numa_hint_faults': 1217290}
+C: heavy=314 | CPU-weighted MiB: n1_file start=401 end=554 n1_anon start=7 end=22 n0_free start=1706 promoted=217 numa_miss=1157 | heavy sums GiB: promoted=31.9 numa_miss=42.0
+   run totals GiB: {'pgpromote_mapfile_candidate': 38.8, 'pgpromote_mapfile_success': 38.7, 'pgpromote_mapfile_hint': 0.1, 'pgpromote_pagecache_success': 9.2, 'pgpromote_success': 49.6, 'numa_hint_faults': 1451274}
+### exclude=tokio-rs__tokio-6603
+pv40 (promotion off)
+A: heavy=307 | CPU-weighted MiB: n1_file start=138 end=291 n1_anon start=0 end=20 n0_free start=1038 promoted=116 numa_miss=762 | heavy sums GiB: promoted=3.8 numa_miss=41.7
+   run totals GiB: {'pgpromote_mapfile_candidate': 0.0, 'pgpromote_mapfile_success': 0.0, 'pgpromote_mapfile_hint': 0.0, 'pgpromote_pagecache_success': 0.0, 'pgpromote_success': 3.8, 'numa_hint_faults': 1971605}
+C: heavy=308 | CPU-weighted MiB: n1_file start=362 end=448 n1_anon start=8 end=28 n0_free start=1273 promoted=64 numa_miss=697 | heavy sums GiB: promoted=1.8 numa_miss=32.2
+   run totals GiB: {'pgpromote_mapfile_candidate': 0.0, 'pgpromote_mapfile_success': 0.0, 'pgpromote_mapfile_hint': 0.0, 'pgpromote_pagecache_success': 0.0, 'pgpromote_success': 1.8, 'numa_hint_faults': 1435921}
+pv41mf (read() + mapped file promotion on)
+A: heavy=308 | CPU-weighted MiB: n1_file start=139 end=308 n1_anon start=0 end=25 n0_free start=1041 promoted=140 numa_miss=511 | heavy sums GiB: promoted=9.7 numa_miss=26.8
+   run totals GiB: {'pgpromote_mapfile_candidate': 7.3, 'pgpromote_mapfile_success': 7.3, 'pgpromote_mapfile_hint': 0.1, 'pgpromote_pagecache_success': 1.7, 'pgpromote_success': 11.2, 'numa_hint_faults': 1186762}
+C: heavy=306 | CPU-weighted MiB: n1_file start=365 end=369 n1_anon start=8 end=25 n0_free start=1282 promoted=208 numa_miss=576 | heavy sums GiB: promoted=30.5 numa_miss=28.3
+   run totals GiB: {'pgpromote_mapfile_candidate': 37.4, 'pgpromote_mapfile_success': 37.3, 'pgpromote_mapfile_hint': 0.1, 'pgpromote_pagecache_success': 9.0, 'pgpromote_success': 47.9, 'numa_hint_faults': 1385891}
