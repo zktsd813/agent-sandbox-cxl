@@ -47,7 +47,7 @@ E2_EXTRA='<page 기록 옵션>' RUN=1 bash motivation/21a-wait-share/run-alone.s
 
 있는 것
 
-- 예전 host page_idle scanner `experiments/footprint/memscan.py`. 예전 repo의 git 기록(commit 9e57f32에서 추가, 409d14e에서 삭제)에 있다. 그 뒤 바뀐 부분은 `/Serverless/agent-sandbox-cxl/archive-20261202/latest-uncommitted.diff`에 있다. 4 KiB 단위로 여러 CPU에서 나눠 읽는다.
+- 예전 host page_idle scanner `experiments/footprint/memscan.py`. 예전 repo의 git 기록(commit 9e57f32에서 추가, 77936a8에서 삭제)에 있다. 그 뒤 바뀐 부분은 `/Serverless/agent-sandbox-cxl/archive-20261202/latest-uncommitted.diff`에 있다. 4 KiB 단위로 여러 CPU에서 나눠 읽는다.
 - 11-28 step-locality 실측 원자료: `/Serverless/agent-sandbox-cxl/step-locality/campaign-1128-062305-o8xc9khw`. 1초마다 읽은 접근 bit이고, 6종류 VM 96대다.
 
 빠진 것

@@ -62,12 +62,12 @@
 
 ### 4.1 template 복사 중 daemon 연결 끊김
 - 증상: 새 세션 VM을 띄울 때 template 메모리를 daemon에 복사 요청하는 소켓이 `Broken pipe`(때로는 연결 reset 또는 빈 응답)로 끊기면, 그 오류가 그대로 올라가 실행 전체가 멈췄다. 12-01 밤 70대 중단 1건, 12-02 84대 1차 중단이 이것이다.
-- 고침(`bb5b148`): daemon이 닫은 연결은 그 요청을 처리하지 않았거나 이미 끝낸 것이므로(복사는 daemon 주 thread에서 동기로 돈다) CPU 복사로 대신하고 VM 생성 기록에 남긴다. 응답을 기다리다 시간이 지난 경우는 그대로 실패로 둔다. host agent는 실패한 요청의 traceback을, daemon은 응답 전에 닫는 제어 연결을 기록한다.
+- 고침(`c1f9783`): daemon이 닫은 연결은 그 요청을 처리하지 않았거나 이미 끝낸 것이므로(복사는 daemon 주 thread에서 동기로 돈다) CPU 복사로 대신하고 VM 생성 기록에 남긴다. 응답을 기다리다 시간이 지난 경우는 그대로 실패로 둔다. host agent는 실패한 요청의 traceback을, daemon은 응답 전에 닫는 제어 연결을 기록한다.
 - 확인: 84대 재확인에서 한 번 다시 났고, CPU 복사로 넘어간 세션의 명령 5개가 모두 정상으로 끝났다. daemon 쪽 종료 기록은 0건이라 daemon이 정상 경로로 닫은 것은 아니다. 근본 원인은 아직 모른다.
 
 ### 4.2 공유 예산이 CXL node가 찬 VM을 굶김
 - 증상: 2 GiB RL VM(DRAM node 1,920 MiB, CXL node 128 MiB 고정)이 명령 도중 DRAM을 더 원했지만 예산이 286번 거절했다(그때 DRAM node 중 1,410 MiB는 balloon이 host에 돌려준 상태). 새 할당이 CXL node로 가서 122 MiB까지 찼고, guest가 page 회수에 빠진 뒤 멈췄다.
-- 고침(`9aa936e`): 예산이 거절할 상황이라도 그 VM의 CXL node 여유(남은 page + balloon으로 다시 받을 수 있는 page)가 한 번에 주는 양(64 MiB)보다 적으면 준다. `--budget-starve-mib`로 문턱을 바꾸고 0이면 끈다. daemon log `budget_starved_grant`, 합계 `budget_starved_grants`로 센다.
+- 고침(`dc841e9`): 예산이 거절할 상황이라도 그 VM의 CXL node 여유(남은 page + balloon으로 다시 받을 수 있는 page)가 한 번에 주는 양(64 MiB)보다 적으면 준다. `--budget-starve-mib`로 문턱을 바꾸고 0이면 끈다. daemon log `budget_starved_grant`, 합계 `budget_starved_grants`로 센다.
 
 **VM 56대 새 방식, 600초** (최종 빌드, 07:04 UTC)
 
