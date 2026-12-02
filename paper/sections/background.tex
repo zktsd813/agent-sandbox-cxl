@@ -5,7 +5,9 @@
 %% other memory-saving methods), without training. Revised after three Codex (gpt-6.2-astra) reviews that checked
 %% DSec, AgentZip, TrEnv-X, Tide, TideSand, TenonAgent, DeltaBox, Pond, Grapentin et al., and the CXL 3.1
 %% specification against the sources, then tightened with the osdi-paper-audit skill. Orthogonality with
-%% memory-saving methods is the key framing (user, 11-29). Our own numbers stay in Sections 3 and 5.
+%% memory-saving methods is the key framing (user, 11-29). Our own numbers stay in Sections 3 and 6.
+%% 12-02: "step" -> "command" to match the deck; user waits, guest HMAT, keep-alive, and the ladder's disk step
+%% added.
 
 \subsection{How an AI Agent Works}
 \label{sec:bg-agent}
@@ -13,8 +15,9 @@
 An AI agent uses a model to choose actions and tools to execute them. Its controller sends the model the task,
 available tools, and relevant history. The controller runs each requested tool call, such as a shell command,
 and returns the result. This loop continues until the model finishes the rollout or reaches a limit~\cite{react,sweagent}.
-In our workloads the controller issues one call at a time. A step lasts from issuing the call to receiving its
-result. The wait lasts until the next call.
+In our workloads the controller issues one call at a time. A \emph{command} lasts from issuing the call to
+receiving its result. The \emph{wait} lasts until the next call. It covers the model's reply and, in a session
+with a person, the time until the user's next message~\cite{agentic-wild}.
 
 Later calls depend on the state earlier calls leave behind. A coding agent can edit a file or install a package
 with one shell command, then read, build, or test the code with another~\cite{swebench,sweagent}. A computer-use
@@ -42,7 +45,7 @@ Memory is harder to overcommit because a waiting VM retains its page cache, tool
 cannot tell which pages the next call will need. Guests can report free pages, and the host can share read-only
 image pages. Mapping image pages directly into DSec's microVMs cut peak host memory by 40\%~\cite{dsec}.
 The remaining pages limit sandbox density in agent containers~\cite{agentcgroup} and in the VM replays in
-\cref{sec:mot-expand}.
+\cref{sec:mot-waits}.
 
 \subsection{CXL Pooled Memory}
 \label{sec:bg-cxl}
@@ -56,7 +59,8 @@ accesses and \emph{promote} frequently used CXL pages to DRAM. They \emph{demote
 when DRAM runs low~\cite{tpp,memtis}. \emph{Pooling} assigns disjoint regions of a common device to hosts.
 Devices with dynamic capacity can add or release regions at run time~\cite{cxl-spec}. Pond chooses each VM's
 split between local and pooled memory at creation and can revise it once. The guest sees pooled memory as a CPU-less
-NUMA node~\cite{pond}. \emph{Sharing} lets several hosts map the same bytes at once~\cite{cxl-spec}.
+NUMA node~\cite{pond}. When the firmware's heterogeneous memory attribute table (HMAT) marks that node as slower,
+the guest kernel's own tiering demotes cold pages to it and promotes hot ones back~\cite{tpp}. \emph{Sharing} lets several hosts map the same bytes at once~\cite{cxl-spec}.
 
 \sys shares memory across hosts on a device that leaves cache coherence to software. The CXL specification
 permits both hardware and software coherence~\cite{cxl-spec}. On our device, one host can keep a stale cached
@@ -94,13 +98,15 @@ pages~\cite{medes}. TrEnv restores initialized environments from templates in a 
 (RDMA) pool. TrEnv-X extends this to microVM-based agents~\cite{trenv,trenvx}.
 
 \para{Snapshot and pause.} When DSec snapshots a paused microVM, the next request waits for the VM to
-resume~\cite{dsec}. The host fetches pages on demand or prefetches likely ones~\cite{reap,faasnap}. A snapshot
+resume~\cite{dsec}. Serverless platforms instead keep an idle instance in memory until a keep-alive timeout
+expires~\cite{serverless-wild}; applied to sandboxes, this frees nothing during short waits. The host fetches pages on demand or prefetches likely ones~\cite{reap,faasnap}. A snapshot
 preserves guest page tables, but the hypervisor must refill its EPT. Until the EPT maps a page, the VM exits
 to the hypervisor on first access even if the page is resident. PAVE prebuilds these mappings for nested
 microVM restore~\cite{pave}.
 DeltaBox rolls a sandbox back by forking a frozen process paired with a file-system checkpoint~\cite{deltabox}.
 
-\para{Relation to \sys.} Reclamation, swapping, compression, sharing, and snapshots are orthogonal to \sys, and
-both can be used together: these methods can run on top of \sys. For example, a guest's free-page report lets
-the hypervisor unmap a pooled page and release it for another sandbox. \sys still places the remaining pages
-and can switch the VM to another host using its live EPT.
+\para{Relation to \sys.} \sys uses a snapshot only as the last step for a VM that has been idle for a long
+time. Before that, it keeps idle pages in CXL, where the CPU reads them in place, so a short wait needs no
+restore. Reclamation, compression, and sharing are orthogonal and can run on top of \sys. For example, a guest's
+free-page report lets the hypervisor release a pooled page for another sandbox. \sys still places the remaining
+pages and can switch the VM to another server using its live EPT.

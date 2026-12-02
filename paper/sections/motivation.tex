@@ -1,136 +1,148 @@
 \section{Motivation}
 \label{sec:motivation}
 
-%% NOTE (authors, 11-30): rewritten for the plan in ~/agent-sandbox-cxl-latest/docs/results/paper-plan-20261130
-%% (section 4: figures M1-M4) as if the runs were done. M1 = scenario run 2 (main bundle, DRAM only, fill until
-%% full); M2-M4 = scenario run 3 (main bundle, every VM 78% DRAM + 22% CXL, guest kernel tiering with HMAT, no
-%% moves) plus microbenchmarks 2-4. Figures are templates; \tbd{} marks results not measured yet.
-%% Expected values from calculations (comments only, do not move into the text):
-%%   M1: about 131 VMs at about 43% CPU, idle VMs hold 56-67% of memory [calc 11-27/11-30].
-%%   M3: the busier host overflows 8.3-13.0% of the time at 167 VMs [calc 11-30]; 115 VMs gave 0 s [meas 11-30].
-%% If M1 shows CPU above 60% at full memory, the premise fails (plan M1). If M3 shows one-sided overflow under 1%,
-%% rerun with the switch bundle (plan M3). If compression's step-start CPU rarely overlaps overflow, M4 changes to
-%% "CXL also expands memory that does not compress" (plan M4).
-%% Do NOT use the 11-30 fixed78-vs-DRAM result (DRAM -35%, heavy 1.058x): the guest may not have seen the CXL
-%% node as a lower tier (no HMAT) and may have dropped page cache; being checked (user, via switch session).
-%% 11-30 (user): only real-image traces (long coding, RL groups, Terminal-Bench); desktop, browser, Android removed
-%% (their replays imitated CPU and memory with a load program). Decisions use traits measured at run time, not kind.
-%% Structure (user, 11-29/30): noun-phrase headings; same order as Design 4.1-4.4; at most four subsections; each
-%% ends with what it asks of the matching design subsection.
+%% NOTE (authors, 12-02): rewritten to the 12-02 experiment-plan deck, slides 2.1 (a)-(c), 2.2 (a)-(b),
+%% 2.3 (a)-(c), 2.4 (a)-(b) (here 3.1-3.4). Experiment setups: motivation/<id>/README.md in this repo (prepared by
+%% the "Motivation 실험" session, 12-02; nothing run yet). Figures are templates without data; \tbd{} marks results
+%% not measured yet. Earlier measurements that hint at the expected shape stay in comments, tagged [meas date];
+%% they used other traces or builds and are not to be quoted until the planned runs replace them.
+%% 3.4 (user, 12-02): no skew is added to the trace. Sessions are placed at arrival by present-state rules and both
+%% servers are filled to the limit; if tiering does not widen the gap, 3.4 (b) goes and (a) carries imbalance.
+%% Structure (user, 11-29/30): noun-phrase headings; each subsection ends with what it asks of the design.
 
-We ask four questions on two servers that share one CXL device (\cref{sec:eval-method}). Does memory limit the
-number of sandboxes? Which VMs should give up DRAM when it runs short? Does traditional tiering serve steps and
-waits? And what happens to CPU once CXL lets more VMs in? Each run replays the main bundle, a mix of three workloads
-that run their recorded commands in the original images, with continuing sessions and VMs added until memory is
-full.
+We ask four questions. How much memory do waiting sandboxes hold, and how long do they wait? What do
+restore-based memory savers cost when waits are short? Inside a microVM, who should choose the pages that move,
+and who should own the DRAM? And what happens across servers when nobody knows a sandbox's use at placement? We
+replay four kinds of agent sessions, each running its recorded commands in its original image: coding sessions
+with a person, autonomous coding agents, RL rollouts, and Terminal-Bench tasks (\cref{sec:eval-method}).
 
-\subsection{Memory Capacity and the Shared Pool}
-\label{sec:mot-expand}
-\label{sec:mot-pool}
+\subsection{Memory Held by Waiting Sandboxes}
+\label{sec:mot-waits}
 
-\begin{figure}[t]
+\begin{figure*}[t]
   \centering
-  \includegraphics[width=\columnwidth]{figures/fig-m1-capacity.pdf}
-  \caption{Filling two hosts with the main bundle using DRAM only. (a) Memory and CPU utilization over time;
-  the first 10 minutes are excluded from measurement. (b) Share of memory held by VMs that are working and by
-  VMs idle for over 10\,s, by workload.}
+  \includegraphics[width=\textwidth]{figures/fig-m1-waits.pdf}
+  \caption{Waiting sandboxes, one server, DRAM only. (a) Share of each VM's lifetime spent running commands,
+  waiting for the model, and waiting for a user. (b) Distribution of wait lengths; the dashed line is the time to
+  save and restore the snapshot of a typical VM (\cref{sec:mot-snapshot}). (c) Share of server memory and cores
+  in use as VMs of the mix are added until admission stops.}
   \label{fig:m1}
-\end{figure}
+\end{figure*}
 
-Memory runs out while most cores are idle (\cref{fig:m1}). With DRAM only, the two hosts filled with \tbd{N} VMs,
-and their mean CPU utilization stayed at \tbd{C}\%. VMs idle for over 10\,s held \tbd{I}\% of the memory. An idle
-VM keeps its page cache, installed packages, and tool processes. In earlier container replays,
-78--98\% of the memory a sandbox kept through a wait went untouched for over 10\,s. % [meas 11-12]
-A single-node replay with microVMs ran out of memory with 9--20\% of hardware threads busy. % [meas 11-19]
+Sandboxes spend most of their lives waiting (\cref{fig:m1}a). Commands took \tbd{c}\% of a VM's lifetime in
+every workload. RL rollouts and autonomous coding agents spent almost all the rest waiting for the model, and
+only sessions with a person spent most of their time waiting for the user.
+% [meas 11-28, other traces: steps took 4-9% of coding and RL VM lifetime and 36% for Terminal-Bench]
+The sandbox holds its memory through every wait: its page cache, installed packages, and tool processes.
 
-Memory demand also moves between hosts. Long coding sessions grow as they chain tasks, and the eight siblings of
-an RL group arrive and leave together. A long coding session reached 1.9 times the peak memory of its first task,
-and peak memory among SWE sandboxes ranged from under 1\,GiB to 18\,GiB. % [meas 11-26; 264 SWE traces]
-In simulation, covering such growth on 16 nodes took 22--31\% extra memory per node but 6--8\% extra in one
-shared pool. % [sim 11-19]
-The idle memory can live in slower memory, and a pool shared by all hosts absorbs growth that placement cannot
-predict (\cref{sec:design-pool}).
+The waits are mixed, and most are short (\cref{fig:m1}b). \tbd{w}\% of model waits were shorter than the
+\tbd{r}\,s it took to save and restore a typical VM. Sessions with a person rose just as early, because a task
+has many model waits, but they kept a long tail of user waits.
+% [meas 12-01, wi trace part A: wait shares <2 s / 2-30 s / 30 s-2 min / >2 min = 14/62/9/15% on the busy part]
 
-\subsection{Choosing VMs to Release DRAM}
-\label{sec:mot-choose}
+Memory, not CPU, limits how many microVMs fit (\cref{fig:m1}c). As we added VMs from the mix, admission stopped
+at \tbd{N} VMs because DRAM was full, while \tbd{C}\% of the cores were busy. Operators report the same
+limit~\cite{dsec,agentcgroup}.
+% [meas 11-19: a single-node microVM replay ran out of memory with 9-20% of hardware threads busy]
+% [meas 12-01, wi part A: 101 live VMs at 15.3 busy cores of 32 while sessions waited for memory]
+Freeing the memory of waiting VMs is therefore the lever, and it must work for waits of a few seconds as well as
+for minutes.
 
-When DRAM runs short, some idle VM must give up its DRAM, and what that costs depends on what the VM is doing.
-Terminal-Bench VMs spent 36\% of their time in steps, against 9\% for long coding sessions and 4\% for RL
-siblings. % [meas 11-28]
-VMs idle for over 10\,s held 62--78\% of each workload's memory. When an idle VM wakes up, its first 2\,s run
-partly on CXL. These seconds held 5\% of Terminal-Bench's CPU time and 12--14\% of the others'.
-% [calc 11-27 from measured records, bundle doc 3.2: coding 62/12, RL 78/14, TB 73/5]
-In simulation, the step time added per GiB of DRAM freed varied more than 3{,}000-fold among Terminal-Bench
-VMs alone. % [sim 11-28: 3.7 to about 12,346 step-seconds per hour per GiB, N=4]
-A rule that picks which VMs release DRAM first must therefore use what it can measure while the VM runs, not
-the workload's name (\cref{sec:design-choose}).
-
-\subsection{The CXL Tax and Traditional Tiering}
-\label{sec:mot-tiering}
+\subsection{Snapshots Under Short Waits}
+\label{sec:mot-snapshot}
 
 \begin{figure}[t]
   \centering
-  \includegraphics[width=\columnwidth]{figures/fig-m2-tiering.pdf}
-  \caption{(a) Slowdown of each command kind with its memory in CXL, relative to DRAM. (b) With every VM at a
-  fixed 78\% DRAM share and guest kernel tiering: share of DRAM held by idle VMs, and share of working VMs' memory
-  in CXL, over the measured hour.}
+  \includegraphics[width=\columnwidth]{figures/fig-m2-restore.pdf}
+  \caption{Freeing a waiting VM. (a) Time to free its memory and bring it back by VM size; the band marks short
+  model waits from \cref{fig:m1}b. (b) Time of the next command, including any delay before it can start,
+  relative to DRAM only.}
   \label{fig:m2}
 \end{figure}
 
-The CXL tax falls on heavy steps (\cref{fig:m2}a). On our device, tests and builds ran 23--86\% longer with their
-memory in CXL, while light commands such as \texttt{git} and \texttt{grep} ran 1--9\% longer and waits paid
-nothing. % [meas 10-14 containers, 11-12 VMs; 661 ns, 10 GB/s device]
-Keeping a heavy step's working pages in DRAM removes most of the tax. When those pages fit a VM's DRAM node,
-median slowdown was 0.2--0.8\%. % [meas 11-24, 169 runs]
+Methods that move a whole VM out and back cannot finish within a short wait (\cref{fig:m2}a). We freed one VM
+at a time and brought it back before its next command. We compared four methods: a snapshot to local NVMe,
+compression, the host moving all of the VM's DRAM pages to CXL and back, and the guest moving to its CXL node only
+the pages its last command did not use. The first three grew with VM size and left the short-wait band at \tbd{s}\,GiB. The guest's
+move took \tbd{t}\,ms at every size, because it moved only unused pages and nothing had to come back.
 
-Traditional tiering keeps idle VMs' DRAM (\cref{fig:m2}b). Guest tiering demotes pages only when its own DRAM
-node runs low, and a guest cannot see that the host is short of DRAM. With every VM at a fixed DRAM share, idle
-VMs held \tbd{D}\% of the DRAM while \tbd{W}\% of working VMs' memory was in CXL.
-Pages also return across steps: earlier steps had touched 46--92\% of the pages a step used. % [meas 11-28: TB 46, RL 78, coding 92]
-Tiering for sandboxes therefore has to move DRAM from idle VMs to working ones at step boundaries, without
-waiting for pressure and without dropping the pages that steps reuse (\cref{sec:design-tier}).
+The restore step makes the next command pay (\cref{fig:m2}b). Restoring first delayed the next command by
+\tbd{d}$\times$ its DRAM-only time, and a lazy restore spread the same cost over the command. Running from CXL
+needed no restore: light commands such as \texttt{git} and \texttt{grep} ran \tbd{l}\% longer, and tests and
+builds ran \tbd{h}\% longer.
+% [meas 10-14 containers, 11-12 VMs: light 1-9%, heavy 23-86% on this device (661 ns, 10 GB/s)]
+% [meas 12-01/02, 56 VMs, bud05: snapshot at every wait 41x slowdown with the NVMe 99-100% busy; keep-alive
+%  snapshot 2.5x (60 s) and 4.4x (10 s) when restores waited for room]
+A keep-alive timeout avoids most restores but then frees nothing during short waits~\cite{serverless-wild}.
+Short waits therefore need a place for idle memory that the next command can read in place, with only the pages
+it touches brought back to DRAM (\cref{sec:design-tier}).
 
-\subsection{CPU Imbalance Across Nodes}
-\label{sec:mot-cpu}
+\subsection{Tiering Inside MicroVMs}
+\label{sec:mot-tiering}
 
-\begin{figure}[t]
+\begin{figure*}[t]
   \centering
-  \includegraphics[width=\columnwidth]{figures/fig-m3-overflow.pdf}
-  \caption{CPU demand per second on the two hosts (used plus waiting vCPUs), with every VM at a fixed 78\% DRAM
-  share and VMs added until DRAM and CXL are full. Shaded: one host has waiting vCPUs while the other has four or
-  more idle cores.}
+  \includegraphics[width=\textwidth]{figures/fig-m3-tiering.pdf}
+  \caption{Tiering inside microVMs. (a) Pages one command touches, as a share of VM memory, and the share of
+  those that one of the last few commands already touched. (b) Host CPU to free one waiting VM by VM size, when
+  the host moves guest memory and when the guest moves its unused pages. (c) With the same total DRAM, the share
+  of running VMs' memory on CXL and of DRAM held by waiting VMs, for a fixed DRAM share per VM and for one budget
+  shared by all VMs.}
   \label{fig:m3}
-\end{figure}
+\end{figure*}
 
-Once CXL lets more VMs in, bursts exceed one host's cores (\cref{fig:m3}). With every VM at a fixed DRAM share and
-both hosts full, one host had waiting vCPUs while the other had at least four idle cores in \tbd{O}\% of the
-measured seconds. A typical overflow lasted \tbd{L}\,s, mostly during \tbd{kinds} commands. With 115 VMs, too few
-to fill memory, no second exceeded 31 busy cores. % [meas 11-30]
-Placement at creation cannot prevent these bursts. Of the sandboxes that used several cores, 40\% first did so
-after a quarter of their lifetime. % [meas 11-05]
-In simulation, choosing a host when a heavy command arrived recovered 68--77\% of the loss from uneven load,
-against 39--45\% when choosing at the start of the wait. % [sim 11-13]
+A command reuses a small set of pages (\cref{fig:m3}a). One command touched \tbd{p}\% of its VM's memory, and
+the last few commands had already touched \tbd{q}\% of those pages. The pages that the next command needs are
+mostly the ones the last command used, so a wait can move the rest and leave that set in DRAM.
+% [meas 11-28, step-locality: earlier steps had touched 46-92% of the pages a step used (TB 46, RL 78, coding 92)]
 
-\begin{figure}[t]
+Inside a microVM, only the guest can tell which pages those are (\cref{fig:m3}b). The host sees guest-physical
+pages. It cannot separate page cache from free memory or the last command's pages from the rest. When the host
+moved a waiting VM's memory, it moved everything resident, and each moved page invalidated the host's page-table
+entry, which the next access refilled. The host spent \tbd{x}$\times$ the CPU of the guest's own move and caused
+\tbd{f} EPT faults per GiB.
+
+DRAM should move to the VMs that are running (\cref{fig:m3}c). With a fixed DRAM share per
+VM and Linux tiering inside each guest, waiting VMs held \tbd{w}\% of the DRAM while \tbd{r}\% of running VMs'
+memory sat in CXL. A guest cannot see that the server is short of DRAM, so it keeps its share while it waits. With
+one budget shared by all VMs, waiting VMs returned their DRAM and running VMs' memory on CXL fell to \tbd{r'}\%.
+% [meas 12-01, 56 VMs on bud05 with a tight cap: weighted slowdown fixed 1.599 vs shared 1.280-1.359; superseded
+%  by the uncapped design (user, 12-02), re-run planned as motivation/23c]
+Tiering for sandboxes therefore needs the guest to pick the pages and the host to move DRAM between VMs as they
+start and stop running (\cref{sec:design-tier}).
+
+\subsection{Imbalance Between Servers}
+\label{sec:mot-imbalance}
+
+\begin{figure*}[t]
   \centering
-  \includegraphics[width=\columnwidth]{figures/fig-m4-cpu.pdf}
-  \caption{CPU cost of freeing and moving memory. (a) CPU per step for one VM to free its idle memory, split into
-  the work at step end and at the next step start. (b) CPU per move by VM size; the band shows the vCPU wait one
-  overflow could recover.}
+  \includegraphics[width=\textwidth]{figures/fig-m4-imbalance.pdf}
+  \caption{Two servers filled to the limit, sessions placed at arrival with no added skew. (a) Memory demand per
+  server (memory VMs hold plus sessions waiting to start) over server memory, DRAM only. (b) CPU demand (busy
+  cores plus vCPUs waiting for a core) over the cores, DRAM only. (c) DRAM demand over server DRAM with tiering,
+  same sessions and placement rule.}
   \label{fig:m4}
-\end{figure}
+\end{figure*}
 
-\para{CPU spent to free and move memory.} Freeing idle memory and moving VMs both cost CPU, and the methods
-differ in when they spend it (\cref{fig:m4}). Compression and snapshots spend little CPU while a VM waits. Before
-the next step reads a page, however, the host must decompress or restore it, so the cost lands at step start.
-On sandbox memory, compression saved \tbd{ratio} and cost \tbd{us}\,$\mu$s per page to restore. In the full-host
-run, \tbd{share}\% of this restore work would have fallen inside an overflow. CXL pages need no restore. A light
-step reads them in place, and only a heavy step's pages move to DRAM.
+A scheduler places a sandbox when it arrives, and at that point nobody knows how large it will grow or when its
+heavy commands come. We gave two servers the same kind of sessions in trace order and placed each at arrival by
+what a scheduler can see: fewer live VMs, more free memory, or at random. We report the best rule. We raised the
+load until both servers were full, as operators do when memory sets the VM count. The averages matched, yet one
+server was over its memory while the other had room in \tbd{m}\% of the seconds, in stretches of \tbd{t}\,min
+(\cref{fig:m4}a). CPU overflowed in shorter bursts, in \tbd{c}\% of the seconds, when heavy commands lined up on
+one server (\cref{fig:m4}b). Production clusters show the same kind of imbalance: memory stranded on some
+servers while others run short~\cite{pond,alibaba-imbalance}, and hotspots that VM migration was built to
+relieve~\cite{sandpiper}.
 
-Moving a VM has the same problem. Copying a 1\,GiB VM over the network stopped it for 773\,ms. % [meas 10-20]
-Copying and snapshot moves cost \tbd{copy} core-ms for a 4\,GiB VM, against the \tbd{wait} core-seconds of vCPU
-wait that one overflow could recover. A copy also needs free DRAM on the destination as large as the VM.
-Resuming from memory both hosts map avoids the copy, but an empty EPT still costs about 17{,}700 translation
-faults after a switch. % [meas 11-24]
-Relieving CPU imbalance therefore needs a move whose CPU cost does not grow with the VM: no copy of pooled
-memory and no rebuild of the live EPT (\cref{sec:design-switch}).
+Tiering makes the memory gap worse (\cref{fig:m4}c). With tiering, each server holds more VMs, so the same
+difference in use reaches the limit sooner. DRAM follows the running VMs, which change from one command to the
+next. DRAM is used fully, so no slack absorbs a spike. With the same sessions and placement rule, one server's
+DRAM demand exceeded its DRAM in \tbd{s}\% of the seconds while the other had DRAM to spare, and the running VMs
+on the busy server spilled to CXL.
+
+Moving memory between servers costs too much to fix a gap that flips often. Copying a 1\,GiB VM over the
+network stopped it for 773\,ms, and the copy needs free DRAM on the destination as large as the VM. % [meas 10-20]
+Resuming from memory both servers map avoids the copy, but an empty EPT then cost about 17{,}700 translation
+faults after the move. % [meas 11-24]
+Imbalance between full servers therefore needs capacity that any server can draw on and a way to run a waiting
+VM's next command elsewhere without copying its memory or rebuilding its EPT (\cref{sec:design-pool}).

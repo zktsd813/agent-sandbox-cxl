@@ -1,39 +1,43 @@
 \section{Implementation}
 \label{sec:impl}
 
-%% NOTE (authors, 11-30): patch sizes at ~/agent-sandbox-cxl-latest commit 4a348cf (kvm-dax-state.patch,
-%% firecracker.patch); later worktrees add staging, DSA promotion, fast write-back, the lazy receiver, and the
-%% steady scenario driver (build 63, codex63-steady-snapshot, 597f243), so the sizes are lower bounds.
-%% Status: the tiering prototype (guest patch, QEMU, one VM at a time) and the switch prototype (KVM + Firecracker)
-%% are NOT yet one system. NOT built: partial demotion to an idle share, the overflow switch trigger, fill-until-full
-%% admission (only replacement exists), bundle ratios other than the main bundle in bundle2fc, HMAT for the guest
-%% (Codex 64 in progress), snapshot move, pre-faulted EPT. Build 63 features were tested on TCG only.
+%% NOTE (authors, 12-02): patch sizes are from the 11-30 build and are lower bounds (later work added the shared
+%% budget, the 2 s / 30 s rungs, the disk step and the daemon priority). Status: the one-server tiering path
+%% (guest patches 0016/0017, host daemon --dram-budget-mib, disk step) and the two-server switch path are built
+%% but NOT yet run together as one system. NOT built: on-demand pool sharing between servers, the move trigger,
+%% the DRAM grant following a moved VM, the compression / host whole-VM / migration / shadow-copy baselines, the
+%% arrival placement rules of 3.4 (the driver today sends a waiting session to whichever server frees first).
 
-\sys consists of a guest-kernel patch for step-driven tiering, KVM and Firecracker patches for the shared pool
-and the cross-node context switch, and a scenario driver that replays agent workloads on both hosts.
+\sys consists of guest-kernel patches and a host daemon for tiering, KVM and Firecracker patches for the pool
+and the cross-node context switch, and a driver that replays agent sessions on both servers.
 
 \para{Hardware.} Two dual-socket Intel Xeon servers share one CXL memory device without cache coherence between
-hosts. We measured about 661\,ns per load and about 10\,GB/s of read bandwidth. % [meas 11-12]
+servers. We measured about 661\,ns per load and about 10\,GB/s of read bandwidth. % [meas 11-12]
 We use one socket per server. Both run Linux 6.6 with patches for dynamic capacity and map the device at the same
 physical address. This required moving a DIMM, removing two other CXL cards from one server, and matching the
 microcode. % [meas 11-23]
+The device is slow for CXL, so the slowdowns we report are an upper bound for faster devices.
 
-\para{Shared pool and switch.} The initial patches span about 680 lines in KVM and about 3{,}900 in Firecracker.
-KVM keeps the EPT in the VM's pool region and checks it on release and reuse (\cref{sec:design-switch}).
-Firecracker maps guest memory, EPT pages, and metadata from the pool at fixed addresses. Its ACPI SRAT and SLIT
-tables expose the guest's DRAM node and CXL node. It transfers vCPU and device state through the pool mailbox and
-combines its device-write log with KVM's dirty log to produce write records. The host stages and promotes
-DRAM-node pages with DSA or CPU copies. A pool of receiving Firecracker processes on each host takes arriving VMs,
-so a switch does not start a process. All hosts use the same read-only root image. Network and vsock devices do
-not yet survive a switch.
+\para{Tiering.} Firecracker's ACPI SRAT, SLIT, and HMAT tables expose the guest's DRAM node and slower CXL node.
+Guest-kernel patches add a balloon per node, a per-node free-memory report over vsock, and the 2\,s and 30\,s
+rungs of the wait ladder. At each rung the guest picks the pages, remaps them, and sends each copy request to the
+host daemon, which submits it to DSA. Two more patches extend promotion to page-cache pages read through
+\texttt{read()} or mapped from files, which builds and tests read heavily. The host daemon keeps one DRAM budget
+for the server and answers low-memory reports with 64\,MiB grants. It runs at a higher scheduling priority than
+the vCPUs, because a starved daemon delays every grant. The disk rung saves the VM with Firecracker's snapshot
+and restores it into DRAM, falling back to CXL chunk by chunk when DRAM is short.
 
-\para{Step-driven tiering.} At each step-end signal from the agent loop, a guest-kernel patch demotes DRAM-node
-pages to the CXL node and sends each copy request over vsock to a host daemon that submits it to DSA. Two patches
-extend promotion to page-cache pages read through \texttt{read()} or mapped from files.
+\para{Pool and switch.} The initial patches span about 680 lines in KVM and about 3{,}900 in Firecracker.
+KVM keeps the EPT in the VM's pool region and checks it on release and reuse (\cref{sec:design-pool}).
+Firecracker maps guest memory, EPT pages, and metadata from the pool at fixed addresses, transfers vCPU and
+device state through the pool mailbox, and combines its device-write log with KVM's dirty log to produce write
+records. The pool is split into 2\,GiB device-DAX regions; one holds the metadata of all VMs and the others hold
+guest memory and EPT pages. A pool of receiving Firecracker processes on each server takes arriving VMs, so a
+switch does not start a process. All servers use the same read-only root image. Network and vsock devices do not
+yet survive a switch.
 
-\para{Scenario driver.} The driver replays recorded sessions in VMs on both hosts. It creates every VM by
-restoring a snapshot of a booted template and starts the next recorded session of the same workload when a session
-ends. It admits a new session to a host while that host's free DRAM, and free CXL when the run uses it, exceeds
-1.1 times the workload's measured size plus 8\,GiB. It prefers the host with more free DRAM and places the
-siblings of an RL group on one host. Every second it records each host's CPU use and vCPU wait and each VM's DRAM, CXL, and
-whether it is running a command.
+\para{Driver.} The driver replays recorded sessions in microVMs on both servers. It creates every VM by
+restoring a snapshot of a booted template, sends each recorded command in order, never calls a model, and waits
+the recorded gap for each model reply or user message. It places each session when it arrives, using only what a
+scheduler sees then, and the session waits at its server until memory frees. Every second it records each
+server's memory, CPU use, and vCPU wait and each VM's DRAM, CXL, and whether it is running a command.

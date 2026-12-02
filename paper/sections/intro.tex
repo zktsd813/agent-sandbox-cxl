@@ -1,54 +1,80 @@
 \section{Introduction}
 \label{sec:intro}
 
-%% NOTE (authors, 11-30): story of paper-plan-20261130 section 1 (problem, opportunity and obstacles, insight, two
-%% techniques, result). Written as if the planned runs were done; \tbd{} marks results not measured yet. Design
-%% choices are the plan's recommended options and are NOT confirmed by the user: (1) every VM shares the pool and
-%% its DRAM share changes at step boundaries, (2) headline metric = sandboxes within a slowdown bound (+5%,
-%% assumed), (3) the fixed-ratio pool is the strongest baseline. Every paragraph starts with its point.
+%% NOTE (authors, 12-02): story of the 12-02 experiment-plan deck (slides/experiment-plan-20261202, 33 slides):
+%% premise (memory caps the VM count, cited from operators) -> mixed waits (restore-based savers miss short
+%% waits) -> two challenges (inside a microVM; across servers) -> one VM layout with two halves (tiering,
+%% pooling) -> results. Written as if the planned runs were done; \tbd{} marks results not measured yet and
+%% design points not decided yet. Measured numbers keep their tags in comments.
+%% Concurrent work Ambar (arXiv 2611.35212) is deliberately not cited or compared (user, 12-02).
+%% Weaknesses covered in text (user, 12-02, borderline target): engineered traces (none: placement at arrival,
+%% no added skew), two servers only, 2 s / 30 s thresholds, slow device, guest trust, no prediction.
 
-Memory limits how many sandbox virtual machines (VMs) a server can host for AI agents. A reinforcement learning
-(RL) job runs hundreds of agent rollouts at once, and a coding service keeps one sandbox per user session for
-tens of minutes~\cite{swebench,sweagent,dsec}. Desktop, browser, and phone agents need a full VM. A VM uses CPU
-only during a \emph{step}, while it runs one tool call. During each \emph{wait}, the VM keeps its memory
-while the model chooses the next call. Steps took 4--9\% of the lifetime of the coding and RL VMs
-we replayed and 36\% for Terminal-Bench. % [meas 11-28]
-On our two test hosts, DRAM alone filled with \tbd{N} VMs while \tbd{C}\% of the cores were busy, and VMs idle
-for over 10\,s held \tbd{I}\% of the memory (\cref{sec:mot-expand}).
+Memory limits how many sandbox virtual machines (VMs) a server can host for AI agents. An agent runs each tool
+call, such as a shell command, in a sandbox that keeps the task's files, packages, and processes between
+calls~\cite{swebench,sweagent}. Operators isolate these sandboxes in microVMs and pack them onto servers by
+memory, because a sandbox uses CPU only while a command runs but keeps its memory while the model or a user
+decides on the next one~\cite{dsec,agentcgroup}. In our replays, commands took \tbd{a small share} of a VM's
+lifetime, and a server filled its DRAM while \tbd{most} cores sat idle (\cref{sec:mot-waits}).
 
-Shared Compute Express Link (CXL) memory adds capacity, but it brings two obstacles. First, heavy steps such as
-builds and tests ran 23--86\% longer with their memory in CXL, while light steps ran 1--9\% longer.
-% [meas 10-14 containers, 11-12 VMs on the CXL device]
-Traditional tiering moves pages only under memory pressure, which a guest cannot see from inside, so idle VMs
-keep DRAM that working VMs need (\cref{sec:mot-tiering}). Second, once memory no longer limits the VM count,
-bursts of steps exceed one host's cores for seconds while another host has idle cores (\cref{sec:mot-cpu}).
+The waits differ by orders of magnitude, and the usual ways to free a waiting sandbox's memory fit only the long
+ones. An RL rollout or an autonomous coding agent waits seconds for the model, whereas a session with a person
+can wait minutes for the user~\cite{agentic-wild}. Snapshots and compression free memory well, but the next
+command cannot start until the memory is restored. A wait of a few seconds cannot hide that restore, so the next
+command pays for it (\cref{sec:mot-snapshot}). A keep-alive timeout avoids restores for short
+waits~\cite{serverless-wild}, but then the memory is not freed in those waits at all.
 
-Existing ways to free memory or to move VMs spend CPU at the wrong moment. Compressed or snapshotted pages must
-be restored before the next step reads them, so their CPU cost lands at step start, when bursts gather. Moving a
-VM by copying its memory costs CPU in proportion to its size (\cref{sec:mot-cpu}).
-
-\medskip\noindent A sandbox's needs change at step boundaries, and the agent loop knows these boundaries because
-it sends each command and receives each result. \sys therefore decides at each boundary where a VM keeps its
-pages and where it runs its next command. It combines two techniques.
-
+A CXL memory pool offers a third option: move idle memory to slower memory that the CPU reads in place, so no
+command waits for a restore. On our device, light commands ran 1--9\% longer with their memory in CXL, and
+tests and builds ran 23--86\% longer. % [meas 10-14 containers, 11-12 VMs; to be re-measured in 3.2 (b)]
+Two challenges remain.
 \begin{itemize}
-  \item \textbf{Step-driven tiering in a shared pool.} Every VM has a small DRAM node on its host and a CPU-less
-  CXL node in a pool that all hosts map. When a step ends, the VM demotes its DRAM pages to CXL without waiting for
-  memory pressure. During a step, it promotes the pages the step touches. DRAM thus follows the VMs that are
-  working (\cref{sec:design-pool,sec:design-choose,sec:design-tier}).
-  \item \textbf{The cross-node context switch.} When a host runs out of cores, a VM continues on another host. The
-  source passes about 14\,KB of vCPU and device state. The destination reuses the VM's pooled memory and its live
-  extended page table (EPT). On a CXL device without coherence between hosts, the hypervisor's dirty logs tell
-  the source what to write back and the destination what to invalidate (\cref{sec:design-switch}).
+  \item \textbf{Inside a microVM, the host cannot see what is hot.} The host sees only guest-physical pages and
+  cannot tell page cache from free memory or the pages the last command used. Moving a VM's memory from the host
+  moves everything resident and invalidates the host's page-table entries. Giving each VM a fixed DRAM share
+  strands DRAM with waiting VMs while running VMs spill to CXL (\cref{sec:mot-tiering}).
+  \item \textbf{Across servers, use is unknown at placement.} A scheduler places a sandbox when it arrives,
+  before anyone knows how large it will grow or when its heavy commands come. When servers are packed to the
+  limit, one server overflows its memory or cores while another has room. Tiering makes the memory gap worse,
+  because more VMs fit and DRAM follows the running VMs, so there is no slack (\cref{sec:mot-imbalance}).
 \end{itemize}
 
-\noindent Compression, page sharing, reclamation, swapping, and snapshots are orthogonal to \sys, and both can be
-used together. They reduce the footprint that \sys must place (\cref{sec:bg-memsave}).
+\medskip\noindent \sys addresses both with one memory layout. Every microVM has a DRAM node on its current server
+and a CPU-less CXL node in a pool that all servers map at the same addresses (\cref{fig:overview}).
 
-\para{Results.} We built both techniques with KVM, Firecracker, and a guest-kernel patch on two servers that
-share one CXL device without coherence. We replayed bundles of long coding sessions, RL groups, and Terminal-Bench
-tasks that run their recorded commands in the original images (\cref{sec:eval-method}). Within a 5\% slowdown bound for heavy commands, \sys
-hosted \tbd{X}\% more sandboxes than DRAM alone and \tbd{Y}\% more than a pool with a fixed DRAM share per VM
-(\cref{sec:eval-capacity}). With 64 VMs switching, the median VM stop was 5.4--6.6\,ms, and EPT reuse cut post-switch faults from about
-17{,}700 to 1--16. % [meas 11-30; meas 11-24]
-SWE tasks produced the same results with and without switches.
+\begin{itemize}
+  \item \textbf{Tiering inside a server.} The guest kernel finds its hot pages and keeps them on the DRAM node.
+  The host decides only how much DRAM each VM gets: it grants DRAM in chunks to the VMs that run, and waiting VMs
+  return theirs through the balloon. Idle memory steps down by wait length, from DRAM to CXL after seconds and to
+  disk after a long idle, so a short wait needs no restore. Demotion runs only in waits, and the host's copy
+  engine does the copy (\cref{sec:design-tier}).
+  \item \textbf{Pooling across servers.} The shared pool lends capacity to whichever server needs it. When a
+  server runs short of DRAM or cores, a waiting VM's next command runs on another server through a
+  \emph{cross-node context switch}. Only about 14\,KB of CPU state moves, and the destination reuses the VM's
+  pooled memory and its extended page table (EPT) as they are. Because the device keeps no coherence between
+  servers, the hypervisor logs the pages a VM writes and writes them back during the wait
+  (\cref{sec:design-pool}).
+\end{itemize}
+
+\noindent \sys uses no prediction. It decides from what it sees at run time: how long a VM has waited, which
+pages its last command touched, and which server is short.
+
+\para{Results.} We built \sys with KVM, Firecracker, and a guest-kernel patch on two servers that share one CXL
+device without coherence. We replayed coding sessions with a person, autonomous coding agents, RL rollouts, and
+Terminal-Bench tasks, each running its recorded commands in its original image (\cref{sec:eval-method}). On one
+server, \sys held \tbd{X}\% more microVMs than DRAM alone and \tbd{Y}\% more than a keep-alive snapshot at the
+same slowdown, and it kept that lead from short-wait to long-wait mixes (\cref{sec:eval-capacity,sec:eval-mix}).
+On two servers, the shared pool cut sessions waiting to start by \tbd{Z}\% against a pool split per server
+(\cref{sec:eval-pool}), and the cross-node context switch stopped a VM for a few milliseconds regardless of its
+size (\cref{sec:eval-switch,sec:eval-cost}).
+
+\para{Contributions.}
+\begin{itemize}
+  \item A characterization of agent sandboxes as microVMs: how long they wait, what restore-based memory savers
+  cost under short waits, which pages a command reuses, and how placement without knowledge of future use leaves
+  full servers imbalanced (\cref{sec:motivation}).
+  \item Tiering inside microVMs timed to agent waits: guest-chosen pages, host-granted DRAM, a wait-length
+  ladder with no restore step, and demotion only in waits on a copy engine (\cref{sec:design-tier}).
+  \item A cross-node context switch over a non-coherent CXL pool that reuses the VM's live EPT and writes back
+  only logged pages (\cref{sec:design-pool}).
+\end{itemize}

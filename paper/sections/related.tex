@@ -1,46 +1,47 @@
 \section{Related Work}
 \label{sec:related}
 
-%% NOTE (authors, 11-30): updated for the all-VMs-share design (not confirmed by the user). FM^2 and PAVE checked
-%% against the papers (11-23). AFaaS known only through PAVE's related
-%% work. To add once verified: FragVisor (EuroSys'23), Aquifer (arXiv), Demeter (SOSP'25, guest-delegated tiering).
+%% NOTE (authors, 12-02): updated for the 12-02 design. FM^2 and PAVE checked against the papers (11-23).
+%% Demeter, HeteroOS and vTMM from abstracts, retrospectives and artifacts (11-26, 12-01; Demeter full text not
+%% read). AFaaS known only through PAVE's related work. Ambar (arXiv 2611.35212) is deliberately not cited
+%% (user, 12-02). Novelty limits: guest placement + host sizing, asking for more DRAM, lending between VMs and
+%% phase-based reclaim exist; claim only the wait-timed contract, the ladder without a restore step, and
+%% cross-server EPT reuse over a non-coherent pool.
 
-\para{Step-driven tiering in a shared pool.} A VM in \sys keeps hot pages in DRAM, as conventional tiering
-does~\cite{tpp,memtis}, and shared CXL holds the rest. Pond sets a VM's pool split at creation~\cite{pond}, and
-FM$^2$ keeps a second copy for a DRAM-resident VM~\cite{fm2}. In \sys, every VM reads pooled pages in place, and
-its DRAM share follows its steps.
+\para{Tiering for VMs.} Host-side tiering for VMs, such as vTMM, scans guest page tables and moves pages behind
+the guest through the EPT~\cite{vtmm}. Guest-delegated designs expose each tier as a guest NUMA node and let the
+guest place pages while the host sizes each tier. HeteroOS lets a guest ask the hypervisor for more fast
+memory~\cite{heteroos}, and Demeter tracks accesses inside the guest and resizes tiers with per-tier
+balloons~\cite{demeter}. Pond sets a VM's split between local and pooled memory at creation~\cite{pond}. \sys
+uses the guest-delegated split but times it to the agent loop: all demotion happens in waits, only grants
+happen during commands, and idle memory steps down by wait length with no restore step. Its CXL node also sits
+at fixed pool addresses so the VM can change servers.
 
-\para{Page movement.} Prior systems move pages in response to memory activity. TPP waits for pages to go
-idle~\cite{tpp}, MEMTIS counts accesses~\cite{memtis}, and a pool replica needs continuous updates~\cite{fm2}.
-\sys counts accesses for promotion only during steps and demotes at every step end, without waiting for
-memory pressure.
+\para{Freeing sandbox memory.} Tide swaps live pages during waits using guest hints~\cite{tide}, and TideSand
+swaps out selected sandboxes under pressure and fetches pages at the next call~\cite{tidesand}. AgentZip
+compresses pages during model waits and prefetches them before use~\cite{agentzip}. TenonAgent tears down a
+sandbox at an action boundary and recreates it later~\cite{tenonagent}. DSec snapshots paused
+microVMs~\cite{dsec}, serverless platforms keep idle instances until a timeout~\cite{serverless-wild}, and
+REAP and FaaSnap speed up snapshot restores~\cite{reap,faasnap}. Each of these must bring memory back before or
+while the next command runs. \sys keeps idle pages where the CPU reads them in place and uses a snapshot only
+after a long idle. Compression and sharing~\cite{ksm,medes,trenvx} can run on top of it.
 
-Compression, sharing, reclamation, swapping, and snapshots are orthogonal to \sys and can run on top of it.
-TrEnv-X shares templates among guests~\cite{trenvx}, and Tide reclaims pages with guest hints~\cite{tide}.
-DSec snapshots a paused VM for later restore~\cite{dsec}, and TideSand fetches swapped pages at the next
-call~\cite{tidesand}. Tiering leaves the remaining pages accessible in place.
-During waits, AgentZip can compress pages \sys keeps in the pool~\cite{agentzip}.
+\para{Moving VMs.} Live migration copies VM memory over the network~\cite{live-migration}, and Sandpiper uses it
+to relieve hotspots~\cite{sandpiper}. FM$^2$ keeps a shadow copy of a DRAM-resident VM in a CXL pool, hands the
+VM over after about 0.12\,s of downtime, and copies the replica into destination DRAM~\cite{fm2}. Grapentin et
+al.\ eliminate pre-copy with byte-addressable disaggregated memory~\cite{grapentin}. In \sys the pool is the
+VM's home. Memory is held once, only CPU state moves, and the destination reuses the live EPT. ZygOS, Shenango, and Caladan rebalance work within one server~\cite{zygos,shenango,caladan}, whereas \sys
+moves a waiting VM's next command across servers.
 
-\para{Cross-node context switch.} Live migration copies VM memory over the network for maintenance and
-consolidation~\cite{live-migration}. After about 0.12\,s of downtime, FM$^2$ copies its replica into
-destination DRAM~\cite{fm2}. Grapentin et al.\ eliminate pre-copy with
-byte-addressable disaggregated memory~\cite{grapentin}.
+\para{Coherence across hosts.} TrEnv shares templates~\cite{trenv}, and TrEnv-X and CXLfork give writers private
+copies~\cite{trenvx,cxlfork}. FM$^2$ assigns each region to one host at a time~\cite{fm2}. HydraRPC avoids
+invalidations with non-cacheable sharing~\cite{hydrarpc}. For structured data, Tigon coordinates record
+updates~\cite{tigon} and CXLalloc manages coherence within its data structures~\cite{cxlalloc}. \sys finds the
+pages to write back in the hypervisor's logs of guest and device writes, regardless of the guest's data layout,
+and cleans them during waits.
 
-\sys switches a VM when its host runs out of cores and prepares the switch during the VM's waits. Every host
-continuously maps the same non-coherent CXL device. The destination reuses the VM's updated pool pages and
-its live EPT. ZygOS moves local tasks~\cite{zygos}, Shenango reallocates cores within a host~\cite{shenango},
-and Caladan rebalances at microsecond intervals~\cite{caladan}, whereas \sys moves VMs across hosts.
-
-\para{Coherence across hosts.} The hypervisor must track writes regardless of the guest's data layout.
-TrEnv shares templates~\cite{trenv}, and TrEnv-X and CXLfork give writers private copies~\cite{trenvx,cxlfork}. FM$^2$ assigns each region to one
-host at a time~\cite{fm2}. HydraRPC avoids invalidations with non-cacheable sharing~\cite{hydrarpc}. For
-structured data, Tigon coordinates record updates~\cite{tigon} and CXLalloc manages coherence within its data
-structures~\cite{cxlalloc}.
-\sys finds dirty guest pages in the hypervisor's logs of guest and device writes. The source writes these
-pages back in place and the destination invalidates them.
-
-\para{Address translation.} A snapshot restore can incur translation faults even after guest pages arrive~\cite{reap,faasnap}.
-REAP's page prefetch~\cite{reap} leaves translation faults, and FaaSnap must refill mappings on restore~\cite{faasnap}.
-PAVE prebuilds entries and shares clean, read-only ones~\cite{pave}. Its authors report that AFaaS uses
-snapshot tables~\cite{afaas}. CXLfork starts a new VM with copied or attached snapshot tables~\cite{cxlfork}.
-\sys continues the same VM with its live EPT, including writable entries.
+\para{Address translation.} A snapshot restore can incur translation faults even after guest pages
+arrive~\cite{reap,faasnap}. PAVE prebuilds EPT entries for nested microVM restore and shares clean, read-only
+ones~\cite{pave}; its authors report that AFaaS uses snapshot tables~\cite{afaas}. CXLfork starts a new VM with
+copied or attached snapshot tables~\cite{cxlfork}. \sys continues the same VM with its live EPT, including
+writable entries.

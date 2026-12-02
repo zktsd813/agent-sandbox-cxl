@@ -1,11 +1,11 @@
 \section{Conclusion}
 \label{sec:conclusion}
 
-%% NOTE (authors, 11-30): \tbd{} marks the capacity result not measured yet.
-Agent sandbox VMs keep their memory through model waits, so memory limits how many fit on a server. Shared CXL
-adds capacity, but heavy steps slow down on it and denser hosts run out of cores. \sys acts at step boundaries,
-which the agent loop already knows. With \emph{step-driven tiering in a shared pool}, idle VMs release DRAM to
-working ones. With the \emph{cross-node context switch}, a VM continues on a host with idle cores, and the
-destination reuses its pooled memory and live EPT. The hypervisor's dirty logs keep caches correct on a CXL
-device without coherence. On two servers, \sys hosted \tbd{X}\% more sandboxes than DRAM alone within the same
-slowdown bound.
+%% NOTE (authors, 12-02): \tbd{} marks the capacity result not measured yet.
+Agent sandboxes keep their memory through waits that range from seconds to minutes, so memory limits how many
+fit on a server, and restore-based savers make short waits pay. \sys gives every microVM a DRAM node and a CXL
+node in a pool that all servers share. Inside a server, the guest picks its hot pages, the host grants DRAM to
+the VMs that run, and idle memory steps down from DRAM to CXL to disk as a wait grows, with no restore step for
+short waits. Across servers, the shared pool absorbs memory imbalance that placement cannot foresee, and the
+cross-node context switch runs a waiting VM's next command elsewhere by moving only its CPU state and reusing
+its live EPT. On one server, \sys held \tbd{X}\% more microVMs than DRAM alone at the same slowdown.

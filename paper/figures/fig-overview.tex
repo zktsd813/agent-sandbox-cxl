@@ -1,62 +1,86 @@
-% System overview. Build: pdflatex fig-overview.tex  (standalone, included as figures/fig-overview.pdf)
+% System overview (12-02 design: tiering inside a server, pooling across servers).
+% Build: pdflatex fig-overview.tex  (standalone, included as figures/fig-overview.pdf)
 \documentclass[tikz,border=2pt]{standalone}
 \usepackage{mathptmx}
 \usetikzlibrary{positioning,arrows.meta,fit,calc,backgrounds}
-\definecolor{dram}{HTML}{E69F00}
+\definecolor{run}{HTML}{0072B2}
+\definecolor{wait}{HTML}{9DC3E6}
 \definecolor{pool}{HTML}{0072B2}
+\definecolor{disk}{HTML}{BBBBBB}
 \definecolor{ink}{HTML}{222222}
 \definecolor{soft}{HTML}{666666}
 \begin{document}
 \begin{tikzpicture}[
   font=\footnotesize, ink,
-  node box/.style={draw=soft, rounded corners=2pt, line width=0.5pt, inner sep=4pt},
-  dramc/.style={draw=dram!80!black, fill=dram!22, rounded corners=1.5pt, minimum height=5mm, align=center,
-                inner sep=2pt, line width=0.4pt},
-  poolc/.style={draw=pool!80!black, fill=pool!15, rounded corners=1.5pt, minimum height=5mm, align=center,
-                inner sep=2pt, line width=0.4pt},
+  srv/.style={draw=soft, rounded corners=2pt, line width=0.5pt, inner sep=4pt},
+  vmrun/.style={draw=run!80!black, fill=run!75, minimum width=6mm, minimum height=5mm, inner sep=0pt},
+  vmwait/.style={draw=run!60!black, fill=wait!60, minimum width=6mm, minimum height=5mm, inner sep=0pt},
+  free/.style={draw=soft, densely dashed, fill=white, minimum width=6mm, minimum height=5mm, inner sep=0pt},
   cpu/.style={draw=soft, fill=white, minimum width=3.2mm, minimum height=3.2mm, inner sep=0pt},
+  dsk/.style={draw=soft, fill=disk!40, rounded corners=1.5pt, minimum width=14mm, minimum height=5mm, inner sep=1pt},
+  pmem/.style={draw=pool!80!black, fill=pool!15, minimum width=6mm, minimum height=5mm, inner sep=0pt},
+  pept/.style={draw=pool!80!black, fill=pool!15, pattern color=pool, minimum width=6mm, minimum height=5mm, inner sep=0pt},
   num/.style={circle, fill=ink, text=white, inner sep=0.8pt, font=\scriptsize\bfseries},
   arr/.style={-{Stealth[length=2mm]}, line width=0.7pt},
 ]
-% ---------------- node A ----------------
+% ---------------- server A ----------------
 \node[cpu] (a1) at (0,0) {}; \node[cpu, right=0.8mm of a1] (a2) {}; \node[cpu, right=0.8mm of a2] (a3) {};
 \node[cpu, right=0.8mm of a3] (a4) {};
 \node[anchor=west, soft] at ($(a4.east)+(1mm,0)$) {cores};
-\node[dramc, minimum width=17mm, below=2.5mm of a1.south west, anchor=north west] (a0) {DRAM node of $v$\\[-1pt]\scriptsize vCPUs, step pages};
-\node[dramc, minimum width=15mm, right=1.5mm of a0, fill=white, densely dashed] (asteady) {other VMs'\\[-1pt]\scriptsize DRAM nodes};
-\node[node box, fit=(a1)(a4)(a0)(asteady), label={[soft]above left:{\textbf{Node A} (runs $v$; local DRAM)}}] (A) {};
+\node[vmrun, below=3mm of a1.south west, anchor=north west] (ad1) {};
+\node[vmrun, right=0.6mm of ad1] (ad2) {};
+\node[vmwait, right=0.6mm of ad2] (ad3) {};
+\node[vmrun, right=0.6mm of ad3] (ad4) {};
+\node[vmwait, right=0.6mm of ad4] (ad5) {};
+\node[anchor=west, soft, align=left] (adl) at ($(ad5.east)+(1mm,0)$) {DRAM,\\[-2pt]used fully};
+\node[dsk, below=2.5mm of ad1.south west, anchor=north west] (adisk) {disk};
+\node[srv, fit=(a1)(a4)(ad1)(adl)(adisk), inner xsep=4pt, label={[soft]above left:{\textbf{Server A}}}] (A) {};
 
-% ---------------- node B ----------------
-\node[cpu] (b1) at (5.4,0) {}; \node[cpu, right=0.8mm of b1] (b2) {}; \node[cpu, right=0.8mm of b2] (b3) {};
+% ---------------- server B ----------------
+\node[cpu] (b1) at (6.6,0) {}; \node[cpu, right=0.8mm of b1] (b2) {}; \node[cpu, right=0.8mm of b2] (b3) {};
 \node[cpu, right=0.8mm of b3] (b4) {};
 \node[anchor=west, soft] at ($(b4.east)+(1mm,0)$) {cores};
-\node[dramc, minimum width=17mm, below=2.5mm of b1.south west, anchor=north west] (b0) {DRAM node of $v$\\[-1pt]\scriptsize promoted after arrival};
-\node[dramc, minimum width=15mm, right=1.5mm of b0, fill=white, densely dashed] (bsteady) {other VMs'\\[-1pt]\scriptsize DRAM nodes};
-\node[node box, fit=(b1)(b4)(b0)(bsteady), label={[soft]above left:{\textbf{Node B} (free core and DRAM)}}] (B) {};
+\node[vmwait, below=3mm of b1.south west, anchor=north west] (bd1) {};
+\node[vmrun, right=0.6mm of bd1] (bd2) {};
+\node[free, right=0.6mm of bd2] (bd3) {};
+\node[free, right=0.6mm of bd3] (bd4) {};
+\node[free, right=0.6mm of bd4] (bd5) {};
+\node[anchor=west, soft, align=left] (bdl) at ($(bd5.east)+(1mm,0)$) {DRAM,\\[-2pt]room};
+\node[dsk, below=2.5mm of bd1.south west, anchor=north west] (bdisk) {disk};
+\node[srv, fit=(b1)(b4)(bd1)(bdl)(bdisk), inner xsep=4pt, label={[soft]above left:{\textbf{Server B}}}] (B) {};
 
-% ---------------- pool ----------------
-\node[poolc, minimum width=24mm, anchor=north west] (n1) at ($(A.south west)+(0,-12mm)$) {CXL node of $v$\\[-1pt]\scriptsize CPU-less, never moves};
-\node[poolc, minimum width=14mm, right=1.5mm of n1] (ept) {EPT pages\\[-1pt]\scriptsize reused as is};
-\node[poolc, minimum width=19mm, right=1.5mm of ept] (staged) {staged DRAM node\\[-1pt]\scriptsize copied in the wait};
-\node[poolc, minimum width=15mm, right=1.5mm of staged] (rec) {write records\\[-1pt]\scriptsize from dirty logs};
-\node[poolc, minimum width=13mm, right=1.5mm of rec, fill=white] (other) {other VMs'\\[-1pt]\scriptsize CXL nodes};
+% ---------------- shared CXL pool ----------------
+\node[pmem, anchor=north west] (p1) at ($(A.south west)+(4mm,-13mm)$) {};
+\node[pmem, right=0.6mm of p1] (p2) {};
+\node[pmem, right=0.6mm of p2] (p3) {};
+\node[pmem, right=0.6mm of p3] (p4) {};
+\node[pmem, right=0.6mm of p4] (p5) {};
+\node[anchor=west, pool!70!black] (pml) at ($(p5.east)+(1mm,0)$) {VM memory};
+\node[pmem, right=6mm of pml, fill=pool!45] (e1) {};
+\node[pmem, right=0.6mm of e1, fill=pool!45] (e2) {};
+\node[anchor=west, pool!70!black] (el) at ($(e2.east)+(1mm,0)$) {EPT pages};
+\node[pmem, right=6mm of el, fill=white] (m1) {};
+\node[anchor=west, pool!70!black] (ml) at ($(m1.east)+(1mm,0)$) {owner, write log, mailbox};
 \begin{scope}[on background layer]
 \node[draw=pool!80!black, fill=pool!5, rounded corners=2pt, line width=0.5pt, inner sep=3pt,
-      fit=(n1)(other), label={[pool!70!black]below:{\textbf{CXL pool}: mapped by every node at the same physical
-      address, no coherence between hosts}}] (P) {};
+      fit=(p1)(ml), label={[pool!70!black]below:{\textbf{Shared CXL pool}: same addresses on every server,
+      no coherence between servers}}] (P) {};
 \end{scope}
 
-% ---------------- arrows ----------------
-% 1: the step runs on A; pages it touches are promoted into node 0 only while it runs.
-\node[num] at ($(a0.west)+(-2.2mm,0)$) {1};
-% 2: the step ends; during the wait node 0 is written back and staged (every N steps: emptied).
-\draw[arr, dram!70!black] ($(a0.south east)+(-3mm,0)$) to[out=-90, in=90]
-      node[num, pos=0.45, left=1pt] {2} ($(staged.north)+(-4mm,0)$);
-% 3: the next command arrives; v runs on A or switches to B with ~14 KB of state (cross-node context switch).
-\draw[arr, ink, densely dashed] (A.east) -- node[above, font=\scriptsize, align=center]{$\approx$14\,KB\\[-2pt]state}
-      node[num, below=1pt] {3} (B.west);
-% 4: on B, the EPT is reused and node 0 is promoted in the background.
-\draw[arr, pool!70!black] ($(staged.north)+(4mm,0)$) to[out=90, in=-90]
-      node[num, pos=0.5, right=1pt] {4} ($(b0.south)+(-2mm,0)$);
+% ---------------- numbered parts ----------------
+% 1: the host grants DRAM chunks to running VMs; waiting VMs give theirs back.
+\node[num] at ($(ad1.west)+(-2.6mm,0)$) {1};
+% 2: idle memory steps down by wait length: DRAM -> CXL after 2 s and 30 s, -> disk after a long idle.
+\draw[arr, run!70!black] (ad3.south) to[out=-80, in=110]
+      node[pos=0.55, right=0pt, font=\scriptsize, soft] {2\,s, 30\,s} ($(p3.north)$);
+\draw[arr, soft] (ad5.south) to[out=-90, in=20] node[pos=0.6, right=1pt, font=\scriptsize] {long idle} (adisk.east);
+\node[num] at ($(ad3.south)+(1.4mm,-9.5mm)$) {2};
+% 3: both servers map the pool at the same physical addresses.
+\draw[soft, densely dashed, line width=0.5pt] (A.south) ++(14mm,0) -- ($(P.north)+(-20mm,0)$);
+\draw[soft, densely dashed, line width=0.5pt] (B.south) ++(-4mm,0) -- ($(P.north)+(38mm,0)$);
+\node[num] at ($(P.north)+(-2mm,2.6mm)$) {3};
+% 4: a waiting VM's next command runs on B; only the CPU state crosses.
+\draw[arr, ink] (A.east) -- node[above, font=\scriptsize, align=center]{CPU state\\[-2pt]$\approx$14\,KB}
+      node[num, below=1pt] {4} (B.west);
 \end{tikzpicture}
 \end{document}

@@ -1,147 +1,171 @@
 \section{Design}
 \label{sec:design}
 
-%% NOTE (authors, 11-30): design of paper-plan-20261130 section 2, recommended options, NOT yet confirmed by the
-%% user: every VM shares the pool; each VM's DRAM share changes at step boundaries; the value of step tiering is
-%% DRAM, not speed.
-%% NOTE (authors, 11-30, user): ALL measured step-driven tiering results were removed because they may be wrong:
-%% pv-demote-20261125 campaign (DRAM -36..41%, heavy +1..3%, 0.232->0.062 GiB in waits, 11.6->5.1 GiB to CXL,
-%% 507->724 MiB free, DSA 30.2->13.9 core-s) and the 11-30 speed ratio 1.026. Do not reuse them until re-validated.
-%% Status of each part:
-%%   built and run on the two hosts: pool layout, guest DRAM node + CXL node (SRAT/SLIT), staging and promotion of
-%%     the DRAM node, write records, EPT reuse, 64-VM switching, snapshot restore for all VMs, fixed-ratio mode;
-%%   built, one VM at a time: guest step-end demotion of the WHOLE DRAM node with DSA copies over vsock;
-%%   NOT built: demotion down to an idle share (partial demotion), promotion only during steps (simulation only),
-%%     the rule that picks which idle VM releases DRAM first (NOT decided), the switch trigger on CPU overflow,
-%%     release of freed DRAM-node pages to the host (mechanism NOT decided), HMAT for the guest (in progress);
-%%   open: recovery after failures, network and writable disks across a switch, first-hop arrival corruption
-%%     (about 1 in 260 hops, must be fixed before the correctness runs).
-%% Removed from the 11-29 version: pool-VM selection by per-VM cost, demotion period N, last-step refill, and
-%% the cost model (all simulation only), fig-period and fig-node0 (numbers kept in the text).
+%% NOTE (authors, 12-02): design of the 12-02 experiment-plan deck, slides 3.1, 3.2 (a)-(f), 3.3 (a)-(e).
+%% User decisions (12-02): DRAM is used to the full, no tight per-VM or per-server cap; idle memory steps down by
+%% wait length; a server short of DRAM or cores sends a waiting VM's next command to another server.
+%% Status of each part (keep in sync with the code; never describe an unbuilt part as built):
+%%   built and run on bud05 (one server): guest DRAM node + CXL node with SRAT/SLIT and HMAT; host daemon shared
+%%     budget with guest reports over vsock and 64 MiB grants (--dram-budget-mib); demotion at 2 s (pages unused
+%%     since the last command) and 30 s (the rest) with balloon return; disk step after a long idle with restore
+%%     into DRAM falling back to CXL per chunk; DSA copy path for demotion (an earlier prototype; its measured
+%%     numbers are NOT used, user 11-30);
+%%   built and run on the two servers: pool layout at the same addresses, EPT reuse, write records from KVM's
+%%     dirty log (PML) and Firecracker's device-write log, write-back and destination invalidation during the
+%%     wait, 64-VM switching;
+%%   NOT built: sharing the pool on demand between servers (today each server gets a fixed share), moving a VM's
+%%     DRAM grant with it, the move trigger;
+%%   NOT decided: which VM moves and when; the long-idle time before the disk step;
+%%   open: a rare guest memory error after a first move on the real servers (about 1 in 260 hops), cause unknown;
+%%     must be fixed before the correctness runs.
+%% Novelty limits (related-work check 12-01): guest placement + host sizing, asking the host for more DRAM,
+%% lending between VMs, phase-based reclaim, and CXL as a CPU-less guest node all exist (HeteroOS, Demeter,
+%% TierVM, vTMM, Tide). Claim the timing contract (all heavy tiering work in waits, only grants during commands),
+%% the wait ladder without a restore step, and cross-server EPT reuse over a non-coherent pool.
 
 \begin{figure*}[t]
   \centering
   \includegraphics{figures/fig-overview.pdf}
-  \caption{Step-driven tiering and the cross-node context switch for VM $v$. (1) During a step on A, the guest
-  promotes the pages it touches to its DRAM node. (2) At step end, $v$ demotes its DRAM pages to its CXL node;
-  A writes back the pages $v$ wrote, publishes their list as a write record, and stages what stays in DRAM.
-  (3) When A runs short of cores, it sends about 14\,KB of state to B for a cross-node context switch. (4) B
-  invalidates the listed pages, reuses the live EPT, resumes $v$, and promotes the staged pages in the
-  background.}
+  \caption{One memory layout for every microVM. Dark squares are running VMs and light squares waiting VMs;
+  dashed squares are free DRAM. (1) Each VM has a DRAM node on its server and a CXL node in the pool; the host
+  grants DRAM to running VMs. (2) A waiting VM's idle pages step down to its CXL node after 2\,s and 30\,s, and
+  the whole VM goes to the server's disk after a long idle. (3) All servers map the pool, including each VM's EPT
+  pages and metadata, at the same addresses. (4) When server A runs short, a waiting VM's next command runs on
+  server B, and only its CPU state crosses.}
   \label{fig:overview}
 \end{figure*}
 
-\sys answers the four problems of \cref{sec:motivation} in the same order. Every VM has a small DRAM node on
-its current host and a CPU-less CXL node in a pool that all hosts map (\cref{fig:overview}). The pool holds the
-memory that idle VMs do not need (\cref{sec:design-pool}). When DRAM runs short, \sys chooses which idle VMs
-release it (\cref{sec:design-choose}). Step-driven tiering moves DRAM from idle VMs to working ones at step
-boundaries (\cref{sec:design-tier}). The cross-node context switch runs a VM on another host when its host runs
-out of cores (\cref{sec:design-switch}).
+\sys gives every microVM one memory layout and builds two halves on it (\cref{fig:overview}). Inside a server,
+tiering keeps each VM's hot pages in DRAM and moves idle memory out by wait length (\cref{sec:design-tier}).
+Across servers, a shared pool and the cross-node context switch handle the imbalance that placement cannot
+prevent (\cref{sec:design-pool}). \Cref{sec:design-tier} answers \cref{sec:mot-waits,sec:mot-snapshot,sec:mot-tiering},
+and \cref{sec:design-pool} answers \cref{sec:mot-imbalance}.
 
-\subsection{Shared Pool}
-\label{sec:design-pool}
+\para{One layout.} The guest sees two non-uniform memory access (NUMA) nodes. The \emph{DRAM node} holds all
+vCPUs and is backed by the current server's DRAM. The \emph{CXL node} has no CPUs and lives in the pool at fixed
+addresses, so it stays in place when the VM changes servers. ACPI tables tell the guest that the CXL node is
+slower. The guest NUMA layout is fixed at boot, so each node is as large as the VM could ever use, and the host
+decides how much of the DRAM node is backed (\cref{sec:design-grant}).
 
-Every VM draws part of its memory from one pool, so growth on any host uses shared capacity. All hosts map the
-pool as device memory through device-DAX at the same physical address. Their kernels exclude pool frames from
-local allocation, so no host assigns a frame twice or migrates and reclaims pool pages.
+\para{No prediction.} \sys decides from what it observes: how long a VM has waited, which pages its last command
+touched, how much free DRAM and how many idle cores each server has. It does not predict a sandbox's size, the
+length of a wait, or the next command.
 
-\para{Two NUMA nodes per VM.} The guest sees two non-uniform memory access (NUMA) nodes. The \emph{DRAM node}
-holds all vCPUs and uses the current host's DRAM. The \emph{CXL node} has no CPUs and stays in the pool when the
-VM changes hosts. The guest allocates new pages on the DRAM node first. A VM's \emph{DRAM share} is the DRAM its
-DRAM node currently uses. The guest NUMA layout is fixed at boot, so the DRAM node size is the largest share the
-VM can take. Pages the guest frees on its DRAM node return to the host, so the share shrinks when the VM demotes.
-
-\para{Layout.} A VM owns three pool regions at fixed offsets for guest memory, EPT pages, and metadata. The
-metadata region holds the owner record, write records, and a mailbox. The hypervisor maps guest memory at a
-fixed virtual address. DRAM-node pages get pool homes in 2\,MiB chunks when they are first staged, and the list
-of homes travels with the VM. Only the owner for the current epoch writes the VM's regions.
-
-\subsection{Choosing VMs to Release DRAM}
-\label{sec:design-choose}
-
-%% NOTE (authors, 11-30, user via the switch session): pool selection and tiering decisions use traits measured at
-%% run time, never the workload kind; decisions are made per interval (step end, wait, step start). The traits come
-%% from paper-plan-20261130 (rule before section 3). How to combine them is NOT decided; whether every VM joins the
-%% pool is NOT confirmed. The per-VM CXL management cost includes the CXL node's memory map and metadata.
-\sys decides how much DRAM each VM keeps at three points: when a step ends, while the VM waits, and when its next
-step starts. It uses only traits it can measure while the VM runs, never the workload's name:
-\begin{itemize}
-  \item how long the VM has waited so far,
-  \item the working set of its recent steps against its DRAM node,
-  \item how much of its memory is cold,
-  \item its recent CPU bursts, and
-  \item its CXL management cost, the memory map and metadata of its CXL node.
-\end{itemize}
-At step end, a VM keeps \tbd{idle share} in DRAM and demotes the rest. While VMs wait, the host demotes more from
-them when free DRAM falls below \tbd{reserve}, in the order \tbd{rule combining the traits} gives. At step start,
-a working VM takes DRAM back up to its DRAM node size. The same traits decide whether a VM gets a CXL node at
-creation (\cref{sec:mot-choose}).
-
-\subsection{Step-Driven Tiering}
+\subsection{Tiering Inside a Server}
 \label{sec:design-tier}
 
-The agent loop tells \sys when a step starts and ends. \sys uses these signals to decide when to release DRAM
-and which accesses count for promotion.
+\para{Tiering while commands run.} Running everything from CXL slows heavy commands (\cref{sec:mot-snapshot}),
+so tiering continues during a command. While a command runs, the guest kernel promotes the CXL pages it touches
+to the DRAM node and leaves cold pages in CXL. This is the guest's ordinary tiering, which the slower CXL node
+enables.
 
-\para{Demotion at step end.} When a step ends, the guest demotes its DRAM pages to the CXL node, regardless of
-memory pressure. The guest migrates the pages itself, so its allocator and page tables stay consistent. It
-offloads each copy over vsock to a host daemon that runs it on the Intel Data Streaming Accelerator (DSA).
-Demotion runs during the wait, off the path of the next step.
+\para{The guest picks the pages.} The host sees only guest-physical pages, but the guest knows which pages hold
+page cache, process memory, or nothing, and which ones the last command touched (\cref{sec:mot-tiering}). \sys
+therefore makes every tiering decision inside the VM. The host never moves guest pages itself, so the host's EPT
+entries for the CXL node never change.
 
-\para{Promotion during steps.} During a step, the guest promotes a CXL page to DRAM when the step touches it.
-During waits, the VM reads pool pages in place and accesses do not count as heat, so background activity in a
-waiting VM does not pull pages back into DRAM. Promotion also
-covers page-cache pages read through \texttt{read()} or mapped from files, which builds and tests read heavily.
+\para{The host hands out DRAM.} The host decides only how much DRAM each VM gets. There is no fixed share and no
+tight cap: VMs use the server's DRAM to the full, because DRAM is what keeps slowdown low. A running VM whose
+DRAM node runs low gets more while the server has any. A waiting VM gives its DRAM back as its idle pages move
+to CXL. DRAM thus flows to the VMs that run. When the server has none left, a waiting VM's next command can run
+on another server (\cref{sec:design-when}).
 
-\para{DRAM node size.} A heavy command pays little CXL tax if its working pages fit the DRAM node, even when
-the rest of the VM lives in CXL. Relative to DRAM alone, median slowdown was 0.2--0.8\% when demand fit, 18\% at
-two to three times node capacity, and 50\% above five times. % [meas 11-24, 10 workloads, 169 runs]
-With DRAM backing both nodes, page movement alone changed command times by under 1\%, so CXL latency causes the
-slowdown. Staying within 5\% of DRAM-only times took at least 128\,MiB for Python RL sandboxes and 1--3.75\,GiB
-for Java, C++, Go, and Rust builds. % [meas 11-24]
-\sys sizes each DRAM node at creation by \tbd{sizing rule}.
+\para{Grants in chunks.}
+\label{sec:design-grant}
+A balloon driver in the guest holds most of the DRAM node, so no host DRAM backs those pages. The guest reports
+its free memory per node to a host daemon over vsock. When the DRAM node's free memory falls below a low mark,
+the daemon shrinks the balloon by one chunk, 64\,MiB by default, if the server has DRAM to spare. Linux places a
+new page on the node of the allocating vCPU first, so new allocations land in DRAM. If the host has nothing to
+give, they fall back to the CXL node. When the VM waits and its pages move to CXL, the balloon grows back over
+the freed DRAM and the daemon returns it to the server.
 
-\subsection{Cross-Node Context Switch}
-\label{sec:design-switch}
+\para{The wait ladder.} Idle memory steps down as a wait grows, and nothing is restored before the next command
+unless the VM reached disk.
+\begin{itemize}
+  \item \textbf{After 2\,s,} the guest moves the pages that its last command did not touch to the CXL node and
+  returns that DRAM. The pages the last command used stay, because the next command mostly reuses them
+  (\cref{fig:m3}a).
+  \item \textbf{After 30\,s,} the guest moves the rest.
+  \item \textbf{After a long idle} of \tbd{T, not decided}, the host saves the VM to its local disk and frees its
+  DRAM, its CXL pages, and its EPT space. When the pool is nearly full, the longest-idle VMs go to disk first.
+\end{itemize}
+When the next command arrives, the VM runs straight from CXL and promotes only the pages it touches. If it
+arrives before a rung is due, that rung is skipped. A VM on disk is restored into DRAM while the server has room
+and into CXL otherwise. The 2\,s and 30\,s thresholds come from the wait-length distribution
+(\cref{fig:m1}b). Of the waits that reached 2\,s, \tbd{p}\% lasted at least another \tbd{c}\,ms, the time to
+demote the unused pages of a typical VM, so the copy rarely races the next command. Waits that reached 30\,s
+were mostly user waits.
+% [plan: measured copy time vs. the wait CDF, motivation/21b; the thresholds are not yet set from data]
 
-A cross-node context switch moves a VM's execution while its memory and live EPT stay in the pool. The source
-sends about 14\,KB of vCPU and device state through the mailbox, regardless of VM size. Before the VM resumes, the
-destination must see the source's writes on the non-coherent device and validate the EPT.
+\para{Demotion only in waits, on a copy engine.} Demotion costs a copy and disturbs whatever runs at the same
+time: page-table updates, TLB flushes, and faults on pages in flight. Linux tiering demotes when the DRAM node
+fills, which happens during a command, and a core does the copy. \sys demotes only at the rungs of the ladder,
+while the VM is idle and the model writes the next call. During a command, a VM whose DRAM node fills gets a
+grant instead. The copy itself runs on the Intel Data Streaming Accelerator (DSA)~\cite{dsa}, a copy engine on
+the CPU package. The guest kernel picks and remaps the pages and sends only the copy request to the host over
+vsock, because the guest cannot reach DSA. From DRAM to CXL the device bounds the copy, so DSA is no faster than
+a core, but it leaves the cores to the VMs, and cores are what run out once CXL adds memory
+(\cref{sec:mot-imbalance}).
 
-\para{When to switch.} \sys checks CPU demand every second. When a host's demand exceeds its cores and another
-host has idle cores and free DRAM, \sys moves the VM that uses the most CPU on the busy host to that host.
-A VM in the middle of a step first stages its DRAM pages in the pool, which the source does before it stops
-the VM. % [meas 11-30: decision to resume 391 ms with staging at the switch vs 302 ms; same stop time]
+\para{Trust.} The provider ships the guest kernel, as sandbox platforms do with their microVM images. Untrusted
+agent code runs in guest user space, so it can consume memory but cannot forge the kernel's reports. The host
+grants only DRAM it has, never more than the DRAM node, and takes DRAM back only through the balloon.
 
-\para{Preparation during waits.} The owner prepares while the VM waits, so a switch needs little work when it
-happens. At step end, the owner writes back the VM's dirty pages, publishes their list in a write record, and
-stages the pages that stay in DRAM in their pool homes. Hosts that may receive the VM invalidate the listed pages
-during the wait. After arrival, the destination promotes the staged pages to its DRAM in the background.
+\subsection{Pooling Across Servers}
+\label{sec:design-pool}
 
-\para{Coherence from dirty logs.} The source and destination must agree on which guest pages have changed.
-Without source write-back, the destination invalidated its cache and still read stale data in about 43\% of the
-written lines. % [meas 11-23]
-\sys combines two logs kept for live migration~\cite{live-migration}. Page-modification logging (PML) tracks
-vCPU writes, and the device model logs its own writes to guest memory. Either log alone misses pages. Both track
-writes per 4\,KiB page, so \sys maps guest memory in 4\,KiB pages.
+\para{One pool, same addresses.} All servers map the same CXL device as device memory through device-DAX at the
+same physical address. Their kernels exclude pool frames from local allocation, so no server assigns a frame
+twice or migrates or reclaims pool pages. Each VM owns fixed places in the pool for its CXL node and its EPT
+pages, so an EPT entry written on one server points to the same memory on another. A metadata region holds each
+VM's owner record, write log, and mailbox. The device keeps no coherence between servers, so only the VM's
+current owner writes its data. Either server can draw capacity from the whole device.
+% NOT built: today each server gets a fixed share of the pool; sharing it on demand is the next step.
 
-Only the owner writes a VM's cache lines, and it makes the final values visible before releasing the VM. The
-owner stops guest and device writes, writes back every cache line of each logged page, and publishes the page
-list and epoch in a write record. VM metadata keeps the last eight records. Before resume, the destination
-invalidates the pages in records it has not seen. If it is more than eight records behind, it invalidates the
-whole VM. The processor updates EPT accessed and dirty bits outside the logs, so the source writes back the whole
-table region and the destination invalidates it. Applying both operations to all guest memory would take about
-0.75\,s for 2\,GiB, and a whole-cache flush took about 26\,ms and evicted every other VM's lines. % [meas 11-24]
+\para{When a server runs short.}
+\label{sec:design-when}
+Because VMs use DRAM to the full, a busy server can run out of DRAM, of cores, or both, while the other server
+has room (\cref{sec:mot-imbalance}). Then a VM that is waiting between commands runs its next command on the
+other server. Moving at a wait interrupts no command, and much of a waiting VM's memory is already in CXL. Which
+VM moves and when is \tbd{not decided yet}; one candidate is the VM that has waited longest, since more of its
+memory has stepped down.
 
-\para{EPT reuse.} Reusing the live EPT spares the destination a fault on first access to each page. Entries for
-the CXL node live in the VM's pooled table region and point only into the pool, so they are valid on every host.
-Staging fills entries for the pool homes of DRAM-node pages. The source stops the VM, saves device state, and
-rejects a table with an entry outside the VM's region. It then releases the table unchanged and drops all
-references to it. The destination checks the upper levels for cycles and verifies that every table page lies in
-the VM's region. It skips leaf entries, so the check scales with the number of upper-level table pages. The
-destination installs the root, flushes its translation caches, loads vCPU and device state, and resumes the VM.
-EPT reuse requires the same pool address, CPU model, microcode, kernel, and hypervisor on all hosts.
+\para{The cross-node context switch.} The switch moves a VM's execution while its memory and EPT stay in the
+pool. Server A stops the waiting VM and writes back what the VM and its devices changed. It copies any pages
+still on the DRAM node to their pool homes, which the pool allocates in 2\,MiB chunks when a page is first
+copied. It then puts about 14\,KB of vCPU and device state into the VM's mailbox, regardless of VM size. Server B drops its stale
+cached copies of the changed pages, loads the state, points the VM at the EPT already in the pool, and resumes
+it. B then moves the DRAM node's pages from their pool homes into its own DRAM in the background as it grants
+DRAM to the VM. Memory is never copied between servers, and the EPT is never rebuilt.
+% NOT built: moving the VM's DRAM grant from A's budget to B's.
 
-\para{Failures.} A failed switch leaves at most one host running the VM. A failed export keeps the source
-stopped, and the destination enters the guest only after its checks pass. Recovery after a host crash and
+\para{EPT reuse.} The extended page table (EPT) is the table the CPU uses to turn guest-physical addresses into
+server addresses. Reusing it spares the destination a fault on the first access to each page. Entries for the
+CXL node point only into the pool, so they are valid on every server, and the copy to pool homes fills the
+entries for DRAM-node pages. The source rejects a table with an entry outside the VM's region, releases the
+table unchanged, and drops its references to it. The destination builds its own VMCS, the CPU's per-VM control
+structure. It checks the upper table levels for cycles and verifies that every table page lies in the VM's
+region. It skips leaf entries, so the check scales with the number of upper-level table pages. It then installs
+the root, flushes its translation caches, and resumes the VM. EPT reuse requires the same pool address, CPU
+model, microcode, kernel, and hypervisor on all servers.
+
+\para{Write logs and write-back.} Before another server runs the VM, the source must write back to CXL every
+cache line that the VM or its devices changed, and the destination must drop its stale copies. Without source
+write-back, the destination read stale data in about 43\% of the written lines. % [meas 11-23]
+\sys combines two logs kept for live migration~\cite{live-migration}. Page-modification logging (PML), a CPU
+feature that KVM's dirty log uses, records the guest pages that vCPUs write, and Firecracker records the pages
+its devices write. Either log alone misses pages. Both track 4\,KiB pages, so \sys maps guest memory in 4\,KiB
+pages.
+
+The owner cleans during the wait. At each rung of the ladder it writes back every cache line of the pages logged
+since the last clean and publishes their list and epoch in a write record. Servers that may receive the VM drop
+those lines during the wait as well. At the switch, only pages written since the last clean remain. VM metadata
+keeps the last eight records. Before resume, the destination invalidates the pages in records it has not seen,
+or the whole VM if it is more than eight records behind. The processor updates EPT accessed and dirty bits
+outside the logs, so the source writes back the whole table region and the destination invalidates it. Flushing
+the whole server cache instead took about 26\,ms and evicted every other VM's lines, so \sys never does
+it. % [meas 11-24]
+
+\para{Failures.} A failed switch leaves at most one server running the VM. A failed export keeps the source
+stopped, and the destination enters the guest only after its checks pass. Recovery after a server crash and
 network and writable disks across a switch are future work.

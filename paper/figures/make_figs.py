@@ -262,18 +262,22 @@ def switch():
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Template figures (11-30): the experiments of paper-plan-20261130 sections 3-5 are not run yet. Each template has
+# Template figures (12-02): the experiments of the 12-02 experiment-plan deck are not run yet. Each template has
 # its axes, conditions, legend, and the one sentence it must show. No data is drawn. Replace each with real data.
 # ---------------------------------------------------------------------------------------------------------------
 from matplotlib.lines import Line2D  # noqa: E402
 from matplotlib.patches import Patch  # noqa: E402
 
-COND = {  # one color per condition, kept across all evaluation templates
-    "DRAM only": "#BBBBBB", "Fixed ratio": "#56B4E9", "Fixed ratio + switch": "#009E73", "Sys": "#0072B2",
-    "Step-driven, no switch": "#0072B2", "Host-side tiering": "#CC79A7", "No move": "#BBBBBB",
-    "Switch": "#0072B2", "Snapshot move": "#E69F00", "Copy over 100 GbE (sim.)": "#D55E00",
+COND = {  # one color per condition, kept across all templates (Okabe-Ito)
+    "DRAM only": "#BBBBBB", "Keep-alive snapshot": "#E69F00", "Snapshot every wait": "#D55E00",
+    "Compression": "#CC79A7", "Fixed DRAM per VM": "#56B4E9", "Host moves whole VM": "#009E73", "Sys": "#0072B2",
+    "CXL split per server": "#56B4E9", "Shared pool": "#0072B2",
+    "No moves": "#BBBBBB", "VM migration": "#D55E00", "Shadow copy": "#E69F00", "Rebuilt EPT": "#CC79A7",
     "EPT reuse": "#0072B2", "Empty EPT": "#E69F00", "Pre-faulted EPT": "#CC79A7",
 }
+WORK = {"RL rollout": "#0072B2", "Auto coding": "#009E73", "Coding + person": "#E69F00", "Terminal-Bench": "#CC79A7"}
+STATE = {"Command": "#0072B2", "Model wait": "#56B4E9", "User wait": "#BBBBBB"}
+FULL_W = 7.0  # both columns of the USENIX template, inches
 
 
 def _panel(ax, title, xlabel, ylabel, xcats=None, xlim=None, ylim=None, logy=False, logx=False, message=""):
@@ -323,95 +327,155 @@ def _save(fig, name):
     plt.close(fig)
 
 
+
+# ---- Motivation (Section 3), one figure per subsection, panels as in the 12-02 experiment-plan deck ----
 def tmpl_m1():
-    fig, axes = plt.subplots(1, 2, figsize=(COL_W, 1.55), layout="constrained", width_ratios=[1, 1.2])
-    a, b = axes
-    _panel(a, "(a) Filling with DRAM only", "Time (min)", "Utilization (%)", xlim=(0, 70), ylim=(0, 100),
-           message="memory hits 100%\nwhile CPU stays low")
-    a.axvspan(0, 10, color="#EEEEEE", lw=0)
-    _panel(b, "(b) Who holds the memory", "", "Share of memory (%)",
-           xcats=["Coding", "RL", "TB", "All"], ylim=(0, 100),
-           message="idle VMs hold\nmost memory")
-    _legend(fig, [("Memory", "#E69F00", "line"), ("CPU", "#0072B2", "line"), ("Working VMs", "#0072B2", "p"),
-                  ("Idle > 10 s", "#BBBBBB", "p")], ncol=4)
-    _save(fig, "fig-m1-capacity.pdf")
+    fig, axes = plt.subplots(1, 3, figsize=(FULL_W, 1.7), layout="constrained", width_ratios=[1.2, 1, 1])
+    a, b, c = axes
+    _panel(a, "(a) Share of VM lifetime", "", "Share (%)",
+           xcats=["Coding + person", "Auto coding", "RL rollout", "Terminal-Bench", "Mix"], ylim=(0, 100),
+           message="commands take a small share;\nlong user waits only with a person")
+    _panel(b, "(b) Wait lengths", "Wait length (s, log)", "Waits shorter than x (%)", xlim=(0.1, 1e4), logx=True,
+           ylim=(0, 100), message="model waits fall below a restore;\na person adds a long tail")
+    b.axvline(3, color="#222222", lw=0.6, ls="--")
+    b.text(3.4, 96, "snapshot restore", fontsize=6, color="#444444", va="top")
+    _panel(c, "(c) Filling one server", "VMs on the server", "Share of server in use (%)", xlim=(0, 1),
+           ylim=(0, 100), message="memory hits the limit\nwhile most cores are idle")
+    c.set_xticks([])
+    _legend(fig, [(k, v, "p") for k, v in STATE.items()] + [(k, v, "line") for k, v in WORK.items()]
+            + [("Memory used", "#E69F00", "dash"), ("CPU used", "#0072B2", "dash")], ncol=9, top=0.86)
+    _save(fig, "fig-m1-waits.pdf")
 
 
 def tmpl_m2():
-    fig, axes = plt.subplots(1, 2, figsize=(COL_W, 1.6), layout="constrained", width_ratios=[1.15, 1])
+    fig, axes = plt.subplots(1, 2, figsize=(COL_W, 1.9), layout="constrained", width_ratios=[1, 1.15])
     a, b = axes
-    _panel(a, "(a) CXL tax by command", "", "Slowdown on CXL (%)",
-           xcats=["test", "build", "install", "python", "git", "grep/cat", "edit"],
-           message="heavy steps pay;\nlight steps barely")
-    _panel(b, "(b) Fixed ratio, kernel tiering", "Time (min)", "Share (%)", xlim=(10, 70), ylim=(0, 100),
-           message="idle VMs keep DRAM;\nworking VMs run on CXL")
-    _legend(fig, [("DRAM held by idle VMs", "#BBBBBB", "line"), ("Working VMs' memory on CXL", "#D55E00", "line")],
-            ncol=2)
-    _save(fig, "fig-m2-tiering.pdf")
+    _panel(a, "(a) Free and bring back", "VM memory (GiB)", "Time (s, log)", xlim=(0.5, 8), logx=True,
+           logy=True, ylim=(0.01, 100), message="whole-VM methods grow\nwith size; guest stays low")
+    a.axhspan(1, 5, color="#56B4E9", alpha=0.2, lw=0)
+    a.set_xticks([0.5, 2, 8])
+    a.set_xticklabels(["0.5", "2", "8"])
+    _panel(b, "(b) Next command", "", "Time \u00f7 DRAM only",
+           xcats=["Lazy restore", "Restore first", "Whole VM", "CXL, light", "CXL, heavy"],
+           message="restores pay;\nlight commands from CXL barely slow")
+    _legend(fig, [("Snapshot to disk", COND["Snapshot every wait"], "line"),
+                  ("Compression", COND["Compression"], "line"),
+                  ("Host moves whole VM", COND["Host moves whole VM"], "line"),
+                  ("Guest moves unused pages", COND["Sys"], "line"), ("Short waits", "#56B4E9", "band")],
+            ncol=3, top=0.76)
+    _save(fig, "fig-m2-restore.pdf")
 
 
 def tmpl_m3():
-    fig, ax = plt.subplots(figsize=(COL_W, 1.45), layout="constrained")
-    _panel(ax, "", "Time (s)", "CPU demand (cores)", xlim=(0, 600), ylim=(0, 48),
-           message="one host exceeds its 32 cores for seconds\nwhile the other has idle cores")
-    ax.axhline(32, color="#222222", lw=0.6, ls="--")
-    ax.text(595, 33, "32 cores", ha="right", va="bottom", fontsize=6.5, color="#444444")
-    _legend(fig, [("Host A", "#0072B2", "line"), ("Host B", "#E69F00", "line"),
-                  ("One-sided overflow", "#D55E00", "band")], ncol=3)
-    _save(fig, "fig-m3-overflow.pdf")
+    fig, axes = plt.subplots(1, 3, figsize=(FULL_W, 1.8), layout="constrained", width_ratios=[1.2, 1, 1])
+    a, b, c = axes
+    _panel(a, "(a) Pages one command touches", "", "Share (%)",
+           xcats=["Coding", "RL rollout", "Terminal-Bench"], ylim=(0, 100),
+           message="a small set,\nmostly touched recently")
+    _panel(b, "(b) Freeing one waiting VM", "VM memory (GiB)", "Core-seconds (log)", xlim=(0.5, 8),
+           logx=True, logy=True, ylim=(0.001, 10), message="host moves cost more\nand grow with size")
+    b.set_xticks([0.5, 2, 8])
+    b.set_xticklabels(["0.5", "2", "8"])
+    _panel(c, "(c) Where DRAM goes", "", "Share (%)",
+           xcats=["Running VMs'\nmemory on CXL", "DRAM held by\nwaiting VMs"], ylim=(0, 100),
+           message="fixed parts strand DRAM;\nthe shared budget follows running VMs")
+    c.set_xticklabels(["Running VMs'\nmemory on CXL", "DRAM held by\nwaiting VMs"], rotation=0, ha="center")
+    _legend(fig, [("Of VM memory", "#BBBBBB", "p"), ("Touched in recent commands", "#0072B2", "p"),
+                  ("Host moves guest memory", COND["Host moves whole VM"], "line"),
+                  ("Guest moves unused pages", COND["Sys"], "line"),
+                  ("Fixed DRAM per VM", COND["Fixed DRAM per VM"], "p"), ("Shared budget", COND["Sys"], "p")],
+            ncol=6, top=0.84)
+    _save(fig, "fig-m3-tiering.pdf")
 
 
 def tmpl_m4():
-    fig, axes = plt.subplots(1, 2, figsize=(COL_W, 1.7), layout="constrained", width_ratios=[1.1, 1])
-    a, b = axes
-    _panel(a, "(a) Freeing an idle VM", "", "CPU per step (core-ms)",
-           xcats=["zswap lz4", "zswap zstd", "Snapshot", "CXL (Sys)"], logy=True, ylim=(0.1, 1e4),
-           message="compression and snapshot\npay at step start")
-    _panel(b, "(b) Moving a VM", "VM memory (GiB)", "CPU per move (core-ms)", xlim=(1, 16), logx=True,
-           logy=True, ylim=(1, 1e5), message="copying grows with size;\nswitch stays small")
-    b.set_xticks([1, 4, 16])
-    b.set_xticklabels(["1", "4", "16"])
-    _legend(fig, [("At step end", "#BBBBBB", "p"), ("At step start", "#D55E00", "p"),
-                  ("Copy over 100 GbE", "#D55E00", "line"), ("Snapshot move", "#E69F00", "line"),
-                  ("Switch", "#0072B2", "line"), ("Wait recovered per overflow", "#56B4E9", "band")], ncol=3,
-            top=0.78)
-    _save(fig, "fig-m4-cpu.pdf")
+    fig, axes = plt.subplots(1, 3, figsize=(FULL_W, 1.55), layout="constrained")
+    titles = ["(a) Memory, DRAM only", "(b) CPU, DRAM only", "(c) DRAM, with tiering"]
+    ylabs = ["Demand \u00f7 memory", "Demand \u00f7 cores", "Demand \u00f7 DRAM"]
+    msgs = ["long stretches over,\none server at a time", "short bursts over,\none server at a time",
+            "spikes over the DRAM,\ntaking turns"]
+    for ax, t, yl, m in zip(axes, titles, ylabs, msgs):
+        _panel(ax, t, "Time", yl, xlim=(0, 1), ylim=(0, 1.6), message=m)
+        ax.set_xticks([])
+        ax.set_yticks([1.0])
+        ax.axhline(1.0, color="#222222", lw=0.6, ls="--")
+    _legend(fig, [("Server A", "#0072B2", "line"), ("Server B", "#E69F00", "line"),
+                  ("Server capacity", "#222222", "dash")], ncol=3, top=0.84)
+    _save(fig, "fig-m4-imbalance.pdf")
+
+
+# ---- Evaluation (Section 6) ----
+ONE_SERVER = ["DRAM only", "Keep-alive snapshot", "Snapshot every wait", "Compression", "Fixed DRAM per VM",
+              "Host moves whole VM", "Sys"]
+
+
+def _lab(c):
+    return "Sys (ours)" if c == "Sys" else c
 
 
 def tmpl_e1():
-    fig, ax = plt.subplots(figsize=(COL_W, 1.6), layout="constrained")
-    _panel(ax, "", "Bundle", "Sandboxes within bound", xcats=["Main", "Switch"],
-           message="Sys fits more sandboxes than\nDRAM only and the fixed-ratio pool")
-    conds = ["DRAM only", "Fixed ratio", "Fixed ratio + switch", "Sys"]
-    _legend(fig, [(c.replace("Sys", "Sys (ours)"), COND[c], "p") for c in conds], ncol=2, top=0.78)
+    fig, ax = plt.subplots(figsize=(COL_W, 1.75), layout="constrained")
+    _panel(ax, "", "", "VMs within the bound", xcats=[_lab(c) for c in ONE_SERVER],
+           message="Sys holds the most;\nsnapshot at every wait the fewest")
     _save(fig, "fig-e1-capacity.pdf")
 
 
 def tmpl_e2():
-    fig, axes = plt.subplots(1, 2, figsize=(COL_W, 1.6), layout="constrained")
-    a, b = axes
-    _panel(a, "(a) DRAM held by idle VMs", "Bundle", "GiB", xcats=["Main", "Density"],
-           message="near zero with\nstep-driven tiering")
-    _panel(b, "(b) Working VMs on CXL", "Bundle", "Share of memory (%)", xcats=["Main", "Density"],
-           ylim=(0, 100), message="working VMs get\nthe freed DRAM")
-    _legend(fig, [("Fixed ratio", COND["Fixed ratio"], "p"), ("Step-driven", COND["Sys"], "p"),
-                  ("Host-side tiering", COND["Host-side tiering"], "p")], ncol=3)
-    _save(fig, "fig-e2-tiering.pdf")
+    fig, ax = plt.subplots(figsize=(COL_W, 1.6), layout="constrained")
+    _panel(ax, "", "Share of user waits (%)", "VMs within the bound", xlim=(0, 100),
+           message="snapshots catch up only when long waits dominate;\nSys stays high")
+    _legend(fig, [(_lab(c), COND[c], "line") for c in ["Sys", "Keep-alive snapshot", "Host moves whole VM",
+                                                        "Compression"]], ncol=2, top=0.78)
+    _save(fig, "fig-e2-waits.pdf")
 
 
 def tmpl_e3():
     fig, axes = plt.subplots(1, 2, figsize=(COL_W, 1.7), layout="constrained")
     a, b = axes
-    _panel(a, "(a) CPU overflow", "Bundle", "Core-seconds", xcats=["Switch", "Main"],
-           message="switch removes\nmost of the wait")
-    _panel(b, "(b) CPU spent on moves", "Bundle", "Core-seconds", xcats=["Switch", "Main"], logy=True,
-           ylim=(0.1, 1e4), message="switch spends far less\nthan it recovers")
-    conds = ["No move", "Switch", "Snapshot move", "Copy over 100 GbE (sim.)"]
-    _legend(fig, [(c, COND[c], "p") for c in conds], ncol=2, top=0.78)
-    _save(fig, "fig-e3-switch.pdf")
+    _panel(a, "(a) CPU for memory work", "VM memory (GiB)", "Core-s per hour (log)", xlim=(0.5, 8), logx=True,
+           logy=True, ylim=(1, 1e5), message="compression and whole-VM\nmoves grow with size")
+    _panel(b, "(b) EPT faults", "VM memory (GiB)", "Faults per hour (log)", xlim=(0.5, 8), logx=True,
+           logy=True, ylim=(1, 1e8), message="Sys leaves the EPT\nof the CXL part as is")
+    for ax in axes:
+        ax.set_xticks([0.5, 2, 8])
+        ax.set_xticklabels(["0.5", "2", "8"])
+    _legend(fig, [(_lab(c), COND[c], "line") for c in ["Compression", "Host moves whole VM",
+                                                        "Keep-alive snapshot", "Sys"]], ncol=2, top=0.78)
+    _save(fig, "fig-e3-cpu.pdf")
 
 
 def tmpl_e4():
+    fig, ax = plt.subplots(figsize=(COL_W, 1.6), layout="constrained")
+    _panel(ax, "", "", "VMs within the bound",
+           xcats=["Sys", "No shared budget", "Host picks pages", "Move all at wait", "Copy on a core", "No disk tier"],
+           message="dropping the shared budget or\nthe guest's choice costs the most")
+    _save(fig, "fig-e4-ablation.pdf")
+
+
+def tmpl_e5():
+    fig, axes = plt.subplots(1, 2, figsize=(COL_W, 1.7), layout="constrained")
+    a, b = axes
+    conds = ["DRAM only", "CXL split per server", "Shared pool"]
+    _panel(a, "(a) Sessions waiting to start", "", "Sessions", xcats=["DRAM only", "Split", "Shared"],
+           message="a fixed split stalls\nthe busy server")
+    _panel(b, "(b) VMs held", "", "VMs, both servers", xcats=["DRAM only", "Split", "Shared"],
+           message="the shared pool lends\nthe idle half")
+    _legend(fig, [(c, COND[c], "p") for c in conds], ncol=3)
+    _save(fig, "fig-e5-pool.pdf")
+
+
+def tmpl_e6():
+    fig, axes = plt.subplots(1, 2, figsize=(COL_W, 1.8), layout="constrained", width_ratios=[1.3, 1])
+    a, b = axes
+    conds = ["No moves", "VM migration", "Shadow copy", "Rebuilt EPT", "Sys"]
+    _panel(a, "(a) Heavy-command slowdown", "", "Time \u00f7 DRAM only", xcats=[_lab(c) for c in conds],
+           message="copies land after the burst;\nreuse lands in time")
+    _panel(b, "(b) Extra memory held", "", "GiB", xcats=["Shadow copy", "Sys (ours)"],
+           message="the shadow doubles\nmemory")
+    _save(fig, "fig-e6-switch.pdf")
+
+
+def tmpl_e7():
     fig, axes = plt.subplots(1, 3, figsize=(COL_W, 1.55), layout="constrained")
     msgs = ["flat in\nVM size", "a few\ncore-ms", "reuse leaves\nalmost none"]
     ylabs = ["VM stop (ms)", "CPU per switch (core-ms)", "EPT faults after switch"]
@@ -423,10 +487,10 @@ def tmpl_e4():
         ax.yaxis.label.set_size(6.5)
     fig.supxlabel("VM memory (GiB)", fontsize=8)
     _legend(fig, [(c, COND[c], "line") for c in ["EPT reuse", "Empty EPT", "Pre-faulted EPT"]], ncol=3)
-    _save(fig, "fig-e4-switch-cost.pdf")
+    _save(fig, "fig-e7-switch-cost.pdf")
 
 
-def tmpl_e5():
+def tmpl_e8():
     fig, axes = plt.subplots(1, 2, figsize=(COL_W, 1.75), layout="constrained", width_ratios=[1.4, 1])
     a, b = axes
     _panel(a, "(a) Correctness", "", "Tasks with wrong results",
@@ -434,19 +498,16 @@ def tmpl_e5():
            message="all steps needed;\nfull protocol correct")
     _panel(b, "(b) Standing cost", "", "Heavy-command time (\u00d7)",
            xcats=["2 MiB", "4 KiB", "4 KiB+PML"], message="small cost of\nstaying movable")
-    _save(fig, "fig-e5-correct.pdf")
+    _save(fig, "fig-e8-correct.pdf")
 
 
-TEMPLATES = [tmpl_m1, tmpl_m2, tmpl_m3, tmpl_m4, tmpl_e1, tmpl_e2, tmpl_e3, tmpl_e4, tmpl_e5]
+TEMPLATES = [tmpl_m1, tmpl_m2, tmpl_m3, tmpl_m4, tmpl_e1, tmpl_e2, tmpl_e3, tmpl_e4, tmpl_e5, tmpl_e6,
+             tmpl_e7, tmpl_e8]
 
 
 if __name__ == "__main__":
-    switch()
-    stages()
-    reuse()
-    period()
-    density()
-    node0()
+    # The data figures above (switch, stages, reuse, period, density, node0) read exports from the old
+    # ~/agent-sandbox-cxl-latest checkout, deleted 12-02 (kept in git tags); the 12-02 paper uses none of them.
     for t in TEMPLATES:
         t()
     print("wrote", sorted(p.name for p in HERE.glob("fig-*.pdf")))
