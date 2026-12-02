@@ -5,10 +5,10 @@ index dc69a9d..3ad2f2a 100644
 @@ -12,0 +13 @@ bool kvm_ept_adopt_can_run(struct kvm *kvm);
 +int kvm_ept_tier_ioctl(struct kvm *kvm, unsigned long arg);
 diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
-index 760368a..cf71943 100644
+index d376e9d..17301a7 100644
 --- a/arch/x86/kvm/mmu/tdp_mmu.c
 +++ b/arch/x86/kvm/mmu/tdp_mmu.c
-@@ -2260,0 +2261,235 @@ fail:
+@@ -2259,0 +2260,235 @@ fail:
 +static int ept_tier_fill_pt(struct kvm_vcpu *vcpu,
 +                            struct kvm_memory_slot *slot,
 +                            struct kvm_mmu_page *sp,
