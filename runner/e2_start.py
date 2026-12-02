@@ -18,7 +18,7 @@ import threading
 import time
 from types import SimpleNamespace
 
-DEFAULT_TEMPLATES = Path(os.environ.get('E2_BUILD_ROOT', '/Serverless/agent-sandbox-cxl/wt48/63'))/'templates'
+DEFAULT_TEMPLATES = Path(os.environ.get('E2_BUILD_ROOT', '/Serverless/agent-sandbox-cxl/clean-build'))/'templates'
 RECORD = 4104
 PAGE = 4096
 SNAPSHOT_FILES = ('memory.bin', 'state.bin', 'image.json')
