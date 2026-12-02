@@ -763,9 +763,6 @@ def fc_options(argv):
         grants=plan['initial_pool_mib']
         if a.expected_bundle:
             slots, used = fc_metadata_layout(pool_profiles)
-            if len(used) > METADATA_LANES:
-                p.error(f'{len(pool_profiles)} pool VMs need {len(used)} metadata lanes; only {METADATA_LANES} lane '
-                        f'holds metadata (per-VM extents of 32/80 MiB fit {2048//32} VMs per lane)')
             if used != plan['metadata_used_mib']:
                 p.error('metadata extents differ from guest shapes')
             for v, slot in zip(pool_profiles, slots):
