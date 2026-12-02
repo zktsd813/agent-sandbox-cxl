@@ -1,0 +1,18 @@
+<section id="choosen">
+<h2 class="title">N과 pool에 넣을 VM 고르기</h2>
+<ul class="points">
+<li>N이 크면 DRAM은 더 쓰지만 다시 옮기는 페이지는 준다. VM마다 step별 페이지 곡선으로 N을 고른다.</li>
+<li>pool에는 DRAM을 내놓는 비용이 싼 VM부터 넣는다. desktop VM이 다른 종류보다 10배 이상 싸다.</li>
+</ul>
+<div class="fig">
+<div class="fig-head"><p class="fig-title">N에 따른 평균 DRAM과 늘어난 step 시간 (6종, 직전 step 다시 채우기 포함)</p><p class="tag tag-sim">시뮬레이션</p></div>
+<div class="row">
+<img class="paper-fig" src="/_blob/b2612eda51e799e20e72cab3bec18754" alt="workload 6종에 대해 N이 1에서 한 번도 안 비우는 경우까지 커질 때 평균 DRAM과 늘어난 step 시간을 그린 곡선" style="width:666px; height:400px">
+<div class="stats stats-col">
+<div class="stat"><p class="num num-sm">17–74%</p><p class="lbl">4 step마다 비울 때 DRAM (한 번도 안 비울 때 대비)</p></div>
+<div class="stat"><p class="num num-sm">+0.18%</p><p class="lbl">DRAM:pool = 3:1로 채웠을 때 step 시간 (상한)</p></div>
+</div>
+</div>
+</div>
+<aside>이 슬라이드만 시뮬레이션입니다. N(몇 step마다 비울지)과 pool에 넣을 VM은 아직 실측하지 못해, 3.2절의 페이지 접근 기록(VM 96개)으로 시뮬레이션했습니다(2026-11-28). 4 step마다 비우면 한 번도 안 비울 때 DRAM의 17–74%만 씁니다. 직전 step 페이지로 다시 채우면, N=1에서 desktop step이 pool에서 읽는 페이지 비율이 77%에서 35%로 줄었습니다. VM마다 j개 연속 step이 쓰는 서로 다른 페이지 수 U(j) 하나로 평균 DRAM, 옮기는 페이지, pool에서 읽는 페이지를 근사하는 식을 세웠고, 옮기는 페이지는 coding과 RL에서 시뮬레이션과 13% 안으로 맞았습니다. DRAM은 실제보다 작게 잡힙니다(step이 도는 동안 쥔 페이지를 빼기 때문). DRAM 1 GiB를 내놓을 때 시간당 늘어나는 step 시간은 desktop 2.2초, 나머지 종류 24–144초라 desktop이 10배 이상 쌉니다. DRAM:pool 3:1로 채우면 desktop 24개 중 14개와 다른 2개가 들어가고 step 시간은 0.18% 늘어납니다. 시뮬레이션은 처음 접근한 페이지를 그 1초 내내 pool에서 읽는다고 세므로 늘어난 시간은 상한입니다. 논문 그림 6, 4.2–4.3절.</aside>
+</section>

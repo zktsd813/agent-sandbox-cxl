@@ -1,0 +1,36 @@
+<section id="e-cost">
+<h2 class="title"><span class="secno">2.2</span> Snapshots Under Short Waits</h2>
+<p class="msg">(a) Moving a whole VM out and back misses short waits</p>
+<div class="top2">
+<p class="t2k">Measure</p><p class="t2v">Time and CPU to free and bring back, vs. VM size</p>
+<p class="t2k">Expect</p><p class="t2v">Whole-VM methods grow with size, guest moves stay low</p>
+</div>
+<div class="fig" style="align-items:flex-start; gap:44px">
+<div class="figcol" style="gap:8px; align-items:flex-start">
+<p class="ytitle">Time to free and bring back <span style="color:#C00000">(expected)</span></p>
+<div style="position:relative; width:620px; height:380px">
+<svg width="620" height="380" viewBox="0 0 620 380" aria-label="Expected: snapshot, compression and whole-VM moves grow with VM size and leave the short-wait band; guest moves of unused pages stay low">
+<rect x="62" y="255" width="538" height="40" fill="#DAE3F3"/>
+<polyline points="60,330 600,30" fill="none" stroke="#C00000" stroke-width="4" stroke-dasharray="12 7"/>
+<polyline points="60,335 600,140" fill="none" stroke="#7F7F7F" stroke-width="5" stroke-dasharray="3 7" stroke-linecap="round"/>
+<polyline points="60,340 600,215" fill="none" stroke="#9DC3E6" stroke-width="6"/>
+<polyline points="60,345 600,315" fill="none" stroke="#2F5597" stroke-width="4"/>
+<line x1="60" y1="350" x2="600" y2="350" stroke="#000000" stroke-width="3"/>
+<line x1="60" y1="10" x2="60" y2="350" stroke="#000000" stroke-width="3"/>
+</svg>
+<p class="lab" style="left:450px; top:262px; width:150px">short wait</p>
+</div>
+<p class="xtitle" style="width:620px">VM memory size</p>
+<div class="figcol figcol-left" style="gap:6px">
+<div class="legend">
+<div class="lg"><svg width="44" height="14" viewBox="0 0 44 14" aria-label="Snapshot line"><line x1="2" y1="7" x2="42" y2="7" stroke="#C00000" stroke-width="4" stroke-dasharray="12 7"/></svg><p class="lgt">Snapshot to disk</p></div>
+<div class="lg"><svg width="44" height="14" viewBox="0 0 44 14" aria-label="Compression line"><line x1="4" y1="7" x2="42" y2="7" stroke="#7F7F7F" stroke-width="5" stroke-dasharray="3 7" stroke-linecap="round"/></svg><p class="lgt">Compression</p></div>
+<div class="lg"><svg width="44" height="14" viewBox="0 0 44 14" aria-label="Whole-VM move line"><line x1="2" y1="7" x2="42" y2="7" stroke="#9DC3E6" stroke-width="6"/></svg><p class="lgt">Host moves whole VM to CXL</p></div>
+<div class="lg"><svg width="44" height="14" viewBox="0 0 44 14" aria-label="Guest move line"><line x1="2" y1="7" x2="42" y2="7" stroke="#2F5597" stroke-width="4"/></svg><p class="lgt">Guest moves unused pages</p></div>
+</div>
+</div>
+</div>
+</div>
+<p class="vsamb"><b style="color:#C00000">vs. Ambar</b>: <b style="color:#2F5597">new</b>: the guest’s move needs no bring-back, <b>overlaps</b>: round-trip timing</p>
+<aside>Plan for 2.2 (a). One VM at a time, sized from small to large by running workloads with different footprints. At a wait, free its memory with each method and bring it back before the next command: snapshot to the local NVMe and restore; compress the VM’s memory and decompress; the host moves all of the VM’s DRAM pages to CXL and back; the guest moves the pages its last command did not use to its CXL node (nothing is brought back ahead of time; pages come back only if touched). Measure the time for the full round and the CPU core-seconds it takes, and draw the band of typical short model waits from 2.1 (b). Expected shape: snapshot, compression and whole-VM moves grow with VM size and leave the band for larger VMs; the guest’s move stays small because it moves only unused pages and has no bring-back step. The lines are a guess for planning, not data.</aside>
+</section>

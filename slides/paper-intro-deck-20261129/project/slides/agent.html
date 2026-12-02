@@ -1,0 +1,37 @@
+<section id="agent">
+<h2 class="title">AI Agents and Sandboxes</h2>
+<ul class="points">
+<li><b>Agent</b>: the model picks a command, the sandbox runs it (a <b>step</b>)</li>
+<li><b>Sandbox</b>: one VM per task, holds memory even while <b>waiting</b></li>
+<li>Steps take only a <b>small share</b> of a VM’s time</li>
+</ul>
+<div class="fig">
+<div class="figcol">
+<div class="hrow">
+<div class="big-box f-navy"><p class="lbl lbl-b" style="color:#F5F7FB">LLM</p></div>
+<div class="figcol" style="gap:8px">
+<p class="lbl">Command (tool call)</p>
+<svg width="200" height="24" viewBox="0 0 200 24" aria-label="Arrow from the model to the sandbox"><line x1="0" y1="12" x2="184" y2="12" stroke="#000000" stroke-width="3"/><polygon points="182,3 200,12 182,21" fill="#000000"/></svg>
+<svg width="200" height="24" viewBox="0 0 200 24" aria-label="Arrow from the sandbox back to the model"><line x1="16" y1="12" x2="200" y2="12" stroke="#000000" stroke-width="3"/><polygon points="18,3 0,12 18,21" fill="#000000"/></svg>
+<p class="lbl">Result</p>
+</div>
+<div class="big-box"><p class="lbl lbl-b">Sandbox VM</p></div>
+</div>
+<div class="trow" style="margin-top:28px">
+<p class="tlabel" style="width:150px">VM time</p>
+<div class="track" style="width:880px; height:52px">
+<div class="seg" style="flex:9"></div><div class="seg seg-line f-navy" style="flex:1.2"></div>
+<div class="seg seg-line" style="flex:14"></div><div class="seg seg-line f-navy" style="flex:0.8"></div>
+<div class="seg seg-line" style="flex:8"></div><div class="seg seg-line f-navy" style="flex:1.6"></div>
+<div class="seg seg-line" style="flex:17"></div><div class="seg seg-line f-navy" style="flex:1"></div>
+<div class="seg seg-line" style="flex:12"></div>
+</div>
+</div>
+<div class="legend">
+<div class="lg"><div class="sw f-navy"></div><p class="lgt">Step</p></div>
+<div class="lg"><div class="sw f-paper"></div><p class="lgt">Wait</p></div>
+</div>
+</div>
+</div>
+<aside>Illustrative timeline: a VM runs a step when a command arrives and waits while the model chooses the next one. Steps take a small share of a VM’s time; the share will be measured on the real-image workloads. Paper Sections 2.1 and 3.2.</aside>
+</section>

@@ -1,0 +1,37 @@
+<section id="ev-mix">
+<h2 class="title"><span class="secno">5.2</span> From Short Waits to Long Waits</h2>
+<p class="msg">Snapshots win only with long waits, ours wins everywhere</p>
+<div class="top2">
+<p class="t2k">Measure</p><p class="t2v">VMs held within the bound as long waits grow</p>
+<p class="t2k">Expect</p><p class="t2v">Snapshots catch up only when long waits dominate</p>
+</div>
+<div class="fig" style="align-items:flex-start; gap:44px">
+<div class="figcol" style="gap:8px; align-items:flex-start">
+<p class="ytitle">VMs held within the slowdown bound <span style="color:#C00000">(expected)</span></p>
+<div style="position:relative; width:620px; height:380px">
+<svg width="620" height="380" viewBox="0 0 620 380" aria-label="Expected: ours stays high across the mix; keep-alive snapshot is low with short waits and rises to near ours when long waits dominate; host whole-VM moves are in between">
+<polyline points="60,90 600,70" fill="none" stroke="#2F5597" stroke-width="5"/>
+<polyline points="60,300 330,230 600,95" fill="none" stroke="#C00000" stroke-width="4" stroke-dasharray="12 7"/>
+<polyline points="60,210 600,140" fill="none" stroke="#9DC3E6" stroke-width="6"/>
+<polyline points="60,250 600,190" fill="none" stroke="#7F7F7F" stroke-width="5" stroke-dasharray="3 7" stroke-linecap="round"/>
+<line x1="60" y1="350" x2="600" y2="350" stroke="#000000" stroke-width="3"/>
+<line x1="60" y1="10" x2="60" y2="350" stroke="#000000" stroke-width="3"/>
+</svg>
+<p class="lab" style="left:70px; top:320px; width:230px">RL, autonomous</p>
+<p class="lab" style="left:400px; top:320px; width:200px; text-align:right">sessions with a person</p>
+</div>
+<p class="xtitle" style="width:620px">Share of long (user) waits</p>
+<div class="figcol figcol-left" style="gap:6px">
+<div class="legend">
+<div class="lg"><svg width="44" height="14" viewBox="0 0 44 14" aria-label="Ours line"><line x1="2" y1="7" x2="42" y2="7" stroke="#2F5597" stroke-width="5"/></svg><p class="lgt">Ours</p></div>
+<div class="lg"><svg width="44" height="14" viewBox="0 0 44 14" aria-label="Keep-alive line"><line x1="2" y1="7" x2="42" y2="7" stroke="#C00000" stroke-width="4" stroke-dasharray="12 7"/></svg><p class="lgt">Keep-alive snapshot</p></div>
+</div>
+<div class="legend">
+<div class="lg"><svg width="44" height="14" viewBox="0 0 44 14" aria-label="Host whole-VM line"><line x1="2" y1="7" x2="42" y2="7" stroke="#9DC3E6" stroke-width="6"/></svg><p class="lgt">Host moves whole VM</p></div>
+<div class="lg"><svg width="44" height="14" viewBox="0 0 44 14" aria-label="Compression line"><line x1="4" y1="7" x2="42" y2="7" stroke="#7F7F7F" stroke-width="5" stroke-dasharray="3 7" stroke-linecap="round"/></svg><p class="lgt">Compression</p></div>
+</div>
+</div>
+</div>
+</div>
+<aside>Plan for 5.2, the key result for mixed waits. Same setup as 5.1, but the mix is swept: from only RL rollouts and autonomous coding (short model waits, no user) to mostly sessions with a person (long user waits). At each point, find the VMs held within the slowdown bound for each method. Expected shape: with short waits, keep-alive snapshot holds few VMs because it restores before almost every command, and the host’s whole-VM moves cannot finish within a short wait for large VMs; as long waits take over, snapshots catch up because restores become rare. Ours stays high across the whole range because it needs no restore step and moves only unused pages. The point where snapshots catch up shows the regime each method is built for. Lines are a guess for planning, not data.</aside>
+</section>

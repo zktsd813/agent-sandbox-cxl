@@ -1,0 +1,42 @@
+<section id="d-ladder">
+<h2 class="title"><span class="secno">3.2</span> Wait-Length Ladder</h2>
+<ul class="points">
+<li>A step runs only if the wait lasts; a new command cancels it</li>
+<li>Unused pages first: a command reuses most pages earlier ones touched</li>
+<li><span style="color:#C00000"><b>Time to disk: not decided</b></span></li>
+</ul>
+<div class="fig">
+<div class="figcol" style="gap:18px">
+<div style="display:grid; grid-template-columns:200px 190px 280px 220px 330px; row-gap:22px; align-items:center">
+<p class="tick"></p>
+<p class="tick">Command ends</p>
+<p class="tick">2 s idle</p>
+<p class="tick">30 s idle</p>
+<p class="tick">Long idle</p>
+<p class="tlabel" style="padding-right:18px">Memory in</p>
+<div class="track" style="grid-column:2 / 6; width:1020px; height:72px">
+<div class="seg f-navy" style="flex:190"><p class="segt segt-w">DRAM</p></div>
+<div class="seg seg-line f-sky" style="flex:280"><p class="segt"><b>DRAM + CXL</b></p></div>
+<div class="seg seg-line f-sky" style="flex:220"><p class="segt"><b>CXL</b></p></div>
+<div class="seg seg-line f-grey" style="flex:330"><p class="segt"><b>Disk</b></p></div>
+</div>
+<p class="tlabel" style="padding-right:18px">Moves</p>
+<p class="cell">–</p>
+<p class="cell">pages the last command did not use → CXL</p>
+<p class="cell">the rest → CXL</p>
+<p class="cell">whole VM → disk</p>
+<p class="tlabel" style="padding-right:18px">Frees</p>
+<p class="cell">–</p>
+<p class="cell">DRAM</p>
+<p class="cell">DRAM</p>
+<p class="cell">DRAM, CXL, page-table space</p>
+<p class="tlabel" style="padding-right:18px">Next command</p>
+<p class="cell">runs from DRAM</p>
+<p class="cell">reads cold pages from CXL</p>
+<p class="cell">reads from CXL</p>
+<p class="cell">waits for the restore</p>
+</div>
+<p class="lbl" style="text-align:left; width:1220px">Restore: into DRAM up to the budget, the rest into CXL. Pool almost full (&lt; 1 GiB free): longest-idle VMs go to disk first, new VMs wait.</p></div>
+</div>
+<aside>[built, run on real VMs] Memory of a waiting VM steps down as the wait grows. Demotion means moving pages from DRAM to CXL. After 2 s of waiting, the VM demotes the pages of its DRAM node that the last command did not touch and gives that DRAM back to the server budget; after 30 s it demotes the rest. If the next command arrives first, the pending step is skipped, so a VM with short waits keeps its hot pages. We keep used pages first because a command reuses many pages earlier commands touched (46% for Terminal-Bench, 78% for RL, 92% for coding; measured Nov 28). After a long idle time the host saves the VM to its local disk and frees its DRAM, its CXL pages, its page-table and metadata space and its VMM process; before the next command the VM is read back. Restore puts pages in DRAM as far as the budget allows and the rest in CXL (restoring into DRAM did better than into CXL in our runs). When the pool’s free space drops under 1 GiB, the host sends the longest-idle VMs to disk and makes new starts and restores wait, so a full pool does not crash VMs. [not decided] The long-idle time: in our runs 60 s or more cost almost nothing, while 10–30 s cost more; the waits in our trace are rarely that long, so this needs a trace with more long waits. The 2 s and 30 s values are our current settings.</aside>
+</section>

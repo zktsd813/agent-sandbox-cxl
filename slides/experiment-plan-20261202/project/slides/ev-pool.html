@@ -1,0 +1,24 @@
+<section id="ev-pool">
+<h2 class="title"><span class="secno">5.5</span> One Pool for Two Servers</h2>
+<p class="msg">One shared pool absorbs memory imbalance</p>
+<div class="top2">
+<p class="t2k">Measure</p><p class="t2v">Sessions waiting to start, same total DRAM and CXL</p>
+<p class="t2k">Expect</p><p class="t2v">A fixed split stalls the busy side, sharing lends</p>
+</div>
+<div class="fig" style="align-items:flex-start; gap:44px">
+<div class="chart">
+<p class="ctitle">Sessions waiting to start <span style="color:#C00000">(expected)</span></p>
+<div class="plot" style="gap:40px">
+<div class="col"><div class="bv f-grey" style="width:110px; height:230px"></div></div>
+<div class="col"><div class="bv f-sky" style="width:110px; height:140px"></div></div>
+<div class="col"><div class="bv f-navy" style="width:110px; height:50px"></div></div>
+</div>
+<div class="xl" style="gap:10px; padding:0 9px 0 12px">
+<p class="xlab" style="width:140px">DRAM<br>only</p>
+<p class="xlab" style="width:140px">CXL split<br>per server</p>
+<p class="xlab" style="width:140px"><b>Shared<br>pool</b></p>
+</div>
+</div>
+</div>
+<aside>Plan for 5.5. Two servers run the sessions of 2.4 (a), placed at arrival with no added skew and filled to the limit, with the same total DRAM and the same total CXL in each condition. DRAM only: no CXL. CXL split: each server owns a fixed half of the CXL device. Shared pool: either server draws from the whole device as it needs. All conditions use our one-server design otherwise. Measure sessions that wait to start because their server is full, VMs held across both servers, and command slowdown. Expected shape: with a fixed split the busy server fills its half and starts to stall or push VMs to disk while the other half sits unused; the shared pool lends that unused part. Heights are a guess for planning, not data. Not built yet: sharing the pool on demand between servers (today each server gets a fixed share).</aside>
+</section>

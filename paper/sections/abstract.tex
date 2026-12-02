@@ -1,0 +1,25 @@
+\begin{abstract}
+%% NOTE (authors, 11-30, user): one paragraph with no numbers, in the order memory limit -> CXL pool and step-driven
+%% tiering -> two imbalances the pool mitigates -> result. The result sentence is written as if the planned runs
+%% (paper-plan-20261130) were done; the slowdown bound and the baselines follow the plan's recommended options,
+%% which the user has not confirmed. "Step" = one tool call executing in the sandbox (env.step sense), not a whole
+%% agent turn. Previous version (with \tbd{X}/\tbd{Y} and the 64-VM stop and EPT-fault numbers):
+%% ~/agent-sandbox-cxl/paper-abstract-prev-20261130.tex
+AI agents execute tool calls in sandboxed virtual machines (VMs), and reinforcement learning (RL) and
+agent-serving platforms pack many such sandboxes onto each server. A sandbox uses CPU only while it executes a tool
+call but keeps its entire memory while the model generates the next call. Since DRAM capacity is capped by memory
+channels and DIMM slots, servers run out of memory while most of their cores sit idle. CXL memory pools add
+capacity that multiple servers can access, but memory-intensive tool calls slow down when their pages reside in the
+pool. We present step-driven tiering, which treats each tool call as a step. When a step ends, the VM
+demotes its DRAM pages to the pool, and during the next step it promotes the pages it accesses. Pooling also
+mitigates two load imbalances. Memory that sandboxes acquire after placement comes from the pool on any server, and
+when bursts of steps oversubscribe one server's cores, a cross-node context switch moves a VM to another server by
+transferring only its vCPU and device state. The destination reuses the pooled guest memory and live extended page
+table (EPT), and dirty-page logs drive cache write-back and invalidation on the non-coherent device. We implement
+both techniques in KVM, Firecracker, and the Linux guest kernel. On servers attached to a non-coherent CXL pool,
+our prototype hosts more sandboxes than DRAM alone and than a pool with a static per-VM DRAM ratio under the same
+slowdown bound.
+%% NOTE (authors, 11-30, user): ALL measured step-driven tiering results were removed because they may be wrong:
+%% pv-demote-20261125 campaign (DRAM -36..41%, heavy +1..3%, 0.232->0.062 GiB in waits, 11.6->5.1 GiB to CXL,
+%% 507->724 MiB free, DSA 30.2->13.9 core-s) and the 11-30 speed ratio 1.026. Do not reuse them until re-validated.
+\end{abstract}

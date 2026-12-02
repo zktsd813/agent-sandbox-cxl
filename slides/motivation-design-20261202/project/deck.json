@@ -1,0 +1,47 @@
+{
+  "v": 5,
+  "createdOnFiles": {
+    "v": 1,
+    "at": "2026-12-02T05:01:05Z"
+  },
+  "lists": "css",
+  "format": {
+    "v": 1,
+    "shared": [
+      "project/deck.css"
+    ]
+  },
+  "title": "Agent Sandboxes on CXL: Motivation and Design",
+  "size": "4:3",
+  "order": [
+    "cover",
+    "m-premise",
+    "m-snap",
+    "m-tier",
+    "m-imb",
+    "m-needs",
+    "d-overview",
+    "d-budget",
+    "d-ladder",
+    "d-pool",
+    "d-switch",
+    "d-status"
+  ],
+  "sections": {
+    "s1": {
+      "description": "Motivation: servers run out of memory first, waiting sandboxes hold it, snapshots and fixed tiering handle short waits badly, and load is uneven between servers",
+      "start": "cover"
+    },
+    "s2": {
+      "description": "Design: pool VMs with a shared DRAM budget, a wait-length ladder from DRAM to CXL to disk, one CXL pool for all servers, and the cross-node context switch",
+      "start": "d-overview"
+    }
+  },
+  "faces": {
+    "noto-sans-kr": {
+      "family": "Noto Sans KR",
+      "href": "https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;700&display=swap"
+    }
+  },
+  "designSystems": []
+}

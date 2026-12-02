@@ -1,0 +1,23 @@
+<section id="eptreuse">
+<h2 class="title">EPT 재사용: 옮긴 뒤 fault가 거의 없다</h2>
+<ul class="points">
+<li>EPT는 guest 물리 주소를 host 물리 주소로 바꾸는 hypervisor의 page table이다.</li>
+<li>빈 EPT로 시작하면 페이지마다 첫 접근에서 hypervisor로 빠져나간다. 쓰던 EPT를 그대로 쓰면 이것이 없다.</li>
+</ul>
+<div class="fig">
+<div class="fig-head"><p class="fig-title">Switch 뒤 비용, 2 GiB VM</p><p class="tag">실측</p></div>
+<div class="row">
+<div class="stat" style="flex:0 0 440px"><p class="num num-sm">1–16</p><p class="lbl">EPT 재사용 때 switch 뒤 EPT fault.<br>빈 EPT는 약 17,700</p></div>
+<div class="bars">
+<p class="group-title">정지부터 guest 응답까지</p>
+<div class="bar-row"><p class="bar-label">EPT 재사용</p><div class="bar-track"><div class="bar" style="width:87px"></div><p class="bar-val">72–84 ms</p></div></div>
+<div class="bar-row"><p class="bar-label">빈 EPT</p><div class="bar-track"><div class="bar bar-base" style="width:133px"></div><p class="bar-val">115–124 ms</p></div></div>
+<p class="group-title">256 MiB를 다시 쓸 때까지</p>
+<div class="bar-row"><p class="bar-label">EPT 재사용</p><div class="bar-track"><div class="bar" style="width:303px"></div><p class="bar-val">273 ms</p></div></div>
+<div class="bar-row"><p class="bar-label">빈 EPT</p><div class="bar-track"><div class="bar bar-base" style="width:500px"></div><p class="bar-val">450 ms</p></div></div>
+</div>
+</div>
+<p class="cap">재사용 자체는 30–90 µs. 모든 노드에서 pool 주소, CPU 모델, microcode, 커널, hypervisor가 같아야 한다.</p>
+</div>
+<aside>EPT(extended page table)는 hypervisor가 guest 물리 주소를 host 물리 주소로 바꾸는 page table입니다. snapshot 복원이나 기존 migration처럼 도착 쪽이 빈 EPT로 시작하면, 메모리가 이미 있어도 페이지마다 처음 접근할 때 hypervisor로 빠져나가 EPT를 채웁니다. 우리는 CXL node의 EPT를 pool의 고정 위치에 두고, 원래 노드는 한 바이트도 바꾸지 않고 놓아주며, 도착 노드는 상위 단계 표만 검사한 뒤 그대로 씁니다. 실측(2026-11-24): 2 GiB VM이 switch 사이에 64 MiB를 쓸 때, switch 뒤 EPT fault가 재사용 1–16번, 빈 EPT 약 17,700번. 정지부터 guest 응답까지 72–84 ms 대 115–124 ms. guest가 256 MiB를 다시 건드리면 273 ms 대 450 ms. 재사용 자체는 30–90 µs이고, 빈 EPT일 때도 정지 시간은 3.8–4.7 ms로 비슷해서 재사용이 정지를 늘리지 않습니다. 미리 채우기(pre-fault)와의 비교는 아직 하지 않았습니다. 논문 4.4절, 그림 7.</aside>
+</section>

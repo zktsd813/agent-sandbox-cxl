@@ -1,0 +1,41 @@
+<section id="d-p-how">
+<h2 class="title"><span class="secno">3.3</span> Pooling</h2>
+<p class="msg">(c) Only the CPU state moves, memory stays in the pool</p>
+<p class="sub">The new server reuses the VM’s page tables as they are</p>
+<div class="fig">
+<div style="position:relative; width:1120px; height:300px">
+<svg width="1120" height="280" viewBox="0 0 1120 280" aria-label="Server A, the CXL pool and server B; the VM's memory and page tables stay in the pool; only the CPU state goes from A to B, and B uses the same page tables">
+<rect x="10" y="90" width="300" height="180" fill="#FDFDFC" stroke="#000000" stroke-width="3"/>
+<rect x="410" y="90" width="300" height="180" fill="#DAE3F3" stroke="#000000" stroke-width="3"/>
+<rect x="810" y="90" width="300" height="180" fill="#FDFDFC" stroke="#000000" stroke-width="3"/>
+<rect x="130" y="150" width="70" height="70" fill="#FDFDFC" stroke="#2F5597" stroke-width="3" stroke-dasharray="7 5"/>
+<rect x="930" y="150" width="70" height="70" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<path d="M165,146 Q560,-70 965,146" fill="none" stroke="#2F5597" stroke-width="5"/>
+<polygon points="950,128 970,152 942,148" fill="#2F5597"/>
+<rect x="430" y="190" width="40" height="50" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="478" y="190" width="40" height="50" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="526" y="190" width="40" height="50" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="600" y="180" width="20" height="20" fill="#FDFDFC" stroke="#2F5597" stroke-width="2"/>
+<rect x="624" y="180" width="20" height="20" fill="#9DC3E6" stroke="#2F5597" stroke-width="2"/>
+<rect x="648" y="180" width="20" height="20" fill="#FDFDFC" stroke="#2F5597" stroke-width="2"/>
+<rect x="600" y="204" width="20" height="20" fill="#9DC3E6" stroke="#2F5597" stroke-width="2"/>
+<rect x="624" y="204" width="20" height="20" fill="#FDFDFC" stroke="#2F5597" stroke-width="2"/>
+<rect x="648" y="204" width="20" height="20" fill="#9DC3E6" stroke="#2F5597" stroke-width="2"/>
+<rect x="600" y="228" width="20" height="20" fill="#FDFDFC" stroke="#2F5597" stroke-width="2"/>
+<rect x="624" y="228" width="20" height="20" fill="#9DC3E6" stroke="#2F5597" stroke-width="2"/>
+<rect x="648" y="228" width="20" height="20" fill="#FDFDFC" stroke="#2F5597" stroke-width="2"/>
+<line x1="672" y1="214" x2="920" y2="190" stroke="#2F5597" stroke-width="4"/>
+<polygon points="914,180 930,189 916,198" fill="#2F5597"/>
+</svg>
+<p class="lab" style="left:24px; top:98px; width:200px"><b>Server A</b></p>
+<p class="lab" style="left:424px; top:98px; width:200px"><b>CXL pool</b></p>
+<p class="lab" style="left:824px; top:98px; width:200px"><b>Server B</b></p>
+<p class="lab" style="left:130px; top:224px; width:120px">CPU</p>
+<p class="lab" style="left:930px; top:224px; width:120px">CPU</p>
+<p class="lab" style="left:430px; top:150px; width:160px">VM memory</p>
+<p class="lab" style="left:580px; top:250px; width:130px; text-align:center">page tables</p>
+<p class="lab" style="left:440px; top:20px; width:240px; text-align:center; color:#2F5597; font-size:32px"><b>CPU state</b></p>
+</div>
+</div>
+<aside>3.3 (c). The cross-node context switch. Server A stops the waiting VM, writes back to CXL what the VM and its devices changed (it tracks writes in a log, 3.3 e) and moves any pages still in its DRAM node into CXL, then puts the CPU state (about 14 KB) into the VM’s mailbox in the pool. Server B drops its stale cached copies of that memory, loads the CPU state and points the VM at the page tables already in the pool (3.3 d), then resumes it; the VM then grows its DRAM part on B. Memory is never copied between servers and the page tables are never rebuilt. Not built: moving the VM’s DRAM share from A to B. Open: a rare guest memory error after a first move.</aside>
+</section>

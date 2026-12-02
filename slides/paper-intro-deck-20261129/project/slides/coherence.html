@@ -1,0 +1,43 @@
+<section id="coherence">
+<h2 class="title">PML-based Coherence</h2>
+<ul class="points">
+<li>Non-coherent CXL: without write-back, the other node can read <span style="color:#C00000"><b>stale data</b></span></li>
+<li><b>PML</b> logs vCPU writes and the device model logs its own writes; their union = pages to sync</li>
+<li>Source <b>writes back</b> those lines and publishes a <b>write record</b> (pages + epoch); destination <b>invalidates</b> them</li>
+<li>The EPT region is synced whole: its A/D bits are not in the logs</li>
+</ul>
+<div class="fig">
+<div class="figcol" style="gap:10px">
+<div class="hrow" style="gap:14px; align-items:center">
+<div class="node" style="width:230px; gap:12px">
+<p class="node-name">Node A (source)</p>
+<p class="lbl">CPU cache</p>
+<div class="cores"><div class="core f-red"></div><div class="core"></div><div class="core f-red"></div><div class="core"></div><div class="core f-red"></div></div>
+<p class="lbl">PML + device log</p>
+<div class="cores"><div class="core f-red"></div><div class="core f-red"></div><div class="core f-red"></div></div>
+</div>
+<div class="figcol" style="gap:4px; width:120px"><p class="lbl lbl-b">write back</p><svg width="110" height="20" viewBox="0 0 110 20" aria-label="Write back to the pool"><line x1="0" y1="10" x2="94" y2="10" stroke="#000000" stroke-width="3"/><polygon points="92,2 110,10 92,18" fill="#000000"/></svg></div>
+<div class="pool" style="width:330px">
+<p class="node-name">CXL pool</p>
+<p class="lbl">guest memory</p>
+<div class="cores"><div class="core"></div><div class="core f-red"></div><div class="core"></div><div class="core"></div><div class="core f-red"></div><div class="core"></div><div class="core"></div><div class="core f-red"></div></div>
+<p class="lbl">write record (pages + epoch)</p>
+<div class="cores"><div class="core f-red"></div><div class="core f-red"></div><div class="core f-red"></div><div class="core f-navy"></div></div>
+</div>
+<div class="figcol" style="gap:4px; width:120px"><p class="lbl lbl-b">invalidate</p><svg width="110" height="20" viewBox="0 0 110 20" aria-label="Invalidate on the destination"><line x1="0" y1="10" x2="94" y2="10" stroke="#000000" stroke-width="3"/><polygon points="92,2 110,10 92,18" fill="#000000"/></svg></div>
+<div class="node" style="width:230px; gap:12px">
+<p class="node-name">Node B (dest.)</p>
+<p class="lbl">CPU cache</p>
+<div class="cores"><div class="core box-dash" style="border-color:#C00000"></div><div class="core"></div><div class="core box-dash" style="border-color:#C00000"></div><div class="core"></div><div class="core box-dash" style="border-color:#C00000"></div></div>
+<p class="lbl">reads fresh data</p>
+</div>
+</div>
+<div class="legend">
+<div class="lg"><div class="sw f-red"></div><p class="lgt">Written page / line</p></div>
+<div class="lg"><div class="sw f-navy"></div><p class="lgt">Epoch</p></div>
+<div class="lg"><div class="sw box-dash" style="border-color:#C00000"></div><p class="lgt">Invalidated line</p></div>
+</div>
+</div>
+</div>
+<aside>How caches stay correct on a CXL device without coherence between hosts. If one host does not write back its cached changes, another host can read stale data even after invalidating its own cache. The hypervisor already keeps dirty logs for live migration: page-modification logging (PML) records the pages vCPUs write, and the device model (Firecracker) records pages it writes for the guest; each log misses pages the other has, so we use their union. Both work per 4 KiB page, so guest memory is mapped in 4 KiB pages. Only the owner writes a VM’s pages. Before giving the VM up, the owner stops guest and device writes, writes back every cache line of each logged page, and publishes the page list with an epoch number as a write record in the VM’s metadata region; the last eight records are kept. Before resuming, the destination invalidates the pages in records it has not seen yet, or the whole VM if it is more than eight records behind. The processor updates EPT accessed and dirty bits without logging them, so the EPT region is written back and invalidated as a whole. Most of this runs during the wait. Writing back or flushing the whole VM or the whole cache instead would cost far more and disturb other VMs. Paper Section 4.4.</aside>
+</section>

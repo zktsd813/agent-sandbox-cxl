@@ -1,0 +1,40 @@
+<section id="cxlorth">
+<h2 class="title">CXL Pooled Memory</h2>
+<ul class="points">
+<li><b>CXL</b>: memory on a device that <b>all nodes share</b></li>
+<li>Existing methods decide <b>how much</b>; CXL decides <b>where</b> memory lives</li>
+<li><b>Orthogonal</b> → used together, their gains <b>add up</b></li>
+</ul>
+<div class="fig">
+<div class="figcol" style="gap:22px">
+<p class="ctitle">VMs that fit in one node</p>
+<div class="trow">
+<p class="tlabel" style="width:260px">DRAM only</p>
+<div style="width:804px"><div class="track" style="width:404px; height:56px">
+<div class="seg f-navy" style="width:100px"><p class="segt segt-w">VM</p></div><div class="seg seg-line f-navy" style="width:100px"><p class="segt segt-w">VM</p></div><div class="seg seg-line f-navy" style="width:100px"><p class="segt segt-w">VM</p></div><div class="seg seg-line f-navy" style="width:100px"><p class="segt segt-w">VM</p></div>
+</div></div>
+<p class="lbl" style="width:130px; text-align:left"></p>
+</div>
+<div class="trow">
+<p class="tlabel" style="width:260px">+ memory-saving</p>
+<div style="width:804px"><div class="track" style="width:404px; height:56px">
+<div class="seg f-navy" style="width:66px"><p class="segt segt-w">VM</p></div><div class="seg seg-line f-navy" style="width:67px"><p class="segt segt-w">VM</p></div><div class="seg seg-line f-navy" style="width:67px"><p class="segt segt-w">VM</p></div><div class="seg seg-line f-navy" style="width:66px"><p class="segt segt-w">VM</p></div><div class="seg seg-line f-navy" style="width:67px"><p class="segt segt-w">VM</p></div><div class="seg seg-line f-navy" style="width:67px"><p class="segt segt-w">VM</p></div>
+</div></div>
+<p class="lbl lbl-red" style="width:130px; text-align:left">How much</p>
+</div>
+<div class="trow">
+<p class="tlabel" style="width:260px">+ CXL pool</p>
+<div style="width:804px"><div class="track" style="width:804px; height:56px">
+<div class="seg f-navy" style="width:66px"><p class="segt segt-w">VM</p></div><div class="seg seg-line f-navy" style="width:67px"><p class="segt segt-w">VM</p></div><div class="seg seg-line f-navy" style="width:67px"><p class="segt segt-w">VM</p></div><div class="seg seg-line f-navy" style="width:66px"><p class="segt segt-w">VM</p></div><div class="seg seg-line f-navy" style="width:67px"><p class="segt segt-w">VM</p></div><div class="seg seg-line f-navy" style="width:67px"><p class="segt segt-w">VM</p></div>
+<div class="seg seg-line f-sky" style="width:66px"><p class="segt">VM</p></div><div class="seg seg-line f-sky" style="width:67px"><p class="segt">VM</p></div><div class="seg seg-line f-sky" style="width:67px"><p class="segt">VM</p></div><div class="seg seg-line f-sky" style="width:66px"><p class="segt">VM</p></div><div class="seg seg-line f-sky" style="width:67px"><p class="segt">VM</p></div><div class="seg seg-line f-sky" style="width:67px"><p class="segt">VM</p></div>
+</div></div>
+<p class="lbl lbl-red" style="width:130px; text-align:left">Where</p>
+</div>
+<div class="legend">
+<div class="lg"><div class="sw f-navy"></div><p class="lgt">Local DRAM</p></div>
+<div class="lg"><div class="sw f-sky"></div><p class="lgt">CXL pool</p></div>
+</div>
+</div>
+</div>
+<aside>Compute Express Link (CXL) lets a processor reach memory on a PCIe-attached device with ordinary loads and stores, and several nodes can map the same device, so its capacity becomes a pool that all nodes share. The figure shows how many VMs fit in one node (illustrative counts). With DRAM only, a few VMs fill the node. Memory-saving methods (compression, sharing, snapshot) make each VM smaller, so more VMs fit in the same DRAM: they change how much memory a VM holds. A CXL pool adds capacity and keeps part of each VM there: it changes where memory lives. Because the two act on different things, they are orthogonal and their gains add up; a platform can, for example, compress the pages kept in the pool. Paper Sections 2.3 and 2.4.</aside>
+</section>

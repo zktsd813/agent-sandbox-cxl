@@ -1,0 +1,46 @@
+<section id="d-t-cheap">
+<h2 class="title"><span class="secno">3.2</span> Tiering</h2>
+<p class="msg">(f) Demotion is cheap: in the wait, on DSA</p>
+<p class="sub">No command waits for it, and no core copies the pages</p>
+<div class="fig">
+<div class="figcol" style="gap:12px">
+<div style="position:relative; width:1100px; height:410px">
+<svg width="1100" height="410" viewBox="0 0 1100 410" aria-label="Two timelines. Usual tiering demotes on a core during the command, so the command takes longer. Ours demotes in the LLM wait on the DSA copy engine, so cores stay free and the next command starts sooner">
+<line x1="270" y1="58" x2="630" y2="58" stroke="#C00000" stroke-width="4"/>
+<line x1="270" y1="48" x2="270" y2="68" stroke="#C00000" stroke-width="4"/>
+<line x1="630" y1="48" x2="630" y2="68" stroke="#C00000" stroke-width="4"/>
+<rect x="270" y="70" width="220" height="80" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="490" y="70" width="140" height="80" fill="#BFBFBF" stroke="#000000" stroke-width="2"/>
+<rect x="630" y="70" width="260" height="80" fill="#FDFDFC" stroke="#000000" stroke-width="2" stroke-dasharray="8 6"/>
+<rect x="890" y="70" width="180" height="80" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="270" y="210" width="220" height="80" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="490" y="210" width="260" height="80" fill="#FDFDFC" stroke="#000000" stroke-width="2" stroke-dasharray="8 6"/>
+<rect x="750" y="210" width="180" height="80" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="510" y="304" width="140" height="40" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<line x1="270" y1="372" x2="1060" y2="372" stroke="#000000" stroke-width="3"/>
+<polygon points="1060,362 1080,372 1060,382" fill="#000000"/>
+</svg>
+<p class="lab" style="left:0px; top:81px; width:250px">Usual tiering:<br>during commands</p>
+<p class="lab" style="left:0px; top:221px; width:250px; color:#2F5597"><b>Ours:<br>in the wait</b></p>
+<p class="lab" style="left:140px; top:309px; width:350px; color:#2F5597; text-align:right">copy engine</p>
+<p class="lab" style="left:270px; top:16px; width:360px; text-align:center; color:#C00000"><b>longer command</b></p>
+<p class="lab" style="left:270px; top:96px; width:220px; text-align:center; color:#FFFFFF">command</p>
+<p class="lab" style="left:490px; top:96px; width:140px; text-align:center">demote</p>
+<p class="lab" style="left:630px; top:96px; width:260px; text-align:center">LLM wait</p>
+<p class="lab" style="left:890px; top:96px; width:180px; text-align:center; color:#FFFFFF">next</p>
+<p class="lab" style="left:270px; top:236px; width:220px; text-align:center; color:#FFFFFF">command</p>
+<p class="lab" style="left:490px; top:221px; width:260px; text-align:center">LLM wait<br>cores free</p>
+<p class="lab" style="left:750px; top:236px; width:180px; text-align:center; color:#FFFFFF">next</p>
+<p class="lab" style="left:510px; top:309px; width:140px; text-align:center">demote</p>
+<p class="lab" style="left:990px; top:380px; width:80px; text-align:right">time</p>
+</div>
+<div class="legend">
+<div class="lg"><div class="sw f-navy"></div><p class="lgt">Command on cores</p></div>
+<div class="lg"><div class="sw f-grey"></div><p class="lgt">Demote on a core</p></div>
+<div class="lg"><div class="sw f-sky"></div><p class="lgt">Demote on DSA</p></div>
+</div>
+</div>
+</div>
+<p class="vsamb"><b style="color:#C00000">vs. Ambar</b>: <b>overlaps</b> (in waits, IAA offload), <b style="color:#2F5597">new</b>: the guest picks, the host’s DSA copies</p>
+<aside>3.2 (f). Demotion costs the copy and disturbs whatever runs at the same time (page-table updates and TLB flushes for moved pages, faults when a command touches a page being moved). Usual Linux tiering demotes when the DRAM node fills, which is during a command, and a core does the copy, so the command gets longer. In our design demotion runs only in waits, at 2 s and 30 s into a wait (3.2 e), while the VM is idle and the LLM writes the next step; during a command, a VM whose DRAM node fills gets more DRAM from the host (3.2 c, d) instead. The copy itself goes to DSA (Intel Data Streaming Accelerator), a copy engine on the CPU package: the guest kernel picks the pages and remaps them, and hands only the copy to the host over vsock, since the guest cannot reach DSA. From DRAM to CXL the CXL device bounds the copy, so DSA is no faster than a core, but it uses almost no core time, and cores are what run out once CXL adds memory (2.4 a). A prototype of the DSA path was built earlier; its measured numbers are not used. If the server has no DRAM left, the next step moves to another server (3.3 b). The bars are a picture of the idea, not data.</aside>
+</section>

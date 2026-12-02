@@ -1,0 +1,49 @@
+<section id="e-memimb">
+<h2 class="title"><span class="secno">2.4</span> Imbalance Between Servers</h2>
+<p class="msg">(a) Use is unknown at placement, so one server overflows</p>
+<div class="top2">
+<p class="t2k">Measure</p><p class="t2v">Memory and CPU demand per server, placed at arrival</p>
+<p class="t2k">Expect</p><p class="t2v">Full servers: one side over, the other has room</p>
+</div>
+<div class="fig">
+<div class="figcol" style="gap:10px">
+<p class="ctitle">Demand ÷ server capacity <span style="color:#C00000">(expected)</span></p>
+<div style="display:flex; gap:60px">
+<div class="figcol" style="gap:6px; align-items:flex-start">
+<p class="ytitle" style="font-size:28px">Memory</p>
+<div style="position:relative; width:540px; height:300px">
+<svg width="540" height="300" viewBox="0 0 540 300" aria-label="Expected: memory demand on each server drifts above its capacity in long stretches, on one server at a time">
+<line x1="50" y1="110" x2="530" y2="110" stroke="#000000" stroke-width="3" stroke-dasharray="8 6"/>
+<polyline points="50,170 130,140 200,100 260,95 300,125 380,165 460,150 530,120" fill="none" stroke="#2F5597" stroke-width="5"/>
+<polyline points="50,160 120,175 200,160 270,150 330,120 390,92 450,100 500,135 530,150" fill="none" stroke="#9DC3E6" stroke-width="6" stroke-dasharray="14 8"/>
+<line x1="50" y1="280" x2="530" y2="280" stroke="#000000" stroke-width="3"/>
+<line x1="50" y1="10" x2="50" y2="280" stroke="#000000" stroke-width="3"/>
+</svg>
+<p class="lab" style="left:60px; top:4px; width:380px; color:#C00000"><b>long stretches, take turns</b></p>
+</div>
+<p class="xtitle" style="width:540px">Time</p>
+</div>
+<div class="figcol" style="gap:6px; align-items:flex-start">
+<p class="ytitle" style="font-size:28px">CPU</p>
+<div style="position:relative; width:540px; height:300px">
+<svg width="540" height="300" viewBox="0 0 540 300" aria-label="Expected: CPU demand on each server crosses its cores in short bursts, at different times on the two servers">
+<line x1="50" y1="110" x2="530" y2="110" stroke="#000000" stroke-width="3" stroke-dasharray="8 6"/>
+<polyline points="50,190 105,185 120,70 135,185 215,180 240,66 255,182 335,188 415,190 465,185 480,72 495,186 530,184" fill="none" stroke="#2F5597" stroke-width="5"/>
+<polyline points="50,200 155,196 225,192 290,188 305,74 320,188 395,192 435,80 450,190 530,194" fill="none" stroke="#9DC3E6" stroke-width="6" stroke-dasharray="14 8"/>
+<line x1="50" y1="280" x2="530" y2="280" stroke="#000000" stroke-width="3"/>
+<line x1="50" y1="10" x2="50" y2="280" stroke="#000000" stroke-width="3"/>
+</svg>
+<p class="lab" style="left:60px; top:4px; width:320px; color:#C00000"><b>short bursts, one side</b></p>
+</div>
+<p class="xtitle" style="width:540px">Time</p>
+</div>
+</div>
+<div class="legend">
+<div class="lg"><svg width="44" height="14" viewBox="0 0 44 14" aria-label="Server A line"><line x1="2" y1="7" x2="42" y2="7" stroke="#2F5597" stroke-width="5"/></svg><p class="lgt">Server A</p></div>
+<div class="lg"><svg width="44" height="14" viewBox="0 0 44 14" aria-label="Server B line"><line x1="2" y1="7" x2="42" y2="7" stroke="#9DC3E6" stroke-width="6" stroke-dasharray="14 8"/></svg><p class="lgt">Server B</p></div>
+<div class="lg"><svg width="44" height="14" viewBox="0 0 44 14" aria-label="Server capacity line"><line x1="2" y1="7" x2="42" y2="7" stroke="#000000" stroke-width="3" stroke-dasharray="8 6"/></svg><p class="lgt">Server capacity</p></div>
+</div>
+</div>
+</div>
+<aside>Plan for 2.4 (a). Two servers with DRAM only. Sessions arrive in the order of the trace and are placed when they arrive using only what a scheduler sees then: the server with fewer live VMs, the one with more free memory, or random (we report the best rule). Nobody knows how large a sandbox will grow or when its heavy commands come, so no rule uses that. No skew is added: both servers get the same kind of sessions. Load is raised until both servers are full, as operators pack servers to the limit when memory sets the VM count. Each second, per server, memory demand is the memory VMs hold plus that of sessions waiting to start, over server memory; CPU demand is busy cores plus vCPUs waiting for a core, over the cores. Measure how often and how long one server is over while the other has room. Expected shape: averages match, yet one server goes over at a time, memory in long stretches as sessions grow, CPU in short bursts when heavy commands line up. With spare room this would not matter; at full packing it does. This motivates one shared pool and running a waiting VM’s next step on the other server. The lines are a guess for planning, not data.</aside>
+</section>

@@ -1,0 +1,5 @@
+<section id="cover" class="cover">
+<h1 class="cover-title">Expanding Agent Sandboxes<br>with Shared CXL Memory</h1>
+<p class="cover-sub">DRAM → CXL → disk by idle time,<br>and one shared pool for imbalance</p>
+<aside>Revised story (Dec 1). Premise, taken from operators’ own reports: memory, not CPU, limits how many sandbox VMs a server can hold. Point ①: platforms save memory with snapshots, but a snapshot is slow when the VM waits only a few seconds between commands, as in RL training; so a VM’s idle memory moves from DRAM to CXL after a short wait, and to disk only after a long one. Point ②: the CXL pool is shared by all servers, so it also fixes imbalance between servers: memory that grows comes from the pool, and when one server runs out of CPU the VM’s next command runs on another server. Tags in the notes: [measured] = our runs, [calculated] = arithmetic on our runs, [literature] = others’ reports, [sketch] = expected shape, no data.</aside>
+</section>

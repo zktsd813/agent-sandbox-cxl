@@ -1,0 +1,53 @@
+<section id="tradvsours">
+<h2 class="title">Traditional Tiering vs. Ours</h2>
+<ul class="points">
+<li>56 VMs, one server, same DRAM limit: 31.5 GiB in total</li>
+<li><b>Traditional</b>: fixed DRAM per VM · <b>Ours</b>: shared, freed when idle</li>
+<li><span style="color:#2F5597"><b>Ours: 1.10× vs. 1.25–1.52×, with 31–46% less DRAM</b></span></li>
+</ul>
+<div class="fig" style="gap:64px">
+<div class="chart">
+<p class="ctitle">Slowdown vs. DRAM only (lower is better)</p>
+<div class="plot" style="gap:30px; height:340px">
+<div class="col"><p class="val">1.52×</p><div class="bv f-grey" style="width:110px; height:292px"></div></div>
+<div class="col"><p class="val">1.25×</p><div class="bv f-grey" style="width:110px; height:141px"></div></div>
+<div class="col"><p class="val">1.15×</p><div class="bv f-navy" style="width:110px; height:82px"></div></div>
+<div class="col"><p class="val">1.10×</p><div class="bv f-navy" style="width:110px; height:53px"></div></div>
+</div>
+<div class="xl" style="gap:20px; padding:0 19px 0 22px">
+<p class="xlab" style="width:120px">Fixed<br>per VM</p>
+<p class="xlab" style="width:120px">Sized to<br>each VM*</p>
+<p class="xlab" style="width:120px">Freed at<br>end</p>
+<p class="xlab" style="width:120px">Freed<br>after 2 s</p>
+</div>
+<div class="xl" style="gap:30px; padding:0 24px 0 27px">
+<p class="xlab" style="width:250px; border-top:3px solid #000000; padding-top:4px"><b>Traditional</b></p>
+<p class="xlab" style="width:250px; border-top:3px solid #000000; padding-top:4px"><b>Ours</b></p>
+</div>
+<p class="cap">bars start at 1.0 = DRAM only</p>
+</div>
+<div class="chart">
+<p class="ctitle">DRAM held, time average (GiB)</p>
+<div class="plot" style="gap:30px; height:340px; position:relative">
+<div style="position:absolute; left:0; right:0; bottom:300px; border-top:3px dashed #7F7F7F"></div>
+<p class="cap" style="position:absolute; right:12px; bottom:306px">limit 31.5</p>
+<div class="col"><p class="val">17.3</p><div class="bv f-grey" style="width:110px; height:165px"></div></div>
+<div class="col"><p class="val">22.1</p><div class="bv f-grey" style="width:110px; height:210px"></div></div>
+<div class="col"><p class="val">10.7</p><div class="bv f-navy" style="width:110px; height:102px"></div></div>
+<div class="col"><p class="val">12.0</p><div class="bv f-navy" style="width:110px; height:114px"></div></div>
+</div>
+<div class="xl" style="gap:20px; padding:0 19px 0 22px">
+<p class="xlab" style="width:120px">Fixed<br>per VM</p>
+<p class="xlab" style="width:120px">Sized to<br>each VM*</p>
+<p class="xlab" style="width:120px">Freed at<br>end</p>
+<p class="xlab" style="width:120px">Freed<br>after 2 s</p>
+</div>
+<div class="xl" style="gap:30px; padding:0 24px 0 27px">
+<p class="xlab" style="width:250px; border-top:3px solid #000000; padding-top:4px"><b>Traditional</b></p>
+<p class="xlab" style="width:250px; border-top:3px solid #000000; padding-top:4px"><b>Ours</b></p>
+</div>
+<p class="cap">* sized from each VM’s measured use, known in advance</p>
+</div>
+</div>
+<aside>[measured, Dec 1 15:00–15:51 UTC, one 600 s run per condition, docs/results/budget-sharing-20261201 section 10, raw wslow-fix4.txt] One server (bud05 NUMA 0, 32 cores), 56 real-image VMs (coding, RL, Terminal-Bench), finished sessions replaced at once, model response times as recorded. Every VM has a DRAM part and a CXL part, and all four conditions get the same DRAM limit of 31.5 GiB for all VMs together. Traditional, fixed per VM: each VM’s DRAM part is 736 MiB (576 MiB plus what the guest kernel reserves, so the real total is 31.5 GiB); Linux tiering moves pages between DRAM and CXL inside the VM. Traditional, sized to each VM: the same total, but each VM’s DRAM part is 256 MiB + 0.46 × its working size measured in a DRAM-only run, so it assumes we know each VM’s size in advance. Ours, freed at end: the VMs share the 31.5 GiB; when a command ends, the VM moves all its DRAM pages to CXL and gives the DRAM back. Ours, freed after 2 s: the same sharing, but after 2 s idle the VM moves only pages it did not use in the last command, and the rest after 30 s. Left: slowdown = total command time plus any delay before the next command could start, divided by the same commands’ time with DRAM only; bars are drawn from 1.0. Right: host DRAM the VMs held, averaged over the run. Ours finishes 6,022 commands in 600 s vs. 5,545 and 5,825 for the traditional ones (DRAM only: 6,106). Numbers: 1.095 vs. 1.251 and 1.522; DRAM 12.0 vs. 22.1 and 17.3 GiB (46% and 31% less). Ours holds less DRAM because idle VMs give theirs back, while traditional VMs keep their DRAM part even when idle. Repeats overnight (Dec 1–2) gave 1.095 and 1.109 for ours; the traditional conditions ran once.</aside>
+</section>

@@ -1,0 +1,28 @@
+<section id="ev-ablate">
+<h2 class="title"><span class="secno">5.4</span> Which Part Matters</h2>
+<p class="msg">The shared budget and guest choice carry the gain</p>
+<div class="top2">
+<p class="t2k">Measure</p><p class="t2v">VMs held within the bound with one part removed</p>
+<p class="t2k">Expect</p><p class="t2v">Dropping the budget or guest choice costs most</p>
+</div>
+<div class="fig" style="align-items:flex-start; gap:44px">
+<div class="chart">
+<p class="ctitle">VMs held within the slowdown bound <span style="color:#C00000">(expected)</span></p>
+<div class="plot" style="gap:24px">
+<div class="col"><div class="bv f-navy" style="width:90px; height:230px"></div></div>
+<div class="col"><div class="bv f-grey" style="width:90px; height:150px"></div></div>
+<div class="col"><div class="bv f-grey" style="width:90px; height:170px"></div></div>
+<div class="col"><div class="bv f-grey" style="width:90px; height:195px"></div></div>
+<div class="col"><div class="bv f-grey" style="width:90px; height:210px"></div></div>
+</div>
+<div class="xl" style="gap:4px; padding:0 14px 0 17px">
+<p class="xlab" style="width:110px"><b>Ours</b></p>
+<p class="xlab" style="width:110px">No shared<br>budget</p>
+<p class="xlab" style="width:110px">Host picks<br>pages</p>
+<p class="xlab" style="width:110px">Move all<br>at wait</p>
+<p class="xlab" style="width:110px">No disk<br>tier</p>
+</div>
+</div>
+</div>
+<aside>Plan for 5.4, an ablation. Start from ours at the VM count where it just meets the slowdown bound, and replace one part at a time. No shared budget: each VM keeps a fixed DRAM part. Host picks pages: the host moves the VM’s pages instead of the guest choosing. Move all at wait: at the start of each wait, every DRAM page goes to CXL instead of only the unused ones. No disk tier: long-idle VMs stay in CXL. For each, measure the VMs held within the bound, DRAM held and CPU spent on memory work. Expected shape: dropping the shared budget or the guest’s choice costs the most; moving everything at once costs a little, mostly as slower first commands; the disk tier matters only when CXL fills (it can be tested again with a smaller CXL share). Heights are a guess for planning, not data.</aside>
+</section>

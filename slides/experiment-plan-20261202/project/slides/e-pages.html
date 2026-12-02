@@ -1,0 +1,44 @@
+<section id="e-pages">
+<h2 class="title"><span class="secno">2.3</span> Tiering Inside MicroVMs</h2>
+<p class="msg">(a) A command reuses a small set: keep it, move the rest</p>
+<div class="top2">
+<p class="t2k">Measure</p><p class="t2v">Pages per command ÷ VM memory, share touched recently</p>
+<p class="t2k">Expect</p><p class="t2v">A small working set, mostly reused</p>
+</div>
+<div class="fig" style="align-items:flex-start; gap:44px">
+<div class="hrow" style="gap:40px; align-items:flex-start">
+<div class="chart">
+<p class="ctitle">Pages a command touches <span style="color:#C00000">(expected)</span></p>
+<div class="plot" style="gap:30px">
+<div class="col"><div class="bv f-paper" style="width:90px; height:160px"></div></div>
+<div class="col"><div class="bv f-navy" style="width:90px; height:18px"></div></div>
+<div class="col"><div class="bv f-navy" style="width:90px; height:28px"></div></div>
+<div class="col"><div class="bv f-navy" style="width:90px; height:24px"></div></div>
+</div>
+<div class="xl" style="gap:4px; padding:0 11px 0 14px">
+<p class="xlab" style="width:116px">Whole VM</p>
+<p class="xlab" style="width:116px">Coding</p>
+<p class="xlab" style="width:116px">RL</p>
+<p class="xlab" style="width:116px">Terminal-<br>Bench</p>
+</div>
+</div>
+<div class="chart">
+<p class="ctitle">Of those, touched in recent commands</p>
+<div class="plot" style="gap:30px">
+<div class="col"><div class="bv f-paper" style="width:90px; height:160px"></div></div>
+<div class="col"><div class="bv f-navy" style="width:90px; height:150px"></div></div>
+<div class="col"><div class="bv f-navy" style="width:90px; height:145px"></div></div>
+<div class="col"><div class="bv f-navy" style="width:90px; height:120px"></div></div>
+</div>
+<div class="xl" style="gap:4px; padding:0 11px 0 14px">
+<p class="xlab" style="width:116px">All</p>
+<p class="xlab" style="width:116px">Coding</p>
+<p class="xlab" style="width:116px">RL</p>
+<p class="xlab" style="width:116px">Terminal-<br>Bench</p>
+</div>
+</div>
+</div>
+</div>
+<p class="vsamb"><b style="color:#C00000">vs. Ambar</b>: <b style="color:#2F5597">new</b>: the set stays in DRAM, nothing comes back, <b>overlaps</b>: the reuse itself</p>
+<aside>Plan for 2.3 (a). Inside each microVM, record after every command which pages it touched and which it wrote (accessed and dirty bits, read and cleared at each command boundary). Top: pages one command touches as a share of the VM’s memory, with the whole VM as the reference bar. Bottom: of the pages a command touches, the share that one of the last few commands already touched, with all touched pages as the reference. Also record the share written, which sets how much must be written back when a VM moves between servers. Expected shape: a command touches a small part of the VM, and most of it was touched recently, so the pages that matter for the next command are mostly the ones the last command used. That is why demotion can move only what the last command did not use and leave the rest in place. The heights are a guess for planning, not data.</aside>
+</section>

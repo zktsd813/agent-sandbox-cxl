@@ -1,0 +1,49 @@
+<section id="d-overview">
+<h2 class="title"><span class="secno">3</span> Design: Overview</h2>
+<ul class="points">
+<li>Every VM has a <b>DRAM part</b> and a <b>CXL part</b></li>
+<li>Memory moves by <b>wait length</b>; CPU work moves <b>between servers</b></li>
+</ul>
+<div class="fig">
+<div class="figcol" style="gap:6px; width:1180px">
+<div class="hrow" style="gap:20px">
+<div class="node" style="width:440px; box-sizing:border-box">
+<div class="hrow" style="gap:12px"><p class="node-name">Server A</p><div class="cores"><div class="core f-navy"></div><div class="core f-navy"></div><div class="core f-navy"></div><div class="core f-navy"></div></div></div>
+<div class="trow"><p class="tlabel" style="width:80px">DRAM</p><div class="track" style="width:220px; height:32px"><div class="seg f-navy" style="width:60px"></div><div class="seg seg-line f-navy" style="width:50px"></div><div class="seg seg-line f-navy" style="width:40px"></div></div></div>
+<p class="lbl lbl-navy">3.1 one budget for its VMs</p>
+</div>
+<div class="figcol" style="gap:6px; width:260px">
+<p class="lbl lbl-navy">3.4 next command</p>
+<svg width="240" height="24" viewBox="0 0 240 24" aria-label="Arrow from server A to server B"><line x1="0" y1="12" x2="224" y2="12" stroke="#2F5597" stroke-width="4"/><polygon points="222,2 240,12 222,22" fill="#2F5597"/></svg>
+<p class="lbl">CPU state only</p>
+</div>
+<div class="node" style="width:440px; box-sizing:border-box">
+<div class="hrow" style="gap:12px"><p class="node-name">Server B</p><div class="cores"><div class="core f-navy"></div><div class="core"></div><div class="core"></div><div class="core"></div></div></div>
+<div class="trow"><p class="tlabel" style="width:80px">DRAM</p><div class="track" style="width:220px; height:32px"><div class="seg f-navy" style="width:70px"></div><div class="seg seg-line f-navy" style="width:46px"></div></div></div>
+<p class="lbl lbl-navy">3.1 one budget for its VMs</p>
+</div>
+</div>
+<div style="position:relative; width:1180px; height:56px">
+<svg style="position:absolute; left:208px; top:0px" width="24" height="56" viewBox="0 0 24 56" aria-label="Arrow from server A down to the pool"><line x1="12" y1="0" x2="12" y2="42" stroke="#2F5597" stroke-width="4"/><polygon points="2,40 12,56 22,40" fill="#2F5597"/></svg>
+<p class="lbl lbl-navy" style="position:absolute; left:244px; top:12px; width:440px; text-align:left">3.2 wait 2 s, 30 s → CXL</p>
+<svg style="position:absolute; left:948px; top:0px" width="24" height="56" viewBox="0 0 24 56" aria-label="Arrow from server B down to the pool"><line x1="12" y1="0" x2="12" y2="42" stroke="#2F5597" stroke-width="4"/><polygon points="2,40 12,56 22,40" fill="#2F5597"/></svg>
+</div>
+<div class="pool" style="width:1180px; box-sizing:border-box; flex-direction:row; justify-content:center; gap:16px">
+<p class="node-name">3.3 Shared CXL pool</p>
+<p class="box f-sky" style="width:200px">VM memory</p>
+<p class="box" style="width:200px">Page tables</p>
+<p class="box" style="width:200px">VM metadata</p>
+</div>
+<div style="position:relative; width:1180px; height:56px">
+<svg style="position:absolute; left:208px; top:0px" width="24" height="56" viewBox="0 0 24 56" aria-label="Arrow from the pool down to disk A"><line x1="12" y1="0" x2="12" y2="42" stroke="#7F7F7F" stroke-width="4"/><polygon points="2,40 12,56 22,40" fill="#7F7F7F"/></svg>
+<p class="lbl lbl-b" style="position:absolute; left:244px; top:12px; width:440px; text-align:left">3.2 long wait → disk</p>
+<svg style="position:absolute; left:948px; top:0px" width="24" height="56" viewBox="0 0 24 56" aria-label="Arrow from the pool down to disk B"><line x1="12" y1="0" x2="12" y2="42" stroke="#7F7F7F" stroke-width="4"/><polygon points="2,40 12,56 22,40" fill="#7F7F7F"/></svg>
+</div>
+<div class="hrow" style="gap:300px">
+<p class="box box-dash f-grey" style="width:440px; box-sizing:border-box">Disk A: saved VMs</p>
+<p class="box box-dash f-grey" style="width:440px; box-sizing:border-box">Disk B: saved VMs</p>
+</div>
+</div>
+</div>
+<aside>The whole design on one picture; the numbers point to the four parts. 3.1: every VM has two memory nodes, a DRAM part on its server and a CXL part in the pool; the VMs on one server share that server’s DRAM through one budget. 3.2: when a VM waits, its memory steps down by wait length: after 2 s the pages its last command did not use move to CXL, after 30 s the rest, and after a long wait the whole VM is saved to the server’s disk, which also frees its CXL. 3.3: all servers map one CXL pool at the same addresses; a VM’s memory, its page tables and its metadata live there. 3.4: when one server is short of cores, a waiting VM’s next command can start on another server; only the CPU state travels, because the memory and page tables are already in the pool. Blue = our mechanisms; grey = disk.</aside>
+</section>

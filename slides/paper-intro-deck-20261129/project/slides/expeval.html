@@ -1,0 +1,14 @@
+<section id="expeval">
+<h2 class="title">Experiment Plan: Evaluation</h2>
+<div class="fig" style="align-items:flex-start">
+<table class="xtab">
+<tr><th>Experiment</th><th>Message</th><th>Conditions</th><th>Metric</th></tr>
+<tr><td class="xname">Capacity</td><td class="xmsg">More sandboxes within the same slowdown</td><td>DRAM only · fixed ratio · fixed ratio + switch · step-driven + switch</td><td>Sandboxes within +5% heavy-command slowdown</td></tr>
+<tr><td class="xname">DRAM to working VMs</td><td class="xmsg">Step-driven tiering moves DRAM from idle VMs to working VMs</td><td>Fixed ratio · step-driven, same VM count, no moves</td><td>DRAM held by idle VMs; working VMs’ memory on CXL</td></tr>
+<tr><td class="xname">Overflow relief</td><td class="xmsg">Switches remove most CPU wait for little CPU</td><td>No move · switch · snapshot move · copy over 100 GbE</td><td>Overflow core-seconds; CPU spent on moves</td></tr>
+<tr><td class="xname">One switch</td><td class="xmsg">A few ms, whatever the VM size</td><td>1–16 GiB, 64 VMs; EPT reuse · empty · pre-faulted</td><td>Stop time, CPU per switch, EPT faults</td></tr>
+<tr><td class="xname">Correctness and standing cost</td><td class="xmsg">Every protocol step is needed; staying movable is cheap</td><td>Drop one step at a time; 4 KiB pages + dirty logging</td><td>Tasks with wrong results; heavy-command time</td></tr>
+</table>
+</div>
+<aside>Plan, not yet run (paper Section 6, plan document section 5). Capacity is the headline result: each condition is run at full memory and rerun with fewer VMs if heavy commands slow by more than 5% (the bound is an assumption) against an uncontended DRAM-only run; fixed ratio means every VM keeps 78% of its memory in DRAM and 22% in CXL with guest kernel tiering (Pond plus TPP style), the strongest baseline. DRAM to working VMs: main and density bundles; host-side tiering is an optional third condition. Overflow relief: switch and main bundles at full memory; copying over 100 GbE is simulated from measured CPU per GiB. One switch: already measured with 64 VMs (median stop 5.4–6.6 ms) and for EPT reuse (faults about 17,700 → 1–16); the size sweep and pre-faulting are still to do. Correctness: judged only by SWE task results (return codes and patches); the rare first-switch corruption (about 1 in 260 hops) must be fixed first. Standing cost: 4 KiB mappings with always-on dirty logging versus 2 MiB, plus pool management memory and snapshot restore time. Not yet decided by the user: whether every VM shares the pool, the headline metric, and the strongest baseline.</aside>
+</section>

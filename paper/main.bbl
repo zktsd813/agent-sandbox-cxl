@@ -1,0 +1,316 @@
+\begin{thebibliography}{10}
+
+\bibitem{firecracker}
+Alexandru Agache, Marc Brooker, Andreea Florescu, Alexandra Iordache, Anthony
+  Liguori, Rolf Neugebauer, Phil Piwonka, and Diana-Maria Popa.
+\newblock Firecracker: Lightweight virtualization for serverless applications.
+\newblock In {\em USENIX Symposium on Networked Systems Design and
+  Implementation (NSDI)}, 2020.
+
+\bibitem{cxlfork}
+Chloe Alverti, Stratos Psomadakis, Burak Ocalan, Shashwat Jaiswal, Tianyin Xu,
+  and Josep Torrellas.
+\newblock {CXLfork}: Fast remote fork over {CXL} fabrics.
+\newblock In {\em International Conference on Architectural Support for
+  Programming Languages and Operating Systems (ASPLOS)}, 2025.
+
+\bibitem{faasnap}
+Lixiang Ao, George Porter, and Geoffrey~M. Voelker.
+\newblock {FaaSnap}: {FaaS} made fast using snapshot-based {VMs}.
+\newblock In {\em European Conference on Computer Systems (EuroSys)}, 2022.
+
+\bibitem{ksm}
+Andrea Arcangeli, Izik Eidus, and Chris Wright.
+\newblock Increasing memory density by using {KSM}.
+\newblock In {\em Proceedings of the Linux Symposium}, 2009.
+
+\bibitem{afaas}
+Xiaohu Chai, Tianyu Zhou, Keyang Hu, Jianfeng Tan, Tiwei Bie, Anqi Shen, Dawei
+  Shen, Qi~Xing, Shun Song, Tongkai Yang, et~al.
+\newblock Fork in the road: Reflections and optimizations for cold start
+  latency in production serverless systems.
+\newblock In {\em USENIX Symposium on Operating Systems Design and
+  Implementation (OSDI)}, 2025.
+
+\bibitem{live-migration}
+Christopher Clark, Keir Fraser, Steven Hand, Jacob~Gorm Hansen, Eric Jul,
+  Christian Limpach, Ian Pratt, and Andrew Warfield.
+\newblock Live migration of virtual machines.
+\newblock In {\em USENIX Symposium on Networked Systems Design and
+  Implementation (NSDI)}, 2005.
+
+\bibitem{cxl-spec}
+{CXL Consortium}.
+\newblock {Compute Express Link} specification, revision 3.1, 2023.
+
+\bibitem{deltabox}
+Yunpeng Dong, Jingkai He, Shiqi Liu, Yuze Hou, Dong Du, Zhonghu Xu, Si~Yu,
+  Baochuan Yang, Yubin Xia, and Haibo Chen.
+\newblock {DeltaBox}: Millisecond-scale sandbox checkpoint and rollback for
+  stateful {AI} agents.
+\newblock In {\em ACM SIGOPS Annual Technical Conference (SIGOPS ATC)}, 2026.
+
+\bibitem{caladan}
+Joshua Fried, Zhenyuan Ruan, Amy Ousterhout, and Adam Belay.
+\newblock Caladan: Mitigating interference at microsecond timescales.
+\newblock In {\em USENIX Symposium on Operating Systems Design and
+  Implementation (OSDI)}, 2020.
+
+\bibitem{grapentin}
+Andreas Grapentin, Felix Eberhardt, Tobias Zagorni, Andreas Polze, Michele
+  Gazzetti, and Christian Pinto.
+\newblock Zero-copy, minimal-blackout virtual machine migrations using
+  disaggregated shared memory.
+\newblock In {\em Workshop on Parallel Programming and Run-Time Management
+  Techniques for Many-Core Architectures and Workshop on Design Tools and
+  Architectures for Multicore Embedded Computing Platforms (PARMA-DITAM)},
+  volume 116 of {\em OASIcs}, pages 3:1--3:13, 2024.
+
+\bibitem{infiniswap}
+Juncheng Gu, Youngmoon Lee, Yiwen Zhang, Mosharaf Chowdhury, and Kang~G. Shin.
+\newblock Efficient memory disaggregation with {Infiniswap}.
+\newblock In {\em USENIX Symposium on Networked Systems Design and
+  Implementation (NSDI)}, 2017.
+
+\bibitem{trenvx}
+Jialiang Huang, Teng Ma, Zheng Liu, Sixing Lin, Kang Chen, Jinlei Jiang, Xia
+  Liao, Yingdi Shan, Yongwei Wu, Ning Zhang, Mengting Lu, Tao Ma, Haifeng Gong,
+  and Mingxing Zhang.
+\newblock {TrEnv-X}: Transparently share serverless execution environments
+  across different functions and nodes.
+\newblock arXiv:2509.09525, 2026.
+
+\bibitem{dsec}
+Jialiang Huang, Hongxuan Tang, Jingchang Chen, et~al.
+\newblock {DeepSeek Elastic Compute (DSec)}: A sandbox infrastructure for
+  effective agentic training at scale.
+\newblock arXiv:2609.22978, September 2026.
+
+\bibitem{trenv}
+Jialiang Huang, MingXing Zhang, Teng Ma, Zheng Liu, Sixing Lin, Kang Chen,
+  Jinlei Jiang, Xia Liao, Yingdi Shan, Ning Zhang, Mengting Lu, Tao Ma, Haifeng
+  Gong, and Yongwei Wu.
+\newblock {TrEnv}: Transparently share serverless execution environments across
+  different functions and nodes.
+\newblock In {\em ACM Symposium on Operating Systems Principles (SOSP)}, 2024.
+
+\bibitem{tigon}
+Yibo Huang, Haowei Chen, Newton Ni, Yan Sun, Vijay Chidambaram, Dixin Tang, and
+  Emmett Witchel.
+\newblock Tigon: A distributed database for a {CXL} pod.
+\newblock In {\em 19th USENIX Symposium on Operating Systems Design and
+  Implementation (OSDI 25)}, OSDI '25, pages 109--128, Boston, MA, July 2025.
+  USENIX Association.
+
+\bibitem{swebench}
+Carlos~E. Jimenez, John Yang, Alexander Wettig, Shunyu Yao, Kexin Pei, Ofir
+  Press, and Karthik Narasimhan.
+\newblock {SWE-bench}: Can language models resolve real-world {GitHub} issues?
+\newblock In {\em International Conference on Learning Representations (ICLR)},
+  2024.
+
+\bibitem{far-memory}
+Andres Lagar-Cavilla, Junwhan Ahn, Suleiman Souhlal, Neha Agarwal, Radoslaw
+  Burny, Shakeel Butt, Jichuan Chang, Ashwin Chaugule, Nan Deng, Junaid Shahid,
+  Greg Thelen, Kamil~Adam Yurtsever, Yu~Zhao, and Parthasarathy Ranganathan.
+\newblock Software-defined far memory in warehouse-scale computers.
+\newblock In {\em International Conference on Architectural Support for
+  Programming Languages and Operating Systems (ASPLOS)}, 2019.
+
+\bibitem{memtis}
+Taehyung Lee, Sumit~Kumar Monga, Changwoo Min, and Young~Ik Eom.
+\newblock {MEMTIS}: Efficient memory tiering with dynamic page classification
+  and page size determination.
+\newblock In {\em ACM Symposium on Operating Systems Principles (SOSP)}, 2023.
+
+\bibitem{pond}
+Huaicheng Li, Daniel~S. Berger, Lisa Hsu, Daniel Ernst, Pantea Zardoshti,
+  Stanko Novakovic, Monish Shah, Samir Rajadnya, Scott Lee, Ishwar Agarwal,
+  Mark~D. Hill, Marcus Fontoura, and Ricardo Bianchini.
+\newblock Pond: {CXL}-based memory pooling systems for cloud platforms.
+\newblock In {\em International Conference on Architectural Support for
+  Programming Languages and Operating Systems (ASPLOS)}, 2023.
+
+\bibitem{agentzip}
+Mengming Li, Ceyu Xu, Qijun Zhang, Jiangnan Yu, Xiangfeng Sun, Haohui Mai, and
+  Zhiyao Xie.
+\newblock Memory compression for high-fanout agent sandboxes.
+\newblock arXiv:2609.11294, 2026.
+
+\bibitem{tidesand}
+Shulu Li, Hanchen Li, Xiaokun Chen, Qiuyang Mang, Hanfei Chen, Jacky Kwok,
+  Hanfei Yu, Alvin Cheung, Edward~A. Lee, Joseph~E. Gonzalez, and Ion Stoica.
+\newblock {TideSand}: Performance-accurate sandbox multiplexing for {LLM}
+  agents.
+\newblock arXiv:2611.31118, 2026.
+
+\bibitem{cxl-at-scale}
+Jinshu Liu, Hamid Hadian, Hanchen Xu, Daniel~S. Berger, and Huaicheng Li.
+\newblock Dissecting {CXL} memory performance at scale: Analysis, modeling, and
+  optimization.
+\newblock In {\em International Conference on Architectural Support for
+  Programming Languages and Operating Systems (ASPLOS)}, 2025.
+
+\bibitem{hydrarpc}
+Teng Ma, Zheng Liu, Chengkun Wei, Jialiang Huang, Youwei Zhuo, Haoyu Li, Ning
+  Zhang, Yijin Guan, Dimin Niu, Mingxing Zhang, and Tao Ma.
+\newblock {HydraRPC}: {RPC} in the {CXL} era.
+\newblock In {\em 2024 USENIX Annual Technical Conference (USENIX ATC 24)},
+  pages 387--395, Santa Clara, CA, July 2024. USENIX Association.
+
+\bibitem{tpp}
+Hasan~Al Maruf, Hao Wang, Abhishek Dhanotia, Johannes Weiner, Niket Agarwal,
+  Pallab Bhattacharya, Chris Petersen, Mosharaf Chowdhury, Shobhit Kanaujia,
+  and Prakash Chauhan.
+\newblock {TPP}: Transparent page placement for {CXL}-enabled tiered-memory.
+\newblock In {\em International Conference on Architectural Support for
+  Programming Languages and Operating Systems (ASPLOS)}, 2023.
+
+\bibitem{power-of-two}
+Michael Mitzenmacher.
+\newblock The power of two choices in randomized load balancing.
+\newblock {\em IEEE Transactions on Parallel and Distributed Systems}, 12(10),
+  2001.
+
+\bibitem{cxlalloc}
+Newton Ni, Yan Sun, Zhiting Zhu, and Emmett Witchel.
+\newblock {CXLalloc}: Safe and efficient memory allocation for a {CXL} pod.
+\newblock In {\em Proceedings of the 31st ACM International Conference on
+  Architectural Support for Programming Languages and Operating Systems, Volume
+  2}, ASPLOS '26, pages 528--545, New York, NY, USA, March 2026. Association
+  for Computing Machinery.
+
+\bibitem{shenango}
+Amy Ousterhout, Joshua Fried, Jonathan Behrens, Adam Belay, and Hari
+  Balakrishnan.
+\newblock Shenango: Achieving high {CPU} efficiency for latency-sensitive
+  datacenter workloads.
+\newblock In {\em USENIX Symposium on Networked Systems Design and
+  Implementation (NSDI)}, 2019.
+
+\bibitem{zygos}
+George Prekas, Marios Kogias, and Edouard Bugnion.
+\newblock {ZygOS}: Achieving low tail latency for microsecond-scale networked
+  tasks.
+\newblock In {\em ACM Symposium on Operating Systems Principles (SOSP)}, 2017.
+
+\bibitem{androidworld}
+Christopher Rawles, Sarah Clinckemaillie, Yifan Chang, Jonathan Waltz,
+  Gabrielle Lau, Marybeth Fair, Alice Li, William Bishop, Wei Li, Folawiyo
+  Campbell-Ajala, et~al.
+\newblock {AndroidWorld}: A dynamic benchmarking environment for autonomous
+  agents.
+\newblock In {\em International Conference on Learning Representations (ICLR)},
+  2025.
+
+\bibitem{medes}
+Divyanshu Saxena, Tao Ji, Arjun Singhvi, Junaid Khalid, and Aditya Akella.
+\newblock Memory deduplication for serverless computing with {Medes}.
+\newblock In {\em European Conference on Computer Systems (EuroSys)}, 2022.
+
+\bibitem{pave}
+Muhan Song, Xingguo Pang, Li~Li, and Xiaobo Zhou.
+\newblock {PAVE}: Prebuilding address translations for fast nested {MicroVM}
+  restore.
+\newblock In {\em ACM SIGOPS Annual Technical Conference (SIGOPS ATC)}, 2026.
+
+\bibitem{demystifying-cxl}
+Yan Sun, Yifan Yuan, Zeduo Yu, Reese Kuper, Chihun Song, Jinghan Huang,
+  Houxiang Ji, Siddharth Agarwal, Jiaqi Lou, Ipoom Jeong, Ren Wang, Jung~Ho
+  Ahn, Tianyin Xu, and Nam~Sung Kim.
+\newblock Demystifying {CXL} memory with genuine {CXL}-ready systems and
+  devices.
+\newblock In {\em IEEE/ACM International Symposium on Microarchitecture
+  (MICRO)}, 2023.
+
+\bibitem{terminalbench}
+{The Terminal-Bench Team}.
+\newblock {Terminal-Bench}: A benchmark for {AI} agents in terminal
+  environments.
+\newblock \url{https://www.tbench.ai}, 2025.
+
+\bibitem{reap}
+Dmitrii Ustiugov, Plamen Petrov, Marios Kogias, Edouard Bugnion, and Boris
+  Grot.
+\newblock Benchmarking, analysis, and optimization of serverless function
+  snapshots.
+\newblock In {\em International Conference on Architectural Support for
+  Programming Languages and Operating Systems (ASPLOS)}, 2021.
+
+\bibitem{esx-memory}
+Carl~A. Waldspurger.
+\newblock Memory resource management in {VMware ESX} server.
+\newblock In {\em USENIX Symposium on Operating Systems Design and
+  Implementation (OSDI)}, 2002.
+
+\bibitem{fm2}
+Zezhou Wang, Jonggyu Park, Shihang Li, Pedro~Henrique Penna, Thomas~E.
+  Anderson, and Simon Peter.
+\newblock {FM$^2$}: Fast live {VM} migration in {CXL} memory pools.
+\newblock In {\em ACM SIGOPS Annual Technical Conference (SIGOPS ATC)}, 2026.
+
+\bibitem{tmo}
+Johannes Weiner, Niket Agarwal, Dan Schatzberg, Leon Yang, Hao Wang, Blaise
+  Sanouillet, Bikash Sharma, Tejun Heo, Mayank Jain, Chunqiang Tang, and
+  Dimitrios Skarlatos.
+\newblock {TMO}: Transparent memory offloading in datacenters.
+\newblock In {\em International Conference on Architectural Support for
+  Programming Languages and Operating Systems (ASPLOS)}, 2022.
+
+\bibitem{tide}
+Yiyang Wu, Chengfan Liao, and Jinyu Gu.
+\newblock {Tide}: Reclaiming phased memory in agent {MicroVMs}.
+\newblock arXiv:2609.40082, 2026.
+
+\bibitem{osworld}
+Tianbao Xie, Danyang Zhang, Jixuan Chen, Xiaochuan Li, Siheng Zhao, Ruisheng
+  Cao, Toh~Jing Hua, Zhoujun Cheng, Dongchan Shin, Fangyu Lei, et~al.
+\newblock {OSWorld}: Benchmarking multimodal agents for open-ended tasks in
+  real computer environments.
+\newblock In {\em Advances in Neural Information Processing Systems (NeurIPS),
+  Datasets and Benchmarks Track}, 2024.
+
+\bibitem{faasmem}
+Chuhao Xu, Yiyu Liu, et~al.
+\newblock {FaaSMem}: Improving memory efficiency of serverless computing with
+  memory pool architecture.
+\newblock In {\em International Conference on Architectural Support for
+  Programming Languages and Operating Systems (ASPLOS)}, 2024.
+
+\bibitem{sweagent}
+John Yang, Carlos~E. Jimenez, Alexander Wettig, Kilian Lieret, Shunyu Yao,
+  Karthik Narasimhan, and Ofir Press.
+\newblock {SWE-agent}: Agent-computer interfaces enable automated software
+  engineering.
+\newblock In {\em Advances in Neural Information Processing Systems (NeurIPS)},
+  2024.
+
+\bibitem{react}
+Shunyu Yao, Jeffrey Zhao, Dian Yu, Nan Du, Izhak Shafran, Karthik Narasimhan,
+  and Yuan Cao.
+\newblock {ReAct}: Synergizing reasoning and acting in language models.
+\newblock In {\em International Conference on Learning Representations (ICLR)},
+  2023.
+
+\bibitem{tenonagent}
+Yifan Zhang et~al.
+\newblock {TenonAgent}: Virtualizing execution residency for
+  memory-oversubscribed {LLM} agents.
+\newblock arXiv:2611.00051, 2026.
+
+\bibitem{agentcgroup}
+Yusheng Zheng et~al.
+\newblock {AgentCgroup}: Understanding and controlling {OS} resources of {AI}
+  agents.
+\newblock arXiv:2602.09345, 2026.
+
+\bibitem{webarena}
+Shuyan Zhou, Frank~F. Xu, Hao Zhu, Xuhui Zhou, Robert Lo, Abishek Sridhar,
+  Xianyi Cheng, Tianyue Ou, Yonatan Bisk, Daniel Fried, Uri Alon, and Graham
+  Neubig.
+\newblock {WebArena}: A realistic web environment for building autonomous
+  agents.
+\newblock In {\em International Conference on Learning Representations (ICLR)},
+  2024.
+
+\end{thebibliography}

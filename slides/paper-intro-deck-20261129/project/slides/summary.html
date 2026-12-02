@@ -1,0 +1,10 @@
+<section id="summary">
+<h2 class="title">Conclusion</h2>
+<ul class="points">
+<li><b>Problem</b>: sandbox VMs hold memory while waiting → <b>memory runs out first</b></li>
+<li><b>Step-driven tiering in a shared pool</b>: DRAM moves from idle VMs to working VMs at step boundaries</li>
+<li><b>Cross-node context switch</b>: pass only state, <b>reuse the EPT</b>, correct on non-coherent CXL</li>
+<li><b>Orthogonal</b> to memory-saving methods</li>
+</ul>
+<aside>Sandbox VMs hold memory through waits, so a node runs out of memory before CPU. A shared CXL pool adds capacity; step-driven tiering moves DRAM from idle VMs to working ones at step boundaries, and the cross-node context switch moves a VM off a CPU-full node by passing only its state while its memory and EPT stay in the pool. Both are orthogonal to compression, sharing, reclamation, and snapshots. Next: the end-to-end runs on the two hosts with real-image workloads; the two prototypes are still separate.</aside>
+</section>

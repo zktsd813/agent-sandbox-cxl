@@ -1,0 +1,39 @@
+<section id="d-switch">
+<h2 class="title"><span class="secno">3.4</span> Cross-Node Context Switch</h2>
+<ul class="points">
+<li>Moves only <b>CPU state</b> (~14 KB); memory stays in the pool</li>
+<li>Runs during a wait, so the <b>next command</b> starts on the new server</li>
+<li><span style="color:#C00000"><b>Which VM moves, and when: not decided</b></span></li>
+</ul>
+<div class="fig">
+<div class="figcol" style="gap:6px; align-items:flex-start; width:1080px">
+<div class="hrow" style="gap:0">
+<p class="tlabel" style="width:200px; padding-right:20px; box-sizing:border-box"><b>Server A</b><br>(from)</p>
+<p class="box" style="width:180px; box-sizing:border-box">Stop vCPUs</p>
+<svg width="40" height="24" viewBox="0 0 40 24" aria-label="then"><line x1="2" y1="12" x2="26" y2="12" stroke="#000000" stroke-width="3"/><polygon points="24,3 40,12 24,21" fill="#000000"/></svg>
+<p class="box" style="width:180px; box-sizing:border-box">Write back changes</p>
+<svg width="40" height="24" viewBox="0 0 40 24" aria-label="then"><line x1="2" y1="12" x2="26" y2="12" stroke="#000000" stroke-width="3"/><polygon points="24,3 40,12 24,21" fill="#000000"/></svg>
+<p class="box" style="width:180px; box-sizing:border-box">CPU state to mailbox</p>
+</div>
+<div style="position:relative; width:1080px; height:52px">
+<svg style="position:absolute; left:738px; top:0px" width="24" height="52" viewBox="0 0 24 52" aria-label="CPU state goes into the pool mailbox"><line x1="12" y1="0" x2="12" y2="38" stroke="#2F5597" stroke-width="4"/><polygon points="2,36 12,52 22,36" fill="#2F5597"/></svg>
+</div>
+<p class="box box-soft" style="width:860px; margin-left:200px; box-sizing:border-box; padding:14px 16px"><b>Shared CXL pool</b>: VM memory, page tables, mailbox (nothing copied)</p>
+<div style="position:relative; width:1080px; height:52px">
+<svg style="position:absolute; left:518px; top:0px" width="24" height="52" viewBox="0 0 24 52" aria-label="The destination reads the CPU state"><line x1="12" y1="0" x2="12" y2="38" stroke="#2F5597" stroke-width="4"/><polygon points="2,36 12,52 22,36" fill="#2F5597"/></svg>
+</div>
+<div class="hrow" style="gap:0">
+<p class="tlabel" style="width:200px; padding-right:20px; box-sizing:border-box"><b>Server B</b><br>(to)</p>
+<p class="box" style="width:180px; box-sizing:border-box">Drop stale copies</p>
+<svg width="40" height="24" viewBox="0 0 40 24" aria-label="then"><line x1="2" y1="12" x2="26" y2="12" stroke="#000000" stroke-width="3"/><polygon points="24,3 40,12 24,21" fill="#000000"/></svg>
+<p class="box" style="width:180px; box-sizing:border-box">Load CPU state</p>
+<svg width="40" height="24" viewBox="0 0 40 24" aria-label="then"><line x1="2" y1="12" x2="26" y2="12" stroke="#000000" stroke-width="3"/><polygon points="24,3 40,12 24,21" fill="#000000"/></svg>
+<p class="box box-navy" style="width:180px; box-sizing:border-box">Reuse page tables</p>
+<svg width="40" height="24" viewBox="0 0 40 24" aria-label="then"><line x1="2" y1="12" x2="26" y2="12" stroke="#000000" stroke-width="3"/><polygon points="24,3 40,12 24,21" fill="#000000"/></svg>
+<p class="box" style="width:180px; box-sizing:border-box">Resume</p>
+</div>
+<p class="lbl lbl-red" style="margin-top:18px; margin-left:200px">DRAM budget that moves with the VM: not built</p>
+</div>
+</div>
+<aside>[built, run on two real servers with forced moves] A cross-node context switch runs a waiting VM’s next command on another server. Server A stops the VM’s vCPUs. Because the servers do not keep their caches of the pool in sync, A writes back what the VM and its devices changed (it tracks writes in a log) and moves any pages still in its DRAM node into CXL; then it puts the CPU state (registers, interrupt and timer state, about 14 KB) into the VM’s mailbox in the pool. Server B drops its stale cached copies of the VM’s pool memory, builds its own VMCS (the per-server CPU control structure for a VM), loads the CPU state and points the VM at the page tables (EPT) already in the pool instead of rebuilding them, then resumes. Memory is never copied between servers. [measured, Nov 29–30] With 64 VMs and 262 forced moves, the median stop was 5.6–6.2 ms; after arrival, reused page tables took 1–16 page-table faults against 17.7K when rebuilt. A rare guest memory error after a VM’s first move (about 1 in 260 moves) is still open. [not built] The DRAM budget does not yet follow a moved VM from A’s budget to B’s; live network connections and writable disk state across moves are not handled. [not decided] Which VM to move and when: the old rule (Nov 29, predicting heavy commands from past ones) predates this design and is not used here.</aside>
+</section>

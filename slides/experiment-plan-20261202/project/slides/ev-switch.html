@@ -1,0 +1,30 @@
+<section id="ev-switch">
+<h2 class="title"><span class="secno">5.6</span> Moving CPU Work Between Servers</h2>
+<p class="msg">Moving only CPU state lands before the burst ends</p>
+<div class="top2">
+<p class="t2k">Measure</p><p class="t2v">Heavy-command slowdown, stop time, extra memory</p>
+<p class="t2k">Expect</p><p class="t2v">Copies land late, reusing memory and tables in time</p>
+</div>
+<div class="fig" style="align-items:flex-start; gap:44px">
+<div class="chart">
+<p class="ctitle">Heavy-command slowdown <span style="color:#C00000">(expected)</span></p>
+<div class="plot" style="gap:30px">
+<div class="col"><div class="bv f-grey" style="width:90px; height:220px"></div></div>
+<div class="col"><div class="bv f-grey" style="width:90px; height:205px"></div></div>
+<div class="col"><div class="bv f-grey" style="width:90px; height:160px"></div></div>
+<div class="col"><div class="bv f-sky" style="width:90px; height:135px"></div></div>
+<div class="col"><div class="bv f-navy" style="width:90px; height:110px"></div></div>
+</div>
+<div class="xl" style="gap:4px; padding:0 11px 0 14px">
+<p class="xlab" style="width:116px">No<br>moves</p>
+<p class="xlab" style="width:116px">VM<br>migration</p>
+<p class="xlab" style="width:116px">FM²-style<br>shadow</p>
+<p class="xlab" style="width:116px">PAVE-style<br>tables</p>
+<p class="xlab" style="width:116px"><b>Ours</b></p>
+</div>
+<p class="lbl">bars start at DRAM only, no overload</p>
+<p class="lbl lbl-red">Which VM moves, and when: not decided</p>
+</div>
+</div>
+<aside>Plan for 5.6. Two servers share the CXL device and run more VMs than DRAM alone could hold, so CPU overflows on one server at a time (2.4). When one server is short of cores, a waiting VM’s next command runs on the other. Five conditions. No moves. VM migration: the VM’s memory is copied to the other server first. FM²-style shadow copy: the VM runs from DRAM and keeps a synced copy in the pool; at the move, remaining dirty pages are written, the destination runs from the pool and copies everything back to its DRAM. PAVE-style tables: our switch, but the destination builds the VM’s page tables (EPT) again instead of reusing them (prebuilt from the pages the VM used, or filled on faults). Ours: only the CPU state moves; memory and page tables stay in the pool and are reused. Measure the slowdown of heavy commands against DRAM only without overload, the stop time of each move, the extra memory each method holds (the shadow doubles memory), and page-table faults after arrival. Expected shape: copying methods finish after the burst; the shadow copy is faster but doubles memory and copies back; rebuilding tables adds faults after arrival; reuse lands in time. Heights are a guess for planning, not data. Open: the move rule is not decided; the migration and FM²-style baselines and a DRAM budget that follows a moved VM are not built; a rare guest memory error after a first move is still open.</aside>
+</section>

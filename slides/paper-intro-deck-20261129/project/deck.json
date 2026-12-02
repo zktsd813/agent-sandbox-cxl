@@ -1,0 +1,79 @@
+{
+  "v": 5,
+  "attachments": {},
+  "createdOnFiles": {
+    "at": "2026-11-29T12:30:00Z",
+    "v": 1
+  },
+  "designSystems": [],
+  "faces": {
+    "noto-sans-kr": {
+      "family": "Noto Sans KR",
+      "href": "https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;700&display=swap"
+    }
+  },
+  "format": {
+    "shared": [
+      "project/deck.css"
+    ],
+    "v": 1
+  },
+  "lists": "css",
+  "order": [
+    "cover",
+    "agent",
+    "scale",
+    "memfirst",
+    "existing",
+    "cxlorth",
+    "cxltax",
+    "tiering",
+    "imbalance",
+    "overview",
+    "steptier",
+    "tiercompare",
+    "tierimpl",
+    "ccs",
+    "switchtl",
+    "eptwhy",
+    "dramafter",
+    "coherence",
+    "status",
+    "expsetup",
+    "planm1",
+    "planm2",
+    "planm3",
+    "planm4",
+    "plane1",
+    "plane2",
+    "plane3",
+    "plane4",
+    "plane5",
+    "titles"
+  ],
+  "sections": {
+    "s1": {
+      "description": "Problem: sandbox VMs hold memory while waiting, so memory runs out first, and CXL and traditional tiering are not enough",
+      "start": "cover"
+    },
+    "s2": {
+      "before": null,
+      "description": "Technique 1: step-driven tiering in a shared pool",
+      "start": "overview"
+    },
+    "s3": {
+      "description": "Technique 2: cross-node context switch",
+      "start": "ccs"
+    },
+    "s4": {
+      "description": "Where the implementation stands, then the experiment plan: setup, four motivation experiments, five evaluation experiments",
+      "start": "status"
+    },
+    "s5": {
+      "description": "Title candidates",
+      "start": "titles"
+    }
+  },
+  "size": "4:3",
+  "title": "Expanding Agent Sandboxes with Shared CXL Memory"
+}

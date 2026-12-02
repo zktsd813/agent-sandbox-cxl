@@ -1,0 +1,62 @@
+% System overview. Build: pdflatex fig-overview.tex  (standalone, included as figures/fig-overview.pdf)
+\documentclass[tikz,border=2pt]{standalone}
+\usepackage{mathptmx}
+\usetikzlibrary{positioning,arrows.meta,fit,calc,backgrounds}
+\definecolor{dram}{HTML}{E69F00}
+\definecolor{pool}{HTML}{0072B2}
+\definecolor{ink}{HTML}{222222}
+\definecolor{soft}{HTML}{666666}
+\begin{document}
+\begin{tikzpicture}[
+  font=\footnotesize, ink,
+  node box/.style={draw=soft, rounded corners=2pt, line width=0.5pt, inner sep=4pt},
+  dramc/.style={draw=dram!80!black, fill=dram!22, rounded corners=1.5pt, minimum height=5mm, align=center,
+                inner sep=2pt, line width=0.4pt},
+  poolc/.style={draw=pool!80!black, fill=pool!15, rounded corners=1.5pt, minimum height=5mm, align=center,
+                inner sep=2pt, line width=0.4pt},
+  cpu/.style={draw=soft, fill=white, minimum width=3.2mm, minimum height=3.2mm, inner sep=0pt},
+  num/.style={circle, fill=ink, text=white, inner sep=0.8pt, font=\scriptsize\bfseries},
+  arr/.style={-{Stealth[length=2mm]}, line width=0.7pt},
+]
+% ---------------- node A ----------------
+\node[cpu] (a1) at (0,0) {}; \node[cpu, right=0.8mm of a1] (a2) {}; \node[cpu, right=0.8mm of a2] (a3) {};
+\node[cpu, right=0.8mm of a3] (a4) {};
+\node[anchor=west, soft] at ($(a4.east)+(1mm,0)$) {cores};
+\node[dramc, minimum width=17mm, below=2.5mm of a1.south west, anchor=north west] (a0) {DRAM node of $v$\\[-1pt]\scriptsize vCPUs, step pages};
+\node[dramc, minimum width=15mm, right=1.5mm of a0, fill=white, densely dashed] (asteady) {other VMs'\\[-1pt]\scriptsize DRAM nodes};
+\node[node box, fit=(a1)(a4)(a0)(asteady), label={[soft]above left:{\textbf{Node A} (runs $v$; local DRAM)}}] (A) {};
+
+% ---------------- node B ----------------
+\node[cpu] (b1) at (5.4,0) {}; \node[cpu, right=0.8mm of b1] (b2) {}; \node[cpu, right=0.8mm of b2] (b3) {};
+\node[cpu, right=0.8mm of b3] (b4) {};
+\node[anchor=west, soft] at ($(b4.east)+(1mm,0)$) {cores};
+\node[dramc, minimum width=17mm, below=2.5mm of b1.south west, anchor=north west] (b0) {DRAM node of $v$\\[-1pt]\scriptsize promoted after arrival};
+\node[dramc, minimum width=15mm, right=1.5mm of b0, fill=white, densely dashed] (bsteady) {other VMs'\\[-1pt]\scriptsize DRAM nodes};
+\node[node box, fit=(b1)(b4)(b0)(bsteady), label={[soft]above left:{\textbf{Node B} (free core and DRAM)}}] (B) {};
+
+% ---------------- pool ----------------
+\node[poolc, minimum width=24mm, anchor=north west] (n1) at ($(A.south west)+(0,-12mm)$) {CXL node of $v$\\[-1pt]\scriptsize CPU-less, never moves};
+\node[poolc, minimum width=14mm, right=1.5mm of n1] (ept) {EPT pages\\[-1pt]\scriptsize reused as is};
+\node[poolc, minimum width=19mm, right=1.5mm of ept] (staged) {staged DRAM node\\[-1pt]\scriptsize copied in the wait};
+\node[poolc, minimum width=15mm, right=1.5mm of staged] (rec) {write records\\[-1pt]\scriptsize from dirty logs};
+\node[poolc, minimum width=13mm, right=1.5mm of rec, fill=white] (other) {other VMs'\\[-1pt]\scriptsize CXL nodes};
+\begin{scope}[on background layer]
+\node[draw=pool!80!black, fill=pool!5, rounded corners=2pt, line width=0.5pt, inner sep=3pt,
+      fit=(n1)(other), label={[pool!70!black]below:{\textbf{CXL pool}: mapped by every node at the same physical
+      address, no coherence between hosts}}] (P) {};
+\end{scope}
+
+% ---------------- arrows ----------------
+% 1: the step runs on A; pages it touches are promoted into node 0 only while it runs.
+\node[num] at ($(a0.west)+(-2.2mm,0)$) {1};
+% 2: the step ends; during the wait node 0 is written back and staged (every N steps: emptied).
+\draw[arr, dram!70!black] ($(a0.south east)+(-3mm,0)$) to[out=-90, in=90]
+      node[num, pos=0.45, left=1pt] {2} ($(staged.north)+(-4mm,0)$);
+% 3: the next command arrives; v runs on A or switches to B with ~14 KB of state (cross-node context switch).
+\draw[arr, ink, densely dashed] (A.east) -- node[above, font=\scriptsize, align=center]{$\approx$14\,KB\\[-2pt]state}
+      node[num, below=1pt] {3} (B.west);
+% 4: on B, the EPT is reused and node 0 is promoted in the background.
+\draw[arr, pool!70!black] ($(staged.north)+(4mm,0)$) to[out=90, in=-90]
+      node[num, pos=0.5, right=1pt] {4} ($(b0.south)+(-2mm,0)$);
+\end{tikzpicture}
+\end{document}

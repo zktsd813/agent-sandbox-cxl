@@ -1,0 +1,35 @@
+<section id="d-t-run">
+<h2 class="title"><span class="secno">3.2</span> Tiering</h2>
+<p class="msg">(a) Tier while commands run, not only between them</p>
+<p class="sub">Running all from CXL is slow, so touched pages come to DRAM</p>
+<div class="fig">
+<div style="position:relative; width:900px; height:440px">
+<svg width="900" height="440" viewBox="0 0 900 440" aria-label="One microVM: a DRAM node on top with hot pages and a CXL node below with cold pages; pages touched by the running command move up, cold pages move down">
+<rect x="150" y="10" width="600" height="420" fill="#FDFDFC" stroke="#2F5597" stroke-width="4"/>
+<rect x="190" y="60" width="520" height="140" fill="#FDFDFC" stroke="#000000" stroke-width="2"/>
+<rect x="220" y="120" width="44" height="56" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="274" y="120" width="44" height="56" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="328" y="120" width="44" height="56" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="382" y="120" width="44" height="56" fill="#2F5597" stroke="#000000" stroke-width="2"/>
+<rect x="190" y="270" width="520" height="140" fill="#DAE3F3" stroke="#000000" stroke-width="2"/>
+<rect x="220" y="330" width="44" height="56" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="274" y="330" width="44" height="56" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="328" y="330" width="44" height="56" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="382" y="330" width="44" height="56" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="436" y="330" width="44" height="56" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<rect x="490" y="330" width="44" height="56" fill="#9DC3E6" stroke="#000000" stroke-width="2"/>
+<line x1="620" y1="266" x2="620" y2="218" stroke="#2F5597" stroke-width="7"/>
+<polygon points="604,222 620,200 636,222" fill="#2F5597"/>
+<line x1="320" y1="204" x2="320" y2="250" stroke="#7F7F7F" stroke-width="5" stroke-dasharray="9 6"/>
+<polygon points="306,248 320,268 334,248" fill="#7F7F7F"/>
+</svg>
+<p class="lab" style="left:166px; top:18px; width:200px; color:#2F5597"><b>microVM</b></p>
+<p class="lab" style="left:206px; top:68px; width:200px"><b>DRAM</b></p>
+<p class="lab" style="left:206px; top:278px; width:200px"><b>CXL</b></p>
+<p class="lab" style="left:640px; top:218px; width:120px; color:#2F5597"><b>touched</b></p>
+<p class="lab" style="left:340px; top:218px; width:100px">cold</p>
+</div>
+</div>
+<p class="vsamb"><b style="color:#C00000">vs. Ambar</b>: <b style="color:#2F5597">new</b>, Ambar keeps a running sandbox whole in DRAM</p>
+<aside>3.2 (a). Tiering does not stop while a command runs. Each microVM has a DRAM node (with its vCPUs) and a CXL node. Running everything from CXL slows heavy commands (2.2 b), so while a command runs the guest pulls the pages it touches up into DRAM and lets cold pages sit in CXL. This is ordinary Linux tiering inside the guest, which knows CXL is the slower node (HMAT).</aside>
+</section>

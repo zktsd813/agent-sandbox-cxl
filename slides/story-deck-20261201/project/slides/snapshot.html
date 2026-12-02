@@ -1,0 +1,29 @@
+<section id="snapshot">
+<h2 class="title">How Platforms Save Memory Today</h2>
+<ul class="points">
+<li><b>Snapshot</b>: save the idle VM to disk → <b>restore</b> it later</li>
+<li><b>Compression</b>: compress idle memory → <b>decompress</b> on use</li>
+<li>Both pay again when the <span style="color:#C00000"><b>next command starts</b></span></li>
+</ul>
+<div class="fig">
+<div class="figcol" style="gap:40px">
+<div class="hrow" style="gap:14px">
+<p class="tlabel" style="width:150px; text-align:left"><b>Snapshot</b></p>
+<p class="box box-navy" style="width:160px; padding:18px 16px">VM memory</p>
+<div class="figcol" style="gap:6px; width:200px"><p class="lbl">Idle</p><svg width="180" height="24" viewBox="0 0 180 24" aria-label="Arrow"><line x1="0" y1="12" x2="164" y2="12" stroke="#000000" stroke-width="3"/><polygon points="162,3 180,12 162,21" fill="#000000"/></svg><p class="lbl" style="background:#C00000; color:#F5F7FB; font-weight:700; padding:2px 14px; border:2px solid #000000">CPU</p><p class="lbl lbl-red">save</p></div>
+<div style="width:196px; display:flex; justify-content:center"><p class="box box-dash" style="width:160px; padding:18px 16px">On disk</p></div>
+<div class="figcol" style="gap:6px; width:200px"><p class="lbl">Next command</p><svg width="180" height="24" viewBox="0 0 180 24" aria-label="Arrow"><line x1="0" y1="12" x2="164" y2="12" stroke="#000000" stroke-width="3"/><polygon points="162,3 180,12 162,21" fill="#000000"/></svg><p class="lbl" style="background:#C00000; color:#F5F7FB; font-weight:700; padding:2px 14px; border:2px solid #000000">CPU + disk</p><p class="lbl lbl-red">restore</p></div>
+<p class="box box-navy" style="width:160px; padding:18px 16px">VM memory</p>
+</div>
+<div class="hrow" style="gap:14px">
+<p class="tlabel" style="width:150px; text-align:left"><b>Compression</b></p>
+<p class="box box-navy" style="width:160px; padding:18px 16px">VM memory</p>
+<div class="figcol" style="gap:6px; width:200px"><p class="lbl">Idle</p><svg width="180" height="24" viewBox="0 0 180 24" aria-label="Arrow"><line x1="0" y1="12" x2="164" y2="12" stroke="#000000" stroke-width="3"/><polygon points="162,3 180,12 162,21" fill="#000000"/></svg><p class="lbl" style="background:#C00000; color:#F5F7FB; font-weight:700; padding:2px 14px; border:2px solid #000000">CPU</p><p class="lbl lbl-red">compress</p></div>
+<div style="width:196px; display:flex; justify-content:center"><p class="box box-navy" style="width:80px; padding:18px 16px">Zip</p></div>
+<div class="figcol" style="gap:6px; width:200px"><p class="lbl">Next use</p><svg width="180" height="24" viewBox="0 0 180 24" aria-label="Arrow"><line x1="0" y1="12" x2="164" y2="12" stroke="#000000" stroke-width="3"/><polygon points="162,3 180,12 162,21" fill="#000000"/></svg><p class="lbl" style="background:#C00000; color:#F5F7FB; font-weight:700; padding:2px 14px; border:2px solid #000000">CPU</p><p class="lbl lbl-red">decompress</p></div>
+<p class="box box-navy" style="width:160px; padding:18px 16px">VM memory</p>
+</div>
+</div>
+</div>
+<aside>Two common ways to free an idle sandbox’s memory. Snapshot (DSec snapshot-pause, Google Agent Substrate, E2B auto-pause, Firecracker snapshots): the server saves the paused VM to disk while it waits and restores it when the next command comes; Substrate’s own benchmarks do this after every command. Compression (zswap, AgentZip): idle memory is compressed while the VM waits and decompressed when the next command touches it. Both work well when a VM stays idle for a long time, as in sessions where a person reads and types between turns. Both, however, pay a second cost when the next command starts, exactly when that command needs its memory. The next slides show why this matters when waits are short. Conceptual figure.</aside>
+</section>

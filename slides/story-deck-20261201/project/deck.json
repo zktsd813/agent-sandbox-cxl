@@ -1,0 +1,60 @@
+{
+  "v": 5,
+  "createdOnFiles": {
+    "v": 1,
+    "at": "2026-12-01T13:55:00Z"
+  },
+  "lists": "css",
+  "format": {
+    "v": 1,
+    "shared": [
+      "project/deck.css"
+    ]
+  },
+  "title": "Agent Sandboxes: Snapshot Ladder and Imbalance",
+  "size": "4:3",
+  "order": [
+    "cover",
+    "story",
+    "premise",
+    "snapshot",
+    "waits",
+    "snapcost",
+    "ladder",
+    "sharing",
+    "tradvsours",
+    "plan1",
+    "imbalance",
+    "imbmeasure",
+    "ccs",
+    "plan2",
+    "status",
+    "missing",
+    "todo"
+  ],
+  "sections": {
+    "s1": {
+      "description": "Premise: operators say memory runs out first, so servers are packed by memory",
+      "start": "cover"
+    },
+    "s2": {
+      "description": "Contribution 1: snapshots are slow when waits are short, so idle memory moves DRAM → CXL → disk as the wait grows",
+      "start": "snapshot"
+    },
+    "s3": {
+      "description": "Contribution 2: the CXL pool is shared, so it also fixes imbalance between servers: memory through the pool, CPU by running a VM on another server",
+      "start": "imbalance"
+    },
+    "s4": {
+      "description": "What runs today, and the pieces still missing",
+      "start": "status"
+    }
+  },
+  "faces": {
+    "noto-sans-kr": {
+      "family": "Noto Sans KR",
+      "href": "https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;700&display=swap"
+    }
+  },
+  "designSystems": []
+}

@@ -1,0 +1,20 @@
+<section id="status">
+<h2 class="title">What Runs Today</h2>
+<ul class="points">
+<li>Each piece runs <b>on its own</b></li>
+<li>The DRAM-sharing and snapshot runs use <b>one server</b></li>
+<li><span style="color:#2F5597"><b>Next: put the pieces together on two servers</b></span></li>
+</ul>
+<div class="fig">
+<table class="xtab">
+<tr style="background:#DAE3F3"><th style="width:50%">Piece</th><th>State</th></tr>
+<tr><td>DRAM → CXL after 2 s idle, shared DRAM</td><td style="color:#2F5597">Runs; one server, 1 run each</td></tr>
+<tr><td>Snapshot at every wait (to compare)</td><td style="color:#2F5597">Runs; one server, DRAM-only VMs</td></tr>
+<tr><td>Growth into the shared pool</td><td style="color:#2F5597">Runs on two servers</td></tr>
+<tr><td>Cross-node context switch</td><td style="color:#2F5597">Runs on two servers; rare error</td></tr>
+<tr><td>Rule: which VM runs on another server</td><td style="color:#C00000">Old rule (Nov 29); not redone</td></tr>
+<tr><td>Imbalance traces</td><td style="color:#2F5597">Built; DRAM-only runs, one server</td></tr>
+</table>
+</div>
+<aside>Status as of Dec 1, as it is. DRAM sharing: a guest-kernel patch plus a server daemon give every VM a DRAM part and a CXL part and a DRAM budget the server’s VMs share; after 2 s idle a VM moves memory not used in the last command to CXL, the rest after 30 s. Measured on bud05 alone, one run per condition. Snapshot at every wait: our own Firecracker save and restore (CRIU cannot save KVM VMs), built for comparison; it works only for VMs whose memory is all in DRAM and only on one server; the 56-VM run is going on now. Shared pool and cross-node context switch: both servers see the CXL region at the same address; VMs grow into their CXL part on either server; moves with reused page tables and cache syncing run with 64 VMs; a rare memory error after a VM’s first move is still open. Two different moves should not be confused. Moving memory between tiers (DRAM → CXL → disk) follows idle time, as in the new story. Moving a VM’s next command to another server needs its own rule; the only one in the code is from Nov 29, before the new story: when a server is overloaded and the other has room, move the VM that starts a command predicted to be heavy from its past commands. It does not follow the rule of judging VMs by what we can measure now, and it has never run with the shared DRAM budget. A rule for the new story is not decided. Imbalance traces: three built, two run DRAM-only on one server. The pieces live in separate branches (DRAM sharing and snapshot in one line, the imbalance traces and a VM timer fix in another), not pushed.</aside>
+</section>

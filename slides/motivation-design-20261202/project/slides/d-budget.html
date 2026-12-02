@@ -1,0 +1,33 @@
+<section id="d-budget">
+<h2 class="title"><span class="secno">3.1</span> Pool VMs and a Shared DRAM Budget</h2>
+<ul class="points">
+<li>A VM sees two memory nodes: <b>DRAM</b> with its vCPUs, <b>CXL</b> without</li>
+<li>Linux in the VM knows CXL is slower and keeps hot pages in DRAM</li>
+<li>VMs on one server draw DRAM from <b>one budget</b>, 64 MiB at a time</li>
+</ul>
+<div class="fig">
+<div class="node" style="width:520px; box-sizing:border-box; gap:14px">
+<p class="node-name">One VM</p>
+<div class="hrow" style="gap:12px">
+<p class="box box-navy" style="width:180px">Node 0<br>vCPUs + DRAM</p>
+<svg width="72" height="28" viewBox="0 0 72 28" aria-label="Pages move both ways between node 0 and node 1"><line x1="14" y1="14" x2="58" y2="14" stroke="#000000" stroke-width="3"/><polygon points="16,4 0,14 16,24" fill="#000000"/><polygon points="56,4 72,14 56,24" fill="#000000"/></svg>
+<p class="box f-sky" style="width:180px">Node 1<br>CXL, no CPU</p>
+</div>
+<p class="lbl">hot pages ↔ cold pages,<br>Linux tiering in the VM</p>
+</div>
+<div class="figcol" style="gap:12px">
+<p class="lbl lbl-b">Server DRAM budget</p>
+<div class="track" style="width:520px; height:56px">
+<div class="seg f-navy" style="width:130px"><p class="segt segt-w">VM 1</p></div>
+<div class="seg seg-line f-navy" style="width:90px"><p class="segt segt-w">VM 2</p></div>
+<div class="seg seg-line f-navy" style="width:150px"><p class="segt segt-w">VM 3</p></div>
+<div class="seg seg-line" style="flex:1"><p class="segt">free</p></div>
+</div>
+<p class="lbl">VM short of DRAM: +64 MiB</p>
+<p class="lbl">waiting VM: DRAM goes back (3.2)</p>
+<p class="lbl lbl-navy">budget empty: new pages go to CXL</p>
+<p class="cap">budget = server DRAM − host’s own use</p>
+</div>
+</div>
+<aside>[built, run on real VMs] Every VM is a pool VM. Inside the VM, node 0 holds the vCPUs and is backed by the server’s DRAM; node 1 has no CPU and is backed by the shared CXL pool. Firecracker gives the guest an HMAT table, so Linux in the VM knows node 1 is the slower tier: it puts new pages on node 0, moves cold pages to node 1 when node 0 runs low and moves hot pages back (Linux memory tiering). The host side keeps one DRAM budget per server, run by a daemon. When a VM’s node 0 has under 32 MiB free, it asks for 64 MiB more; if the budget is empty the request is refused and the VM’s new pages go to node 1. A waiting VM gives its DRAM back to the budget (3.2). The budget is computed: the server’s DRAM minus what the host itself uses and the VMMs’ own memory (example on bud05: 128,612 − 5,267 − 4,215 = 119,130 MiB). New VMs are admitted while the estimated size of the VMs fits the DRAM budget, the CXL share and the disk space for saved VMs; this estimate is still larger than real use. [not decided] The size of node 0 is fixed when a VM boots: either each VM’s measured working size plus 256 MiB, or the same 2 GiB for all VMs with the shared budget limiting what each really gets; the second needs no prior measurement but costs 24 MiB more guest bookkeeping per VM.</aside>
+</section>

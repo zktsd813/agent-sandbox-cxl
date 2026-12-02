@@ -1,0 +1,27 @@
+<section id="tierresult">
+<h2 class="title">Step-driven Tiering: Results</h2>
+<ul class="points" style="transform:translate(0, 5px)">
+<li>Emptying every step vs. Linux tiering: <b>41% less DRAM</b></li>
+<li>Heavy commands only <b>1–3%</b> slower (median <b>−0.3%</b>)</li>
+<li><b>23 of 43</b> runs were faster than Linux tiering</li>
+</ul>
+<div class="fig" style="gap:96px">
+<div class="chart">
+<p class="ctitle">DRAM per VM (GiB)</p>
+<div class="legend">
+<div class="lg"><div class="sw f-grey"></div><p class="lgt">Linux tiering</p></div>
+<div class="lg"><div class="sw f-navy"></div><p class="lgt">Step-driven</p></div>
+</div>
+<div class="plot" style="gap:64px">
+<div class="grp"><div class="col"><p class="val">0.404</p><div class="bv f-grey" style="width:72px; height:240px"></div></div><div class="col"><p class="val">0.238</p><div class="bv f-navy" style="width:72px; height:141px"></div></div></div>
+<div class="grp"><div class="col"><p class="val">0.232</p><div class="bv f-grey" style="width:72px; height:138px"></div></div><div class="col"><p class="val">0.062</p><div class="bv f-navy" style="width:72px; height:37px"></div></div></div>
+</div>
+<div class="xl" style="gap:64px">
+<p class="xlab" style="width:152px">Mean</p>
+<p class="xlab" style="width:152px">During waits</p>
+</div>
+</div>
+<img src="/_blob/f8441a468b5cfea7ebbe7ffaaf0950d4" alt="Sorted bar chart of 43 runs: heavy-command time of step-driven tiering relative to Linux tiering, ranging from about −20% to +29%; 23 runs are below zero, the median is −0.3%, the CPU-weighted mean is +2.7%" style="width:574px; height:470px; object-fit:contain">
+</div>
+<aside>All measured (2026-11-25..26). 25 coding traces replayed in guests with a DRAM node and a CXL node, in 45 combinations of trace and DRAM-node size, once with Linux tiering alone (numa_balancing = 2) and once emptying the DRAM node after every step (N = 1). Left: mean DRAM node per VM 0.404 → 0.238 GiB (−41%), and during waits 0.232 → 0.062 GiB. Right: for each of the 43 combinations that have heavy commands, how much longer the heavy commands took with step-driven tiering than with Linux tiering, sorted. 23 of 43 were faster; the median is −0.3%; the CPU-weighted mean is +2.7%. One run per configuration, so these differences are within the ±5% run-to-run variation seen before. Source: docs/results/pv-demote-20261125/campaign, tax-runs.csv (vs_A of condition C).</aside>
+</section>

@@ -1,0 +1,27 @@
+<section id="memfirst">
+<h2 class="title">Memory Bottleneck</h2>
+<ul class="points">
+<li>Fill a node with sandbox VMs: <b>memory</b> runs out first</li>
+<li>CPU stays mostly <b>idle</b></li>
+</ul>
+<div class="fig">
+<div class="chart">
+<p class="ctitle">Utilization when memory is full</p>
+<div class="legend">
+<div class="lg"><div class="sw f-navy"></div><p class="lgt">Memory</p></div>
+<div class="lg"><div class="sw f-grey"></div><p class="lgt">CPU</p></div>
+</div>
+<div class="plot" style="gap:90px">
+<div class="grp"><div class="col"><div class="bv f-navy" style="width:72px; height:280px"></div></div><div class="col"><div class="bv f-grey" style="width:72px; height:60px"></div></div></div>
+<div class="grp"><div class="col"><div class="bv f-navy" style="width:72px; height:280px"></div></div><div class="col"><div class="bv f-grey" style="width:72px; height:40px"></div></div></div>
+<div class="grp"><div class="col"><div class="bv f-navy" style="width:72px; height:280px"></div></div><div class="col"><div class="bv f-grey" style="width:72px; height:110px"></div></div></div>
+</div>
+<div class="xl" style="gap:90px">
+<p class="xlab" style="width:152px">Long<br>coding</p>
+<p class="xlab" style="width:152px">RL<br>groups</p>
+<p class="xlab" style="width:152px">Terminal-<br>Bench</p>
+</div>
+</div>
+</div>
+<aside>Expected shape, synthesized for illustration; not measured. When sandbox VMs are added until memory is full, memory reaches 100% while most cores stay idle. This will be measured with the scenario run that fills both hosts using DRAM only. Existing memory savers (swap, snapshot, compression) are orthogonal to our design. Paper Section 3.1.</aside>
+</section>

@@ -1,0 +1,39 @@
+<section id="amb-diff">
+<h2 class="title">Ambar vs. Ours: Containers vs. MicroVMs</h2>
+<ul class="points">
+<li><span style="color:#C00000"><b>Red</b></span>: Ambar, containers · <span style="color:#2F5597"><b>Blue</b></span>: ours, microVMs</li>
+</ul>
+<div class="fig">
+<div style="position:relative; width:1180px; height:580px">
+<svg width="1180" height="580" viewBox="0 0 1180 580" aria-label="Map: rows are two servers sharing CXL, microVMs on one server, and containers on one server; columns are short and long waits. Ours covers the microVM row and the two-server row; Ambar covers the container row, fully for long waits and partly for short waits">
+<defs><pattern id="hatchR2" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="10" height="10" fill="#FDFDFC"/><line x1="0" y1="0" x2="0" y2="10" stroke="#C00000" stroke-width="3"/></pattern></defs>
+<rect x="300" y="20" width="860" height="130" rx="12" fill="#DAE3F3" stroke="#2F5597" stroke-width="4" stroke-dasharray="12 7"/>
+<rect x="300" y="170" width="860" height="180" rx="12" fill="#2F5597" stroke="#000000" stroke-width="3"/>
+<rect x="300" y="370" width="420" height="160" fill="url(#hatchR2)" stroke="#C00000" stroke-width="3" stroke-dasharray="10 6"/>
+<rect x="740" y="370" width="420" height="160" fill="#F4CCCC" stroke="#C00000" stroke-width="4"/>
+<line x1="730" y1="20" x2="730" y2="530" stroke="#7F7F7F" stroke-width="2" stroke-dasharray="8 6"/>
+<line x1="290" y1="540" x2="1160" y2="540" stroke="#000000" stroke-width="3"/>
+<rect x="222" y="64" width="44" height="40" fill="#FDFDFC" stroke="#2F5597" stroke-width="3"/>
+<rect x="236" y="76" width="44" height="40" fill="#FDFDFC" stroke="#2F5597" stroke-width="3"/>
+<rect x="224" y="228" width="56" height="64" fill="#FDFDFC" stroke="#2F5597" stroke-width="4"/>
+<rect x="232" y="266" width="40" height="18" fill="#2F5597" stroke="#2F5597" stroke-width="2"/>
+<rect x="232" y="238" width="40" height="20" fill="#9DC3E6" stroke="#2F5597" stroke-width="2"/>
+<rect x="224" y="420" width="56" height="64" fill="#FDFDFC" stroke="#C00000" stroke-width="4"/>
+<rect x="232" y="430" width="40" height="20" fill="#F4CCCC" stroke="#C00000" stroke-width="2"/>
+</svg>
+<p class="lab" style="left:0px; top:60px; width:210px; text-align:right"><b>Servers sharing CXL</b></p>
+<p class="lab" style="left:0px; top:226px; width:210px; text-align:right; color:#2F5597"><b>MicroVMs</b><br>guest kernel inside</p>
+<p class="lab" style="left:0px; top:420px; width:210px; text-align:right; color:#C00000"><b>Containers</b><br>host kernel</p>
+<p class="lab" style="left:300px; top:62px; width:860px; text-align:center; font-size:36px; color:#2F5597"><b>Ours only</b></p>
+<p class="lab" style="left:300px; top:226px; width:860px; text-align:center; font-size:44px; color:#F5F7FB"><b>Ours</b></p>
+<p class="lab" style="left:300px; top:288px; width:860px; text-align:center; color:#F5F7FB">guest tiering, no restore step, any wait</p>
+<p class="lab" style="left:740px; top:416px; width:420px; text-align:center; font-size:36px; color:#C00000"><b>Ambar</b></p>
+<p class="lab" style="left:740px; top:468px; width:420px; text-align:center">small sandboxes</p>
+<p class="lab" style="left:300px; top:416px; width:420px; text-align:center; font-size:36px; color:#C00000"><b>Ambar, partly</b></p>
+<p class="lab" style="left:300px; top:468px; width:420px; text-align:center">round trip must fit</p>
+<p class="lab" style="left:300px; top:548px; width:430px; text-align:center"><b>Short waits</b> (RL, autonomous)</p>
+<p class="lab" style="left:730px; top:548px; width:430px; text-align:center"><b>Long waits</b> (a person)</p>
+</div>
+</div>
+<aside>Where Ambar and our work sit, with the sandbox type up front. Rows: containers on one server (bottom), microVMs on one server (middle), and servers sharing one CXL device (top). Columns: short model waits only (RL rollouts, autonomous agents) and long user waits (a person in the loop). Icons: a container shares the host kernel; a microVM carries its own guest kernel and page cache, which the host cannot see. Red (Ambar): evaluated on containers with small sandboxes and a user wait in every session; with short waits it moves a sandbox only when the whole round trip fits. Blue (ours): microVMs on one server for every wait length, because the guest tiers its own memory and nothing has to come back before the next command; and the whole top row, servers sharing CXL, which Ambar does not cover. Internal slide only; the paper neither cites nor compares Ambar.</aside>
+</section>

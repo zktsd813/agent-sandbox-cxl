@@ -1,0 +1,49 @@
+<section id="tierimpl">
+<h2 class="title">Step-driven Tiering: Implementation</h2>
+<ul class="points">
+<li>Linux tiering demotes <b>while the sandbox runs</b>: page by page, on CPU cores</li>
+<li>Step-driven tiering demotes <b>all at once at step end</b>, on <b>DSA</b></li>
+<li><span style="color:#2F5597"><b>Hidden in the wait: far cheaper and faster than demoting during a step</b></span></li>
+</ul>
+<div class="fig" style="gap:48px">
+<div class="figcol" style="gap:12px; align-items:flex-start">
+<div class="trow">
+<p class="tlabel" style="width:170px"></p>
+<div style="position:relative; width:640px; height:32px">
+<p class="lbl lbl-b" style="position:absolute; left:0px; top:0px; width:150px">Step</p>
+<p class="lbl lbl-b" style="position:absolute; left:150px; top:0px; width:240px">Wait</p>
+<p class="lbl lbl-b" style="position:absolute; left:390px; top:0px; width:250px">Heavy step</p>
+</div>
+</div>
+<div class="trow">
+<p class="tlabel" style="width:170px"><b>Linux</b><br>tiering</p>
+<div style="position:relative; width:640px; height:64px; border:2px solid #000000; box-sizing:border-box; background:#FDFDFC">
+<div style="position:absolute; left:0px; top:0px; width:150px; height:60px; background:#DAE3F3"></div>
+<div style="position:absolute; left:388px; top:0px; width:248px; height:60px; background:#DAE3F3"></div>
+<div class="bv f-red" style="position:absolute; left:410px; top:10px; width:10px; height:40px"></div>
+<div class="bv f-red" style="position:absolute; left:445px; top:10px; width:10px; height:40px"></div>
+<div class="bv f-red" style="position:absolute; left:478px; top:10px; width:10px; height:40px"></div>
+<div class="bv f-red" style="position:absolute; left:515px; top:10px; width:10px; height:40px"></div>
+<div class="bv f-red" style="position:absolute; left:548px; top:10px; width:10px; height:40px"></div>
+<div class="bv f-red" style="position:absolute; left:583px; top:10px; width:10px; height:40px"></div>
+<div class="bv f-red" style="position:absolute; left:612px; top:10px; width:10px; height:40px"></div>
+</div>
+<p class="lbl lbl-red" style="width:240px; text-align:left">competes with<br>the running step</p>
+</div>
+<div class="trow">
+<p class="tlabel" style="width:170px"><b>Step-</b><br>driven</p>
+<div style="position:relative; width:640px; height:64px; border:2px solid #000000; box-sizing:border-box; background:#FDFDFC">
+<div style="position:absolute; left:0px; top:0px; width:150px; height:60px; background:#DAE3F3"></div>
+<div style="position:absolute; left:388px; top:0px; width:248px; height:60px; background:#DAE3F3"></div>
+<div class="bv f-navy" style="position:absolute; left:152px; top:10px; width:56px; height:40px"></div>
+</div>
+<p class="lbl lbl-b" style="width:240px; text-align:left; color:#2F5597">hidden in<br>the wait</p>
+</div>
+<div class="legend" style="margin-left:188px">
+<div class="lg"><div class="sw f-red"></div><p class="lgt">Demotion copy on CPU</p></div>
+<div class="lg"><div class="sw f-navy"></div><p class="lgt">Demotion copy on DSA</p></div>
+</div>
+</div>
+</div>
+<aside>Why step-end demotion is cheaper and faster (design argument; not measured here). During a step, demotion competes with the running command: reclaim starts only when the DRAM node is already short, it moves pages in small batches, each batch is copied on a CPU core, and the step waits for the freed DRAM. At step end the VM is idle: the whole DRAM node goes to CXL in one bulk copy handed to DSA, nothing waits for it, and the model's thinking time hides it. Conceptual figure: Linux tiering demotes in reclaim (kswapd) when the DRAM node runs low, so it copies pages one batch at a time on CPU cores, typically while a heavy step is filling DRAM. Step-driven tiering demotes the whole DRAM node once, right after the step ends, during the wait, and hands the copy to the host’s Intel Data Streaming Accelerator (DSA). How it is built: when the agent loop reports a step end, a guest-kernel patch migrates the DRAM node’s pages to the CXL node (so the guest’s page tables and allocator stay consistent) and sends each copy over vsock to a host daemon that runs it on DSA; promotion back to DRAM is left to the guest’s NUMA balancing on access, including page-cache pages.</aside>
+</section>

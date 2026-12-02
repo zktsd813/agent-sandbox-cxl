@@ -1,0 +1,21 @@
+<section id="d-p-pml">
+<h2 class="title"><span class="secno">3.3</span> Pooling</h2>
+<p class="msg">(e) PML logs writes, so the move flushes little</p>
+<p class="sub">Logged pages are written back in the wait, the move flushes the rest</p>
+<div class="fig">
+<div class="chart">
+<p class="ctitle">Pages written back while the VM is stopped <span style="color:#C00000">(expected)</span></p>
+<div class="plot" style="gap:120px; padding:0 60px">
+<div class="col"><div class="bv f-grey" style="width:150px; height:300px"></div></div>
+<div class="col"><div class="bv f-sky" style="width:150px; height:120px"></div></div>
+<div class="col"><div class="bv f-navy" style="width:150px; height:10px"></div></div>
+</div>
+<div class="xl" style="gap:60px; padding:0 30px 0 33px">
+<p class="xlab" style="width:210px">Whole VM</p>
+<p class="xlab" style="width:210px">Logged pages</p>
+<p class="xlab" style="width:210px"><b style="color:#2F5597">Logged, cleaned<br>in the wait (ours)</b></p>
+</div>
+</div>
+</div>
+<aside>3.3 (e). Servers do not keep their caches coherent over CXL, so before another server runs the VM, the source must write back to CXL every cache line the VM or its devices changed, and the destination must drop its stale copies of those lines. PML (page-modification logging) is the CPU feature that records which guest pages a VM writes; KVM’s dirty log uses it, and Firecracker marks the pages its devices write. Each VM keeps one write-back log in the pool that only its current owner writes. The three bars: write back all of the VM’s memory (no log); write back only the pages logged since the last clean; and ours, where logged pages are also written back during the LLM wait, so at the move only pages written since then remain. Flushing the whole server cache (wbinvd) was rejected because it stalls every VM on the server. Built: in the lab tests no written page was missed. Open: a rare guest memory error after a first move on the real servers, cause not known. The bars are a guess for planning, not data.</aside>
+</section>

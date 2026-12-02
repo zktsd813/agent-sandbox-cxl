@@ -1,0 +1,12 @@
+<section id="plane2">
+<h2 class="title">Evaluation 2: DRAM for Working VMs</h2>
+<ul class="points">
+<li><b>Run</b>: fixed ratio vs. step-driven tiering at the same VM count, no moves</li>
+<li><b>Look at</b>: DRAM held by idle VMs against DRAM used by working VMs</li>
+<li><span style="color:#2F5597"><b>Step-driven tiering gives idle VMs’ DRAM to working VMs</b></span></li>
+</ul>
+<div class="fig">
+<svg width="1240" height="530" viewBox="0 0 1240 530" role="img" aria-label="Sketch: with step-driven tiering, little DRAM stays with idle VMs and most goes to working VMs"><line x1="330" y1="50" x2="330" y2="410" stroke="#000000" stroke-width="3"/><line x1="330" y1="410" x2="890" y2="410" stroke="#000000" stroke-width="3"/><text x="308" y="230.0" font-size="24" text-anchor="middle" font-weight="400" fill="#000000" transform="rotate(-90 308 230.0)">Host DRAM</text><rect x="420" y="70" width="140" height="250" fill="#BFBFBF" stroke="#000000" stroke-width="2"/><rect x="420" y="320" width="140" height="88" fill="#2F5597" stroke="#000000" stroke-width="2"/><text x="490" y="446" font-size="24" text-anchor="middle" font-weight="700" fill="#000000">Fixed ratio</text><rect x="650" y="70" width="140" height="60" fill="#BFBFBF" stroke="#000000" stroke-width="2"/><rect x="650" y="130" width="140" height="278" fill="#2F5597" stroke="#000000" stroke-width="2"/><text x="720" y="446" font-size="24" text-anchor="middle" font-weight="700" fill="#000000">Step-driven</text><rect x="380" y="498" width="28" height="28" fill="#BFBFBF" stroke="#000000" stroke-width="2"/><text x="426" y="520" font-size="22" text-anchor="start" font-weight="400" fill="#000000">Held by idle VMs</text><rect x="662.0" y="498" width="28" height="28" fill="#2F5597" stroke="#000000" stroke-width="2"/><text x="708.0" y="520" font-size="22" text-anchor="start" font-weight="400" fill="#000000">Used by working VMs</text></svg>
+</div>
+<aside>Sketch of the expected result: no data yet, no numbers. Main and density bundles, at the VM count where the fixed-ratio pool fills; host-side tiering is an optional third condition. Metrics, one per table: DRAM held by idle VMs (time average), share of working VMs' memory in CXL, heavy-command slowdown, CPU spent on demotion and promotion, slowdown in the first 2 s after a wait. The value of step-driven tiering is the DRAM it frees, not speed. The earlier step-driven prototype measurements were withdrawn. Paper Section 6.3.</aside>
+</section>

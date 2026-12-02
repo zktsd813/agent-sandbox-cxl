@@ -1,0 +1,49 @@
+<section id="missing">
+<h2 class="title">Missing Pieces</h2>
+<ul class="points">
+<li><b>Build</b>: CXL → disk; a DRAM budget that follows a moved VM</li>
+<li><b>Decide</b>: how much DRAM per server and per VM</li>
+<li><b>Decide</b>: when to go to disk; which VM runs elsewhere</li>
+</ul>
+<div class="fig">
+<div class="figcol" style="gap:6px; width:1180px">
+<div class="hrow" style="gap:20px">
+<div class="node" style="width:440px; box-sizing:border-box">
+<div class="hrow" style="gap:12px"><p class="node-name">Server A</p><div class="cores"><div class="core f-navy"></div><div class="core f-navy"></div><div class="core f-navy"></div><div class="core f-navy"></div></div></div>
+<div class="trow"><p class="tlabel" style="width:80px">DRAM</p><div class="track" style="width:150px; height:32px"><div class="seg f-navy" style="width:80px"></div></div><p class="lbl lbl-red">how much?</p></div>
+</div>
+<div class="figcol" style="gap:6px; width:260px">
+<p class="lbl lbl-red">which VM? not set</p>
+<svg width="240" height="24" viewBox="0 0 240 24" aria-label="Arrow from server A to server B"><line x1="0" y1="12" x2="224" y2="12" stroke="#000000" stroke-width="3"/><polygon points="222,3 240,12 222,21" fill="#000000"/></svg>
+<p class="lbl lbl-red">budget stays on A</p>
+</div>
+<div class="node" style="width:440px; box-sizing:border-box">
+<div class="hrow" style="gap:12px"><p class="node-name">Server B</p><div class="cores"><div class="core f-navy"></div><div class="core"></div><div class="core"></div><div class="core"></div></div></div>
+<div class="trow"><p class="tlabel" style="width:80px">DRAM</p><div class="track" style="width:150px; height:32px"><div class="seg f-navy" style="width:146px"></div></div><p class="lbl lbl-red">how much?</p></div>
+</div>
+</div>
+<div style="position:relative; width:1180px; height:56px">
+<svg style="position:absolute; left:208px; top:0px" width="24" height="56" viewBox="0 0 24 56" aria-label="Arrow from server A down to the pool"><line x1="12" y1="0" x2="12" y2="42" stroke="#2F5597" stroke-width="4"/><polygon points="2,40 12,56 22,40" fill="#2F5597"/></svg>
+<p class="lbl lbl-navy" style="position:absolute; left:244px; top:12px; width:420px; text-align:left">idle &gt; 2 s (built)</p>
+<svg style="position:absolute; left:948px; top:0px" width="24" height="56" viewBox="0 0 24 56" aria-label="Arrow from server B down to the pool"><line x1="12" y1="0" x2="12" y2="42" stroke="#2F5597" stroke-width="4"/><polygon points="2,40 12,56 22,40" fill="#2F5597"/></svg>
+</div>
+<div class="pool" style="width:1180px; box-sizing:border-box; flex-direction:row; justify-content:center; gap:16px">
+<p class="node-name">Shared CXL pool</p>
+<p class="box f-sky" style="width:180px">Idle memory</p>
+<p class="box box-redsoft" style="width:180px">Growth</p>
+<p class="box box-red" style="width:380px">Fixed split; full → crash</p>
+</div>
+<div style="position:relative; width:1180px; height:56px">
+<svg style="position:absolute; left:208px; top:0px" width="24" height="56" viewBox="0 0 24 56" aria-label="Arrow from the pool down to disk A"><line x1="12" y1="0" x2="12" y2="42" stroke="#C00000" stroke-width="4" stroke-dasharray="8 6"/><polygon points="2,40 12,56 22,40" fill="#C00000"/></svg>
+<p class="lbl lbl-red" style="position:absolute; left:244px; top:12px; width:520px; text-align:left">CXL → disk: not built</p>
+<svg style="position:absolute; left:948px; top:0px" width="24" height="56" viewBox="0 0 24 56" aria-label="Arrow from the pool down to disk B"><line x1="12" y1="0" x2="12" y2="42" stroke="#C00000" stroke-width="4" stroke-dasharray="8 6"/><polygon points="2,40 12,56 22,40" fill="#C00000"/></svg>
+</div>
+<div class="hrow" style="gap:300px">
+<p class="box box-dash f-grey" style="width:440px; box-sizing:border-box">Disk A: snapshots</p>
+<p class="box box-dash f-grey" style="width:440px; box-sizing:border-box">Disk B: snapshots</p>
+</div>
+<p class="lbl lbl-red" style="margin-top:8px">Pieces sit in separate builds; shared-DRAM runs work on one server only</p>
+</div>
+</div>
+<aside>What is still missing, marked in red on the story picture. (1) CXL → disk: today’s snapshot code saves only VMs whose memory is all in DRAM, and only on one server. For the third tier it must save a VM that has a DRAM part and a CXL part, write the CXL part to disk, give its CXL space and page-table space back to the pool, and restore it later (into CXL or DRAM: not decided). The trigger is also open: a fixed long-idle time, or “the pool is getting full”. (2) How much DRAM per server: the shared DRAM budget is typed in by hand today (576 MiB per VM × number of VMs). We need a rule: the server’s DRAM minus what the server itself needs, and a rule for how many VMs a server accepts given its DRAM, its CXL share and its disk. (3) How much DRAM per VM: the size of a VM’s DRAM part is fixed when it boots; in the measured runs it was 256 MiB plus that VM’s measured working size, which we would not know in advance. Option: give every VM the same large DRAM part and let the shared budget limit what it really gets (cost: about 1/64 of that size for page bookkeeping). (4) CXL per server: the pool is split into a fixed share per server; on Nov 30 one server’s 16.6 GiB share filled and four VMs crashed. The disk tier is the natural way out when the pool fills. (5) The DRAM budget is kept per server and knows nothing about moves: when a VM moves from A to B, its DRAM grant must leave A’s budget and enter B’s. (6) Which VM’s next command runs on another server: the only rule in the code is from Nov 29 (predict heavy commands from past commands) and was not redone for the new story; a new rule is not decided. One candidate: prefer VMs that have been idle longer, since more of their memory is already in CXL and the move costs less. (7) The pieces live in separate branches, and shared DRAM and snapshots run only on one server, so no two-server run has used them together.</aside>
+</section>

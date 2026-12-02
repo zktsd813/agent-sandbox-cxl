@@ -1,0 +1,37 @@
+<section id="d-pool">
+<h2 class="title"><span class="secno">3.3</span> One CXL Pool for All Servers</h2>
+<ul class="points">
+<li>Every server maps the pool at the <b>same physical addresses</b></li>
+<li>A VM’s memory, page tables and metadata sit at <b>fixed places</b></li>
+<li>Only the VM’s <b>current server</b> writes them; caches are not shared</li>
+</ul>
+<div class="fig">
+<div class="figcol" style="gap:6px; width:1180px">
+<div class="hrow" style="gap:300px">
+<div class="node" style="width:440px; box-sizing:border-box"><p class="node-name">Server A</p><p class="lbl">writes VM 1 and VM 3</p></div>
+<div class="node" style="width:440px; box-sizing:border-box"><p class="node-name">Server B</p><p class="lbl">writes VM 2</p></div>
+</div>
+<div style="position:relative; width:1180px; height:64px">
+<svg style="position:absolute; left:208px; top:0px" width="24" height="64" viewBox="0 0 24 64" aria-label="Server A maps the pool"><line x1="12" y1="0" x2="12" y2="50" stroke="#000000" stroke-width="3"/><polygon points="2,48 12,64 22,48" fill="#000000"/></svg>
+<p class="lbl lbl-b" style="position:absolute; left:340px; top:16px; width:500px">same physical addresses</p>
+<svg style="position:absolute; left:948px; top:0px" width="24" height="64" viewBox="0 0 24 64" aria-label="Server B maps the pool"><line x1="12" y1="0" x2="12" y2="50" stroke="#000000" stroke-width="3"/><polygon points="2,48 12,64 22,48" fill="#000000"/></svg>
+</div>
+<div class="pool" style="width:1180px; box-sizing:border-box">
+<p class="node-name">Shared CXL pool: 1 metadata lane + 31 data lanes × 2 GiB</p>
+<div class="track" style="width:1100px; height:64px">
+<div class="seg f-grey" style="width:150px"><p class="segt"><b>Metadata</b></p></div>
+<div class="seg seg-line f-sky" style="width:220px"><p class="segt"><b>VM 1</b></p></div>
+<div class="seg seg-line f-sky" style="width:160px"><p class="segt"><b>VM 2</b></p></div>
+<div class="seg seg-line f-sky" style="width:260px"><p class="segt"><b>VM 3</b></p></div>
+<div class="seg seg-line" style="flex:1"><p class="segt">free</p></div>
+</div>
+<div class="hrow" style="gap:0; width:1100px">
+<p class="lbl" style="width:150px">owner, write log, mailbox</p>
+<p class="lbl" style="width:640px">each VM: its CXL memory + its page tables</p>
+</div>
+</div>
+<p class="lbl lbl-red" style="margin-top:10px">Pool split per server today; sharing on demand between servers: not built</p>
+</div>
+</div>
+<aside>[built, run on two real servers] The CXL device is mapped on every server at the same physical addresses, so a page-table entry written on one server points to the same memory on the other. It is exposed as 32 lanes of 2 GiB: one lane for metadata, 31 lanes (62 GiB) for VM data. Each VM gets fixed places in the pool for its CXL memory, its page tables (EPT, the table that turns guest addresses into machine addresses) and its metadata: who owns it now, a log of what it wrote, and a mailbox for handing over its CPU state. Because the places never change, the page tables stay valid when the VM moves. Servers do not keep their caches of the pool in sync, so only the VM’s current owner writes its data; before handing it over, the owner writes its changes back to CXL, and the next owner drops any stale copies (3.4). [not built] Today each server gets a fixed share of the pool; letting a server take more when another uses less is not built, so growth on one server is limited by its own share. Our one-server runs used two metadata lanes for 56 VMs and three for 84; fitting all VM metadata in the one lane of the design is not built.</aside>
+</section>
