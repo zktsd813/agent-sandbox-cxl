@@ -36,6 +36,6 @@ bare-metal 시험 입력은 `build.sh metal-pack "$E2_INPUTS/metal/assets" "$E2_
 
 두 서버 실행에는 bud04에도 같은 bundle과 rootfs 경로가 필요하다. 기본 peer bundle은 `$E2_INPUTS/metal/bundle`이고, `run-long.sh`는 양쪽에서 `$E2_INPUTS/metal/long/bundle`을 쓴다. `E2_BUNDLE`과 `E2_PEER_BUNDLE`로 bundle 위치를 바꾸고, `E2_PEER_RUNS_ROOT`로 bud04의 출력 위치(`$E2_BUILD_ROOT/runs`)를 바꾼다. 복사된 long manifest를 pack할 때는 `E2_PAYLOAD=$E2_INPUTS/long-payload`를 지정한다.
 
-**metadata lane:** CXL은 2 GiB lane 32개이고 1개만 metadata(EPT와 VM별 표)에 쓴다. 지금 VM 한 대가 metadata 32 MiB를 써서 lane 하나에 64대까지 들어간다. harness는 이보다 많은 VM의 실행을 거부한다. 12-02 밤 실험의 56·70·84대 조건은 lane 2~3개를 썼으므로, VM당 metadata를 줄이기 전에는 그대로 다시 돌릴 수 없다.
+**metadata lane:** CXL은 2 GiB lane 32개이고 1개만 metadata(EPT와 VM별 표)에 쓴다. VM마다 EPT 공간은 guest 주소 범위에 맞춰 잡는다(4 KiB 단위). 이동하지 않는 VM은 작은 소유 표시만, 두 서버 사이를 옮기는 VM은 이동용 표까지 둔다. 예를 들어 2 GiB guest는 한 서버용 4.15 MiB, 두 서버용 약 6.8 MiB(lane 하나에 302대)이고, 16 GiB guest는 한 서버용 34.2 MiB다. `v8h`의 84대 실행은 lane 하나 중 1,978 MiB를 쓴다. 긴 queue 실행은 살아 있는 세션끼리 lane을 빌려 쓴다. harness는 lane 하나를 넘는 실행을 거부한다. 새 크기 규칙은 두 서버에 같은 새 Firecracker와 KVM module이 있어야 한다.
 
 분석은 `analysis/wslow.py`(가중 느려짐), `analysis/tierreport.py`(디스크 층), `analysis/snapreport.py`(snapshot)로 한다.
