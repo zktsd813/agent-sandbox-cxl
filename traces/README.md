@@ -54,12 +54,16 @@ python3 traces/mix_trace.py "${calibration[@]}" --exec-runs "$EXEC_RUNS" \
     --out "$OUT/mix" --payload "$OUT/mix/payload"
 python3 traces/imbalance_trace.py "${calibration[@]}" --exec-runs "$EXEC_RUNS" \
     --tag wi --out "$OUT/wi" --payload "$OUT/wi/payload"
+WI=$E2_STORE/reference-runs/wi-20261201
+python3 traces/pair_trace.py "${calibration[@]}" --exec-runs "$WI/A,$WI/B" \
+    --tag wp --affinity 0.2 --out "$OUT/wp" --payload "$OUT/wp/payload"
 ```
 
 - `wide_mix.py` writes the manifest named by `--name`. Use `--pool-cap-scale` for the matching CXL arm and `--coding`, `--rl-groups` and `--terminal` to size the fleet.
 - `long_trace.py` writes `long-dram.json` and `long-pool.json`. Set `--slots` and the arrival and duration flags to size a finite replay.
 - `mix_trace.py` writes `mix-dram.json` and `mix-pool.json`. Use `--shares`, `--load` and `--hosts` to set the workload mix and size. `--plan` prints sizing.
 - `imbalance_trace.py` writes `TAG-A-dram.json` and `TAG-B-dram.json`. Use `--load`, `--mem-skew`, `--hot-human`, `--cool-human` and `--flip-minutes` to define the two host phases.
+- `pair_trace.py` writes `TAG-fair-{A,B}-dram.json` and `TAG-skew-{A,B}-dram.json` from one session list; only the host of each session differs. The fair trace spreads sessions by live-VM count. The skew trace sends a share `--affinity` of sessions to their image's home host (wide images on A) while the live-VM gap stays within `--count-slack`. RL groups are 8 different trajectories of one repo. The generator prints a [계산] prediction for DRAM only, a split expander and a shared pool. Per-command time and CPU come from `--exec-runs`; per-VM DRAM is the measured means x `MEM_SCALE` 0.70, fitted on the wi run. `--check-events A B --predict MA MB` predicts the sessions of a measured DRAM-only pair; pass the other host's run as `--exec-runs`. On the 12-01 wi run, VM memory, live VMs, mean start wait and mean CPU came within about 12%. The share of sessions that waited was overpredicted (99-100% vs 63-80%), and seconds above 32 cores were underpredicted (0.6-0.8x on the busy host).
 
 For packing these generated manifests, combine the referenced files from `$I/payload`, the generated shell blobs and the generated `payload-tb/` into a writable payload directory. Pass it as `E2_PAYLOAD` to `scripts/build.sh pack MANIFEST...`. The copied 373-slot manifests are in `$I/manifests/long` with their payload in `$I/long-payload`.
 
