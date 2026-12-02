@@ -616,7 +616,7 @@ TCG VM은 384/256 MiB, 2 vCPU, HMAT 119/661 ns·116G/10G, distance 14, shared me
 
 ## 47c. 여러 VM: 공유 daemon과 실행기
 
-`fleetvm.py`는 VM마다 실제 SWE trace 하나를 재생한다. 기본 조건은 공유 daemon을 쓰는 E2다. QEMU는 두 memfd를 `prealloc=off`로 열고, guest는 비운 node 1 페이지를 4 KiB 단위로 반납한다. host에는 epoll 요청 스레드와 dedicated DSA WQ가 하나씩 있다. daemon은 COPY와 DISCARD를 기본 1 MiB씩 나눠 VM들을 순회하고, 여러 VM의 복사 descriptor를 한 batch에 담는다. QEMU는 peer CID와 port로, Firecracker는 VM별 Unix listener로 식별한다. 등록할 때 넘긴 fd와 영역이 VM의 접근 범위를 정한다. [등록·정책·drain API](DAEMON_API.md)
+`fleetvm.py`는 VM마다 실제 SWE trace 하나를 재생한다. 기본 조건은 공유 daemon을 쓰는 E2다. QEMU는 두 memfd를 `prealloc=off`로 열고, guest는 비운 node 1 페이지를 4 KiB 단위로 반납한다. host에는 epoll 요청 스레드와 dedicated DSA WQ가 하나씩 있다. daemon은 COPY와 DISCARD를 기본 1 MiB씩 나눠 VM들을 순회하고, 여러 VM의 복사 descriptor를 한 batch에 담는다. QEMU는 peer CID와 port로, Firecracker는 VM별 Unix listener로 식별한다. 등록할 때 넘긴 fd와 영역이 VM의 접근 범위를 정한다. [등록·정책·drain API](../../host/daemon/README.md)
 
 이미 실행 중인 host daemon에 개인 tier 실행을 붙일 때는 tier의 `--shared-control PATH --shared-log FILE`에 제어 socket과 daemon의 `--log` 파일을 지정한다. tier는 해당 VM을 등록하고 종료 시 unregister의 최종 통계와 로그를 받아 기존 결과 형식으로 쓴다.
 
