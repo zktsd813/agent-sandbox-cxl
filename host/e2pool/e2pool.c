@@ -48,6 +48,7 @@ struct transfer { __u64 slots, changed; }; /* dense slot table + logical-page bi
 #define INVAL_SLOTS _IO('E', 29) /* destination: invalidate listed homes ahead of the stop */
 #define DELTA_TABLE _IO('E', 30) /* CXL table, changed bits, remapped bits */
 #define STAGE_TABLE _IO('E', 31) /* frozen receiver, private PRE table */
+#define RESTORE_HOMES _IOW('E', 33, __u64[2]) /* dense byte offset and length */
 #define IMPORT_DELTA _IO('E', 32) /* edits, count, invalidation bits */
 struct slot_edit { u32 page, slot; };
 struct slot_list { __u64 slots, count; };
@@ -913,6 +914,29 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 		if (!r->frozen || !r->claimed) { ret = -EBUSY; break; }
 		ret = acquire_homes(r);
 		break;
+	case RESTORE_HOMES: {
+		u64 range[2];
+		u32 end;
+
+		/* The restoring VMM owns a fresh, unregistered file. It
+		 * overwrites each full page before KVM or the daemon can read it.
+		 * File release still scrubs homes after a partial restore. */
+		if (r->frozen || r->stopped || r->copied || r->copying) { ret = -EBUSY; break; }
+		if (copy_from_user(range, (void __user *)arg, sizeof(range))) { ret = -EFAULT; break; }
+		if (!range[1] || (range[0] | range[1]) & (PAGE_SIZE - 1) ||
+		    range[1] > i_size_read(file_inode(f)) ||
+		    range[0] > i_size_read(file_inode(f)) - range[1]) { ret = -EINVAL; break; }
+		begin = range[0] >> PAGE_SHIFT;
+		end = begin + (range[1] >> PAGE_SHIFT);
+		for (i = begin; i < end; i++) {
+			if (node0(r, i) && test_bit((i - r->n0)/512, r->local_chunks))
+				continue;
+			ret = allocate(r, i, true);
+			if (ret) break;
+			if (!(i & 1023)) cond_resched();
+		}
+		break;
+	}
 	case PROMOTE:
 		if (r->frozen || r->stopped || r->copied ||
 		    arg < r->n0/512 || arg-r->n0/512 >= r->n0pages/512) {

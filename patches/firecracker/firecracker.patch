@@ -4596,11 +4596,11 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/e2_clone.rs
-@@ -0,0 +1,569 @@
+@@ -0,0 +1,684 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! E2 pre-mount templates and running DRAM and pool snapshots.
 +use std::fs::{self, File, OpenOptions};
-+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
++use std::io::{self, BufRead, BufReader, BufWriter, IoSlice, Read, Write};
 +use std::path::Path;
 +use std::os::fd::AsRawFd;
 +use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -4804,10 +4804,25 @@
 +    Ok(resident)
 +}
 +
++// A buffered file writev gathers sparse runs directly from guest RAM.
++fn write_pool_batch(output: &mut impl Write, mut buffers: &mut [IoSlice<'_>]) -> io::Result<()> {
++    while !buffers.is_empty() {
++        match output.write_vectored(buffers) {
++            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
++            Ok(written) => IoSlice::advance_slices(&mut buffers, written),
++            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
++            Err(error) => return Err(error),
++        }
++    }
++    Ok(())
++}
++
 +fn write_pool_ram(regions: &[RamRegion], resident: &[u8], mut output: impl Write)
 +    -> io::Result<Vec<(usize, usize)>>
 +{
 +    let mut extents = Vec::new();
++    const MAX_IOV: usize = 1024;
++    let mut buffers = Vec::with_capacity(MAX_IOV);
 +    for &(addr, offset, len) in regions {
 +        let bits = &resident[offset / PAGE..(offset + len) / PAGE];
 +        let mut end = 0;
@@ -4818,10 +4833,15 @@
 +            let start = first * PAGE;
 +            let bytes = (end - first) * PAGE;
 +            // The paused guest and drained daemon cannot modify these pages.
-+            output.write_all(unsafe { std::slice::from_raw_parts(addr.add(start), bytes) })?;
++            buffers.push(IoSlice::new(unsafe { std::slice::from_raw_parts(addr.add(start), bytes) }));
 +            extents.push((offset + start, bytes));
++            if buffers.len() == MAX_IOV {
++                write_pool_batch(&mut output, &mut buffers)?;
++                buffers.clear();
++            }
 +        }
 +    }
++    write_pool_batch(&mut output, &mut buffers)?;
 +    output.flush()?;
 +    Ok(extents)
 +}
@@ -4870,8 +4890,7 @@
 +        }
 +        let residency_ns = begin.elapsed().as_nanos();
 +        let begin = Instant::now();
-+        let output = BufWriter::with_capacity(1 << 20, File::create(root.join("memory.bin"))?);
-+        let extents = write_pool_ram(&regions, &resident, output)?;
++        let extents = write_pool_ram(&regions, &resident, File::create(root.join("memory.bin"))?)?;
 +        let memory_write_ns = begin.elapsed().as_nanos();
 +        fs::write(root.join("image.json"), serde_json::to_vec(&json!({
 +            "ram_bytes":ram_bytes,"extents":extents,"image_bytes":pages * PAGE as u64,
@@ -4901,10 +4920,12 @@
 +    Ok(())
 +}
 +
-+fn restore_pool_ram(regions: &[RamRegion], root: &Path) -> io::Result<()> {
++fn restore_pool_ram(regions: &[RamRegion], root: &Path, ram: Option<&File>) -> io::Result<()> {
 +    let meta: serde_json::Value = serde_json::from_reader(File::open(root.join("image.json"))?)?;
 +    let extents: Vec<(usize, usize)> = serde_json::from_value(meta["extents"].clone())?;
-+    let mut image = BufReader::with_capacity(1 << 20, File::open(root.join("memory.bin"))?);
++    let mut image = File::open(root.join("memory.bin"))?;
++    let mut remaining = image.metadata()?.len();
++    let mut targets = Vec::with_capacity(extents.len());
 +    let mut end = 0;
 +    for (offset, len) in extents {
 +        let &(base, start, _) = regions.iter()
@@ -4913,12 +4934,47 @@
 +        if offset < end || len == 0 || (offset | len) % PAGE != 0 {
 +            return Err(invalid("invalid disk RAM extents"));
 +        }
++        if let Some(ram) = ram {
++            // Skip zeroing virgin CXL homes the image will overwrite in full.
++            // Holes still use the mapper's normal zero-on-first-fault path.
++            let range = [offset as u64, len as u64];
++            if unsafe { libc::ioctl(ram.as_raw_fd(), 0x40104521u32 as _, range.as_ptr()) } < 0 {
++                return Err(io::Error::last_os_error());
++            }
++        }
 +        let addr = unsafe { base.add(offset - start) };
 +        populate(addr, len)?;
-+        image.read_exact(unsafe { std::slice::from_raw_parts_mut(addr, len) })?;
++        targets.push((addr, len));
 +        end = offset + len;
 +    }
-+    if !image.fill_buf()?.is_empty() { return Err(invalid("excess disk RAM image bytes")); }
++    if remaining != targets.iter().map(|&(_, len)| len as u64).sum::<u64>() {
++        return Err(invalid("disk RAM image length differs from extents"));
++    }
++
++    let mut buffer = vec![0; 1 << 20];
++    let mut buffered = 0;
++    let mut used = 0;
++    for (addr, len) in targets {
++        let mut written = 0;
++        while written < len {
++            if used == buffered {
++                // Complete NT stores before the next blocking read. The
++                // last batch is fenced before KVM or the daemon can read it.
++                unsafe { std::arch::x86_64::_mm_sfence(); }
++                buffered = remaining.min(buffer.len() as u64) as usize;
++                image.read_exact(&mut buffer[..buffered])?;
++                remaining -= buffered as u64;
++                used = 0;
++            }
++            let bytes = (len - written).min(buffered - used);
++            unsafe {
++                crate::noncoherent::stream_copy(buffer.as_ptr().add(used), addr.add(written), bytes);
++            }
++            used += bytes;
++            written += bytes;
++        }
++    }
++    unsafe { std::arch::x86_64::_mm_sfence(); }
 +    Ok(())
 +}
 +
@@ -4963,7 +5019,7 @@
 +            let root = std::env::var("FC_E2_DISK_IN").map_err(invalid)?;
 +            let begin = Instant::now();
 +            let regions = memory.iter().map(|r| raw_region(&**r)).collect::<io::Result<Vec<_>>>()?;
-+            restore_pool_ram(&regions, Path::new(&root))?;
++            restore_pool_ram(&regions, Path::new(&root), Some(crate::e2::file()?))?;
 +            fs::write("disk-restore.json", serde_json::to_vec(&json!({
 +                "image_read_ns":begin.elapsed().as_nanos(),
 +                "daemon_cpu_ns":crate::e2::daemon_cpu() - daemon_cpu
@@ -5130,16 +5186,16 @@
 +        // The daemon alone observed a populated zero page at offset PAGE.
 +        let resident = populated(&regions, "20", 8).unwrap();
 +        assert_eq!(resident, [1, 1, 0, 0, 0, 0, 1, 0]);
-+        let mut image = Vec::new();
-+        let extents = write_pool_ram(&regions, &resident, &mut image).unwrap();
++        let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
++        let path = dir.as_path().join("memory.bin");
++        let extents = write_pool_ram(&regions, &resident, File::create(&path).unwrap()).unwrap();
++        let image = fs::read(&path).unwrap();
 +        assert_eq!(extents, [(0, 2 * PAGE), (6 * PAGE, PAGE)]);
 +        assert_eq!(image.len(), 3 * PAGE);
 +        assert_eq!(image[0], 7);
 +        assert_eq!(image[PAGE..2 * PAGE], [0; PAGE]);
 +        assert_eq!(image[2 * PAGE], 11);
 +
-+        let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
-+        fs::write(dir.as_path().join("memory.bin"), image).unwrap();
 +        fs::write(dir.as_path().join("image.json"),
 +                  serde_json::to_vec(&json!({"extents":extents})).unwrap()).unwrap();
 +        let low = make_region();
@@ -5147,12 +5203,71 @@
 +        let (lo, _, _) = raw_region(&*low).unwrap();
 +        let (hi, _, _) = raw_region(&*high).unwrap();
 +        let target = [(lo, 0, len), (hi, len, len)];
-+        restore_pool_ram(&target, dir.as_path()).unwrap();
++        restore_pool_ram(&target, dir.as_path(), None).unwrap();
 +        assert_eq!(populated(&target, "00", 8).unwrap(), resident);
 +        unsafe {
 +            assert_eq!(lo.read(), 7);
 +            assert_eq!(lo.add(PAGE).read(), 0);
 +            assert_eq!(hi.add(2 * PAGE).read(), 11);
++        }
++    }
++
++    #[test]
++    #[ignore = "CPU-only benchmark"]
++    fn pool_disk_restore_benchmark() {
++        use crate::vstate::memory::GuestRegionMmap;
++        use vm_memory::GuestAddress;
++
++        const BYTES: usize = 140 << 20;
++        let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
++        let root = dir.as_path();
++        let image_path = root.join("memory.bin");
++        fs::write(&image_path, vec![7; BYTES]).unwrap();
++        for run in [PAGE, 2 << 20] {
++            let extents = (0..BYTES / run).map(|i| (2 * i * run, run)).collect::<Vec<_>>();
++            fs::write(root.join("image.json"),
++                      serde_json::to_vec(&json!({"extents": extents})).unwrap()).unwrap();
++            let mut times = [Vec::new(), Vec::new(), Vec::new()];
++            for _ in 0..5 {
++                for (mode, times) in times.iter_mut().enumerate() {
++                    let memory = GuestRegionMmap::allocate_at(GuestAddress(0), 2 * BYTES,
++                        libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++                        None, false, None).unwrap();
++                    let region = raw_region(&*memory).unwrap();
++                    let start = Instant::now();
++                    if mode < 2 {
++                        let mut image = BufReader::with_capacity(1 << 20, File::open(&image_path).unwrap());
++                        let meta: serde_json::Value =
++                            serde_json::from_reader(File::open(root.join("image.json")).unwrap()).unwrap();
++                        let runs: Vec<(usize, usize)> = serde_json::from_value(meta["extents"].clone()).unwrap();
++                        for (offset, len) in runs {
++                            let target = unsafe { region.0.add(offset) };
++                            populate(target, len).unwrap();
++                            // Model the old CPU first-use scrub on ordinary memory.
++                            // The hardware run can also scrub through the kernel DSA queue.
++                            if mode == 1 {
++                                let zero = [0u8; PAGE];
++                                for page in (0..len).step_by(PAGE) {
++                                    unsafe {
++                                        use std::arch::x86_64::{_mm_clflush, _mm_mfence};
++                                        let base = target.add(page);
++                                        crate::noncoherent::copy_non_temporal(zero.as_ptr(), base, PAGE);
++                                        for line in (0..PAGE).step_by(64) { _mm_clflush(base.add(line)); }
++                                        _mm_mfence();
++                                    }
++                                }
++                            }
++                            image.read_exact(unsafe { std::slice::from_raw_parts_mut(target, len) }).unwrap();
++                        }
++                    } else {
++                        restore_pool_ram(&[region], root, None).unwrap();
++                    }
++                    times.push(start.elapsed().as_secs_f64() * 1000.);
++                }
++            }
++            for samples in &mut times { samples.sort_by(f64::total_cmp); }
++            println!("140 MiB, {} KiB extents: cached copy {:.2} ms, cached + CPU scrub {:.2} ms, staged NT {:.2} ms",
++                     run / 1024, times[0][2], times[1][2], times[2][2]);
 +        }
 +    }
 +
@@ -7337,7 +7452,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/noncoherent.rs
-@@ -0,0 +1,713 @@
+@@ -0,0 +1,720 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! Dirty page logging and cache maintenance for noncoherent handoff.
 +use std::fs::{File, OpenOptions};
@@ -7735,13 +7850,20 @@
 +
 +/// Promotion copies only paused, exclusively granted RAM.
 +pub(crate) unsafe fn copy_non_temporal(source: *const u8, target: *mut u8, bytes: usize) {
-+    assert_eq!((target as usize | bytes)&15,0);
++    unsafe {
++        stream_copy(source, target, bytes);
++        std::arch::x86_64::_mm_sfence();
++    }
++}
++
++// The caller must fence the whole batch before sharing the destination.
++pub(crate) unsafe fn stream_copy(source: *const u8, target: *mut u8, bytes: usize) {
++    debug_assert_eq!((target as usize | bytes) & 15, 0);
 +    unsafe {
 +        for i in (0..bytes).step_by(16) {
-+            let value=std::arch::x86_64::_mm_loadu_si128(source.add(i).cast());
-+            std::arch::x86_64::_mm_stream_si128(target.add(i).cast(),value);
++            let value = std::arch::x86_64::_mm_loadu_si128(source.add(i).cast());
++            std::arch::x86_64::_mm_stream_si128(target.add(i).cast(), value);
 +        }
-+        std::arch::x86_64::_mm_sfence();
 +    }
 +}
 +
