@@ -311,10 +311,10 @@ index d099020..500d533 100644
      B: VsockBackend + 'static + Debug,
 diff --git a/src/vmm/src/e2_handoff.rs b/src/vmm/src/e2_handoff.rs
 new file mode 100644
-index 0000000..be00cb2
+index 0000000..2b6b2e9
 --- /dev/null
 +++ b/src/vmm/src/e2_handoff.rs
-@@ -0,0 +1,828 @@
+@@ -0,0 +1,829 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! The sparse RAM file owns all guest and daemon aliases. Its slot table travels
 +//! in the VM's private metadata extent. The small semantic packet names the table.
@@ -346,6 +346,7 @@ index 0000000..be00cb2
 +const PROMOTE: u64 = 0x4507;
 +const STANDBY: u64 = 0x4508;
 +const MAGIC: u64 = 0x4532504f4f4c3437;
++const PACKET_VERSION: u32 = 60;
 +const NONE: u32 = u32::MAX;
 +// Private to this worker. Only the owner publishes records in the VM's
 +// metadata. A receiver never acknowledges by writing into the log.
@@ -842,7 +843,7 @@ index 0000000..be00cb2
 +    let marker=words(epoch,number("FC_NONCOHERENT_NODE")?,2)?;
 +    let root=ept.base+ept.root;
 +    let mapping_pages=ept.pages;
-+    let packet=bitcode::serialize(&Packet{version:60,marker,node0_start:n.start as u64,
++    let packet=bitcode::serialize(&Packet{version:PACKET_VERSION,marker,node0_start:n.start as u64,
 +        node0_pages:n.len() as u64,ept,state}).map_err(invalid)?;
 +    if packet.len()>=1 << 20 {return Err(invalid("sparse semantic packet exceeds RPC limit"));}
 +    times.mark("serialize");
@@ -920,7 +921,7 @@ index 0000000..be00cb2
 +    let host=number("FC_NONCOHERENT_NODE")?;
 +    let epoch=p.marker[3];
 +    let published=marker()?;
-+    if !matches!(p.version,50|60) || !(1..=2).contains(&host) || epoch<=EPOCH.load(Ordering::Acquire)
++    if p.version != PACKET_VERSION || !(1..=2).contains(&host) || epoch<=EPOCH.load(Ordering::Acquire)
 +        || p.marker!=words(epoch,3-host,2)? || published!=p.marker
 +        || (p.node0_start,p.node0_pages)!=(n.start as u64,n.len() as u64)
 +        || p.ept.base!=number("FC_EPT_PHYS")? || p.ept.data_base!=number("FC_EPT_DATA_BASE")?
@@ -935,7 +936,7 @@ index 0000000..be00cb2
 +    let full=std::env::var("FC_E2_FULL_INVALIDATE").as_deref()==Ok("1");
 +    let mut changed=if full {vec![u64::MAX;pages.div_ceil(64)]}
 +        else {consume_log(meta()?,last,epoch,pages)?};
-+    let prepared=PREINV.lock().unwrap().take().filter(|t| p.version==60 && !full && t.epoch==epoch);
++    let prepared=PREINV.lock().unwrap().take().filter(|t| !full && t.epoch==epoch);
 +    let occupied;
 +    let late=if prepared.is_some() {
 +        read_side(meta()?,epoch,SIDE_LATE,pages)?.filter(|(seq,_)| *seq==epoch)
