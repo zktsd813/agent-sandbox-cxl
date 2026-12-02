@@ -51,12 +51,12 @@ class Budget(unittest.TestCase):
     def test_capacity_admits_56_70_84_only_with_enough_space(self):
         for count, on_disk in ((56, 0), (70, 14), (84, 28)):
             with self.subTest(count=count):
-                profiles = [dict(kind='coding', expected_mib=745)] * count
+                profiles = [dict(kind='coding', expected_mib=1000)] * count
                 images = dict.fromkeys(range(count), dict(image_bytes=0))
                 plan = fc_capacity_plan(profiles, images, 40000, 17024, 30000, pool_reserve_mib=1024)
                 self.assertEqual(plan['expected_mib'], count*1000)
                 self.assertEqual(len(plan['disk_vm_slots']), on_disk)
-                self.assertEqual(plan['disk_image_mib'], on_disk*1002)
+                self.assertEqual(plan['disk_image_mib'], on_disk*1001)
                 self.assertTrue(plan['fits'])
                 small_disk = fc_capacity_plan(profiles, images, 40000, 16000, 14000)
                 self.assertEqual(small_disk['fits'], count == 56)

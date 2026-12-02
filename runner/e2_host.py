@@ -1166,6 +1166,8 @@ class Host:
                 raise
             worker.on_disk = False
             worker.serving = True
+        shutil.rmtree(root)
+        worker.image_bytes = 0
         result.update(placement=self.tier_restore, reallocated_ept_slots=1, reallocated_metadata_slots=1,
                       reallocated_mapper_registrations=1,
                       reallocated_fc_processes=1, ram_fd_ns=fd_ns, pool_wait_ns=waited, room_wait_ns=waited,

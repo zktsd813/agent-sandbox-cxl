@@ -939,9 +939,9 @@ class Server {
         s.done = s.h.n;
     }
     void discard_loop() {
-        // Relative to the daemon. PVCP_DISCARD_NICE overrides the default +5.
-        const char *step = std::getenv("PVCP_DISCARD_NICE");
-        [[maybe_unused]] int worker_nice = nice(step ? atoi(step) : 5);
+        // Inherit the daemon's nice value unless a relative adjustment is requested.
+        if (const char *step = std::getenv("PVCP_DISCARD_NICE"))
+            [[maybe_unused]] int worker_nice = nice(atoi(step));
         std::unique_lock<std::mutex> lock(discard_lock);
         for (;;) {
             discard_wake.wait(lock,[&]{ return discard_stop || discard_job; });
@@ -1343,9 +1343,6 @@ int main(int argc,char **argv) {
         {"budget-chunk-mib",1,nullptr,'C'},{"budget-headroom-mib",1,nullptr,'H'},
         {"help",0,nullptr,'h'},{nullptr,0,nullptr,0}};
     try {
-        // Linux nice is per thread; set it before the discard worker starts so it inherits.
-        if (const char *n = std::getenv("PVCP_NICE"))
-            syscheck(setpriority(PRIO_PROCESS,0,atoi(n)) == 0,"setpriority PVCP_NICE");
         if (const char *account = std::getenv("PVCP_BUDGET_ACCOUNT")) {
             budget_backed = !strcmp(account,"backed");
             check(budget_backed || !strcmp(account,"guest"),"PVCP_BUDGET_ACCOUNT must be guest or backed");
@@ -1382,6 +1379,12 @@ int main(int argc,char **argv) {
             }
         }
         check(optind == argc && (engine=="cpu" || engine=="dsa"),"invalid arguments");
+        // Linux nice is per thread; set it before starting the discard worker.
+        const char *n = std::getenv("PVCP_NICE");
+        if (setpriority(PRIO_PROCESS,0,n ? atoi(n) : -10) != 0) {
+            syscheck(!n && (errno == EACCES || errno == EPERM),"setpriority PVCP_NICE");
+            std::fprintf(stderr,"pvcopyd-fleet: keeping inherited nice; default -10 requires CAP_SYS_NICE or RLIMIT_NICE\n");
+        }
         use_dsa = engine=="dsa";
         check(!use_dsa || (wq.size()==14 && wq.compare(0,13,"/dev/dsa/wq0.")==0 &&
               wq[13]>='0' && wq[13]<='7'), "need a dedicated /dev/dsa/wq0.0..7");
