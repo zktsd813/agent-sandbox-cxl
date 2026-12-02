@@ -5283,7 +5283,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/e2_handoff.rs
-@@ -0,0 +1,833 @@
+@@ -0,0 +1,850 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! The sparse RAM file owns all guest and daemon aliases. Its slot table travels
 +//! in the VM's private metadata extent. The small semantic packet names the table.
@@ -5411,9 +5411,14 @@
 +fn meta() -> io::Result<&'static crate::cxl_ram::View> {
 +    static META: OnceLock<crate::cxl_ram::View> = OnceLock::new();
 +    if let Some(v) = META.get() {return Ok(v);}
-+    let wide = number("FC_EPT_DATA_BYTES")? > 8 << 30;
-+    let compact = crate::e2_clone::setting("FC_E2_COMPACT_META").as_deref() == Ok("1");
-+    let (offset,size) = table_region(number("FC_E2_META_OFFSET")?,wide,compact)?;
++    let offset = number("FC_E2_META_OFFSET")?;
++    let size = number("FC_E2_META_BYTES")?;
++    let ram = number("FC_EPT_DATA_BYTES")?;
++    if ram == 0 || ram > e2::MAX_RAM || ram % (2 << 20) != 0 ||
++        (size != 4096 && size != table_bytes((ram / 4096) as usize) as u64) ||
++        number("FC_EPT_OFFSET")?.checked_add(ept_bytes()?) != Some(offset) {
++        return Err(invalid("sparse metadata extent geometry"));
++    }
 +    let (_,dev_size) = crate::cxl_ram::dax_device_geometry(&device())?;
 +    if offset % 4096 != 0 || offset.checked_add(size).is_none_or(|end|end>dev_size) {
 +        return Err(invalid("sparse metadata outside EPT device"));
@@ -5425,12 +5430,17 @@
 +    let _ = META.set(crate::cxl_ram::View{ptr,bytes:size as usize});
 +    Ok(META.get().unwrap())
 +}
-+// FC_E2_META_OFFSET is the slot base + 16 MiB. Wide EPTs occupy 48 MiB.
-+fn table_region(meta_offset: u64, wide: bool, compact: bool) -> io::Result<(u64,u64)> {
-+    let skip = if wide {32} else if compact {0} else {52};
-+    let size = (if wide {32} else {12}) << 20;
-+    let start = meta_offset.checked_add(skip << 20).ok_or_else(||invalid("metadata overflow"))?;
-+    Ok((start,size))
++fn table_bytes(pages: usize) -> usize {
++    // Marker page, u32 slots, epoch ring, PRE/LATE, then slot delta.
++    let bitmap = pages.div_ceil(64) * 8;
++    (4096 + pages * 4 + (LOG_DEPTH as usize + 1) * (64 + bitmap) + bitmap).next_multiple_of(4096)
++}
++fn transfer_meta() -> io::Result<&'static crate::cxl_ram::View> {
++    let view = meta()?;
++    if view.bytes == 4096 {
++        return Err(invalid("handoff requires shared transfer tables"));
++    }
++    Ok(view)
 +}
 +fn marker() -> io::Result<[u64;8]> {
 +    let p=meta()?.ptr.cast::<u64>();
@@ -5443,8 +5453,7 @@
 +    crate::cxl_ram::cache(p as usize,64,false);
 +    Ok(())
 +}
-+// Last 12 MiB: marker, one page of header, up to 8 MiB of slots,
-+// then eight cache-line-aligned epoch records (<= 2.01 MiB at 8 GiB).
++// The epoch ring follows the marker page and dense slot table.
 +fn log_record(view:&crate::cxl_ram::View,epoch:u64, pages:usize) -> io::Result<(*mut u64,usize)> {
 +    let words = pages.div_ceil(64);
 +    let stride = (words+8)*8;
@@ -5659,6 +5668,7 @@
 +    Ok(Some(node0_mask(n,s.base_pfn as usize,s.nbits as usize,&bytes,s.pages as usize)?))
 +}
 +pub(crate) fn clean(vmm:&mut Vmm) -> io::Result<()> {
++    transfer_meta()?;
 +    owner()?;
 +    if vmm.instance_info.state!=VmState::Running {return Err(invalid("sparse precopy requires running owner"));}
 +    let mut times=Phases::new();
@@ -5733,6 +5743,7 @@
 +struct Packet { version:u32, marker:[u64;8], node0_start:u64,node0_pages:u64, ept:Ept,state:MicrovmState }
 +
 +pub(super) fn send(vmm:&mut Vmm,events:&mut EventManager,timing:&mut RestoreTiming) -> io::Result<Vec<u8>> {
++    transfer_meta()?;
 +    owner()?;
 +    if *PHASE.lock().unwrap()!=Phase::Copied || vmm.worker_prepared.is_some() || vmm.worker_restore_failed {
 +        return Err(invalid("sparse export requires completed precopy"));
@@ -5842,6 +5853,7 @@
 +}
 +// Destination standby worker, while the source still runs the VM.
 +pub(super) fn preinvalidate(vmm:&mut Vmm) -> io::Result<()> {
++    transfer_meta()?;
 +    let mut times=Phases::new();
 +    *PREINV.lock().unwrap()=None;
 +    if vmm.worker_prepared.is_none() {return Err(invalid("pre-invalidation needs a standby receiver"));}
@@ -5881,6 +5893,7 @@
 +    Ok(())
 +}
 +pub(super) fn receive(vmm:&mut Vmm,events:&mut EventManager,bytes:&[u8]) -> io::Result<()> {
++    transfer_meta()?;
 +    let import_start=crate::persist::monotonic_ns();
 +    let mut times=Phases::new();
 +    vmm.ept_retire(events)?;
@@ -6032,22 +6045,27 @@
 +        assert!(table.apply(slots.as_ptr(),&[0;16],&range).is_empty());
 +    }
 +    #[test]
-+    fn bundle_compact_tables_stay_inside_each_slot() {
++    fn sparse_tables_stay_inside_each_extent() {
 +        use std::os::unix::fs::FileExt;
 +        let file = vmm_sys_util::tempfile::TempFile::new().unwrap().into_file();
-+        file.set_len(2048 << 20).unwrap();
-+        for (base, ram, slot, ept) in [(0u64,8192,32,16), (32,16384,80,48), (112,2048,32,16)] {
-+            let end = (base + slot) << 20;
-+            let (offset,size) = table_region((base+16)<<20, ram>8192, true).unwrap();
-+            assert_eq!(offset, (base+ept)<<20);
-+            assert!(offset + size <= end);
++        file.set_len(128 << 20).unwrap();
++        let mut base = 4096;
++        for (ram, ept_pages, table_pages) in [(2048,1061,674), (3072,1574,1010),
++                                              (7168,4139,2354), (16384,8756,5378)] {
++            let pages = ram * 256;
++            let size = table_bytes(pages) as u64;
++            let ept = sparse_ept_bytes((ram as u64) << 20);
++            assert_eq!(size, table_pages * 4096);
++            assert_eq!(ept, ept_pages * 4096);
++            let offset = base + ept;
++            let end = offset + size;
++            base = end;
 +            file.write_all_at(&[0x5a], offset-1).unwrap();
 +            file.write_all_at(&[0xa5], end).unwrap();
 +            let ptr = unsafe {libc::mmap(std::ptr::null_mut(),size as usize,libc::PROT_READ|libc::PROT_WRITE,
 +                libc::MAP_SHARED,file.as_raw_fd(),offset as libc::off_t)};
 +            assert_ne!(ptr,libc::MAP_FAILED);
 +            let view = crate::cxl_ram::View {ptr,bytes:size as usize};
-+            let pages = ram*256;
 +            unsafe {ptr.cast::<u64>().write_volatile(MAGIC);}
 +            let tail = unsafe {ptr.cast::<u8>().add(4096).cast::<u32>().add(pages-1)};
 +            unsafe {tail.write_volatile(91);}
@@ -6065,7 +6083,6 @@
 +                assert_eq!(byte,[want]);
 +            }
 +        }
-+        assert_eq!(table_region(16<<20,false,false).unwrap(), (68<<20,12<<20));
 +    }
 +    #[test]
 +    fn tier_ranges_skip_mmio_and_unrequested_chunks() {
@@ -6119,7 +6136,7 @@
 +}
 --- /dev/null
 +++ b/src/vmm/src/ept_adopt.rs
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,372 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! CXL RAM/EPT only. Semantic state enters an ordinary prepared KVM worker.
 +use std::fs::OpenOptions;
@@ -6137,11 +6154,24 @@
 +
 +#[path="e2_handoff.rs"]
 +pub(crate) mod sparse;
-+// The KVM extent stays 16 MiB aligned. A fully populated 16 GiB guest
-+// needs 32 MiB of leaf tables plus the upper levels.
-+fn ept_bytes() -> io::Result<u64> {
-+    Ok(if crate::e2::enabled() && number("FC_EPT_DATA_BYTES")? > 8 << 30 { 48 << 20 } else { 16 << 20 })
++// Match the KVM sparse extent: one 4K-leaf EPT across the GPA span,
++// including MMIO, plus room for RCU frees and racing vCPUs.
++fn sparse_ept_bytes(ram: u64) -> u64 {
++    let span = crate::e2::span(ram);
++    (span.div_ceil(2 << 20) + span.div_ceil(1 << 30) + 3 + 32) * 4096
 +}
++fn ept_bytes() -> io::Result<u64> {
++    if crate::e2::enabled() {
++        let ram = number("FC_EPT_DATA_BYTES")?;
++        if ram == 0 || ram > crate::e2::MAX_RAM || ram % (2 << 20) != 0 {
++            return Err(invalid("sparse EPT RAM size"));
++        }
++        Ok(sparse_ept_bytes(ram))
++    } else {
++        Ok(16 << 20)
++    }
++}
++const COMPACT_SPARSE: u32 = 16 | 64;
 +const RELEASE: libc::c_ulong = 0xc050aefa;
 +const ADOPT: libc::c_ulong = 0xc050aefb;
 +#[repr(C)]
@@ -6197,7 +6227,7 @@
 +    if baseline() { return Ok(()); }
 +    let mut q=Ept {base:number("FC_EPT_PHYS")?,data_base:number("FC_EPT_DATA_BASE")?,
 +        data_bytes:if crate::e2::enabled() {crate::e2::span(number("FC_EPT_DATA_BYTES")?)} else {number("FC_EPT_DATA_BYTES")?},
-+        window_bytes:window_bytes()?,flags:1 | if ept_bytes()? > 16 << 20 {32} else {0} | if wait {2} else {0} | if crate::e2::enabled() {16} else {0},..Default::default()};
++        window_bytes:window_bytes()?,flags:1 | if wait {2} else {0} | if crate::e2::enabled() {COMPACT_SPARSE} else {0},..Default::default()};
 +    ioctl(vm,ADOPT,&mut q)
 +}
 +

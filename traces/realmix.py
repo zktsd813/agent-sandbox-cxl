@@ -152,7 +152,7 @@ def main():
             caps = {k: int(name[3:]) for k in caps}
         elif name.startswith('wss'):
             caps = {k: max(v['n0'] for v in profiles if v['kind'] == k) for k in caps}
-        _, used = fc_metadata_layout(profiles)
+        _, used = fc_metadata_layout(profiles, shared=not a.one_host)
         plan = dict(src['admission'], pool_select=('fixed:0.78' if name == 'pool' else 'fixed:1.00'),
                     **({'node0_per_vm': True} if name.startswith('wss') else {}),
                     node0_cap_mib=caps, counts=counts, pool_counts=counts,

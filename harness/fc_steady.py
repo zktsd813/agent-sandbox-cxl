@@ -6,19 +6,22 @@ import time
 
 
 class Admission:
-    def __init__(self, hosts, stop, deadline, record, reserve_mib=0):
+    def __init__(self, hosts, stop, deadline, record, reserve_mib=0, metadata_lane=None):
         self.hosts = hosts
         self.stop = stop
         self.deadline = deadline
         self.record = record
         self.lock = threading.Lock()
         self.pending = {h:[0, 0] for h in hosts}
+        self.metadata_lane = metadata_lane
+        self.metadata_slots = {}
         # DRAM kept free on every host for the growth of guests already running.
         self.reserve_mib = reserve_mib
 
-    def claim(self, members, dram, cxl):
+    def claim(self, members, dram, cxl, slots=()):
         began = time.monotonic()
         waiting = False
+        pool = [(vm, p['meta_bytes']) for vm, p in zip(members, slots) if 'meta_bytes' in p]
         while not self.stop.is_set() and time.monotonic() < self.deadline:
             # Serialize admission decisions only. Restore RPCs run outside this lock.
             with self.lock:
@@ -31,7 +34,9 @@ class Admission:
                     free[h] = (sample['dram_free_mib']-reserved_dram,
                                sample['cxl_free_mib']-sample['cxl_reserved_mib']-reserved_cxl)
                 fits = [h for h,(d,c) in free.items() if d >= dram+self.reserve_mib and (not cxl or c >= cxl)]
-                if fits:
+                leases = self.metadata_lane.claim(size for _, size in pool) if fits and pool else []
+                if fits and leases is not None:
+                    self.metadata_slots.update((vm, lease) for (vm, _), lease in zip(pool, leases))
                     h = max(fits, key=lambda h: free[h][0])
                     self.pending[h][0] += dram
                     self.pending[h][1] += cxl
@@ -39,7 +44,8 @@ class Admission:
                                 required_mib=[dram,cxl], capacity_wait_s=time.monotonic()-began if waiting else 0)
                     return h
             if not waiting:
-                self.record('capacity_wait', slots=members, free_mib=free, required_mib=[dram,cxl])
+                self.record('capacity_wait', slots=members, free_mib=free, required_mib=[dram,cxl],
+                            metadata_wait=leases is None)
                 waiting = True
             self.stop.wait(min(.5, max(0, self.deadline-time.monotonic())))
         if waiting:
@@ -51,10 +57,16 @@ class Admission:
             self.pending[host][0] -= dram
             self.pending[host][1] -= cxl
 
+    def release_metadata(self, members):
+        with self.lock:
+            for vm in members:
+                if vm in self.metadata_slots:
+                    self.metadata_lane.release(self.metadata_slots.pop(vm))
+
 
 # Placement, template geometry and the private metadata extent belong to the slot.
 SLOT_FIELDS = ('kind','owner','tier','fixed_ratio','n0','n1','mib','vcpus','node0_mean_mib',
-               'expected_mib','meta_slot','group','session_pool')
+               'expected_mib','meta_slot','meta_bytes','group','session_pool')
 
 
 def replay(a, hosts, owner, start_clock, execute, create, destroy, reassign, record, median, vm_error,
@@ -77,7 +89,8 @@ def replay(a, hosts, owner, start_clock, execute, create, destroy, reassign, rec
     for vm in owner:
         profile = a.profiles[vm]
         families[profile.get('group') or vm].append(vm)
-    allocation = Admission(hosts, stop, deadline, record, reserve_mib=a.steady.get('dram_reserve_mib', 0) if queue else 0)
+    allocation = Admission(hosts, stop, deadline, record, reserve_mib=a.steady.get('dram_reserve_mib', 0) if queue else 0,
+                           metadata_lane=getattr(a, 'metadata_lane', None))
     def live():
         return not stop.is_set() and time.monotonic() < deadline
 
@@ -122,6 +135,19 @@ def replay(a, hosts, owner, start_clock, execute, create, destroy, reassign, rec
         for future in futures:
             future.result()
 
+    def run_group(members, group, began):
+        family_done = threading.Event()
+        family_lock = threading.Lock()
+        remaining = len(members)
+        def finish():
+            nonlocal remaining
+            with family_lock:
+                remaining -= 1
+                if not remaining:
+                    family_done.set()
+        complete([workers.submit(session, vm, r['commands'], began, finish, family_done)
+                  for vm,r in zip(members, group)])
+
     def release_initial_slots():
         nonlocal start, deadline
         start = start_clock()
@@ -143,7 +169,7 @@ def replay(a, hosts, owner, start_clock, execute, create, destroy, reassign, rec
             if not live():
                 return
             waited = time.monotonic()
-            h = allocation.claim(members, dram, cxl)
+            h = allocation.claim(members, dram, cxl, slots)
             if h is None:
                 return
             generation += 1
@@ -151,6 +177,8 @@ def replay(a, hosts, owner, start_clock, execute, create, destroy, reassign, rec
                 for vm,slot,r in zip(members,slots,group):
                     workload = {k:value for k,value in r['profile'].items() if k not in SLOT_FIELDS}
                     a.profiles[vm] = workload | slot | dict(owner=h, generation=generation)
+                    if vm in allocation.metadata_slots:
+                        a.profiles[vm]['meta_slot'] = allocation.metadata_slots[vm]
                 reassign(members, h)
                 decision = time.monotonic_ns()
                 complete([builders.submit(create, vm, h, decision) for vm in members])
@@ -160,12 +188,13 @@ def replay(a, hosts, owner, start_clock, execute, create, destroy, reassign, rec
             record('session_start', slots=members, generation=generation, start_s=began-start, release_s=release,
                    capacity_wait_s=began-waited, queue_wait_s=began-start-release,
                    records=[r['profile']['record_id'] for r in group], hosts=[owner[v] for v in members])
-            complete([workers.submit(session, vm, r['commands'], began) for vm,r in zip(members, group)])
+            run_group(members, group, began)
             if not live():
                 return
             record('session_end', slots=members, generation=generation, end_s=time.monotonic()-start, release_s=release)
             complete([builders.submit(destroy, v, generation) for v in members])
             reassign(members, None)
+            allocation.release_metadata(members)
 
     def cycle(members):
         barrier.wait()
@@ -183,17 +212,7 @@ def replay(a, hosts, owner, start_clock, execute, create, destroy, reassign, rec
             began = time.monotonic() if generation else start
             record('session_start', slots=members, generation=generation, start_s=began-start,
                    records=[r['profile']['record_id'] for r in group], hosts=[owner[v] for v in members])
-            family_done = threading.Event()
-            family_lock = threading.Lock()
-            remaining = len(members)
-            def finish():
-                nonlocal remaining
-                with family_lock:
-                    remaining -= 1
-                    if not remaining:
-                        family_done.set()
-            complete([workers.submit(session, vm, r['commands'], began, finish, family_done)
-                      for vm,r in zip(members, group)])
+            run_group(members, group, began)
             if not live():
                 break
             record('session_end', slots=members, generation=generation)
@@ -242,5 +261,7 @@ def replay(a, hosts, owner, start_clock, execute, create, destroy, reassign, rec
         # All command, hand-off and creation futures have drained. Owners may be
         # between generations if the deadline fell during teardown or capacity wait.
         with ThreadPoolExecutor(max_workers=a.boot_jobs) as cleanup:
+            active = [vm for vm in owner if owner[vm] is not None]
             complete([cleanup.submit(destroy, vm, a.profiles[vm].get('generation',0))
-                      for vm in owner if owner[vm] is not None])
+                      for vm in active])
+            allocation.release_metadata(active)

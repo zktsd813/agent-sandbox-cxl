@@ -12,7 +12,7 @@
 +    depends on KVM && X86_64 && ZONE_DEVICE
 +    default n
 +    help
-+      Place only EPT table pages in a VM-private 16 MiB device-DAX extent.
++      Place only EPT table pages in a VM-private device-DAX extent.
 +      Release removes all local metadata without changing table entries.
 +      Adopt reconstructs local metadata around the same shared tables.
 +      All other KVM allocations remain ordinary host-local memory.
@@ -46,7 +46,7 @@
 +#endif
 --- a/arch/x86/kvm/mmu/tdp_mmu.c
 +++ b/arch/x86/kvm/mmu/tdp_mmu.c
-@@ -12,0 +13,85 @@
+@@ -12,0 +13,86 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +#include <linux/memremap.h>
 +#include <linux/uaccess.h>
@@ -54,7 +54,8 @@
 +#include "../smm.h"
 +
 +/* Only EPT tables are shared. All lifetime state below is host-local DRAM. */
-+#define EPT_WIDE_BYTES (48ULL << 20)
++#define EPT_MAX_BYTES (48ULL << 20)
++#define EPT_SPARE_PAGES 32
 +
 +struct kvm_ept_adopt_state {
 +    struct dev_pagemap *pgmap;
@@ -64,7 +65,7 @@
 +    atomic_t pending_callbacks;
 +    struct list_head pages;
 +    unsigned long *dram; /* One bit per 2 MiB, never shared. */
-+    DECLARE_BITMAP(reusable, EPT_WIDE_BYTES / PAGE_SIZE);
++    DECLARE_BITMAP(reusable, EPT_MAX_BYTES / PAGE_SIZE);
 +};
 +
 +static bool ept_cxl_page(struct kvm_mmu_page *sp)
@@ -132,7 +133,7 @@
 +    return true;
 +}
 +#endif
-@@ -51,0 +137,8 @@
+@@ -51,0 +138,8 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (kvm->arch.ept_adopt) {
 +        struct kvm_ept_adopt_state *s = kvm->arch.ept_adopt;
@@ -141,12 +142,12 @@
 +        kfree(kvm->arch.ept_adopt);
 +    }
 +#endif
-@@ -55,0 +149,4 @@
+@@ -55,0 +150,4 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (ept_adopt_free(sp))
 +        return;
 +#endif
-@@ -67,0 +165,10 @@
+@@ -67,0 +166,10 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +static void ept_header_free_rcu(struct rcu_head *head)
 +{
@@ -157,22 +158,22 @@
 +
 +#endif
 +
-@@ -72,0 +180,3 @@
+@@ -72,0 +181,3 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    struct kvm_ept_adopt_state *s = ept_cxl_page(sp) ? sp->ept_adopt : NULL;
 +#endif
-@@ -73,0 +184,3 @@
+@@ -73,0 +185,3 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (s) atomic_dec(&s->pending_callbacks);
 +#endif
-@@ -93,0 +207,3 @@
+@@ -93,0 +208,3 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (ept_cxl_page(root)) atomic_inc(&root->ept_adopt->pending_callbacks);
 +#endif
-@@ -181 +297 @@
+@@ -181 +298 @@
 -static struct kvm_mmu_page *tdp_mmu_alloc_sp(struct kvm_vcpu *vcpu)
 +static struct kvm_mmu_page *tdp_mmu_alloc_sp(struct kvm_vcpu *vcpu, int level, gfn_t gfn)
-@@ -187 +303,14 @@
+@@ -187 +304,14 @@
 -
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    sp->ept_adopt = vcpu->kvm->arch.ept_adopt;
@@ -188,7 +189,7 @@
 +    }
 +    INIT_LIST_HEAD(&sp->ept_adopt_link);
 +#endif
-@@ -201,0 +331,9 @@
+@@ -201,0 +332,9 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (sp->ept_adopt) {
 +        unsigned long flags;
@@ -198,22 +199,26 @@
 +    }
 +#endif
 +
-@@ -238 +376,4 @@
+@@ -238 +377,4 @@
 -	root = tdp_mmu_alloc_sp(vcpu);
 +	root = tdp_mmu_alloc_sp(vcpu, role.level, 0);
 +    if (!root) {
 +        return INVALID_PAGE;
 +    }
-@@ -286,0 +428,3 @@
+@@ -286,0 +429,3 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    ept_adopt_forget(sp);
 +#endif
-@@ -399,0 +544,3 @@
+@@ -399,0 +545,3 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    if (ept_cxl_page(sp)) atomic_inc(&sp->ept_adopt->pending_callbacks);
 +#endif
-@@ -1049,0 +1197,21 @@
+@@ -1049,0 +1198,25 @@
 +#ifdef CONFIG_KVM_EPT_ADOPT
++    if (kvm->arch.ept_adopt && kvm->arch.ept_adopt->sparse &&
++        fault->gfn >= kvm->arch.ept_adopt->data_bytes >> PAGE_SHIFT &&
++        is_noslot_pfn(fault->pfn))
++        return RET_PF_EMULATE;
 +    if (kvm->arch.ept_adopt && !is_error_noslot_pfn(fault->pfn)) {
 +        struct kvm_ept_adopt_state *s = kvm->arch.ept_adopt;
 +        u64 first = s->data_base >> PAGE_SHIFT;
@@ -234,17 +239,17 @@
 +    }
 +#endif
 +
-@@ -1080 +1248,2 @@
+@@ -1080 +1253,2 @@
 -		sp = tdp_mmu_alloc_sp(vcpu);
 +		sp = tdp_mmu_alloc_sp(vcpu, iter.level - 1, fault->gfn);
 +        if (!sp) { ret = -ENOMEM; goto retry; }
-@@ -1324 +1493 @@
+@@ -1324 +1498 @@
 -static struct kvm_mmu_page *__tdp_mmu_alloc_sp_for_split(gfp_t gfp)
 +static struct kvm_mmu_page *__tdp_mmu_alloc_sp_for_split(struct kvm *kvm, gfp_t gfp)
-@@ -1330 +1499 @@
+@@ -1330 +1504 @@
 -	sp = kmem_cache_alloc(mmu_page_header_cache, gfp);
 +	sp = kmem_cache_zalloc(mmu_page_header_cache, gfp);
-@@ -1334 +1503,11 @@
+@@ -1334 +1508,11 @@
 -	sp->spt = (void *)__get_free_page(gfp);
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    sp->ept_adopt = kvm->arch.ept_adopt;
@@ -257,13 +262,13 @@
 +#else
 +    sp->spt = (void *)get_zeroed_page(gfp);
 +#endif
-@@ -1358 +1537 @@
+@@ -1358 +1542 @@
 -	sp = __tdp_mmu_alloc_sp_for_split(GFP_NOWAIT | __GFP_ACCOUNT);
 +	sp = __tdp_mmu_alloc_sp_for_split(kvm, GFP_NOWAIT | __GFP_ACCOUNT);
-@@ -1370 +1549 @@
+@@ -1370 +1554 @@
 -	sp = __tdp_mmu_alloc_sp_for_split(GFP_KERNEL_ACCOUNT);
 +	sp = __tdp_mmu_alloc_sp_for_split(kvm, GFP_KERNEL_ACCOUNT);
-@@ -1817,0 +1997,553 @@
+@@ -1817,0 +2002,569 @@
 +
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +/* Walk only non-leaf tables. Leaf contents never participate in adoption. */
@@ -312,14 +317,27 @@
 +{
 +    struct kvm_ept_adopt_state *s;
 +    struct dev_pagemap *pgmap;
-+    u64 end, extent = q->flags & KVM_EPT_ADOPT_WIDE ? EPT_WIDE_BYTES : KVM_EPT_ADOPT_BYTES;
++    bool sparse = q->flags & KVM_EPT_ADOPT_SPARSE;
++    u64 end, extent = KVM_EPT_ADOPT_BYTES;
 +    int i;
++
++    if (sparse) {
++        /* One 4K-leaf tree over the GPA span (including MMIO), plus
++         * a reserve for RCU frees and racing vCPUs. Match Firecracker. */
++        if (!q->data_bytes || q->data_bytes > (64ULL << 30))
++            return -EINVAL;
++        extent = (DIV_ROUND_UP_ULL(q->data_bytes, SZ_2M) +
++                  DIV_ROUND_UP_ULL(q->data_bytes, SZ_1G) +
++                  3 + EPT_SPARE_PAGES) * PAGE_SIZE;
++        if (extent > EPT_MAX_BYTES)
++            return -EINVAL;
++    }
 +    if (!q->window_bytes)
 +        q->window_bytes = q->data_bytes;
 +    if (kvm->arch.ept_adopt || !tdp_mmu_enabled ||
 +        !kvm_ad_enabled() || !boot_cpu_has(X86_FEATURE_VMX) ||
 +        is_nx_huge_page_enabled(kvm) || q->bump || q->root || q->role ||
-+        !IS_ALIGNED(q->base, KVM_EPT_ADOPT_BYTES) ||
++        !IS_ALIGNED(q->base, sparse ? PAGE_SIZE : KVM_EPT_ADOPT_BYTES) ||
 +        !IS_ALIGNED(q->data_base, PAGE_SIZE) || !q->data_bytes ||
 +        !IS_ALIGNED(q->data_bytes, SZ_2M) ||
 +        !IS_ALIGNED(q->window_bytes, SZ_2M) ||
@@ -684,8 +702,10 @@
 +    /* Includes hardware EPT contexts and nested-lab shadow invalidation. */
 +    if (!(q.flags & 2)) kvm_flush_remote_tlbs(kvm);
 +    write_unlock(&kvm->mmu_lock);
-+    /* Existing unlink callbacks free pages after RCU. Allocation sees a table
-+     * as reusable only in that callback. Release drains all callbacks. */
++    /* vCPUs are still locked. Restore room for refaults if tier changes
++     * retired more pages than half of the sparse extent's reserve. */
++    if (s->sparse && atomic_read(&s->pending_callbacks) > EPT_SPARE_PAGES / 2)
++        rcu_barrier();
 +    ret = 0;
 +    if (q.flags & 4) {
 +        struct kvm_vcpu *vcpu = vcpus[0];
@@ -759,7 +779,8 @@
 +            goto out;
 +    s = kvm->arch.ept_adopt;
 +    if (cmd == KVM_EPT_ADOPT && q.flags & KVM_EPT_ADOPT_INIT) {
-+        if (q.flags & ~(KVM_EPT_ADOPT_INIT | KVM_EPT_ADOPT_WAIT | KVM_EPT_ADOPT_SPARSE | KVM_EPT_ADOPT_WIDE))
++        if (q.flags & ~(KVM_EPT_ADOPT_INIT | KVM_EPT_ADOPT_WAIT | KVM_EPT_ADOPT_SPARSE | KVM_EPT_ADOPT_COMPACT) ||
++            (!!(q.flags & KVM_EPT_ADOPT_SPARSE) != !!(q.flags & KVM_EPT_ADOPT_COMPACT)))
 +            goto out;
 +    } else if (!s || s->failed ||
 +               (cmd == KVM_EPT_RELEASE ? s->released : !s->released)) {
@@ -868,7 +889,7 @@
 +/* Sparse only: data_bytes is the GPA span, including the x86 MMIO hole.
 + * The physical window and dense RAM file have independent lengths. */
 +#define KVM_EPT_ADOPT_SPARSE 16
-+#define KVM_EPT_ADOPT_WIDE 32 /* 48 MiB EPT inside an 80 MiB VM extent */
++#define KVM_EPT_ADOPT_COMPACT 64 /* GPA-sized, page-aligned sparse extent. */
 +#define KVM_EPT_ADOPT_INIT 1
 +#define KVM_EPT_ADOPT_WAIT 2
 +#define KVM_EPT_RELEASE_RCU_WAITED 4

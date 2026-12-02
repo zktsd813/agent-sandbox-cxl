@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from metal import api, exact
 from e2_cpus import host_node
+from e2_lanes import LANE, PAGE, metadata_sizes
 from e2_start import (SNAPSHOT_FILES, Starts, add_options, boot_args, drop_snapshot_cache, evict_snapshot_async,
                       fill_snapshot, phase, snapshot_residency, snapshot_unclean, start_snapshot_writeback)
 
@@ -289,26 +290,27 @@ class Worker:
 
     def metadata_slot(self, ident):
         lanes = len(self.host.ept.split(','))
-        return self.meta_slot or (ident % lanes, (ident // lanes) * 80, 80)
+        return self.meta_slot or (ident % lanes, (ident // lanes) * 80*MIB, 80*MIB)
 
     def identity(self, ident):
         h = self.host
         env = dict(FC_POOL_VM_ID=self.vm, FC_E2_CID=str(self.cid), FC_E2_VSOCK=str(self.vsock))
         if h.sparse:
             meta_devices=h.ept.split(',')
-            lane, offset_mib, size = self.metadata_slot(ident)
-            if self.meta_slot is not None:
-                if not (0 <= lane < len(meta_devices) and offset_mib >= 0 and offset_mib % 16 == 0
-                        and size == (80 if self.mib > 8192 else 32) and offset_mib + size <= 2048):
-                    raise ValueError(f'invalid private metadata extent: {self.meta_slot}')
-                env['FC_E2_COMPACT_META'] = '1'
+            lane, ept_offset, size = self.metadata_slot(ident)
+            ept_bytes, table_bytes = metadata_sizes(self.mib)
+            if size == ept_bytes + PAGE:
+                table_bytes = PAGE
+            if not (0 <= lane < len(meta_devices) and ept_offset >= 0 and ept_offset % PAGE == 0
+                    and ept_offset + size <= LANE and
+                    (size == ept_bytes + table_bytes or self.meta_slot is None)):
+                raise ValueError(f'invalid private metadata extent: {self.meta_slot}')
             ept = meta_devices[lane]
-            ept_offset = offset_mib * MIB
             data_phys, ept_phys = h.geometry(ept)
             env.update(FC_E2_GENERATION=str(h.generation+self.generation), FC_NONCOHERENT_NODE='1' if self.role == 'A' else '2',
                        FC_EPT_DEVICE=ept, FC_EPT_OFFSET=str(ept_offset),
                        FC_EPT_PHYS=str(ept_phys+ept_offset), FC_EPT_DATA_BASE=str(data_phys),
-                       FC_E2_META_OFFSET=str(ept_offset+16*MIB))
+                       FC_E2_META_OFFSET=str(ept_offset+ept_bytes), FC_E2_META_BYTES=str(table_bytes))
         previous = getattr(h, 'last_export', {}).get((ident, self.role))
         if previous is not None:
             env['FC_E2_PREVIOUS_EXPORT'] = str(previous)
@@ -1267,9 +1269,9 @@ class Host:
                 return
             lane, offset, size = args['slot']
             operations = 'zero\nwb\nquit\n' if args['operation']=='clear' else 'inv\nquit\n'
-            for part in range(0, size, 64):
-                subprocess.run([self.bundle/'metal-probe', self.ept.split(',')[lane], str((offset+part)*MIB),
-                                str(min(size-part,64)*MIB)], input=operations, text=True,
+            for part in range(0, size, 64*MIB):
+                subprocess.run([self.bundle/'metal-probe', self.ept.split(',')[lane], str(offset+part),
+                                str(min(size-part,64*MIB))], input=operations, text=True,
                                stdout=subprocess.DEVNULL, check=True)
             return
         if op in ('dram','capacity','sample'):

@@ -319,7 +319,7 @@ def main():
                                          node0_mean_mib=exp, expected_mib=exp, fixed_ratio=True, session_pool=pool_key,
                                          group=f'{kind}-g{gid}' if size > 1 else None, start_s=0))
                 gid += 1
-        meta = fc_metadata_plan(profiles)
+        meta = fc_metadata_plan(profiles, queued=True, shared=False)
         counts = dict(collections.Counter(p['kind'] for p in profiles))
         plan = dict(src['admission'], pool_select='fixed:1.00', node0_cap_mib={k: 16384 for k in src['admission']['node0_cap_mib']},
                     counts=counts, pool_counts=counts,
