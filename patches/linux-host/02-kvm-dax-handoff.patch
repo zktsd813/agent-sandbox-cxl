@@ -6,7 +6,7 @@ index 1a5bae1..dc69a9d 100644
 -int kvm_ept_init_ioctl(struct kvm *kvm, unsigned long arg);
 +int kvm_ept_adopt_ioctl(struct kvm *kvm, unsigned int cmd, unsigned long arg);
 diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
-index 7c33671..d376e9d 100644
+index 61c8b29..257be5a 100644
 --- a/arch/x86/kvm/mmu/tdp_mmu.c
 +++ b/arch/x86/kvm/mmu/tdp_mmu.c
 @@ -167,0 +168,10 @@ static void tdp_mmu_free_sp(struct kvm_mmu_page *sp)

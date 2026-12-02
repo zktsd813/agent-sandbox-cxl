@@ -49,7 +49,7 @@ index decc1f1..02166ab 100644
 +    struct list_head ept_adopt_link;
 +#endif
 diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
-index 6cd4dd6..7c33671 100644
+index 6cd4dd6..61c8b29 100644
 --- a/arch/x86/kvm/mmu/tdp_mmu.c
 +++ b/arch/x86/kvm/mmu/tdp_mmu.c
 @@ -12,0 +13,76 @@
@@ -141,22 +141,22 @@ index 6cd4dd6..7c33671 100644
 @@ -56 +140,17 @@ static void tdp_mmu_free_sp(struct kvm_mmu_page *sp)
 -	free_page((unsigned long)sp->spt);
 +#ifdef CONFIG_KVM_EPT_ADOPT
-+    struct kvm_ept_adopt_state *s = sp->ept_adopt;
++	struct kvm_ept_adopt_state *s = sp->ept_adopt;
 +
-+    if (s) {
-+        ept_adopt_forget(sp);
-+        set_page_private(virt_to_page(sp->spt), 0);
-+    }
-+    if (ept_cxl_page(sp)) {
-+        unsigned long flags;
++	if (s) {
++		ept_adopt_forget(sp);
++		set_page_private(virt_to_page(sp->spt), 0);
++	}
++	if (ept_cxl_page(sp)) {
++		unsigned long flags;
 +
-+        /* An unlinked table can be reused after its RCU free. */
-+        spin_lock_irqsave(&s->lock, flags);
-+        __set_bit(PHYS_PFN(__pa(sp->spt) - s->base), s->reusable);
-+        spin_unlock_irqrestore(&s->lock, flags);
-+    } else
++		/* An unlinked table can be reused after its RCU free. */
++		spin_lock_irqsave(&s->lock, flags);
++		__set_bit(PHYS_PFN(__pa(sp->spt) - s->base), s->reusable);
++		spin_unlock_irqrestore(&s->lock, flags);
++	} else
 +#endif
-+        free_page((unsigned long)sp->spt);
++		free_page((unsigned long)sp->spt);
 @@ -72,0 +173,3 @@ static void tdp_mmu_free_sp_rcu_callback(struct rcu_head *head)
 +#ifdef CONFIG_KVM_EPT_ADOPT
 +    struct kvm_ept_adopt_state *s = ept_cxl_page(sp) ? sp->ept_adopt : NULL;
@@ -260,13 +260,13 @@ index 6cd4dd6..7c33671 100644
 @@ -1334 +1499,8 @@ static struct kvm_mmu_page *__tdp_mmu_alloc_sp_for_split(gfp_t gfp)
 -	sp->spt = (void *)__get_free_page(gfp);
 +#ifdef CONFIG_KVM_EPT_ADOPT
-+    sp->ept_adopt = kvm->arch.ept_adopt;
-+    INIT_LIST_HEAD(&sp->ept_adopt_link);
-+    if (sp->ept_adopt)
-+        sp->spt = ept_adopt_alloc(sp->ept_adopt);
-+    else
++	sp->ept_adopt = kvm->arch.ept_adopt;
++	INIT_LIST_HEAD(&sp->ept_adopt_link);
++	if (sp->ept_adopt)
++		sp->spt = ept_adopt_alloc(sp->ept_adopt);
++	else
 +#endif
-+        sp->spt = (void *)__get_free_page(gfp);
++		sp->spt = (void *)__get_free_page(gfp);
 @@ -1358 +1530 @@ static struct kvm_mmu_page *tdp_mmu_alloc_sp_for_split(struct kvm *kvm,
 -	sp = __tdp_mmu_alloc_sp_for_split(GFP_NOWAIT | __GFP_ACCOUNT);
 +	sp = __tdp_mmu_alloc_sp_for_split(kvm, GFP_NOWAIT | __GFP_ACCOUNT);
