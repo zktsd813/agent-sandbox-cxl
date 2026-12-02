@@ -1,74 +1,16 @@
-#!/usr/bin/env python3
-"""Shared EPT lab helpers: DRAM boot, CXL promotion and exact SWE commands."""
-import argparse
-import base64
+"""Shared helpers for bare-metal EPT hand-off trials."""
 from dataclasses import dataclass
-import gzip
 import json
-import math
-import os
-from pathlib import Path
 import re
-import secrets
 import shlex
-import shutil
-import statistics
 import time
 
-import lab
-import nfs_bench as nfs
-
-HERE = Path(__file__).resolve().parent
 MIB = 1024 * 1024
 PAGE = 4096
 
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
-
-def json_lines(raw, prefix):
-    return [json.loads(line[len(prefix):]) for line in raw.splitlines() if line.startswith(prefix)]
-
-class Controller:
-    def __init__(self, config, out, memory_mib, vcpus):
-        self.config, self.vms, self.out = config, config["vms"], out
-        self.memory_mib, self.vcpus = memory_mib, vcpus
-        self.root = "/run/home-" + os.urandom(8).hex()
-        self.mailbox = "/run/trace-" + os.urandom(8).hex()
-        self.role, self.tier, self.directory = None, None, None
-        self.number = 0
-        self.receipts = []
-        self.transitions = []
-        self.active = []
-        self.nonce = None
-        self.round = 0
-    def raw(self, kind, text):
-        name = f"{len(self.receipts):04d}-{kind}.txt"
-        (self.out / name).write_text(text)
-        self.receipts.append({"file": name, "kind": kind})
-        return name
-    def shell(self, role, body, kind, timeout=90):
-        import time
-        started = time.monotonic_ns()
-        raw = nfs.shell(self.vms[role], body, timeout=timeout)
-        name = self.raw(kind, raw)
-        if not hasattr(self, 'control_timings'):
-            self.control_timings = []
-        self.control_timings.append({'role': role, 'kind': kind, 'file': name,
-                                     'elapsed_ns': time.monotonic_ns() - started})
-        if self.vms[role].get('control_rpc'):
-            self.control_timings[-1]['rpc'] = dict(self.vms[role]['_last_control_timing'])
-        return raw, name
-    def api(self, role, directory, path, method, body):
-        if self.vms[role].get("control_rpc"):
-            import control_rpc
-            raw = control_rpc.http(self.vms[role], directory+'/api.sock', method, path, body)
-        else:
-            raw = nfs.api(self.vms[role], directory, path, method, body)
-        name = self.raw("api", raw)
-        values = json_lines(raw, "LAB_API_JSON ")
-        require(len(values) == 1 and values[0]["status"] == 204, f"API failed: {raw}")
-        return {"file": name, "role": role, "path": path, "method": method, "request": body, "response": values[0]}
 
 def source_fence_script(directory):
     # A zombie may be reaped between existence testing and reading /proc.
@@ -163,47 +105,12 @@ class Sandbox:
     owner: str | None = None
     manifest_path: str = ""
 
-class HandoffController(Controller):
-    def __init__(self, config, out, args):
-        Controller.__init__(self, config, out, args.memory_mib, getattr(args, "vcpus", 1))
-        self.args = args
-        # (metadata/data bytes, KVM arena) in MiB by emulated CXL size.
-        metadata, arena = {2048: (512, 1024), 4096: (3072, 3584), 8192: (4096, 6144)}.get(config.get('cxl_mib'), (8192, 12288))
-        self.metadata_base = self.data_bytes = metadata * MIB
-        self.kvm_arena = self.arena_base = arena * MIB
-        self.fixture = json.loads((Path(config['assets']) / 'manifest.json').read_text())
-        self.trace = self.fixture['traces'][args.name]
-        self.root = '/run/swe-handoff-' + os.urandom(8).hex()
-        self.sandboxes = [Sandbox(vm=1)]
-        self.io_engine = 'Async'
-        self.allocator = FrameAllocator(2 * MIB, (256 if config['cxl_mib']==2048 else 3072) * MIB)
-        self.commands, self.trace_commands = [], []
-        self.memory_events, self.api_events, self.launches = [], [], []
-        self.serial_number = 0
-
-    def fetch_bytes(self, role, path, kind="fetch"):
-        data, integrity = lab.fetch_file(self.vms[role], path)
-        name = f"{len(self.receipts):04d}-{kind}.bin"
-        (self.out/name).write_bytes(data)
-        self.receipts.append({"file": name, "kind": kind, "integrity": integrity})
-        return data
-
-    def fetch_json(self, role, path, kind="json"):
-        return json.loads(self.fetch_bytes(role, path, kind))
-
-    def write_bytes(self, role, path, data, kind="write", after=""):
-        if self.vms[role].get('control_rpc'):
-            import control_rpc
-            started = time.monotonic_ns()
-            require(lab.alive(self.vms[role]), 'VM is not running')
-            raw = control_rpc.put(self.vms[role], path, data, after)
-            name = self.raw(kind, raw)
-            if not hasattr(self, 'control_timings'):
-                self.control_timings = []
-            self.control_timings.append({'role':role, 'kind':kind, 'file':name,
-                'elapsed_ns':time.monotonic_ns()-started,
-                'rpc':dict(self.vms[role]['_last_control_timing'])})
-            return raw, name
+class HandoffController:
+    def raw(self, kind, text):
+        name = f"{len(self.receipts):04d}-{kind}.txt"
+        (self.out / name).write_text(text)
+        self.receipts.append({"file": name, "kind": kind})
+        return name
     def write_json(self, role, path, value, kind="write-json"):
         return self.write_bytes(role, path, json.dumps(value, separators=(",", ":")).encode(), kind)
 
@@ -223,89 +130,6 @@ class HandoffController(Controller):
     def pause(self,s): self.api(s.role,s.directory,"/vm","PATCH",{"state":"Paused"})
 
     def resume(self,s): self.api(s.role,s.directory,"/vm","PATCH",{"state":"Resumed"})
-
-    def api(self, role, directory, path, method, body):
-        start = time.monotonic_ns()
-        value = super().api(role, directory, path, method, body)
-        self.api_events.append(dict(value, control_wall_ns=time.monotonic_ns() - start))
-        return value
-
-    def start_vm(self, s):
-        from ept_adopt import environment
-        s.directory=f"{self.root}/vm{s.vm}-epoch{s.epoch}"
-        s.plan=s.directory+"/memory-plan.json";s.report=s.directory+"/memory-report.json"
-        s.manifest_path=s.directory+"/memory-manifest.json"
-        env={"PATH":"/bin:/sbin:/usr/bin:/usr/sbin:/lab", "FC_POOL_MEMORY":"1",
-            "FC_POOL_VM_ID":str(s.vm), "FC_POOL_RUN_EPOCH":str(s.epoch),
-            "FC_POOL_MEMORY_PLAN":s.plan, "FC_POOL_MEMORY_REPORT":s.report,
-            "FC_POOL_MEMORY_METADATA_OFFSET":str(self.metadata_base+s.vm*64*MIB),
-            "FC_POOL_MEMORY_MANIFEST":s.manifest_path, "FC_POOL_MEMORY_DEVICE":"/dev/cxl_pool",
-            "FC_DAX_FIXED_HVA":"0x400000000000", "FC_DIRTY_LEDGER":"1",
-            "FC_NONCOHERENT":"1" if self.args.noncoherent else "0",
-            "FC_NONCOHERENT_NODE":"1" if s.role=="A" else "2", **environment(self,s)}
-        if self.args.workload:env.update(FC_BENCH_EPOCH_GPA=str(64*MIB),FC_BENCH_INITIAL_EPOCH=str(s.epoch))
-        if self.args.restore_timing:env["FC_RESTORE_TIMING"]="1"
-        self.shell(s.role,f"mkdir -p {s.directory}","launch-directory")
-        script="set -e\n"+"\n".join("export "+shlex.quote(k+"="+v) for k,v in env.items())+"\n"
-        script+=f"cat > {s.directory}/environment.json <<'EPT_ENV_JSON'\n"+json.dumps(env)+"\nEPT_ENV_JSON\n"
-        script+=f"exec /lab/firecracker --no-seccomp --api-sock {s.directory}/api.sock --log-path {s.directory}/vmm.log\n"
-        start=(f"mkfifo {s.directory}/input\n(exec 3<>{s.directory}/input\nexec env -i /bin/sh {s.directory}/launch.sh <&3 > {s.directory}/fc.log 2> {s.directory}/stderr.log) &\n"
-            +nfs.record_pid(s.directory)+f"n=0\nwhile [ ! -S {s.directory}/api.sock ]; do\nread p t < {s.directory}/fc.pid\nkill -0 $p\nn=$((n+1))\n[ $n -lt 1000 ]\nsleep .02\ndone")
-        _,file=self.write_bytes(s.role,s.directory+"/launch.sh",script.encode(),"start",after=start)
-        self.active.append((s.role,s.directory))
-        self.launches.append(dict(vm=s.vm,epoch=s.epoch,role=s.role,file=file,directory=s.directory,purpose="boot"))
-
-    def boot_vm(self, s):
-        self.start_vm(s)
-        components = {'/machine-config': {'vcpu_count': self.vcpus, 'mem_size_mib': self.memory_mib, 'track_dirty_pages': True},
-            '/boot-source': {'kernel_image_path': '/lab/l2-vmlinux',
-                'initrd_path': f'/lab/{self.trace["name"]}-initramfs.cpio',
-                'boot_args': 'console=ttyS0 loglevel=4 reboot=k panic=1 pci=off rdinit=/init' + ((' memmap=2M$64M nmi_watchdog=0'+(' memmap=256M$128M' if getattr(self.args,'dirty_lines',0) else '')) if getattr(self.args,'workload',None) else '')},
-            '/drives/data': {'drive_id': 'data', 'path_on_host': '/disk/sandbox.raw', 'is_root_device': False,
-                'is_read_only': True, 'cache_type': 'Writeback', 'io_engine': self.io_engine}}
-        if getattr(self.args,'dirty_mib',0)==1024:
-            components['/boot-source']['boot_args']=components['/boot-source']['boot_args'].replace('memmap=256M$128M','memmap=1024M$128M')
-        for path, body in components.items():
-            self.api(s.role, s.directory, path, 'PUT', body)
-        self.api(s.role, s.directory, '/actions', 'PUT', {'action_type': 'InstanceStart'})
-        ready = self.event(s, 'trace_ready')
-        return ready
-
-    def setup(self):
-        device = self.config['home_storage_image']['guest_device']
-        for role in ('A', 'B'):
-            self.shell(role, 'test ! -e /run/home-storage-claimed\nmkdir /run/home-storage-claimed\n' +
-
-                f'\nmkdir -p {self.root} /storage /disk /remote', 'prepare')
-        name = self.trace['name']
-        immutable_cache = True
-        self.shell('A', f'mount -t ext4 -o rw,noatime {device} /storage\n'
-            f'ln {shlex.quote("/storage/" + name + ".raw")} /storage/sandbox.raw\n'
-            + ('mount -o remount,ro /storage\n' if immutable_cache else '') +
-            'mount -o bind /storage /disk\nexport PATH=/usr/sbin:/usr/bin:/bin:/sbin:/lab\n'
-            'mkdir -p /var/lib/nfs /run/rpcbind /proc/fs/nfsd\nmount -t nfsd nfsd /proc/fs/nfsd\n'
-            "printf '/storage 172.30.0.2(ro,sync,no_subtree_check,no_root_squash,fsid=19)\\n' > /etc/exports\n"
-            f'rpcbind -f -w > {self.root}/rpcbind.log 2>&1 &\nsleep .2\nexportfs -ra\n'
-            f'rpc.mountd --foreground --no-nfs-version 2 --no-nfs-version 4 --port 20048 > {self.root}/mountd.log 2>&1 &\n'
-            'rpc.nfsd -V3 -N4 4\nexportfs -v\ncat /proc/mounts', 'home-storage')
-        self.shell('B', '/usr/sbin/mount.nfs 172.30.0.1:/storage /remote '
-            '-o ro,vers=3,proto=tcp,mountproto=tcp,port=2049,mountport=20048,nolock,hard,timeo=50,retrans=2,'
-            + ('actimeo=60,nocto\n' if immutable_cache else 'actimeo=0\n') +
-            'mount -o bind /remote /disk\ncat /proc/mounts', 'remote-storage')
-        for role in ('A', 'B'):
-            self.shell(role, 'insmod /lab/pool_memory_module.ko\ntest -c /dev/cxl_pool', 'pool-driver')
-        for role in ('A', 'B'):
-            self.shell(role, 'sync\necho 3 > /proc/sys/vm/drop_caches', 'initial-host-cache-drop')
-        parameters = {}
-        for role in ('A', 'B'):
-            raw, file = self.shell(role,
-                'for entry in kvm/nx_huge_pages kvm/enable_pmu kvm_intel/pml kvm_intel/enable_apicv '
-                'kvm_intel/flexpriority kvm_intel/preemption_timer; do\n'
-                'module=${entry%/*}; option=${entry#*/}\n'
-                'printf "KVM_PARAMETER %s " "$entry"; cat /sys/module/$module/parameters/$option\ndone',
-                'kvm-parameters')
-            parameters[role] = {'file': file, 'values':dict(re.findall(r'^KVM_PARAMETER (\S+) (\S+)\s*$', raw, re.M))}
-        return {'immutable_nfs_cache': immutable_cache, 'kvm_parameters': parameters}
 
     def wait_event(self, role, directory, event, label=None, timeout=120):
         pattern = f'"event":"{event}"'
@@ -345,45 +169,3 @@ class HandoffController(Controller):
         (self.out / name).write_bytes(data)
         self.receipts.append({'file': name, 'kind': kind})
         return data, name
-
-    def memory_operation(self, s, operation, **fields):
-        plan = {"operation": operation, "vm_id": str(s.vm), "run_epoch": str(s.epoch),
-                "pool_path": "/dev/dax0.0", **fields}
-        self.write_json(s.role, s.plan, plan, "memory-plan")
-        plan_file = self.raw("memory-plan-json", json.dumps(plan, separators=(",", ":")))
-        before = len(self.api_events)
-        self.api(s.role, s.directory, "/actions", "PUT", {"action_type": "MemoryTier"})
-        result = self.fetch_json(s.role, s.report, "memory-operation")
-        event = {"vm": s.vm, "epoch": s.epoch, "role": s.role, "operation": operation,
-                 "report": {k: v for k, v in result.items() if k != "pages"},
-                 "file": self.receipts[-1]["file"], "plan_file": plan_file, "apis": self.api_events[before:]}
-        self.memory_events.append(event)
-        return result, event
-
-    def export(self, s):
-        self.memory_operation(s, "export")
-        manifest = self.fetch_json(s.role, s.manifest_path, "memory-manifest")
-        accounting = allocation_usage(self.allocator, s.owner, self.memory_mib * MIB)
-        s.manifest = manifest
-        return {"manifest": manifest, "file": self.receipts[-1]["file"], "accounting": accounting}
-
-    @staticmethod
-    def export_evidence(value):
-        return {k: v for k, v in value.items() if k != "manifest"}
-
-    def promote(self, s):
-        require(s.tier == 'dram', 'Promotion requires DRAM')
-        self.pause(s)
-        owner = f'vm{s.vm}:allocation{secrets.randbits(63) or 1}'
-        layout = promotion_layout(self.allocator, owner, self.memory_mib * MIB)
-        result, operation = self.memory_operation(s, 'promote', mappings=layout['mappings'],
-            allocation_generation=layout['allocation_generation'])
-        s.owner, s.tier = owner, 'cxl'
-        exported = self.export(s)
-        self.resume(s)
-        row = {'kind': 'promotion', 'vm': s.vm, 'epoch': s.epoch, 'source_tier': 'dram',
-            'destination_tier': 'cxl', 'source': s.role, 'destination': s.role,
-            'operation': operation, 'export': self.export_evidence(exported),
-            'allocator': self.allocator.summary(), 'result': 'passed'}
-        self.transitions.append(row)
-        return row

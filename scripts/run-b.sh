@@ -2,8 +2,8 @@
 # One-host budget and capacity arms. --describe stops before root, locks or devices.
 set -euo pipefail
 S=/Serverless/agent-sandbox-cxl/wt48/step
-D=${E2_BUILD_ROOT:-$S/tiers-b-build}
-repo=${E2_REPO:-$(cd "$(dirname "$0")/../.." && pwd)}
+D=${E2_BUILD_ROOT:-/Serverless/agent-sandbox-cxl/clean-build}
+repo=${E2_REPO:-$(cd "$(dirname "$0")/.." && pwd)}
 bundle=${E2_BUNDLE:-$D/bundle}
 M=${E2_MANIFESTS:-$S/v8h}
 T=${E2_TEMPLATES:-"$D/templates/$(cat "$bundle/template-release")"}
@@ -22,7 +22,7 @@ run() {
     local -a launch=(env PVCP_BUDGET_ACCOUNT="${PVCP_BUDGET_ACCOUNT:-backed}" E2_DROP_CACHES=1 ${PVCP_NICE:+PVCP_NICE=$PVCP_NICE} ${PVCP_DISCARD_NICE:+PVCP_DISCARD_NICE=$PVCP_DISCARD_NICE}
         FC_E2_FULL_INVALIDATE=0 FC_E2_SYNC_RETIRE=0 E2_BUILD_ROOT="$D" E2_HOST_NODE=0 E2_CPUS=0-31
         E2_LANE_BASE=0x3880000000 E2_SCRUB_ENGINE=dsa E2_BUNDLE="$bundle" E2_RUNS_ROOT="$L/$label"
-        bash .codex-runs/48/root-run.sh "${common[@]}" --trace "$M/$manifest" --boundary "$boundary"
+        bash scripts/root-run.sh "${common[@]}" --trace "$M/$manifest" --boundary "$boundary"
         --dram-budget-mib "$cap" "$@")
     if ((describe)); then
         (cd "$repo" && "${launch[@]}" --describe)

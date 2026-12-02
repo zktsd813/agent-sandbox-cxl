@@ -1,5 +1,4 @@
 """Lane scheduling and archived physical measurements; no VM or device access."""
-import ast
 import copy
 import gzip
 import json
@@ -144,10 +143,7 @@ class LaneTests(unittest.TestCase):
                              [name for name,row in metal.v2_cases() if row.get('measure')])
 
     def test_embedded_thread_pinning_script_compiles(self):
-        tree=ast.parse((metal.HERE/'metal.py').read_text())
-        snippets=[n.value for n in ast.walk(tree) if isinstance(n,ast.Constant) and isinstance(n.value,str) and 'metal.pin_threads(' in n.value]
-        self.assertEqual(len(snippets),1)
-        compile(snippets[0],'<pin-script>','exec')
+        compile(metal.PIN_THREADS_SCRIPT, '<pin-script>', 'exec')
 
 
 class ReportTests(unittest.TestCase):

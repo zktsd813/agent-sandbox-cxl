@@ -26,6 +26,7 @@ import time
 from handoff_bench import HandoffController, Sandbox, MIB, PAGE, require
 
 HERE = Path(__file__).resolve().parent
+LOCK_DIR = Path(os.environ.get('E2_LOCK_DIR', '/Serverless/agent-sandbox-cxl/lab-locks'))
 REMOTE = Path('/home/ijkim/agent-sandbox-cxl-metal')
 BASE = 0x2880000000
 DAX_BYTES = 2*1024**3
@@ -128,6 +129,8 @@ def pin_threads(directory,vcpus,lane=0):
         seen.append(dict(tid=int(task.name),name=name,cpus=sorted(cpus)))
         if name.startswith('fc_vcpu '):vcpu_count+=1
     require(vcpu_count==vcpus,'Missing vCPU threads');return seen
+
+PIN_THREADS_SCRIPT = 'import sys;sys.path.insert(0,sys.argv[1]);import metal,json;print(json.dumps(metal.pin_threads(sys.argv[2],int(sys.argv[3]),int(sys.argv[4]))))'
 
 def guest_debug_options():
     # Keep the default console level: verbose printk interleaves with one-line JSON records on ttyS0.
@@ -527,7 +530,7 @@ class Metal(HandoffController):
             self.api(role,s.directory,path,'PUT',body)
         self.api(role,s.directory,'/actions','PUT',{'action_type':'InstanceStart'})
         code=HERE if role=='A' else self.args.remote_root/'code'
-        script='import sys;sys.path.insert(0,sys.argv[1]);import metal,json;print(json.dumps(metal.pin_threads(sys.argv[2],int(sys.argv[3]),int(sys.argv[4]))))'
+        script=PIN_THREADS_SCRIPT
         self.shell(role,quoted(['python3','-c',script,code,s.directory,str(a.vcpus),str(getattr(a,'lane',None) or 0)]),'pin-threads')
         ready=self.event(s,'trace_ready')
         return ready
@@ -959,7 +962,8 @@ def suite_case(trial):
     error=None
     try:
         validate_lane_cpus(trial)
-        with (HERE.parents[1]/'.codex-runs/quiet.lock').open('a') as lock:
+        LOCK_DIR.mkdir(parents=True, exist_ok=True)
+        with (LOCK_DIR/'quiet.lock').open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX if trial.measure else fcntl.LOCK_SH)
             run_trial(trial)
     except Exception as e:error=str(e)
@@ -1062,7 +1066,8 @@ def run_trial(a):
         transitions=c.transitions,receipts=c.receipts,launches=c.launches,control_commands=c.commands,
         commands=c.trace_commands,trace=c.trace,cxl_timeline=[],scope='physical hosts; explicit shared HPA')
     from experiment_sources import record_sources
-    report['source_reference']=record_sources(HERE,['metal.py','metal_probe.c','firecracker.patch','kvm-dax-state.patch','shared_probe.c','swe-handoff-l2-init.sh','swe-handoff-guest-run.sh'])
+    report['source_reference']=record_sources(HERE.parent,['runner/metal.py','host/metal_probe.c','patches/firecracker/firecracker.patch',
+        'patches/linux-host/kvm-dax-state.patch','guest/swe-handoff-guest-run.sh'])
     try:
         save(c.out/'report.json',report)
         initialize_run(a,l,report['initialization'])
@@ -1323,8 +1328,9 @@ def main():
             locks=[('lab.lock',fcntl.LOCK_EX if a.command=='suite' or a.lane is None else fcntl.LOCK_SH)]
             if a.command=='run':locks.append((f'lane{a.lane or 0}.lock',fcntl.LOCK_EX))
             if a.command=='run':locks.append(('quiet.lock',fcntl.LOCK_EX if a.measure else fcntl.LOCK_SH))
+            LOCK_DIR.mkdir(parents=True, exist_ok=True)
             for filename,mode in locks:
-                lock=stack.enter_context((HERE.parents[1]/'.codex-runs'/filename).open('a'))
+                lock=stack.enter_context((LOCK_DIR/filename).open('a'))
                 fcntl.flock(lock,mode)
             (run_suite if a.command=='suite' else run_trial)(a)
     elif a.command=='dry-run':dry_run(a)

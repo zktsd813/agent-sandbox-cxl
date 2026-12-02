@@ -11,7 +11,8 @@ from unittest.mock import patch
 from experiment import (fc_budget_plan, fc_budget_startup, fc_capacity_plan, fc_experiment,
                         fc_host_memory, fc_metadata_layout)
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'experiments/step-tiering'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'traces'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'analysis'))
 from realmix import uniform_node0
 from wslow import trace_reference, trace_slowdown
 

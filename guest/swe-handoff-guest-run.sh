@@ -64,7 +64,7 @@ while read -r OP ARG TOKEN EXTRA; do
                     esac ;;
                 *) unset LAB_HEARTBEAT_DIRTY_MIB ;;
             esac
-            LAB_HEARTBEAT_VCPUS=$VCPUS LAB_HEARTBEAT_SMP=$MODE LAB_HEARTBEAT_TIMING=1 taskset 1 /lab/shared-probe heartbeat A "$SLEEP" 1 > "$R/heartbeat.log" 2>&1 &
+            LAB_HEARTBEAT_VCPUS=$VCPUS LAB_HEARTBEAT_SMP=$MODE LAB_HEARTBEAT_TIMING=1 taskset 1 /lab/metal-guest heartbeat A "$SLEEP" 1 > "$R/heartbeat.log" 2>&1 &
             HEARTBEAT_PID=$!
             if [ "${LAB_HEARTBEAT_DIRTY_MIB+x}" = x ]; then
                 attempt=0
@@ -91,7 +91,7 @@ while read -r OP ARG TOKEN EXTRA; do
                 BENCH_ARGS=${BENCH_ARGS#*:}
                 BENCH_WINDOW=${BENCH_ARGS%%:*}; BENCH_STRIDE=${BENCH_ARGS#*:}
             fi
-            taskset "$BENCH_MASK" /lab/shared-probe node0-bench "$BENCH_PASSES" "$BENCH_MS" "$TOKEN" "$BENCH_WINDOW" "$BENCH_STRIDE" > /ram/node0-bench.log 2>&1 &
+            taskset "$BENCH_MASK" /lab/metal-guest node0-bench "$BENCH_PASSES" "$BENCH_MS" "$TOKEN" "$BENCH_WINDOW" "$BENCH_STRIDE" > /ram/node0-bench.log 2>&1 &
             NODE0_BENCH_PID=$!
             attempt=0
             while ! grep -q '^{' /ram/node0-bench.log; do
@@ -110,7 +110,7 @@ while read -r OP ARG TOKEN EXTRA; do
             printf '{"event":"trace_node0_bench_end","label":"%s"}\n' "$TOKEN"
             ;;
         numa_meminfo)
-            STATUS=$(/lab/shared-probe numa-meminfo)
+            STATUS=$(/lab/metal-guest numa-meminfo)
             MEM_INDEX=$NEXT
             [ "$EXTRA" != after ] || MEM_INDEX=$((NEXT - 1))
             for node in /sys/devices/system/node/node[0-9]*; do
@@ -119,7 +119,7 @@ while read -r OP ARG TOKEN EXTRA; do
             printf '{"event":"trace_numa_meminfo","label":"%s","position":"%s","index":%s,"status":%s}\n' "$TOKEN" "$EXTRA" "$MEM_INDEX" "$STATUS"
             ;;
         heartbeat_wait)
-            /lab/shared-probe heartbeat-status "${EXTRA%:*}" "${EXTRA#*:}" > /ram/heartbeat-status
+            /lab/metal-guest heartbeat-status "${EXTRA%:*}" "${EXTRA#*:}" > /ram/heartbeat-status
             STATUS=$(cat /ram/heartbeat-status)
             printf '{"event":"trace_heartbeat_wait","label":"%s","status":%s}\n' "$TOKEN" "$STATUS"
             ;;

@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 
-sys.path.insert(0,str(Path(__file__).resolve().parents[2]/"implementation/virtual_machine"))
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"runner"))
 from e2_host import PAGE, core_seconds, free_pages, memory, pool_smoke
 
 libc = ctypes.CDLL(None,use_errno=True)

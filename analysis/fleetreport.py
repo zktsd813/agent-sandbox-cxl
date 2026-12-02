@@ -10,10 +10,18 @@ from pathlib import Path
 
 import pvmem
 import pvreport as pv
-from fleetvm import CONDITIONS, workload_key
+CONDITIONS = ("DRAM", "E2", "E2-hm1", "E2-mov", "E2-noscan")
 
 # Read 47p historical runs alongside current manifests.
 HANDOFF = ("E2-hm1", "E2-hm1s")
+
+
+def workload_key(options, vms):
+    bundle = tuple((v["name"], v["image"], v.get("image_digest"), v["vm_mib"], v["vcpu_cpus"],
+                    v["offset_s"], v.get("gap_cap_s", options["gap_cap"])) for v in vms)
+    settings = tuple(options.get(k) for k in ("cpus", "vcpus", "tcg", "pinned", "seed", "gap_cap", "cxl_mib",
+                                              "max_commands", "align_first_demote", "timeout", "upper_gib"))
+    return bundle, settings
 
 
 def manifest_paths(inputs):

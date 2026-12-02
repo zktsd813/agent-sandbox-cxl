@@ -11,8 +11,7 @@ Admission charge per VM = min(material prior, charge-scale x measured mean DRAM 
 import argparse, collections, json, shlex, statistics as st, sys
 from pathlib import Path
 
-sys.path.insert(0, '/home/ijkim/agent-sandbox-cxl-wt/64/harness/trace-replay')
-sys.path.insert(0, '/home/ijkim/agent-sandbox-cxl-latest/experiments/tier-ratio')
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'harness'))
 from experiment import fc_metadata_plan, fc_mixed_admission
 from tb2_convert import chunks
 

@@ -19,8 +19,8 @@ from unittest.mock import patch
 
 import e2_host
 
-ROOT=Path(__file__).resolve().parents[2]
-spec=importlib.util.spec_from_file_location('replay_experiment',ROOT/'harness/trace-replay/experiment.py')
+ROOT=Path(__file__).resolve().parents[1]
+spec=importlib.util.spec_from_file_location('replay_experiment',ROOT/'harness/experiment.py')
 replay=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(replay)
 
@@ -101,7 +101,7 @@ class DispatchTest(unittest.TestCase):
             with self.assertRaises(SystemExit): replay.fc_options(args+['--policy','alternate'])
 
     def test_phase_table_keeps_local_clock_domains_and_charges_daemon_once(self):
-        path=ROOT/'harness/trace-replay/policy_compare.py'
+        path=ROOT/'analysis/policy_compare.py'
         spec=importlib.util.spec_from_file_location('phase_report',path)
         report=importlib.util.module_from_spec(spec)
         spec.loader.exec_module(report)
@@ -290,7 +290,7 @@ sys.stdin.read()
             cat.write_text(json.dumps({'swe':dict(name='swe',trace=str(src),
                                       vm_mib=5632,image=str(image),pv40_reference=str(r))}))
             manifest=d/'converted'
-            cmd=[sys.executable,'-B',ROOT/'harness/trace-replay/trace2fc.py',str(src),'--catalog',cat,'--gap-cap','.02',
+            cmd=[sys.executable,'-B',ROOT/'harness/trace2fc.py',str(src),'--catalog',cat,'--gap-cap','.02',
                  '--bundle',bundle,'--out',manifest,'--vms-per-host','1']
             subprocess.run(cmd,check=True)
             converted=json.loads(manifest.read_text())

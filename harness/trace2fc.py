@@ -7,10 +7,54 @@ from pathlib import Path
 import re
 import tempfile
 
-from experiment import load_trace
+import urllib.request
 
 CATALOG = Path('/Serverless/agent-sandbox-cxl/wt47/47c/catalog.json')
 BUILD = re.compile(r'\b(?:go\s+(?:test|build)|cargo\s+(?:build|test)|mvnw?|gradlew?|pytest|phpunit|rspec|rake\s+(?:test|spec)|composer\s+(?:install|update|dump-autoload)|make|ninja|npm\s+(?:test|run build))\b')
+
+
+def load_trace(source):
+    if source.startswith("https://"):
+        with urllib.request.urlopen(source, timeout=30) as response:
+            raw = response.read()
+    else:
+        raw = Path(source).read_bytes()
+    trace = json.loads(raw)
+    settings = trace["info"]["config"]
+    if not settings["environment_type"].endswith(".DockerEnvironment"):
+        raise ValueError(f"Only Docker traces are supported: {source}")
+    environment = settings["environment"]
+    if environment.get("forward_env"):
+        raise ValueError("Host environment forwarding is unsupported")
+    batches = []
+    for message in trace["messages"]:
+        extra = message.get("extra", {})
+        if message["role"] == "assistant" and extra.get("actions"):
+            batches.append({"at": extra.get("timestamp"), "actions": extra["actions"], "observations": []})
+        elif batches and message["role"] in ("tool", "user") and "returncode" in extra:
+            batches[-1]["observations"].append(extra)
+    if not batches:
+        raise ValueError(f"No recorded actions: {source}")
+    previous_end = None
+    for index, batch in enumerate(batches):
+        times = [batch["at"]] + [observation.get("timestamp") for observation in batch["observations"]]
+        if any(not isinstance(t, (int, float)) or isinstance(t, bool) or not math.isfinite(t) for t in times):
+            raise ValueError(f"Missing/invalid timestamp in batch {index}: {source}")
+        if times != sorted(times) or previous_end is not None and batch["at"] < previous_end:
+            raise ValueError(f"Out-of-order timestamps in batch {index}: {source}")
+        observation_count = len(batch["observations"])
+        if observation_count != len(batch["actions"]) and not (index == len(batches) - 1 and observation_count == 0):
+            raise ValueError(f"Incomplete observations in batch {index}: {source}")
+        if any(not isinstance(action.get("command"), str) for action in batch["actions"]):
+            raise ValueError(f"Unsupported action in batch {index}: {source}")
+        batch["gap"] = 0 if previous_end is None else batch["at"] - previous_end
+        previous_end = times[-1]
+    return {"source": source, "environment": environment,
+            "source_exit_status": trace["info"].get("exit_status"),
+            "command_count": sum(len(batch["actions"]) for batch in batches),
+            "last_action_command": batches[-1]["actions"][-1]["command"],
+            "name": trace.get("instance_id") or Path(source).name, "batches": batches,
+            "first": batches[0]["at"], "last": previous_end}
 
 
 def session(entry, cap, threshold, pattern, n0_mib):

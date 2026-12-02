@@ -13,7 +13,7 @@ def add_options(parser):
 
 @cache
 def start_module():
-    source = Path(__file__).resolve().parents[2]/'implementation/virtual_machine/e2_start.py'
+    source = Path(__file__).resolve().parents[1]/'runner/e2_start.py'
     spec = importlib.util.spec_from_file_location('e2_start_options',source)
     start = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(start)

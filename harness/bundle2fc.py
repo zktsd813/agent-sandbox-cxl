@@ -13,11 +13,13 @@ import shutil
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'traces'))
+from tb2_convert import chunks
 from trace2fc import session
 from experiment import (METADATA_LANES, fc_admission, fc_dram_limit, fc_guest_command, fc_metadata_layout,
                         fc_mixed_admission, fc_series_file, HEAVY_RSS_MIB)
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[1]
 LATEST = Path('/home/ijkim/agent-sandbox-cxl-latest')
 STORE = Path('/Serverless/agent-sandbox-cxl')
 SHARES = dict(coding=45, rl=20, desktop=15, browser=10, terminal=8, android=2)
@@ -229,9 +231,6 @@ class Inputs:
                            gap_s=0,expected_rc=0,heavy=float(self.lib['cpu'][lo+start])>=1)
 
     def tb_commands(self,p,payload):
-        if str(self.a.tb_tools) not in sys.path:
-            sys.path.insert(0,str(self.a.tb_tools))
-        from tb2_convert import chunks
         trajectory=Path(p['trajectory'])
         raw=trajectory.read_bytes()
         keys=chunks(json.loads(raw)); obs=json.loads(Path(p['result']).read_text())['commands']
@@ -552,7 +551,7 @@ def steady_library(inputs, slots):
         else:
             candidates = [[i] for i in inputs.ids[kind]]
         rng(a.seed, key, 0).shuffle(candidates)
-        # Prefer locally staged terminal images. Missing images use the regular pack path.
+        # Prefer locally staged terminal images.
         if kind == 'terminal':
             candidates.sort(key=lambda g: not Path(inputs.profile(kind, 0, g[0])['image']).is_file())
         extra[key] = []
@@ -609,12 +608,12 @@ def main():
     ap.add_argument('--vms','--population',type=int); ap.add_argument('--smoke',action='store_true',help='8 guests, two RL siblings, short excerpts')
     ap.add_argument('--smoke-handoff',action='store_true',help='mark just both coding-0 excerpts for a 16 GiB out-and-back with --policy alternate')
     ap.add_argument('--catalog',type=Path,default=STORE/'wt48/policy-20261128/catalog.json')
-    ap.add_argument('--inventory',type=Path,default=ROOT/'experiments/contention/candidates-all.json')
+    ap.add_argument('--inventory',type=Path,default=ROOT/'traces/candidates-all.json')
     ap.add_argument('--pilots',type=Path,default=STORE/'core-trace/runs')
     ap.add_argument('--library',type=Path,default=LATEST/'experiments/core-trace/.local/bundle/lib4.npz')
-    ap.add_argument('--tb-root',type=Path,default=STORE/'tb2'); ap.add_argument('--tb-cache',type=Path,help='private cache for missing pinned TB images (default: build root or output directory)')
-    ap.add_argument('--tb-tools',type=Path,default=LATEST/'experiments/tier-ratio'); ap.add_argument('--tb-traj',type=Path)
-    a=ap.parse_args(); a.tb_traj=a.tb_traj or a.tb_tools/'.local/tb2/traj'
+    ap.add_argument('--tb-root',type=Path,default=STORE/'tb2'); ap.add_argument('--tb-cache',type=Path,help='directory containing pinned TB images (default: build root or output directory)')
+    ap.add_argument('--tb-traj',type=Path,default=LATEST/'experiments/tier-ratio/.local/tb2/traj')
+    a=ap.parse_args()
     a.tb_cache = a.tb_cache or Path(os.environ.get('E2_BUILD_ROOT', a.out.parent))/'tb-images'
     if (not math.isfinite(a.dram_gib) or a.dram_gib<=0 or not 0<=a.pool_gib<=64 or a.pool_gib%2 or
         (a.memory=='e2' and a.pool_gib<4) or not 1<=a.boot_jobs<=32 or a.record_block<1 or
@@ -642,8 +641,7 @@ def main():
 
 
 def stage(bundle, payload, initrd, manifests):
-    """Resolve content once, reusing a measured ext4 or rebuilding the pinned TB image."""
-    import sandbox
+    """Resolve the measured rootfs and payload for the requested manifests."""
     images,assets={},set()
     for filename in manifests:
         source=Path(filename).read_bytes()
@@ -660,12 +658,6 @@ def stage(bundle, payload, initrd, manifests):
                 assets.add(p['tb_payload'])
             if not p['rootfs']: continue
             disk=Path(p['image'])
-            if p.get('kind')=='terminal':
-                if not disk.exists():
-                    sandbox.IMAGES=disk.parent.parent
-                    sandbox.IMAGES.mkdir(exist_ok=True,parents=True)
-                    spec=dict(name=disk.parent.name,image=p['image_digest'])
-                    sandbox.build_image(spec,keep_image=False,pin=p['image_digest'])
             path=disk.resolve(strict=True)
             if images.setdefault(p['rootfs'],path)!=path: raise ValueError(f'conflicting images for {p["rootfs"]}')
     for name in sorted(assets):
@@ -682,7 +674,6 @@ def stage(bundle, payload, initrd, manifests):
 
 if __name__=='__main__':
     if sys.argv[1:2]==['stage']:
-        sys.path.insert(0,str(ROOT/'experiments/contention'))
         stage(*map(Path,sys.argv[2:5]),sys.argv[5:])
     else:
         main()

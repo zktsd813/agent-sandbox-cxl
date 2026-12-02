@@ -14,8 +14,8 @@ import json
 from pathlib import Path
 import sys
 
-REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO/'harness/trace-replay'))
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO/'harness'))
 from experiment import fc_metadata_layout, fc_mixed_admission
 
 WANT = dict(coding=4, rl=8, terminal=4, desktop=0, browser=0, android=0)  # real-image materials only (user 11-30)

@@ -27,7 +27,7 @@ from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent/'harness/trace-replay'))
+sys.path.insert(0, str(HERE.parent/'harness'))
 sys.path.insert(0, str(HERE))
 from experiment import fc_metadata_plan, fc_mixed_admission
 import wide_mix

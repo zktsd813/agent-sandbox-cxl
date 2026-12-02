@@ -20,8 +20,8 @@ from unittest.mock import Mock, patch
 import e2_host
 import e2_start
 
-ROOT = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location('e256_experiment',ROOT/'harness/trace-replay/experiment.py')
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('e256_experiment',ROOT/'harness/experiment.py')
 experiment = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(experiment)
 fc_start = experiment.fc_start

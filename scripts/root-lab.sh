@@ -14,37 +14,38 @@ for arg in "$@"; do
     esac
     case ${arg%%=*} in --stage|--bundle|--out|--peer-bundle|--peer-out) exit 2 ;; esac
 done
-if ((describe && !one_host)) || { ((one_host)) && [[ $stage != two-host ]]; }; then
-    echo 'Use two-host --one-host for local runs and --describe in this wrapper' >&2
+if ((one_host)) && [[ $stage != two-host ]]; then
+    echo 'Use two-host --one-host for local runs' >&2
     exit 2
 fi
 if ((!bound && !describe)); then
-    exec python3 "$(dirname "$0")/../../implementation/virtual_machine/e2_cpus.py" bash "$0" --bound "$stage" "$@"
+    exec python3 "$(dirname "$0")/../runner/e2_cpus.py" bash "$0" --bound "$stage" "$@"
 fi
 export PYTHONDONTWRITEBYTECODE=1
-repo=$(cd "$(dirname "$0")/../.." && pwd)
-bundle=${E2_BUNDLE:-/Serverless/agent-sandbox-cxl/wt48/48/bundle}
-root="${E2_RUNS_ROOT:-/Serverless/agent-sandbox-cxl/wt48/48/runs}/$(date -u +%Y%m%dT%H%M%SZ)-$$-$stage"
+repo=$(cd "$(dirname "$0")/.." && pwd)
+bundle=${E2_BUNDLE:-${E2_BUILD_ROOT:-/Serverless/agent-sandbox-cxl/clean-build}/bundle}
+root="${E2_RUNS_ROOT:-${E2_BUILD_ROOT:-/Serverless/agent-sandbox-cxl/clean-build}/runs}/$(date -u +%Y%m%dT%H%M%SZ)-$$-$stage"
 shape_stage=$stage
 case $stage in lanes|restore-lanes|scrub) shape_stage=pool ;; esac
 args=(--stage "$shape_stage" --bundle "$bundle" --out "$root")
-if ((describe)); then
-    exec python3 -B "$repo/harness/trace-replay/experiment.py" fc-e2 "${args[@]}" "$@"
-fi
-test "$(id -u)" = 0
-# Two-host runs start on bud05 (host A) with bud04 as the peer; a one-host DRAM run may also start on bud04.
-if ((one_host)); then [[ $(hostname -s) == bud0[45] || " $(hostname -I) " == *" 143.248.188."@(22|122)" "* ]]; else
-    [[ $(hostname -s) == bud05 || " $(hostname -I) " == *" 143.248.188.122 "* ]]; fi
-locks=/home/ijkim/agent-sandbox-cxl-latest/.codex-runs
-exec 9<"$locks/lab.lock"; flock -x 9
-exec 8<"$locks/quiet.lock"; flock -x 8
-N=(python3 -B "$bundle/e2_cpus.py")
 if ((!one_host)); then
     remote_bundle=${E2_PEER_BUNDLE:-/home/ijkim/agent-sandbox-cxl-metal/48/bundle}
     remote_root="$(dirname "$remote_bundle")/runs/${root##*/}"
     args+=(--peer-bundle "$remote_bundle" --peer-out "$remote_root")
     peer_bind=(env "E2_HOST_NODE=${E2_HOST_NODE:-0}" "E2_CPUS=${E2_CPUS:-}" python3 -B "$remote_bundle/e2_cpus.py")
 fi
+if ((describe)); then
+    exec python3 -B "$repo/harness/experiment.py" fc-e2 "${args[@]}" "$@"
+fi
+test "$(id -u)" = 0
+# Two-host runs start on bud05 (host A) with bud04 as the peer; a one-host DRAM run may also start on bud04.
+if ((one_host)); then [[ $(hostname -s) == bud0[45] || " $(hostname -I) " == *" 143.248.188."@(22|122)" "* ]]; else
+    [[ $(hostname -s) == bud05 || " $(hostname -I) " == *" 143.248.188.122 "* ]]; fi
+locks=${E2_LOCK_DIR:-/Serverless/agent-sandbox-cxl/lab-locks}
+mkdir -p "$locks"
+exec 9>>"$locks/lab.lock"; flock -x 9
+exec 8>>"$locks/quiet.lock"; flock -x 8
+N=(python3 -B "$bundle/e2_cpus.py")
 peer_shell() {
     local cmd
     printf -v cmd '%q ' sudo -n "${peer_bind[@]}" bash -se -- "$@"
@@ -56,7 +57,7 @@ if [[ $stage == restore-lanes ]]; then
     remote_root="${remote_root%/*}/$1"
     shift
 fi
-shape=$("${N[@]}" python3 "$repo/harness/trace-replay/experiment.py" fc-e2 "${args[@]}" "$@" --describe)
+shape=$("${N[@]}" python3 "$repo/harness/experiment.py" fc-e2 "${args[@]}" "$@" --describe)
 if ((one_host)); then
     local_shape=$(python3 -B -c '
 import json, sys
@@ -99,7 +100,7 @@ fi
 peer_locked=0
 if ((!one_host)) && [[ $stage != guest && $stage != merge ]]; then
     # Keep the peer's local shared locks on a dedicated SSH session until restore.
-    printf -v lock_cmd '%q ' sudo -n "${peer_bind[@]}" bash -c 'set -eu; exec 9<"$1/lab.lock"; flock -xn 9; exec 8<"$1/quiet.lock"; flock -xn 8; echo LOCKED; cat >/dev/null' bash "$locks"
+    printf -v lock_cmd '%q ' sudo -n "${peer_bind[@]}" bash -c 'set -eu; mkdir -p "$1"; exec 9>>"$1/lab.lock"; flock -xn 9; exec 8>>"$1/quiet.lock"; flock -xn 8; echo LOCKED; cat >/dev/null' bash "$locks"
     coproc PEER_LOCK { runuser -u ijkim -- ssh -T -o BatchMode=yes bud04 "$lock_cmd"; }
     read -r -t 20 locked <&"${PEER_LOCK[0]}"
     test "$locked" = LOCKED
@@ -397,8 +398,8 @@ fi
 for role in "${roles[@]}"; do on_host "$role" setup >"$root/setup-$role.log" 2>&1; done
 ulimit -l unlimited
 if [[ $stage == scrub ]]; then
-    "${N[@]}" python3 -B "$repo/.codex-runs/48/scrub-bench.py" >"$root/scrub.jsonl"
+    "${N[@]}" python3 -B "$repo/scripts/scrub-bench.py" >"$root/scrub.jsonl"
     cat "$root/scrub.jsonl"
     exit 0
 fi
-"${N[@]}" python3 "$repo/harness/trace-replay/experiment.py" fc-e2 "${args[@]}" "$@"
+"${N[@]}" python3 "$repo/harness/experiment.py" fc-e2 "${args[@]}" "$@"

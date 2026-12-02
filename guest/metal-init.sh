@@ -14,7 +14,7 @@ for arg in $(cat /proc/cmdline); do
         lab_dirty_gpa=*) export LAB_HEARTBEAT_DIRTY_GPA=${arg#*=} ;;
     esac
 done
-/lab/shared-probe numa-info
+/lab/metal-guest numa-info
 mkdir -p /lower /ram /newroot
 mount -t ext4 -o ro,noload,noatime /dev/vda /lower
 mount -t tmpfs -o mode=0755 tmpfs /ram

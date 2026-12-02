@@ -372,11 +372,11 @@ int __wrap_open(const char *path, int flags, ...) {
 }
 ''')
         # The ABI header is extracted from the tracked patch, without source caches.
-        patch_text=(metal.HERE/'kvm-dax-state.patch').read_text()
-        section=patch_text.split('+++ b/include/uapi/linux/kvm_dax.h\n',1)[1].split('diff --git ',1)[0]
+        patch_text=(metal.HERE.parent/'patches/linux-host/kvm-dax-state.patch').read_text()
+        section=patch_text.split('+++ b/include/uapi/linux/kvm_dax.h\n',1)[1].split('\n--- ',1)[0]
         header=root/'kvm_dax.h';header.write_text('\n'.join(line[1:] for line in section.splitlines() if line.startswith('+'))+'\n')
         subprocess.run(['gcc','-O2','-Wall','-Wextra','-Werror','-static','-pthread',
-                        f'-DCXL_KVM_DAX_HEADER="{header}"',str(metal.HERE/'shared_probe.c'),str(wrapper),
+                        f'-DCXL_KVM_DAX_HEADER="{header}"',str(metal.HERE.parent/'guest/metal-guest.c'),str(wrapper),
                         '-Wl,--wrap=open','-o',str(cls.binary)],check=True)
     @classmethod
     def tearDownClass(cls):cls.temp.cleanup()
@@ -474,7 +474,7 @@ class ProbeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp=tempfile.TemporaryDirectory();cls.binary=Path(cls.temp.name)/'probe'
-        subprocess.run(['gcc','-O2','-Wall','-Wextra','-Werror','-static',str(metal.HERE/'metal_probe.c'),'-o',str(cls.binary)],check=True)
+        subprocess.run(['gcc','-O2','-Wall','-Wextra','-Werror','-static',str(metal.HERE.parent/'host/metal_probe.c'),'-o',str(cls.binary)],check=True)
     @classmethod
     def tearDownClass(cls):cls.temp.cleanup()
     def test_two_mappings_and_actual_cache_line_counts(self):
