@@ -344,6 +344,18 @@ static void give_back(struct ram *r, u32 begin, u32 end)
 		i += nr;
 	}
 }
+static struct page *allocate_dram(struct ram *r, u32 i, gfp_t flags)
+{
+	struct page **page = &r->dram[i - r->n0];
+
+	if (!*page) {
+		*page = alloc_page(flags);
+		if (*page)
+			r->dram_count++;
+	}
+	return *page;
+}
+
 static vm_fault_t ram_fault(struct vm_fault *vmf)
 {
 	struct ram *r = vmf->vma->vm_file->private_data;
@@ -371,16 +383,14 @@ static vm_fault_t ram_fault(struct vm_fault *vmf)
 	if (r->frozen || r->stopped)
 		goto out;
 	if (node0(r, i) && test_bit((i-r->n0)/512, r->local_chunks)) {
-		struct page **p = &r->dram[i-r->n0];
-		if (!*p) {
-			*p = alloc_page(GFP_KERNEL | __GFP_ZERO);
-			if (*p) {
-				r->dram_count++;
-				if (test_and_clear_bit(i-r->n0, r->punched))
-					r->node0_zero_refaults++;
-			}
+		struct page *page = r->dram[i-r->n0];
+
+		if (!page) {
+			page = allocate_dram(r, i, GFP_KERNEL | __GFP_ZERO);
+			if (page && test_and_clear_bit(i-r->n0, r->punched))
+				r->node0_zero_refaults++;
 		}
-		ret = *p ? vmf_insert_page(vmf->vma, vmf->address, *p) : VM_FAULT_OOM;
+		ret = page ? vmf_insert_page(vmf->vma, vmf->address, page) : VM_FAULT_OOM;
 	} else if (!allocate(r, i, false)) {
 		pfn_t pfn = phys_to_pfn_t(base + ((unsigned long)r->slot[i] << PAGE_SHIFT),
 					  PFN_DEV | PFN_MAP);
@@ -916,12 +926,10 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 		end = begin + (range[1] >> PAGE_SHIFT);
 		for (i = begin; i < end; i++) {
 			if (node0(r, i) && test_bit((i - r->n0)/512, r->local_chunks)) {
-				struct page **page = &r->dram[i - r->n0];
-
-				if (*page) continue;
-				*page = alloc_page(GFP_KERNEL | __GFP_ZERO);
-				if (!*page) { ret = -ENOMEM; break; }
-				r->dram_count++;
+				if (!allocate_dram(r, i, GFP_KERNEL | __GFP_ZERO)) {
+					ret = -ENOMEM;
+					break;
+				}
 			} else {
 				ret = allocate(r, i, true);
 			}
@@ -939,13 +947,10 @@ static long ram_ioctl(struct file *f, unsigned int op, unsigned long arg)
 		if (test_bit((begin-r->n0)/512,r->local_chunks)) break;
 		for (i = begin; i < begin+512; i++)
 			if (r->slot[i] != NONE) {
-				struct page **p = &r->dram[i-r->n0];
-				if (!*p) {
-					*p = alloc_page(GFP_KERNEL);
-					if (*p) r->dram_count++;
-				}
-				if (!*p) { ret = -ENOMEM; break; }
-				copy_page(page_address(*p),address(r->slot[i]));
+				struct page *page = allocate_dram(r, i, GFP_KERNEL);
+
+				if (!page) { ret = -ENOMEM; break; }
+				copy_page(page_address(page), address(r->slot[i]));
 			}
 		if (ret) {
 			while (i > begin)
