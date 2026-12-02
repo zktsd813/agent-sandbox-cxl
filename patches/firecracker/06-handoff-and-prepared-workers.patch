@@ -311,10 +311,10 @@ index d099020..500d533 100644
      B: VsockBackend + 'static + Debug,
 diff --git a/src/vmm/src/e2_handoff.rs b/src/vmm/src/e2_handoff.rs
 new file mode 100644
-index 0000000..dc6b477
+index 0000000..f6fce6d
 --- /dev/null
 +++ b/src/vmm/src/e2_handoff.rs
-@@ -0,0 +1,850 @@
+@@ -0,0 +1,830 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//! The sparse RAM file owns all guest and daemon aliases. Its slot table travels
 +//! in the VM's private metadata extent. The small semantic packet names the table.
@@ -414,28 +414,13 @@ index 0000000..dc6b477
 +    Ok(n.start as u64/512..n.end as u64/512)
 +}
 +// The dense range can cross the x86 MMIO hole.
-+fn tier_runs(chunks: impl IntoIterator<Item=u64>) -> Vec<Range<u64>> {
-+    let mut runs: Vec<Range<u64>> = Vec::new();
-+    for c in chunks.into_iter().map(guest_chunk) {
-+        if let Some(last) = runs.last_mut() && last.end == c {last.end += 1;}
-+        else {runs.push(c..c+1);}
-+    }
-+    runs
-+}
-+fn set_tier(vm: &KvmVm, chunks: impl IntoIterator<Item=u64>, dram: bool) -> io::Result<()> {
-+    // Per-chunk tier change with its own flush, as in 49, unless the batched range ABI is requested.
-+    if std::env::var("FC_TIER_RANGE").as_deref()!=Ok("1") {
-+        for c in chunks {crate::ept_tier::kernel(vm,guest_chunk(c),u64::from(dram),false)?;}
-+        return Ok(());
-+    }
-+    for r in tier_runs(chunks) {
-+        let mut q=[r.start,u64::from(dram),8,0,0,r.end-r.start];
-+        if unsafe {libc::ioctl(vm.fd().as_raw_fd(),0xc030aefcu32 as _,q.as_mut_ptr())}<0 {
-+            return Err(io::Error::last_os_error());
-+        }
++fn set_tier(vm: &KvmVm, chunks: impl IntoIterator<Item = u64>, dram: bool) -> io::Result<()> {
++    for chunk in chunks {
++        crate::ept_tier::kernel(vm, guest_chunk(chunk), u64::from(dram), false)?;
 +    }
 +    Ok(())
 +}
++
 +fn fnv(bytes: impl IntoIterator<Item=u8>) -> u64 {
 +    bytes.into_iter().fold(0xcbf29ce484222325,|h,b|(h^u64::from(b)).wrapping_mul(0x100000001b3))
 +}
@@ -1114,11 +1099,6 @@ index 0000000..dc6b477
 +                assert_eq!(byte,[want]);
 +            }
 +        }
-+    }
-+    #[test]
-+    fn tier_ranges_skip_mmio_and_unrequested_chunks() {
-+        assert_eq!(tier_runs([1534,1535,1536,1538,1539]),[1534..1536,2048..2049,2050..2052]);
-+        assert!(tier_runs([]).is_empty());
 +    }
 +    #[test]
 +    fn owner_log_replay_return_wrap_and_corruption() {
