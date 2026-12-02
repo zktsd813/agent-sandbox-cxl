@@ -9,6 +9,22 @@ DAX = Path("/sys/bus/dax")
 MEM = Path("/sys/devices/system/memory")
 MODULES = Path("/sys/module")
 LANE = 2 << 30
+PAGE = 4096
+
+
+def metadata_sizes(mib, shared=True):
+    """EPT and sparse Firecracker table bytes. Match kvm-dax-state and e2_handoff."""
+    # The x86 GPA span includes the 1 GiB MMIO hole above 3 GiB.
+    span = mib + (1024 if mib > 3072 else 0)
+    # PTs, PDs, three higher levels, and room for pending frees and vCPU races.
+    ept = (span//2 + (span+1023)//1024 + 3 + 32)*PAGE
+    if not shared:
+        return ept, PAGE
+    pages = mib*256
+    bitmap = pages//8
+    # Marker page, u32 slots, eight epoch records, PRE/LATE and slot delta.
+    tables = PAGE + pages*4 + 9*(64+bitmap) + bitmap
+    return ept, (tables+PAGE-1)//PAGE*PAGE
 
 
 def number(path):
@@ -110,7 +126,7 @@ def main():
     p.add_argument("state", type=Path)
     p.add_argument("--base",type=lambda s:int(s,0),default=0x3900000000)
     p.add_argument("--data-mib",type=int,default=23808)
-    p.add_argument("--meta-lanes",type=int,default=1,help="EPT/metadata lanes after the data lanes (80 MiB per VM)")
+    p.add_argument("--meta-lanes",type=int,default=1,help="EPT/metadata lanes after the data lanes")
     args=p.parse_args()
     if any((MODULES/m).exists() for m in ("e2pool","pool_memory_module")):
         p.error("a pool mapper owns a DAX range")

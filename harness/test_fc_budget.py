@@ -8,8 +8,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from experiment import (fc_budget_plan, fc_budget_startup, fc_capacity_plan, fc_experiment,
-                        fc_host_memory, fc_metadata_layout)
+from experiment import (e2_lanes, fc_budget_plan, fc_budget_startup, fc_capacity_plan, fc_experiment,
+                        fc_host_memory, fc_metadata_layout, fc_metadata_plan)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'traces'))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'analysis'))
@@ -34,6 +34,20 @@ def manifest():
 
 
 class Budget(unittest.TestCase):
+    def test_one_lane_holds_the_84_vm_realmix_shapes(self):
+        profiles = [dict(mib=16384)]*51 + [dict(mib=7168)]*8 + [dict(mib=2048)]*25
+        slots, used = fc_metadata_layout(profiles, shared=False)
+        self.assertEqual(used, [1978])
+        self.assertEqual(len(slots), 84)
+        end = 0
+        for lane, offset, size in slots:
+            self.assertEqual(lane, 0)
+            self.assertEqual(offset, end)
+            self.assertEqual(size % 4096, 0)
+            end += size
+        self.assertLessEqual(end, e2_lanes.LANE)
+        self.assertEqual(fc_metadata_plan([dict(mib=2048)]*300)['metadata_need_lanes'], 1)
+
     def test_auto_and_overridden_reserve(self):
         info = {'MemTotal': 128*1024, 'MemFree': 80*1024, 'Inactive(file)': 16*1024,
                 'Shmem': 1024, 'Dirty': 512, 'Writeback': 512}

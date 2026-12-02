@@ -24,6 +24,10 @@ _start_spec = importlib.util.spec_from_file_location('fc_start', Path(__file__).
 fc_start = importlib.util.module_from_spec(_start_spec)
 _start_spec.loader.exec_module(fc_start)
 
+_lanes_spec = importlib.util.spec_from_file_location('e2_lanes', Path(__file__).resolve().parents[1]/'runner/e2_lanes.py')
+e2_lanes = importlib.util.module_from_spec(_lanes_spec)
+_lanes_spec.loader.exec_module(e2_lanes)
+
 
 class FCHost:
     """Multiplex independent VM requests over a single host process or SSH session."""
@@ -151,31 +155,28 @@ METADATA_LANES = 1
 CXL_DATA_MIB = CXL_POOL_MIB - 2048*METADATA_LANES
 
 
-def fc_metadata_plan(profiles):
+def fc_metadata_plan(profiles, *, shared=True):
     """Plan fields for the CXL geometry; metadata_used_mib is None when the extents need more than one lane."""
-    _, used = fc_metadata_layout(profiles)
+    _, used = fc_metadata_layout(profiles, shared=shared)
     fits = len(used) <= METADATA_LANES
     return dict(data_mib=CXL_DATA_MIB, pool_mib=CXL_POOL_MIB, metadata_lanes=METADATA_LANES,
                 metadata_used_mib=used if fits else None, metadata_need_lanes=len(used))
 
 
-def fc_metadata_layout(profiles):
-    """Private 16 MiB-aligned EPT/table extents, each wholly inside a 2 GiB lane."""
+def fc_metadata_layout(profiles, *, shared=True):
+    """Byte-addressed VM extents and lane high-water marks rounded up to MiB."""
     slots, used = [], []
-    for v in profiles:
-        size = 80 if v['mib'] > 8192 else 32
-        # First-fit in creation order. The 32/80 MiB sizes can fill every
-        # 16 MiB-aligned remainder except 16 and 48 MiB.
+    sizes = [sum(e2_lanes.metadata_sizes(v['mib'], shared)) for v in profiles]
+    for size in sizes:
         for lane, end in enumerate(used):
-            remaining = 2048 - end - size
-            if remaining >= 0 and remaining not in (16, 48):
+            if end + size <= e2_lanes.LANE:
                 break
         else:
             lane = len(used)
             used.append(0)
         slots.append((lane, used[lane], size))
         used[lane] += size
-    return slots, used
+    return slots, [(end + (1 << 20) - 1) >> 20 for end in used]
 
 
 def fc_dram_limit(guest_mib, count):
@@ -617,6 +618,11 @@ def fc_options(argv):
     if a.dram_overcommit and (a.memory != 'dram' or not a.expected_bundle):
         p.error('--dram-overcommit requires a DRAM manifest with material RSS priors')
     plan = data['admission'] if a.main_bundle else {}
+    if a.expected_bundle and a.memory == 'e2':
+        # The data grants in recorded traces are workload inputs. Metadata
+        # placement is derived from the current layout and receiver topology.
+        delta = 2048*(METADATA_LANES-plan['metadata_lanes'])
+        plan.update(metadata_lanes=METADATA_LANES, pool_mib=plan['pool_mib']+delta)
     if a.data_mib is not None:
         if (not a.one_host or a.memory != 'e2' or plan.get('memory') != 'e2' or
                 not 0 < a.data_mib <= plan['data_mib'] or a.data_mib % 2048):
@@ -762,18 +768,16 @@ def fc_options(argv):
         a.pool_mib=plan['data_mib']
         grants=plan['initial_pool_mib']
         if a.expected_bundle:
-            slots, used = fc_metadata_layout(pool_profiles)
+            slots, used = fc_metadata_layout(pool_profiles, shared=not a.one_host)
             if len(used) > METADATA_LANES:
-                p.error(f'{len(pool_profiles)} pool VMs need {len(used)} metadata lanes; only {METADATA_LANES} lane '
-                        f'holds metadata (per-VM extents of 32/80 MiB fit {2048//32} VMs per lane)')
-            if used != plan['metadata_used_mib']:
-                p.error('metadata extents differ from guest shapes')
+                p.error(f'{len(pool_profiles)} pool VMs need {len(used)} metadata lanes; only {METADATA_LANES} lane holds metadata')
+            plan.update(metadata_used_mib=used, metadata_need_lanes=len(used))
             for v, slot in zip(pool_profiles, slots):
                 v['meta_slot'] = slot
             lanes = len(used)
         else:
             lanes = (a.vms+24)//25
-        window_mib = a.pool_mib if a.one_host else plan['pool_mib']
+        window_mib = a.pool_mib if a.one_host and not a.expected_bundle else plan['pool_mib']
         valid_grants = (grants.get('A') == a.pool_mib and grants.get('B', 0) == 0
                         if a.one_host else set(grants) == {'A', 'B'})
         if (plan['metadata_lanes']!=lanes or plan['pool_mib']!=a.pool_mib+2048*lanes or

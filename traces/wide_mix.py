@@ -173,7 +173,8 @@ def main():
     plan = dict(src['admission'], pool_select=f'fixed-cap:{a.pool_cap_scale:g}' if a.pool_cap_scale else 'fixed:1.00',
                 node0_cap_mib=dict({k: 16384 for k in src['admission']['node0_cap_mib']}, **caps),
                 counts=counts, pool_counts=counts, tier_rss_p75_mib=dict(src['admission']['tier_rss_p75_mib'], **charge),
-                **dict(meta, data_mib=data_mib), initial_pool_mib=dict(A=data_mib//2, B=data_mib - data_mib//2),
+                **dict(meta, data_mib=data_mib, pool_mib=data_mib+2048*meta['metadata_lanes']),
+                initial_pool_mib=dict(A=data_mib//2, B=data_mib - data_mib//2),
                 limits=dict(zip('AB', fc_mixed_admission(profiles, 1, receiver='lazy'))))
     steady = dict(duration_s=src['steady']['duration_s'], planned_cycles={k: 1 for k in extra}, extra=extra)
     manifest = dict(format=src['format'], seed=src['seed'], admission=plan, vms=profiles, commands=commands, steady=steady)

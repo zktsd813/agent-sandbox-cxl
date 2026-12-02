@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import e2_host
 import e2_start
+from e2_lanes import metadata_sizes
 from test_fc_e2 import FakeHost, replay
 
 
@@ -107,8 +108,9 @@ class Handoffs(unittest.TestCase):
                                    workers={}, last_export={}, retired=[], processes=e2_host.Processes())
             host.out.mkdir()
             host.short.mkdir()
-            shape = dict(vcpus=2, mib=512, n0=192, rootfs='first.ext4', meta_slot=[0,0,32])
-            second = dict(shape, rootfs='second.ext4', meta_slot=[1,96,32])
+            ept_bytes, table_bytes = metadata_sizes(512)
+            shape = dict(vcpus=2, mib=512, n0=192, rootfs='first.ext4', meta_slot=[0,0,ept_bytes+table_bytes])
+            second = dict(shape, rootfs='second.ext4', meta_slot=[1,96*4096,ept_bytes+table_bytes])
             for name in ('first.ext4','second.ext4'):
                 (root/name).touch()
             host.starts = e2_start.Starts(host)
@@ -143,7 +145,10 @@ class Handoffs(unittest.TestCase):
                     self.assertEqual(fields['FC_E2_CID'], str(ident+30))
                     self.assertEqual(fields['FC_E2_VSOCK'], str(host.short/f'vm-{ident}-A'/'vsock'))
                     self.assertEqual(fields['FC_EPT_DEVICE'], 'lane'+str(assigned['meta_slot'][0]))
-                    self.assertEqual(int(fields['FC_EPT_PHYS']), (1<<36)+(assigned['meta_slot'][1]<<20))
+                    offset = assigned['meta_slot'][1]
+                    self.assertEqual(int(fields['FC_EPT_PHYS']), (1<<36)+offset)
+                    self.assertEqual(int(fields['FC_E2_META_OFFSET']), offset+ept_bytes)
+                    self.assertEqual(int(fields['FC_E2_META_BYTES']), table_bytes)
                     self.assertEqual((w.directory/'data.raw').resolve(), root/assigned['rootfs'])
                     self.assertEqual(fields.get('FC_E2_PREVIOUS_EXPORT'), '2' if epoch==4 else None)
                 finally:
