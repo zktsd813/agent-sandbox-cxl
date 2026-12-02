@@ -14,7 +14,7 @@ import sys
 import tempfile
 
 from trace2fc import session
-from experiment import (fc_admission, fc_dram_limit, fc_guest_command, fc_metadata_layout,
+from experiment import (METADATA_LANES, fc_admission, fc_dram_limit, fc_guest_command, fc_metadata_layout,
                         fc_mixed_admission, fc_series_file, HEAVY_RSS_MIB)
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -344,7 +344,7 @@ class PoolSelection:
                 fleet.append(dict(v, fixed_ratio=True, n0=n0, n1=v['mib']-n0, node0_mean_mib=n0))
             limits = fc_mixed_admission(fleet, self.inputs.a.boot_jobs)
             lanes = fc_metadata_layout(fleet)[1]
-            if sum(l['pool_mib'] for l in limits) > self.capacity - LANE_MIB*len(lanes):
+            if len(lanes) > METADATA_LANES or sum(l['pool_mib'] for l in limits) > self.capacity - LANE_MIB*METADATA_LANES:
                 return None
             return fleet, limits, lanes
         forced = []
@@ -375,7 +375,7 @@ class PoolSelection:
             trial = fc_mixed_admission(fleet, self.inputs.a.boot_jobs)
             # Layout in VM creation order, also used by the physical runner.
             used = fc_metadata_layout([p for p in fleet if p['tier'] == 'pool'])[1]
-            if sum(l['pool_mib'] for l in trial) > self.capacity - len(used)*LANE_MIB:
+            if len(used) > METADATA_LANES or sum(l['pool_mib'] for l in trial) > self.capacity - METADATA_LANES*LANE_MIB:
                 fleet[i] = dict(v, tier='dram', n0=v['mib'], n1=0)
                 if i in mandatory:
                     return None
@@ -417,7 +417,7 @@ def mixed_layout(inputs, total):
             vms, limits, lanes = choice
             if any(l['dram_mib'] > selector.budget for l in limits):
                 return None
-            data = selector.capacity - len(lanes)*LANE_MIB
+            data = selector.capacity - METADATA_LANES*LANE_MIB
             spare = data - sum(l['pool_mib'] for l in limits)
             grant_a = limits[0]['pool_mib'] + spare//2
             return vms, dict(memory='e2', pool_select=a.pool_select,
@@ -472,10 +472,10 @@ def layout(inputs, total=None):
         if e2:
             trial = fleet + group
             _, lanes = fc_metadata_layout(trial)
-            data = pool - len(lanes) * LANE_MIB
+            data = pool - METADATA_LANES * LANE_MIB
             limits = fc_admission(trial, 'two-host', a.boot_jobs, expected=True)
             needed = sum(l['boot_pool_mib'] for l in limits)
-            if data < LANE_MIB or needed > data:
+            if len(lanes) > METADATA_LANES or data < LANE_MIB or needed > data:
                 stopped = dict(kind=kind, width=len(indices), reason='shared CXL', required_mib=needed, data_mib=data)
                 break
         if family is not None:
@@ -487,7 +487,7 @@ def layout(inputs, total=None):
     if set(sizes) != set(SHARES) or (total is not None and len(fleet) != total):
         return None
     lanes = fc_metadata_layout(fleet)[1] if e2 else []
-    data = pool - len(lanes) * LANE_MIB
+    data = pool - (METADATA_LANES if e2 else 0) * LANE_MIB
     if e2:
         limits = fc_admission(fleet, 'two-host', a.boot_jobs, expected=True)
         spare = data - sum(l['boot_pool_mib'] for l in limits)

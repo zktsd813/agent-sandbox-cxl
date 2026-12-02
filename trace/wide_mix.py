@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, '/home/ijkim/agent-sandbox-cxl-wt/64/harness/trace-replay')
 sys.path.insert(0, '/home/ijkim/agent-sandbox-cxl-latest/experiments/tier-ratio')
-from experiment import fc_metadata_layout, fc_mixed_admission
+from experiment import fc_metadata_plan, fc_mixed_admission
 from tb2_convert import chunks
 
 SLOTS = dict(coding=66, rl_groups=5, terminal=10)
@@ -168,14 +168,13 @@ def main():
             p, rows, c = tb[k]
             extra.setdefault(f"terminal-{p['mib']}-{c}-1", []).append([dict(profile=p, commands=rows)])
     extra = {k: v for k, v in extra.items() if k in {p['session_pool'] for p in profiles}}
-    _, used = fc_metadata_layout(profiles)
+    meta = fc_metadata_plan(profiles)
     counts = dict(collections.Counter(p['kind'] for p in profiles))
-    data_mib = 65536 - 2048*len(used) if a.pool_cap_scale else DATA_MIB
+    data_mib = meta['data_mib'] if a.pool_cap_scale else DATA_MIB
     plan = dict(src['admission'], pool_select=f'fixed-cap:{a.pool_cap_scale:g}' if a.pool_cap_scale else 'fixed:1.00',
                 node0_cap_mib=dict({k: 16384 for k in src['admission']['node0_cap_mib']}, **caps),
                 counts=counts, pool_counts=counts, tier_rss_p75_mib=dict(src['admission']['tier_rss_p75_mib'], **charge),
-                data_mib=data_mib, pool_mib=data_mib + 2048*len(used),
-                initial_pool_mib=dict(A=data_mib//2, B=data_mib - data_mib//2), metadata_lanes=len(used), metadata_used_mib=used,
+                **dict(meta, data_mib=data_mib), initial_pool_mib=dict(A=data_mib//2, B=data_mib - data_mib//2),
                 limits=dict(zip('AB', fc_mixed_admission(profiles, 1, receiver='lazy'))))
     steady = dict(duration_s=src['steady']['duration_s'], planned_cycles={k: 1 for k in extra}, extra=extra)
     manifest = dict(format=src['format'], seed=src['seed'], admission=plan, vms=profiles, commands=commands, steady=steady)
